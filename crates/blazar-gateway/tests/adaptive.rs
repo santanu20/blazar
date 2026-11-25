@@ -1,0 +1,938 @@
+//! End-to-end coverage for the adaptive controller on the OpenAI chat
+//! lane: a scripted OpenAI-compatible remote for the remote lane, the
+//! stub engine for the local lane, and verifier/PRM stubs for the
+//! trusted checks. Every scenario pins the receipt vocabulary the
+//! controller owns (stops, selection, agreement) and the call counts
+//! the budget allowed.
+
+#![allow(dead_code)]
+#![allow(non_snake_case)] // suite convention: e2e__scenario__expected
+
+mod support;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use support::{client, config_with_keys, start, start_env, with_remote};
+
+/// One scripted reply: a status line and a JSON body.
+#[derive(Clone)]
+struct Reply {
+    status: &'static str,
+    body: String,
+}
+
+impl Reply {
+    fn completion(content: &str) -> Self {
+        Self {
+            status: "200 OK",
+            body: json!({
+                "id": "chatcmpl-scripted",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "m1",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": content},
+                    "logprobs": null,
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+            })
+            .to_string(),
+        }
+    }
+
+    fn json(status: &'static str, body: String) -> Self {
+        Self { status, body }
+    }
+}
+
+/// A scripted OpenAI-compatible (or evaluator) HTTP server: every POST
+/// is answered with `script[i]` (the last entry repeats), every GET
+/// with a model listing, and every request body is recorded.
+struct ScriptedHttp {
+    base: String,
+    addr: SocketAddr,
+    requests: Arc<Mutex<Vec<Value>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl ScriptedHttp {
+    fn calls(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+
+    fn request(&self, index: usize) -> Value {
+        self.requests.lock().unwrap()[index].clone()
+    }
+}
+
+impl Drop for ScriptedHttp {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Wake the accept loop so it observes the flag and exits.
+        let _ = TcpStream::connect(self.addr);
+    }
+}
+
+fn serve_scripted(
+    listener: TcpListener,
+    script: Arc<Vec<Reply>>,
+    requests: Arc<Mutex<Vec<Value>>>,
+    stop: Arc<AtomicBool>,
+) {
+    for stream in listener.incoming() {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let Ok(stream) = stream else { continue };
+        let script = Arc::clone(&script);
+        let requests = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            if let Err(error) = serve_scripted_connection(stream, &script, &requests) {
+                eprintln!("scripted server connection error: {error}");
+            }
+        });
+    }
+}
+
+fn serve_scripted_connection(
+    stream: TcpStream,
+    script: &[Reply],
+    requests: &Arc<Mutex<Vec<Value>>>,
+) -> std::io::Result<()> {
+    let mut writer = stream.try_clone()?;
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line)? == 0 {
+            return Ok(());
+        }
+        let mut content_length = 0_usize;
+        loop {
+            let mut header_line = String::new();
+            if reader.read_line(&mut header_line)? == 0 {
+                return Ok(());
+            }
+            let header_line = header_line.trim_end();
+            if header_line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header_line.split_once(':')
+                && name.trim().eq_ignore_ascii_case("content-length")
+            {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0_u8; content_length];
+        reader.read_exact(&mut body)?;
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("/").to_string();
+        let reply = route_scripted(&method, &path, &body, script, requests);
+        write_reply(&mut writer, reply)?;
+    }
+}
+
+fn route_scripted(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    script: &[Reply],
+    requests: &Arc<Mutex<Vec<Value>>>,
+) -> Reply {
+    if method == "GET" {
+        return Reply::json(
+            "200 OK",
+            json!({"object": "list", "data": [{"id": "m1", "object": "model"}]}).to_string(),
+        );
+    }
+    if method != "POST" || !path.ends_with("/chat/completions") {
+        // Evaluator endpoints (verifier, PRM) answer their own script.
+        let index = {
+            let mut record = requests.lock().unwrap();
+            let index = record.len();
+            if let Ok(parsed) = serde_json::from_slice::<Value>(body) {
+                record.push(parsed);
+            }
+            index
+        };
+        let reply = script
+            .get(index)
+            .or_else(|| script.last())
+            .cloned()
+            .unwrap_or(Reply::json("500 Internal Server Error", String::new()));
+        return reply;
+    }
+    let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+        return Reply::json(
+            "400 Bad Request",
+            json!({"error": {"message": "body is not JSON"}}).to_string(),
+        );
+    };
+    let index = {
+        let mut record = requests.lock().unwrap();
+        let index = record.len();
+        record.push(parsed.clone());
+        index
+    };
+    script
+        .get(index)
+        .or_else(|| script.last())
+        .cloned()
+        .unwrap_or_else(|| Reply::completion(""))
+}
+
+fn write_reply(writer: &mut TcpStream, reply: Reply) -> std::io::Result<()> {
+    write!(
+        writer,
+        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+        reply.status,
+        reply.body.len(),
+        reply.body
+    )
+}
+
+fn spawn_scripted(script: Vec<Reply>) -> ScriptedHttp {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_requests = Arc::clone(&requests);
+    let thread_stop = Arc::clone(&stop);
+    std::thread::Builder::new()
+        .name("scripted-remote".into())
+        .spawn(move || serve_scripted(listener, Arc::new(script), thread_requests, thread_stop))
+        .unwrap();
+    ScriptedHttp {
+        base: format!("http://{addr}"),
+        addr,
+        requests,
+        stop,
+    }
+}
+
+struct Outcome {
+    status: reqwest::StatusCode,
+    body: Value,
+    receipt: String,
+    search: String,
+}
+
+impl Outcome {
+    fn content(&self) -> String {
+        self.body
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    }
+}
+
+async fn chat(base: &str, request: &Value, extra_headers: &[(&str, &str)]) -> Outcome {
+    let mut call = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("plm_admin")
+        .json(request);
+    for (name, value) in extra_headers {
+        call = call.header(*name, *value);
+    }
+    let response = call.send().await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body: Value = response.json().await.unwrap();
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    Outcome {
+        status,
+        body,
+        receipt: header("x-blazar-adaptive-result"),
+        search: header("x-blazar-adaptive-search"),
+    }
+}
+
+fn plain_request(prompt: &str) -> Value {
+    json!({
+        "model": "far:m1",
+        "stream": false,
+        "messages": [{"role": "user", "content": prompt}],
+    })
+}
+
+fn schema_request(prompt: &str) -> Value {
+    json!({
+        "model": "far:m1",
+        "stream": false,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "city", "schema": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }}
+        },
+        "messages": [{"role": "user", "content": prompt}],
+    })
+}
+
+fn last_user_message(request: &Value) -> String {
+    request["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")
+                .and_then(|message| message["content"].as_str())
+        })
+        .unwrap_or("")
+        .to_string()
+}
+
+fn auto_config() -> blazar_core::Config {
+    let mut cfg = config_with_keys();
+    cfg.adaptive.mode = blazar_core::AdaptiveMode::Auto;
+    cfg
+}
+
+fn deep_config() -> blazar_core::Config {
+    let mut cfg = config_with_keys();
+    cfg.adaptive.mode = blazar_core::AdaptiveMode::Deep;
+    cfg
+}
+
+const UNIT_PROMPT: &str = "What is 60 * 60 seconds in minutes?";
+
+/// 1. Config off and no header: one upstream call, no receipt headers.
+#[tokio::test]
+async fn e2e__adaptive_off_config_without_header_is_byte_identical_legacy() {
+    let remote = spawn_scripted(vec![Reply::completion("60 minutes")]);
+    let cfg = with_remote(config_with_keys(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(&ts.base, &plain_request(UNIT_PROMPT), &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(remote.calls(), 1, "one upstream call, nothing else");
+    assert_eq!(outcome.content(), "60 minutes");
+    assert!(
+        outcome.receipt.is_empty(),
+        "no receipt header on the legacy path: {}",
+        outcome.receipt
+    );
+    assert!(outcome.search.is_empty());
+}
+
+/// Precedence (v3 §1): the header overrides the config switch in both
+/// directions.
+#[tokio::test]
+async fn e2e__adaptive_header_wins_over_the_config_switch() {
+    // Config off, header auto: the controller runs.
+    let remote = spawn_scripted(vec![Reply::completion("60 minutes")]);
+    let cfg = with_remote(config_with_keys(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request(UNIT_PROMPT),
+        &[("x-blazar-adaptive", "auto")],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(remote.calls(), 1);
+    assert!(outcome.receipt.contains("mode=auto"), "{}", outcome.receipt);
+    assert!(
+        outcome.receipt.contains("stop=first_pass"),
+        "{}",
+        outcome.receipt
+    );
+
+    // Config auto, header off: the legacy path.
+    let remote = spawn_scripted(vec![Reply::completion("60 minutes")]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request(UNIT_PROMPT),
+        &[("x-blazar-adaptive", "off")],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(remote.calls(), 1);
+    assert!(outcome.receipt.is_empty(), "{}", outcome.receipt);
+}
+
+/// 2. Config `auto`, no trusted check, the unit-conversion prompt: one
+/// call, the request body unchanged, the answer returned as-is.
+#[tokio::test]
+async fn e2e__auto_without_a_trusted_check_returns_the_first_answer_unchanged() {
+    let remote = spawn_scripted(vec![Reply::completion("60 minutes")]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let request = plain_request(UNIT_PROMPT);
+    let outcome = chat(&ts.base, &request, &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(
+        remote.calls(),
+        1,
+        "no check may judge or replace the answer"
+    );
+    assert_eq!(outcome.content(), "60 minutes");
+    let upstream = remote.request(0);
+    assert_eq!(
+        upstream["messages"], request["messages"],
+        "the first attempt is forwarded as the caller wrote it"
+    );
+    assert!(outcome.receipt.contains("mode=auto"), "{}", outcome.receipt);
+    assert!(
+        outcome.receipt.contains("checks=contract"),
+        "{}",
+        outcome.receipt
+    );
+    assert!(
+        outcome.receipt.contains("stop=first_pass"),
+        "{}",
+        outcome.receipt
+    );
+}
+
+/// 3. Schema request, first answer violates, the repair passes: two
+/// calls, the repair request quotes the violation detail, the receipt
+/// says repaired.
+#[tokio::test]
+async fn e2e__schema_violation_is_repaired_once_with_the_detail_quoted() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("not json at all"),
+        Reply::completion(r#"{"city": "Oslo"}"#),
+    ]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(&ts.base, &schema_request("Name one city."), &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(remote.calls(), 2, "one attempt plus one targeted repair");
+    assert_eq!(outcome.content(), r#"{"city": "Oslo"}"#);
+    let repair_turn = last_user_message(&remote.request(1));
+    assert!(
+        repair_turn.contains("response is not valid JSON"),
+        "the repair request quotes the violation detail: {repair_turn}"
+    );
+    assert!(
+        !repair_turn.contains("not json at all"),
+        "the repair turn never contains an answer: {repair_turn}"
+    );
+    for expected in [
+        "mode=auto",
+        "route=direct>repair",
+        "route_reason=trusted_check",
+        "checks=schema,contract",
+        "calls=2",
+        "stage=repair",
+        "selection=repair",
+        "stop=repaired",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+    // One outcome per adaptive request lands in the runtime's
+    // statistics (no endpoint yet - pass D1's surface).
+    let snapshot = ts
+        .state
+        .adaptive_runtime
+        .snapshot()
+        .expect("statistics are readable");
+    assert_eq!(snapshot.len(), 1, "one (model, family) pair recorded");
+    assert_eq!(snapshot[0].model, "far:m1");
+    assert_eq!(snapshot[0].task_family, "schema");
+    assert_eq!(snapshot[0].stats.requests, 1);
+    assert!(
+        snapshot[0].stats.first_pass < 0.01,
+        "the first attempt failed the schema check: {}",
+        snapshot[0].stats.first_pass
+    );
+    assert!((snapshot[0].stats.repairs - 1.0).abs() < 1e-9);
+    assert!(snapshot[0].stats.repair_gained >= 0.99);
+}
+
+/// 4. Schema request, the repair fails, the parallel resample: a
+/// passing sample wins.
+#[tokio::test]
+async fn e2e__failed_repair_resamples_until_a_sample_passes() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("not json"),
+        Reply::completion("still not json"),
+        Reply::completion(r#"{"city": "Oslo"}"#),
+        Reply::completion("not json"),
+        Reply::completion("not json"),
+        Reply::completion("not json"),
+    ]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(&ts.base, &schema_request("Name one city."), &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(outcome.content(), r#"{"city": "Oslo"}"#);
+    assert!(
+        outcome.receipt.contains("stop=resampled"),
+        "{}",
+        outcome.receipt
+    );
+    assert!(
+        outcome.receipt.contains("selection=sample_"),
+        "{}",
+        outcome.receipt
+    );
+    assert!(
+        outcome.receipt.contains("route=direct>repair>parallel"),
+        "{}",
+        outcome.receipt
+    );
+    // Default ceilings: one attempt, one repair, one burst of four.
+    assert!(outcome.receipt.contains("calls=6"), "{}", outcome.receipt);
+}
+
+/// 5. Deep, no check, three samples, two agree: the consensus answer,
+/// agreement=2/3, never verified.
+#[tokio::test]
+async fn e2e__deep_consensus_plurality_replaces_the_first_answer() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("3600"),
+        Reply::completion("60 minutes"),
+        Reply::completion("60 minutes"),
+    ]);
+    let cfg = with_remote(deep_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request(UNIT_PROMPT),
+        &[(
+            "x-blazar-adaptive-budget",
+            "max_calls=3;max_parallel=3;deadline_ms=5000",
+        )],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(outcome.content(), "60 minutes", "the plurality answer wins");
+    assert_eq!(remote.calls(), 3, "three samples, budget capped");
+    for expected in [
+        "mode=deep",
+        "route=direct>parallel",
+        "selection=consensus",
+        "agreement=2/3",
+        "stop=consensus",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+    assert!(
+        !outcome.receipt.contains("verified"),
+        "consensus is never verified: {}",
+        outcome.receipt
+    );
+}
+
+/// 6. Deep, no check, all samples disagree: the first sample is kept
+/// with stop=no_consensus.
+#[tokio::test]
+async fn e2e__deep_consensus_split_keeps_the_first_sample() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("first answer"),
+        Reply::completion("second answer"),
+        Reply::completion("third answer"),
+    ]);
+    let cfg = with_remote(deep_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request("Pick a number."),
+        &[(
+            "x-blazar-adaptive-budget",
+            "max_calls=3;max_parallel=3;deadline_ms=5000",
+        )],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(outcome.content(), "first answer");
+    assert_eq!(remote.calls(), 3);
+    for expected in [
+        "selection=first_attempt",
+        "agreement=1/3",
+        "stop=no_consensus",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+}
+
+/// 7. The budget header tightens the plan; an invalid header is a 400.
+#[tokio::test]
+async fn e2e__budget_header_tightens_the_plan_and_invalid_is_a_400() {
+    // max_calls=2: the repair runs, the resample cannot.
+    let remote = spawn_scripted(vec![
+        Reply::completion("not json"),
+        Reply::completion("still not json"),
+    ]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &schema_request("Name one city."),
+        &[(
+            "x-blazar-adaptive-budget",
+            "max_calls=2;max_parallel=2;deadline_ms=5000",
+        )],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(remote.calls(), 2, "the tightened budget bound the calls");
+    assert!(outcome.receipt.contains("calls=2"), "{}", outcome.receipt);
+    assert!(
+        outcome.receipt.contains("budget_source=header"),
+        "{}",
+        outcome.receipt
+    );
+
+    // An invalid header is a 400 in the lane's error shape.
+    let remote = spawn_scripted(vec![Reply::completion("60 minutes")]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request(UNIT_PROMPT),
+        &[("x-blazar-adaptive-budget", "max_calls=0")],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(remote.calls(), 0, "refused before any model call");
+    let message = outcome.body["error"]["message"]
+        .as_str()
+        .or_else(|| outcome.body["error"].as_str())
+        .unwrap_or_default();
+    assert!(
+        message.contains("max_calls must be in 1..=32"),
+        "the 400 teaches the accepted grammar: {message}"
+    );
+}
+
+/// 8. The verifier stub fails with feedback, then passes after the
+/// repair: the feedback becomes the repair prompt text.
+#[tokio::test]
+async fn e2e__verifier_feedback_drives_the_repair() {
+    let verifier = spawn_scripted(vec![
+        Reply::json(
+            "200 OK",
+            json!({"verdict": "fail", "feedback": "the answer is in the wrong units; answer in seconds"})
+                .to_string(),
+        ),
+        Reply::json("200 OK", json!({"verdict": "pass"}).to_string()),
+    ]);
+    let remote = spawn_scripted(vec![
+        Reply::completion("60 minutes"),
+        Reply::completion("3600 seconds"),
+    ]);
+    let mut cfg = auto_config();
+    cfg.reasoning_verifier = Some(blazar_core::ReasoningVerifierConfig {
+        url: format!("{}/score", verifier.base),
+        ..blazar_core::ReasoningVerifierConfig::default()
+    });
+    let cfg = with_remote(cfg, "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(&ts.base, &plain_request(UNIT_PROMPT), &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(remote.calls(), 2, "the verifier failed the first answer");
+    assert_eq!(verifier.calls(), 2, "the verifier judged both answers");
+    assert_eq!(outcome.content(), "3600 seconds");
+
+    // The verifier egress: protocol, task text, answer.
+    let first = verifier.request(0);
+    assert_eq!(first["protocol"], json!("blazar-answer-verifier-v1"));
+    assert_eq!(first["task"], json!(UNIT_PROMPT));
+    assert_eq!(first["answer"], json!("60 minutes"));
+
+    // The feedback is the repair prompt text, and the repaired answer
+    // passes.
+    let repair_turn = last_user_message(&remote.request(1));
+    assert!(
+        repair_turn.contains("the answer is in the wrong units; answer in seconds"),
+        "the repair turn quotes the verifier feedback: {repair_turn}"
+    );
+    for expected in [
+        "checks=contract,verifier",
+        "calls=2",
+        "stage=repair",
+        "selection=repair",
+        "stop=repaired",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+}
+
+/// 9. The PRM stub fails three times: the breaker opens with one
+/// warning, the search aborts back to the ladder.
+#[tokio::test]
+async fn e2e__prm_breaker_opens_and_the_search_aborts_to_the_ladder() {
+    let prm = spawn_scripted(vec![Reply::json(
+        "500 Internal Server Error",
+        String::new(),
+    )]);
+    let remote = spawn_scripted(vec![
+        Reply::completion("not json"),
+        Reply::completion("still not json"),
+        Reply::completion("more not json"),
+        Reply::completion("even more not json"),
+        Reply::completion("not json again"),
+        Reply::completion("not json at all"),
+        // The one search expansion: three proposed branches.
+        Reply::completion(
+            &json!({"branches": [
+                {"step": "recall the schema", "prior": 0.5, "final_answer": null},
+                {"step": "check the format", "prior": 0.4, "final_answer": null},
+                {"step": "write the object", "prior": 0.3, "final_answer": null},
+            ]})
+            .to_string(),
+        ),
+    ]);
+    let mut cfg = deep_config();
+    cfg.adaptive.experimental_search = true;
+    cfg.reasoning_prm = Some(blazar_core::ReasoningPrmConfig {
+        url: format!("{}/score", prm.base),
+        calibration_id: Some("math-prm-test".into()),
+        timeout_ms: 500,
+        ..blazar_core::ReasoningPrmConfig::default()
+    });
+    let cfg = with_remote(cfg, "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(&ts.base, &schema_request("Name one city."), &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    // The ladder's answer stands: the schema kept failing, so the first
+    // response is what the run returns.
+    assert_eq!(outcome.content(), "not json");
+    assert_eq!(
+        remote.calls(),
+        7,
+        "direct, repair, a burst of four, one search expansion"
+    );
+    // The breaker opened on the PRM endpoint with exactly one state
+    // change - the one warn.
+    let endpoint = format!("{}/score", prm.base);
+    let breaker = ts
+        .state
+        .adaptive_runtime
+        .eval()
+        .breaker(&endpoint)
+        .expect("the PRM endpoint has a breaker entry");
+    assert_eq!(breaker.state, "open");
+    assert_eq!(breaker.state_changes, 1, "one warn per state change");
+    assert!(breaker.failures >= 3);
+    assert!(
+        outcome.receipt.contains("stop=search_aborted"),
+        "{}",
+        outcome.receipt
+    );
+    assert!(
+        outcome
+            .receipt
+            .contains("route=direct>repair>parallel>search"),
+        "{}",
+        outcome.receipt
+    );
+    assert!(
+        outcome.search.contains("stop=search_aborted"),
+        "the search receipt says why: {}",
+        outcome.search
+    );
+}
+
+/// 10. Search stays off in deep mode with the switch off.
+#[tokio::test]
+async fn e2e__search_stays_off_without_the_experimental_switch() {
+    let prm = spawn_scripted(vec![Reply::json(
+        "200 OK",
+        json!({"score": 0.9, "uncertainty": 0.1, "calibration_id": "math-prm-test"}).to_string(),
+    )]);
+    let remote = spawn_scripted(vec![
+        Reply::completion("not json"),
+        Reply::completion("still not json"),
+        Reply::completion("more not json"),
+        Reply::completion("even more not json"),
+        Reply::completion("not json again"),
+        Reply::completion("not json at all"),
+    ]);
+    let mut cfg = deep_config();
+    // experimental_search stays false (the default) even with a pinned
+    // PRM configured.
+    cfg.reasoning_prm = Some(blazar_core::ReasoningPrmConfig {
+        url: format!("{}/score", prm.base),
+        calibration_id: Some("math-prm-test".into()),
+        timeout_ms: 500,
+        ..blazar_core::ReasoningPrmConfig::default()
+    });
+    let cfg = with_remote(cfg, "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(&ts.base, &schema_request("Name one city."), &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(remote.calls(), 6, "the ladder ran, the search did not");
+    assert!(
+        outcome.search.is_empty(),
+        "no search header when the stage never ran"
+    );
+    assert!(
+        outcome.receipt.contains("route=direct>repair>parallel"),
+        "{}",
+        outcome.receipt
+    );
+    assert!(
+        !outcome.receipt.contains("search"),
+        "no search stage in the route: {}",
+        outcome.receipt
+    );
+    assert_eq!(prm.calls(), 0, "the PRM was never consulted");
+}
+
+/// 11. Usage is the sum over calls.
+#[tokio::test]
+async fn e2e__usage_is_the_sum_over_every_call() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("not json"),
+        Reply::completion(r#"{"city": "Oslo"}"#),
+    ]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(&ts.base, &schema_request("Name one city."), &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(remote.calls(), 2);
+    // Each scripted round reports prompt 10 / completion 5.
+    assert_eq!(outcome.body["usage"]["prompt_tokens"], json!(20));
+    assert_eq!(outcome.body["usage"]["completion_tokens"], json!(10));
+    assert_eq!(outcome.body["usage"]["total_tokens"], json!(30));
+}
+
+/// 12. Best-of-N keeps its own lane: the adaptive header and the
+/// best-of knob coexist, best-of refusing on the byte-faithful chat
+/// lane exactly as before (its working lanes are covered by the
+/// existing suites, which this run keeps green unmodified).
+#[tokio::test]
+async fn e2e__best_of_is_refused_on_the_chat_lane_as_before() {
+    // The refusal sits behind the remote branch: it fires for locally
+    // resolved models.
+    let cfg = config_with_keys();
+    let ts = start(cfg).await;
+    let mut request = json!({
+        "model": "m1",
+        "stream": false,
+        "best_of": 2,
+        "messages": [{"role": "user", "content": UNIT_PROMPT}],
+    });
+    request["best_of"] = json!(2);
+    let outcome = chat(&ts.base, &request, &[("x-blazar-adaptive", "auto")]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(
+        outcome.status,
+        reqwest::StatusCode::BAD_REQUEST,
+        "best_of is not available on /v1/chat/completions"
+    );
+}
+
+/// Lifecycle: the upstream hangs past the deadline - a 504, the
+/// in-flight guard released (the next request is admitted and
+/// succeeds), and nothing left running.
+#[tokio::test]
+async fn e2e__deadline_504s_a_hanging_upstream_and_the_next_request_succeeds() {
+    // The local lane holds the InFlightGuard for the whole adaptive
+    // request; a stub child parked on a marker token models the hang.
+    let hang_file = std::env::temp_dir().join(format!("adaptive-hang-{}.once", std::process::id()));
+    let cfg = blazar_core::Config {
+        child_header_timeout_secs: 1,
+        adaptive: blazar_core::AdaptiveConfig {
+            mode: blazar_core::AdaptiveMode::Auto,
+            deadline_secs: 1,
+            ..blazar_core::AdaptiveConfig::default()
+        },
+        ..config_with_keys()
+    };
+    let ts = start_env(
+        cfg,
+        &[
+            ("STUB_HANG_ON", "hang-token-42"),
+            (
+                "STUB_HANG_ONCE_FILE",
+                hang_file.to_str().unwrap_or_default(),
+            ),
+        ],
+    )
+    .await;
+    let began = std::time::Instant::now();
+    let outcome = chat(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "stream": false,
+            "messages": [{"role": "user", "content": "hang-token-42"}],
+        }),
+        &[],
+    )
+    .await;
+    let elapsed = began.elapsed();
+    assert_eq!(
+        outcome.status,
+        reqwest::StatusCode::GATEWAY_TIMEOUT,
+        "the deadline returns a 504, got {} in {elapsed:?}",
+        outcome.status
+    );
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "bounded by the deadline, took {elapsed:?}"
+    );
+    // The guard is released: a second request is admitted and succeeds
+    // on the respawned child.
+    let second = chat(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "stream": false,
+            "messages": [{"role": "user", "content": "plain follow-up"}],
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        second.status,
+        reqwest::StatusCode::OK,
+        "the second request must succeed after the failure"
+    );
+    let _ = std::fs::remove_file(&hang_file);
+    ts.state.sup.shutdown_all().await.unwrap();
+}

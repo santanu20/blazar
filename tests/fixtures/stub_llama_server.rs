@@ -768,6 +768,14 @@ async fn chat_completions(
     };
 
     if !req.stream {
+        // The wedge markers park non-streaming chat exactly like the
+        // streaming branch below: a wedged child hangs before any
+        // byte, stream or not (the header-stall pin's documented
+        // contract). Body-stall keeps its streaming-only shape: a
+        // buffered request has no headers to deliver early.
+        if should_hang_busy(&req_text) || should_hang(&req_text) {
+            std::future::pending::<()>().await;
+        }
         // Choice fan-out for the n-choices contract: the gateway verifies
         // the engine honored `n`. Tests select the returned count via
         // STUB_CHOICE_COUNT (default 1 = "engine ignored n", the failure
