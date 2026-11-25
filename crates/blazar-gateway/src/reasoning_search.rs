@@ -21,8 +21,10 @@ pub struct ValueEstimate {
     pub uncertainty: f64,
     /// True when a process-reward service returned a valid value.
     pub available: bool,
-    /// True only when its calibration identity matched the configured pin.
-    pub calibrated: bool,
+    /// True only when the PRM adapter matched the score's calibration
+    /// identity against the configured pin. Private, so no other code can
+    /// claim calibration.
+    calibrated: bool,
 }
 
 impl ValueEstimate {
@@ -36,13 +38,26 @@ impl ValueEstimate {
         }
     }
 
+    /// A score a process-reward service returned. It is never calibrated
+    /// here: only the adapter's calibration-id pin check can say so.
     #[must_use]
-    pub fn new(mean: f64, uncertainty: f64, calibrated: bool) -> Self {
+    pub fn new(mean: f64, uncertainty: f64) -> Self {
         Self {
             mean: finite_unit(mean, 0.5),
             uncertainty: finite_unit(uncertainty, 1.0),
             available: true,
-            calibrated,
+            calibrated: false,
+        }
+    }
+
+    /// Private to this module so that only the PRM adapter's pin check can
+    /// produce a calibrated estimate.
+    fn calibrated(mean: f64, uncertainty: f64) -> Self {
+        Self {
+            mean: finite_unit(mean, 0.5),
+            uncertainty: finite_unit(uncertainty, 1.0),
+            available: true,
+            calibrated: true,
         }
     }
 }
@@ -173,15 +188,32 @@ impl ProcessRewardModel for HttpProcessRewardModel {
         {
             return ValueEstimate::uncalibrated();
         }
-        let calibrated = self
-            .expected_calibration_id
-            .as_deref()
-            .is_some_and(|expected| result.calibration_id.as_deref() == Some(expected));
-        ValueEstimate::new(result.score, result.uncertainty, calibrated)
+        pin_checked_estimate(
+            result.score,
+            result.uncertainty,
+            result.calibration_id.as_deref(),
+            self.expected_calibration_id.as_deref(),
+        )
     }
 
     fn source(&self) -> &'static str {
         "configured_http_prm"
+    }
+}
+
+/// The estimate for one PRM response. A score counts as calibrated only
+/// when the service echoed the configured calibration id; without a
+/// configured pin every score stays uncalibrated.
+fn pin_checked_estimate(
+    score: f64,
+    uncertainty: f64,
+    returned_calibration_id: Option<&str>,
+    expected_calibration_id: Option<&str>,
+) -> ValueEstimate {
+    if expected_calibration_id.is_some_and(|expected| returned_calibration_id == Some(expected)) {
+        ValueEstimate::calibrated(score, uncertainty)
+    } else {
+        ValueEstimate::new(score, uncertainty)
     }
 }
 
@@ -252,6 +284,21 @@ pub enum StopReason {
     TokenBudget,
     NoExpandableState,
     DepthLimit,
+}
+
+impl StopReason {
+    /// Stable receipt label for each way a search can end.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::VerifiedAnswer => "verified_answer",
+            Self::ExpansionBudget => "expansion_budget",
+            Self::NodeBudget => "node_budget",
+            Self::TokenBudget => "token_budget",
+            Self::NoExpandableState => "no_expandable_state",
+            Self::DepthLimit => "depth_limit",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -336,13 +383,13 @@ impl SearchTree {
                 state: root_state,
                 answer: None,
                 prior: 1.0,
-                visits: 1,
+                visits: 0,
                 value: ValueEstimate::uncalibrated(),
                 status: NodeStatus::Open,
                 verification: Verification::Unknown,
                 children: Vec::new(),
                 estimated_state_tokens: 0,
-                value_sum: 0.5,
+                value_sum: 0.0,
             }],
             state_index,
             expansions: 0,
@@ -377,16 +424,19 @@ impl SearchTree {
     /// and reduces the exploration coefficient, following budget-guided MCTS.
     #[must_use]
     pub fn current_branch_limit(&self) -> usize {
-        let remaining = self.remaining_tokens();
-        let total = self.config.max_tokens.max(1);
-        let extra = self
-            .config
-            .branch_factor
-            .saturating_sub(1)
+        // Widen before multiplying: (branch_factor - 1) * remaining
+        // saturates usize as soon as the token budget is large, which
+        // silently collapsed the limit to 2.
+        let remaining = u128::try_from(self.remaining_tokens()).unwrap_or(u128::MAX);
+        let total = u128::try_from(self.config.max_tokens)
+            .unwrap_or(u128::MAX)
+            .max(1);
+        let extra = u128::try_from(self.config.branch_factor.saturating_sub(1))
+            .unwrap_or(u128::MAX)
             .saturating_mul(remaining)
             .div_ceil(total);
         1_usize
-            .saturating_add(extra)
+            .saturating_add(usize::try_from(extra).unwrap_or(usize::MAX))
             .clamp(1, self.config.branch_factor)
     }
 
@@ -407,81 +457,86 @@ impl SearchTree {
         f64::from(u32::try_from(scaled).unwrap_or(1_000_000)) / 1_000_000.0
     }
 
-    /// Read-only frontier check. Unlike `select_leaf`, this does not increment
-    /// visits or otherwise perturb the search policy.
+    /// Read-only frontier check: true while a node can still be selected.
     #[must_use]
     pub fn has_open_frontier(&self) -> bool {
-        self.nodes
-            .iter()
-            .any(|node| node.status == NodeStatus::Open && node.depth < self.config.max_depth)
+        self.has_selectable_leaf(0)
+    }
+
+    /// True when an open node below the depth limit can still be reached
+    /// from `node_id`. An expanded node is only as selectable as its
+    /// children, so a subtree whose leaves are all closed, rejected or too
+    /// deep counts as closed without anyone having to mark it.
+    fn has_selectable_leaf(&self, node_id: usize) -> bool {
+        let Some(node) = self.nodes.get(node_id) else {
+            return false;
+        };
+        match node.status {
+            NodeStatus::Open => node.depth < self.config.max_depth,
+            NodeStatus::Expanded => node
+                .children
+                .iter()
+                .any(|child| self.has_selectable_leaf(*child)),
+            NodeStatus::Terminal | NodeStatus::Rejected => false,
+        }
     }
 
     /// Select an expandable leaf with PUCT and an uncertainty bonus.
     /// None means the hard search budget is exhausted or all paths are closed.
-    pub fn select_leaf(&mut self) -> Option<usize> {
-        if let Some(reason) = self.budget_stop_reason() {
-            self.stop_reason = Some(reason);
+    /// Read-only: visits change only in `backpropagate`.
+    #[must_use]
+    pub fn select_leaf(&self) -> Option<usize> {
+        if self.budget_stop_reason().is_some() {
             return None;
         }
         let mut current = 0usize;
         loop {
-            let status = self.nodes.get(current)?.status;
-            match status {
-                NodeStatus::Rejected | NodeStatus::Terminal => {
-                    if current == 0 {
-                        return None;
-                    }
-                    current = self.nodes[current].parent?;
-                }
-                NodeStatus::Open => {
-                    if self.nodes[current].depth >= self.config.max_depth {
-                        self.nodes[current].status = NodeStatus::Terminal;
-                        self.stop_reason = Some(StopReason::DepthLimit);
-                        if current == 0 {
-                            return None;
-                        }
-                        current = self.nodes[current].parent?;
-                        continue;
-                    }
-                    self.nodes[current].visits = self.nodes[current].visits.saturating_add(1);
-                    return Some(current);
-                }
+            let node = self.nodes.get(current)?;
+            let closed = match node.status {
+                NodeStatus::Open if node.depth < self.config.max_depth => return Some(current),
+                // Open beyond the depth limit, closed and rejected nodes are
+                // all dead ends for selection.
+                NodeStatus::Open | NodeStatus::Terminal | NodeStatus::Rejected => true,
                 NodeStatus::Expanded => {
-                    let parent_visits = f64::from(self.nodes[current].visits.max(1)).sqrt();
-                    let eligible: Vec<usize> = self.nodes[current]
+                    let parent_visits = f64::from(node.visits.max(1)).sqrt();
+                    let exploration = self.current_exploration();
+                    let selected = node
                         .children
                         .iter()
                         .copied()
-                        .filter(|id| {
-                            self.nodes.get(*id).is_some_and(|child| {
-                                matches!(child.status, NodeStatus::Open | NodeStatus::Expanded)
-                            })
-                        })
-                        .collect();
-                    if eligible.is_empty() {
-                        // This subtree is exhausted. Close it and backtrack so
-                        // PUCT can still select a viable sibling at an ancestor.
-                        self.nodes[current].status = NodeStatus::Terminal;
-                        if current == 0 {
-                            return None;
+                        .filter(|child| self.has_selectable_leaf(*child))
+                        .max_by(|left, right| {
+                            let left_score = self.puct_score(*left, parent_visits, exploration);
+                            let right_score = self.puct_score(*right, parent_visits, exploration);
+                            // Ties keep the earliest child, the same direction
+                            // `best_answer` resolves ties.
+                            left_score
+                                .total_cmp(&right_score)
+                                .then_with(|| right.cmp(left))
+                        });
+                    match selected {
+                        Some(child) => {
+                            current = child;
+                            continue;
                         }
-                        current = self.nodes[current].parent?;
-                        continue;
+                        None => true,
                     }
-                    let exploration = self.current_exploration();
-                    let selected = eligible.into_iter().max_by(|left, right| {
-                        let left_score = self.puct_score(*left, parent_visits, exploration);
-                        let right_score = self.puct_score(*right, parent_visits, exploration);
-                        left_score.total_cmp(&right_score)
-                    })?;
-                    current = selected;
                 }
+            };
+            if closed {
+                // A closed or depth-capped path hands selection back to its
+                // parent, the only place a viable sibling can be found.
+                current = node.parent?;
             }
         }
     }
-
     /// Expand one open node. Byte-identical states are suppressed; this is
     /// duplicate detection, not a shared-node transposition DAG.
+    ///
+    /// Proposals are ranked by priority and capped to the current branch
+    /// limit before insertion, so the returned ids follow priority order,
+    /// not the caller's order. A proposal that no longer fits the token
+    /// budget is skipped: a smaller one further down the list may still fit.
     pub fn expand(
         &mut self,
         parent_id: usize,
@@ -508,14 +563,15 @@ impl SearchTree {
 
         let parent_depth = parent.depth;
         let mut created = Vec::new();
+        let mut skipped_for_tokens = false;
         for proposal in proposals {
             if self.nodes.len() >= self.config.max_nodes {
                 self.stop_reason = Some(StopReason::NodeBudget);
                 break;
             }
             if proposal.estimated_state_tokens > self.remaining_tokens() {
-                self.stop_reason = Some(StopReason::TokenBudget);
-                break;
+                skipped_for_tokens = true;
+                continue;
             }
             let normalized_state = normalize_state(&proposal.state);
             if self.state_index.contains_key(&normalized_state) {
@@ -533,6 +589,9 @@ impl SearchTree {
                 NodeStatus::Open
             };
             self.tokens = self.tokens.saturating_add(proposal.estimated_state_tokens);
+            // The node starts unvisited. The backup below is the only thing
+            // that adds a visit and a value, so a node's mean is exactly the
+            // value backed up for it, never that value counted twice.
             self.nodes.push(SearchNode {
                 id,
                 parent: Some(parent_id),
@@ -547,7 +606,7 @@ impl SearchTree {
                 verification: proposal.verification,
                 children: Vec::new(),
                 estimated_state_tokens: proposal.estimated_state_tokens,
-                value_sum: value.mean,
+                value_sum: 0.0,
             });
             self.state_index.insert(normalized_state, id);
             self.nodes[parent_id].children.push(id);
@@ -561,39 +620,15 @@ impl SearchTree {
         }
         self.nodes[parent_id].status = NodeStatus::Expanded;
         self.expansions = self.expansions.saturating_add(1);
+        if created.is_empty() && skipped_for_tokens {
+            self.stop_reason = Some(StopReason::TokenBudget);
+        }
         if created.is_empty() && self.nodes[parent_id].children.is_empty() {
             self.nodes[parent_id].status = NodeStatus::Rejected;
             self.stop_reason
                 .get_or_insert(StopReason::NoExpandableState);
         }
         Ok(created)
-    }
-
-    /// Add a process-level evaluation to an open node and propagate its value.
-    pub fn evaluate_node(
-        &mut self,
-        node_id: usize,
-        estimate: ValueEstimate,
-        verification: Verification,
-    ) -> Result<(), &'static str> {
-        let node = self.nodes.get_mut(node_id).ok_or("node not found")?;
-        if node.status == NodeStatus::Rejected || node.status == NodeStatus::Terminal {
-            return Err("closed nodes cannot be evaluated");
-        }
-        node.value = sanitize_estimate(estimate);
-        node.verification = verification;
-        if verification == Verification::Failed {
-            node.status = NodeStatus::Rejected;
-        } else if verification == Verification::Passed {
-            node.status = NodeStatus::Terminal;
-        }
-        let score = if verification == Verification::Passed {
-            1.0
-        } else {
-            node.value.mean
-        };
-        self.backpropagate(node_id, score);
-        Ok(())
     }
 
     /// Return the best verified terminal answer, or the strongest unverified
@@ -656,17 +691,35 @@ impl SearchTree {
         }
     }
 
+    /// The reason the search ended, resolved from the tree's end state and
+    /// recorded as its stop reason.
     pub fn finish(&mut self) -> StopReason {
         let reason = if self.nodes.iter().any(|node| {
             node.status == NodeStatus::Terminal && node.verification == Verification::Passed
         }) {
             StopReason::VerifiedAnswer
+        } else if let Some(budget) = self.budget_stop_reason() {
+            budget
+        } else if self.is_depth_limited() {
+            StopReason::DepthLimit
         } else {
-            self.budget_stop_reason()
-                .unwrap_or(StopReason::NoExpandableState)
+            // A recorded reason explains a closed frontier better than the
+            // generic fallback: an expansion where nothing fit the token
+            // budget leaves no other trace in the tree.
+            self.stop_reason.unwrap_or(StopReason::NoExpandableState)
         };
         self.stop_reason = Some(reason);
         reason
+    }
+
+    /// True when open nodes remain but every one of them sits at the depth
+    /// limit, i.e. the depth cap is what closed the frontier.
+    fn is_depth_limited(&self) -> bool {
+        !self.has_open_frontier()
+            && self
+                .nodes
+                .iter()
+                .any(|node| node.status == NodeStatus::Open)
     }
 
     fn puct_score(&self, node_id: usize, parent_visits: f64, exploration: f64) -> f64 {
@@ -777,10 +830,19 @@ mod tests {
             state: state.to_string(),
             answer: None,
             prior,
-            value: ValueEstimate::new(value, uncertainty, true),
+            value: ValueEstimate::calibrated(value, uncertainty),
             verification: Verification::Unknown,
             estimated_state_tokens: 4,
         }
+    }
+
+    /// Locate a node by its state text. Expansion inserts proposals in
+    /// priority order, so a node's id never follows the input order.
+    fn node_by_state<'a>(tree: &'a SearchTree, state: &str) -> &'a SearchNode {
+        tree.nodes()
+            .iter()
+            .find(|node| node.state == state)
+            .unwrap_or_else(|| panic!("the search must contain a node for {state:?}"))
     }
 
     #[test]
@@ -854,7 +916,7 @@ mod tests {
                     state: "high uncalibrated score".into(),
                     answer: Some("untrusted-high".into()),
                     prior: 0.2,
-                    value: ValueEstimate::new(0.99, 0.0, false),
+                    value: ValueEstimate::new(0.99, 0.0),
                     verification: Verification::Unknown,
                     estimated_state_tokens: 4,
                 },
@@ -862,7 +924,7 @@ mod tests {
                     state: "low uncalibrated score".into(),
                     answer: Some("prior-preferred".into()),
                     prior: 0.8,
-                    value: ValueEstimate::new(0.01, 0.0, false),
+                    value: ValueEstimate::new(0.01, 0.0),
                     verification: Verification::Unknown,
                     estimated_state_tokens: 4,
                 },
@@ -905,7 +967,7 @@ mod tests {
                 state: "closed final answer".into(),
                 answer: Some("done".into()),
                 prior: 1.0,
-                value: ValueEstimate::new(0.5, 1.0, false),
+                value: ValueEstimate::new(0.5, 1.0),
                 verification: Verification::Unknown,
                 estimated_state_tokens: 4,
             }],
@@ -955,7 +1017,7 @@ mod tests {
                     state: "unverified branch".into(),
                     answer: Some("plausible".into()),
                     prior: 1.0,
-                    value: ValueEstimate::new(0.99, 0.05, true),
+                    value: ValueEstimate::calibrated(0.99, 0.05),
                     verification: Verification::Unknown,
                     estimated_state_tokens: 4,
                 },
@@ -963,7 +1025,7 @@ mod tests {
                     state: "verified branch".into(),
                     answer: Some("correct".into()),
                     prior: 0.5,
-                    value: ValueEstimate::new(0.5, 0.2, true),
+                    value: ValueEstimate::calibrated(0.5, 0.2),
                     verification: Verification::Passed,
                     estimated_state_tokens: 4,
                 },
@@ -1023,7 +1085,7 @@ mod tests {
 
     #[test]
     fn unit__process_value__sanitizes_nan_and_unbounded_scores() {
-        let estimate = ValueEstimate::new(f64::NAN, 2.0, false);
+        let estimate = ValueEstimate::new(f64::NAN, 2.0);
         assert!((estimate.mean - 0.5).abs() < 1e-9);
         assert!((estimate.uncertainty - 1.0).abs() < 1e-9);
         assert!(!estimate.calibrated);
@@ -1044,8 +1106,283 @@ mod tests {
                 ],
             )
             .unwrap();
+        // The failed branch's verifier penalty ranks it last, so it is
+        // inserted after the good one and the ids do not follow the input
+        // order.
+        assert_eq!(ids.len(), 2);
+        assert_eq!(node_by_state(&tree, "good").id, ids[0]);
+        assert_eq!(node_by_state(&tree, "bad").id, ids[1]);
+        assert_eq!(node_by_state(&tree, "bad").status, NodeStatus::Rejected);
+        assert_eq!(node_by_state(&tree, "good").status, NodeStatus::Open);
+        assert_eq!(tree.select_leaf(), Some(node_by_state(&tree, "good").id));
+    }
+
+    #[test]
+    fn unit__branch_limit__follows_the_remaining_token_ratio() {
+        let mut tree = SearchTree::new(
+            "root",
+            SearchConfig {
+                max_tokens: 100,
+                branch_factor: 4,
+                ..SearchConfig::default()
+            },
+        );
+        // Full budget: 1 + ceil(3 * 100 / 100).
+        assert_eq!(tree.current_branch_limit(), 4);
+        tree.expand(
+            0,
+            vec![SearchProposal {
+                estimated_state_tokens: 76,
+                ..proposal("wide state", 0.6, 0.2, 0.5)
+            }],
+        )
+        .unwrap();
+        // 24 of 100 tokens remain: 1 + ceil(3 * 24 / 100).
+        assert_eq!(tree.current_branch_limit(), 2);
+        tree.expand(
+            1,
+            vec![SearchProposal {
+                estimated_state_tokens: 24,
+                ..proposal("last affordable state", 0.6, 0.2, 0.5)
+            }],
+        )
+        .unwrap();
+        assert_eq!(tree.current_branch_limit(), 1);
+    }
+
+    #[test]
+    fn unit__visit_accounting__node_mean_is_its_backed_up_value_counted_once() {
+        let mut tree = SearchTree::new("root", SearchConfig::default());
+        tree.expand(0, vec![proposal("single branch", 0.3, 0.2, 0.5)])
+            .unwrap();
+        let node = &tree.nodes()[1];
+        assert_eq!(node.visits, 1);
+        assert!((node.mean_value() - 0.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn unit__visit_accounting__root_mean_averages_its_backed_up_children() {
+        let mut tree = SearchTree::new("root", SearchConfig::default());
+        tree.expand(
+            0,
+            vec![
+                proposal("low", 0.2, 0.1, 0.5),
+                proposal("middle", 0.5, 0.1, 0.5),
+                proposal("high", 0.9, 0.1, 0.5),
+            ],
+        )
+        .unwrap();
+        let root = &tree.nodes()[0];
+        assert_eq!(root.visits, 3);
+        assert!((root.mean_value() - (0.2 + 0.5 + 0.9) / 3.0).abs() < 1e-9);
+        for (state, backed_up) in [("low", 0.2), ("middle", 0.5), ("high", 0.9)] {
+            let node = node_by_state(&tree, state);
+            assert_eq!(node.visits, 1, "{state}");
+            assert!(
+                (node.mean_value() - backed_up).abs() < 1e-9,
+                "{state} mean {} vs backed-up {backed_up}",
+                node.mean_value()
+            );
+        }
+    }
+
+    #[test]
+    fn unit__visit_accounting__unvisited_node_reports_its_prior_value() {
+        let tree = SearchTree::new("root", SearchConfig::default());
+        let root = &tree.nodes()[0];
+        assert_eq!(root.visits, 0);
+        assert!((root.mean_value() - 0.5).abs() < 1e-9);
+        assert!((root.mean_value() - root.value.mean).abs() < 1e-9);
+    }
+
+    #[test]
+    fn unit__selection__leaves_visit_counts_untouched() {
+        let mut tree = SearchTree::new("root", SearchConfig::default());
+        tree.expand(0, vec![proposal("open", 0.7, 0.2, 0.7)])
+            .unwrap();
+        let before: Vec<u32> = tree.nodes().iter().map(|node| node.visits).collect();
+        assert_eq!(tree.select_leaf(), Some(1));
+        assert_eq!(tree.select_leaf(), Some(1));
+        let after: Vec<u32> = tree.nodes().iter().map(|node| node.visits).collect();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn unit__selection_ties__prefer_the_earliest_child() {
+        let mut tree = SearchTree::new("root", SearchConfig::default());
+        tree.expand(
+            0,
+            vec![
+                proposal("tied A", 0.6, 0.2, 0.5),
+                proposal("not tied", 0.6, 0.1, 0.5),
+                proposal("tied B", 0.6, 0.2, 0.5),
+            ],
+        )
+        .unwrap();
+        // Priority ranks the two uncertain branches after the less
+        // uncertain one, while their PUCT scores both beat it: the tie is
+        // between nodes 2 and 3 and must resolve to the earlier one.
+        assert_eq!(tree.select_leaf(), Some(2));
+    }
+
+    #[test]
+    fn unit__token_budget__oversized_proposal_is_skipped_not_fatal() {
+        let mut tree = SearchTree::new(
+            "root",
+            SearchConfig {
+                max_tokens: 8,
+                ..SearchConfig::default()
+            },
+        );
+        let ids = tree
+            .expand(
+                0,
+                vec![
+                    SearchProposal {
+                        estimated_state_tokens: 16,
+                        ..proposal("larger than the whole budget", 0.9, 0.1, 0.9)
+                    },
+                    proposal("fits", 0.5, 0.2, 0.5),
+                    proposal("also fits", 0.4, 0.2, 0.4),
+                ],
+            )
+            .unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(tree.stats().estimated_state_tokens, 8);
+        assert_eq!(tree.stop_reason(), None);
+    }
+
+    #[test]
+    fn unit__token_budget__nothing_left_that_fits_reports_token_budget() {
+        let mut tree = SearchTree::new(
+            "root",
+            SearchConfig {
+                max_tokens: 10,
+                ..SearchConfig::default()
+            },
+        );
+        let ids = tree
+            .expand(
+                0,
+                vec![
+                    SearchProposal {
+                        estimated_state_tokens: 6,
+                        ..proposal("almost all of the budget", 0.7, 0.2, 0.7)
+                    },
+                    SearchProposal {
+                        estimated_state_tokens: 3,
+                        ..proposal("small sibling", 0.5, 0.2, 0.5)
+                    },
+                ],
+            )
+            .unwrap();
+        let created = tree
+            .expand(
+                ids[0],
+                vec![proposal("a", 0.6, 0.2, 0.5), proposal("b", 0.6, 0.2, 0.5)],
+            )
+            .unwrap();
+        assert!(created.is_empty());
+        assert_eq!(tree.remaining_tokens(), 1);
         assert_eq!(tree.nodes()[ids[0]].status, NodeStatus::Rejected);
-        assert_eq!(tree.nodes()[ids[1]].status, NodeStatus::Open);
-        assert_eq!(tree.select_leaf(), Some(ids[1]));
+        assert_eq!(tree.stop_reason(), Some(StopReason::TokenBudget));
+        assert_eq!(tree.finish(), StopReason::TokenBudget);
+    }
+
+    #[test]
+    fn unit__finish__reports_expansion_budget() {
+        let mut tree = SearchTree::new(
+            "root",
+            SearchConfig {
+                max_expansions: 2,
+                ..SearchConfig::default()
+            },
+        );
+        tree.expand(0, vec![proposal("only path", 0.6, 0.2, 0.5)])
+            .unwrap();
+        let leaf = tree.select_leaf().unwrap();
+        tree.expand(leaf, vec![proposal("deeper", 0.6, 0.2, 0.5)])
+            .unwrap();
+        assert_eq!(tree.select_leaf(), None);
+        assert_eq!(tree.finish(), StopReason::ExpansionBudget);
+    }
+
+    #[test]
+    fn unit__finish__reports_node_budget() {
+        let mut tree = SearchTree::new(
+            "root",
+            SearchConfig {
+                max_nodes: 2,
+                ..SearchConfig::default()
+            },
+        );
+        let ids = tree
+            .expand(
+                0,
+                vec![
+                    proposal("a", 0.6, 0.2, 0.5),
+                    proposal("b", 0.6, 0.2, 0.5),
+                    proposal("c", 0.6, 0.2, 0.5),
+                ],
+            )
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(tree.select_leaf(), None);
+        assert_eq!(tree.finish(), StopReason::NodeBudget);
+    }
+
+    #[test]
+    fn unit__finish__reports_depth_limit() {
+        let mut tree = SearchTree::new(
+            "root",
+            SearchConfig {
+                max_depth: 1,
+                ..SearchConfig::default()
+            },
+        );
+        tree.expand(0, vec![proposal("open at the depth limit", 0.6, 0.2, 0.5)])
+            .unwrap();
+        assert_eq!(tree.nodes()[1].status, NodeStatus::Open);
+        assert_eq!(tree.select_leaf(), None);
+        assert_eq!(tree.finish(), StopReason::DepthLimit);
+    }
+
+    #[test]
+    fn unit__stop_reason__labels_are_stable_receipt_vocabulary() {
+        let labels = [
+            (StopReason::VerifiedAnswer, "verified_answer"),
+            (StopReason::ExpansionBudget, "expansion_budget"),
+            (StopReason::NodeBudget, "node_budget"),
+            (StopReason::TokenBudget, "token_budget"),
+            (StopReason::NoExpandableState, "no_expandable_state"),
+            (StopReason::DepthLimit, "depth_limit"),
+        ];
+        for (reason, label) in labels {
+            assert_eq!(reason.as_str(), label);
+        }
+    }
+
+    #[test]
+    fn unit__calibration_pin__only_a_matching_pin_marks_a_score_calibrated() {
+        let matched =
+            pin_checked_estimate(0.7, 0.2, Some("math-prm-2026-11"), Some("math-prm-2026-11"));
+        assert!(matched.available && matched.calibrated);
+        assert!((matched.mean - 0.7).abs() < 1e-9);
+        assert!((matched.uncertainty - 0.2).abs() < 1e-9);
+
+        let uncalibrated = [
+            (Some("other-prm"), Some("math-prm-2026-11")),
+            (None, Some("math-prm-2026-11")),
+            (Some("math-prm-2026-11"), None),
+            (None, None),
+        ];
+        for (returned_calibration_id, expected_calibration_id) in uncalibrated {
+            let estimate =
+                pin_checked_estimate(0.7, 0.2, returned_calibration_id, expected_calibration_id);
+            assert!(
+                estimate.available && !estimate.calibrated,
+                "returned {returned_calibration_id:?} against pin {expected_calibration_id:?} must stay uncalibrated"
+            );
+        }
     }
 }

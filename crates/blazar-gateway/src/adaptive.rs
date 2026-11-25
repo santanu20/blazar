@@ -1187,7 +1187,7 @@ async fn run_local_search_inner(
 
     while model_calls < expansion_budget && started.elapsed() < deadline {
         let Some(leaf) = tree.select_leaf() else {
-            stop_reason = "no_expandable_state".to_string();
+            stop_reason = tree.finish().as_str().to_string();
             break;
         };
         let parent_state = tree.nodes()[leaf].state.clone();
@@ -1254,9 +1254,16 @@ async fn run_local_search_inner(
             break;
         }
         if added.is_empty() && !tree.has_open_frontier() {
-            stop_reason = "no_expandable_state".to_string();
+            stop_reason = tree.finish().as_str().to_string();
             break;
         }
+    }
+    // The per-iteration error labels describe a single expansion, not the
+    // search: a later iteration that succeeds leaves them stale, and
+    // running out of call or wall-clock budget ends the loop without an
+    // iteration to label it. The tree owns the reason for those end states.
+    if model_calls >= expansion_budget || started.elapsed() >= deadline {
+        stop_reason = tree.finish().as_str().to_string();
     }
 
     let best = tree
@@ -1825,7 +1832,7 @@ async fn run_remote_search_inner(
 
     while model_calls < expansion_budget && started.elapsed() < deadline {
         let Some(leaf) = tree.select_leaf() else {
-            stop_reason = "no_expandable_state".to_string();
+            stop_reason = tree.finish().as_str().to_string();
             break;
         };
         let parent_state = tree.nodes()[leaf].state.clone();
@@ -1900,9 +1907,16 @@ async fn run_remote_search_inner(
             break;
         }
         if added.is_empty() && !tree.has_open_frontier() {
-            stop_reason = "no_expandable_state".to_string();
+            stop_reason = tree.finish().as_str().to_string();
             break;
         }
+    }
+    // The per-iteration error labels describe a single expansion, not the
+    // search: a later iteration that succeeds leaves them stale, and
+    // running out of call or wall-clock budget ends the loop without an
+    // iteration to label it. The tree owns the reason for those end states.
+    if model_calls >= expansion_budget || started.elapsed() >= deadline {
+        stop_reason = tree.finish().as_str().to_string();
     }
 
     let best = tree
