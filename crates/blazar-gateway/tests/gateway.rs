@@ -2,6 +2,7 @@
 //! stub-llama-server children. Exercises both API surfaces, translation,
 //! auth, `keep_alive` eviction, `num_ctx` restart, and cancellation.
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -102,7 +103,19 @@ async fn start(config: Config) -> TestServer {
     start_with(config, Vec::new()).await
 }
 
-async fn start_with(config: Config, child_env: Vec<(String, String)>) -> TestServer {
+/// `start` with extra environment stamped onto the stub child.
+///
+/// The server future holds the whole `Config` argument and the supervisor
+/// by value and is about 16 KiB, right at clippy's `large_futures` limit,
+/// so it is boxed here once instead of at every call site.
+fn start_with(
+    config: Config,
+    child_env: Vec<(String, String)>,
+) -> impl Future<Output = TestServer> {
+    Box::pin(boot_test_server(config, child_env))
+}
+
+async fn boot_test_server(config: Config, child_env: Vec<(String, String)>) -> TestServer {
     let tmp = tempfile::tempdir().unwrap();
     let dirs = BlazarDirs {
         config_dir: tmp.path().join("c"),

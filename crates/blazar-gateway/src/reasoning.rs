@@ -165,7 +165,7 @@ pub(crate) fn pick_candidate(
         });
         let task_valid = if profile.has_deterministic_verifier() {
             profile
-                .task_valid(&response_content(body).unwrap_or_default())
+                .task_valid(response_content(body).unwrap_or_default())
                 .unwrap_or(false)
         } else {
             true
@@ -467,7 +467,7 @@ fn numeric_answer(content: &str) -> Option<f64> {
     if let Some(number) = parse_expression(candidate) {
         return Some(number);
     }
-    let trimmed = candidate.trim_end_matches(|ch: char| matches!(ch, '.' | '!' | '?'));
+    let trimmed = candidate.trim_end_matches(['.', '!', '?']);
     let start = trimmed
         .char_indices()
         .rev()

@@ -1028,7 +1028,7 @@ pub struct Config {
     /// Optional independently hosted process-reward endpoint for Deep
     /// partial-state search. Its API key is read from the named environment
     /// variable and is never persisted. Scores are marked calibrated only
-    /// when the response calibration_id matches this pinned value.
+    /// when the response `calibration_id` matches this pinned value.
     #[serde(default)]
     pub reasoning_prm: Option<ReasoningPrmConfig>,
     /// Ordered failover chains (`[[failover]]`): a virtual `alias`
@@ -3506,7 +3506,7 @@ impl SamplerDefaults {
 /// reasoning states. Protocol: POST JSON to url with
 /// `{protocol, task, partial_state}`; response JSON is
 /// `{score, uncertainty, calibration_id}`. A score is marked calibrated
-/// only when the returned calibration_id matches the configured pin.
+/// only when the returned `calibration_id` matches the configured pin.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ReasoningPrmConfig {
@@ -5647,18 +5647,17 @@ impl Config {
                     ));
                 }
             }
-            if let Some(calibration_id) = prm.calibration_id.as_deref() {
-                if calibration_id.is_empty()
+            if let Some(calibration_id) = prm.calibration_id.as_deref()
+                && (calibration_id.is_empty()
                     || calibration_id.len() > 128
                     || !calibration_id
                         .chars()
-                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
-                {
-                    return Err(CoreError::Config(
-                        "reasoning_prm.calibration_id must be 1..=128 ASCII letters, digits, _, - or ."
-                            .into(),
-                    ));
-                }
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')))
+            {
+                return Err(CoreError::Config(
+                    "reasoning_prm.calibration_id must be 1..=128 ASCII letters, digits, _, - or ."
+                        .into(),
+                ));
             }
         }
         // Model pools: labels must be unique, members must name a real
@@ -9793,7 +9792,7 @@ rpc_servers = "127.0.0.1:51001,127.0.0.1:51002"
 
         let encoded = toml::to_string(&cfg).expect("serialize config");
         let decoded: Config = toml::from_str(&encoded).expect("deserialize config");
-        assert_eq!(decoded.reasoning_prm, Some(prm));
+        assert_eq!(decoded.reasoning_prm.as_ref(), Some(&prm));
 
         let bad_url = Config {
             reasoning_prm: Some(ReasoningPrmConfig {
@@ -9830,6 +9829,99 @@ rpc_servers = "127.0.0.1:51001,127.0.0.1:51002"
             ..Config::default()
         };
         assert!(invalid_timeout.validate().is_err());
+    }
+
+    #[test]
+    fn unit__validation__reasoning_prm_calibration_id_charset_and_length() {
+        let with_calibration_id = |calibration_id: &str| Config {
+            reasoning_prm: Some(ReasoningPrmConfig {
+                url: "https://prm.example.net/v1/score".into(),
+                calibration_id: Some(calibration_id.into()),
+                ..ReasoningPrmConfig::default()
+            }),
+            ..Config::default()
+        };
+        let longest_allowed = "x".repeat(128);
+        let one_char_too_long = "x".repeat(129);
+        for calibration_id in ["a", "math-prm-2026-11", "A_z-0.9", longest_allowed.as_str()] {
+            with_calibration_id(calibration_id)
+                .validate()
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "calibration_id {calibration_id:?} of {} chars must validate: {e}",
+                        calibration_id.len()
+                    )
+                });
+        }
+        for calibration_id in [
+            "",
+            one_char_too_long.as_str(),
+            "math prm",
+            "math/prm",
+            "caf\u{e9}",
+        ] {
+            let err = with_calibration_id(calibration_id)
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("reasoning_prm.calibration_id"),
+                "error must name calibration_id for {calibration_id:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn unit__validation__reasoning_prm_timeout_bounds_are_inclusive() {
+        let with_timeout_ms = |timeout_ms: u64| Config {
+            reasoning_prm: Some(ReasoningPrmConfig {
+                url: "https://prm.example.net/v1/score".into(),
+                timeout_ms,
+                ..ReasoningPrmConfig::default()
+            }),
+            ..Config::default()
+        };
+        for timeout_ms in [100, 5_000] {
+            with_timeout_ms(timeout_ms)
+                .validate()
+                .unwrap_or_else(|e| panic!("timeout_ms {timeout_ms} must validate: {e}"));
+        }
+        for timeout_ms in [99, 5_001] {
+            let err = with_timeout_ms(timeout_ms)
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("reasoning_prm.timeout_ms"),
+                "error must name timeout_ms for {timeout_ms}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn unit__validation__reasoning_prm_loopback_http_endpoint_accepted() {
+        let cfg = Config {
+            reasoning_prm: Some(ReasoningPrmConfig {
+                url: "http://127.0.0.1:8080/score".into(),
+                ..ReasoningPrmConfig::default()
+            }),
+            ..Config::default()
+        };
+        cfg.validate()
+            .unwrap_or_else(|e| panic!("loopback PRM endpoint must validate: {e}"));
+    }
+
+    #[test]
+    fn unit__validation__reasoning_prm_unknown_field_rejected() {
+        let err = toml::from_str::<Config>(
+            "[reasoning_prm]\nurl = \"https://prm.example.net/v1/score\"\napi_key = \"secret\"\n",
+        )
+        .expect_err("typo'd field must hard-error, not be ignored")
+        .to_string();
+        assert!(
+            err.contains("unknown field") && err.contains("api_key"),
+            "error must name the rejected field: {err}"
+        );
     }
 
     #[test]

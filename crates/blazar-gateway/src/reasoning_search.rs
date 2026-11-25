@@ -407,7 +407,7 @@ impl SearchTree {
         f64::from(u32::try_from(scaled).unwrap_or(1_000_000)) / 1_000_000.0
     }
 
-    /// Read-only frontier check. Unlike select_leaf, this does not increment
+    /// Read-only frontier check. Unlike `select_leaf`, this does not increment
     /// visits or otherwise perturb the search policy.
     #[must_use]
     pub fn has_open_frontier(&self) -> bool {
@@ -870,9 +870,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tree.best_answer().unwrap().1, "prior-preferred");
-        assert_eq!(tree.nodes()[1].value.mean, 0.5);
-        assert_eq!(tree.nodes()[2].value.mean, 0.5);
-        assert_eq!(tree.nodes()[1].value.uncertainty, 1.0);
+        assert!((tree.nodes()[1].value.mean - 0.5).abs() < 1e-9);
+        assert!((tree.nodes()[2].value.mean - 0.5).abs() < 1e-9);
+        assert!((tree.nodes()[1].value.uncertainty - 1.0).abs() < 1e-9);
     }
 
     #[test]
@@ -976,7 +976,7 @@ mod tests {
 
     #[test]
     fn unit__branch_limit__uses_integer_budget_ratio_without_overflow() {
-        let mut tree = SearchTree::new(
+        let tree = SearchTree::new(
             "root",
             SearchConfig {
                 max_tokens: usize::MAX,
@@ -1024,8 +1024,8 @@ mod tests {
     #[test]
     fn unit__process_value__sanitizes_nan_and_unbounded_scores() {
         let estimate = ValueEstimate::new(f64::NAN, 2.0, false);
-        assert_eq!(estimate.mean, 0.5);
-        assert_eq!(estimate.uncertainty, 1.0);
+        assert!((estimate.mean - 0.5).abs() < 1e-9);
+        assert!((estimate.uncertainty - 1.0).abs() < 1e-9);
         assert!(!estimate.calibrated);
     }
 

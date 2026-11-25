@@ -18,6 +18,7 @@
 //!   admission collapses the fan-out to 1 with a response header
 //!   saying so.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -327,12 +328,13 @@ pub(crate) async fn fan_out(
         .collect();
     let (status, winner_val, raw) = &mut cands[winner];
     let mut hdr = patch_winner(winner_val, &others, n, used);
-    hdr.push_str(&format!(
+    let _ = write!(
+        hdr,
         " judge={} agreement={}/{}",
         decision.verifier, decision.agreement, decision.candidates
-    ));
+    );
     if let Some(answer_hash) = decision.answer_hash {
-        hdr.push_str(&format!(" vote_key={answer_hash:016x}"));
+        let _ = write!(hdr, " vote_key={answer_hash:016x}");
     }
     let vote_tallies = decision
         .vote_tallies
@@ -341,7 +343,7 @@ pub(crate) async fn fan_out(
         .collect::<Vec<_>>()
         .join(",");
     if !vote_tallies.is_empty() {
-        hdr.push_str(&format!(" vote_tallies={vote_tallies}"));
+        let _ = write!(hdr, " vote_tallies={vote_tallies}");
     }
     let status = *status;
     let raw = raw.clone();

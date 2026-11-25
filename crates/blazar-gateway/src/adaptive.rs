@@ -13,7 +13,6 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::fmt::Write as _;
 
 use axum::http::HeaderMap;
 use serde_json::Value;
@@ -500,7 +499,7 @@ impl CandidateSummary {
     }
 
     fn add_revision(&mut self, body: &Value) {
-        let hash = crate::reasoning::answer_hash(&response_content(body).unwrap_or_default());
+        let hash = crate::reasoning::answer_hash(response_content(body).unwrap_or_default());
         if !self.fanout {
             self.candidates = 1;
             self.votes.clear();
@@ -516,7 +515,7 @@ impl CandidateSummary {
     }
 
     fn agreement_for(&self, body: &Value) -> usize {
-        crate::reasoning::answer_hash(&response_content(body).unwrap_or_default())
+        crate::reasoning::answer_hash(response_content(body).unwrap_or_default())
             .and_then(|hash| self.votes.get(&hash).copied())
             .unwrap_or(0)
     }
@@ -923,6 +922,9 @@ fn verify_search_answer(
     }
 }
 
+// Each parameter is one independent input of the expansion parse; a wrapper
+// struct would only relocate the same eight values for a single caller.
+#[allow(clippy::too_many_arguments)]
 async fn parse_search_expansion(
     state: &crate::state::AppState,
     plan: &Plan,
@@ -1102,11 +1104,11 @@ fn install_search_answer(body: &mut Value, answer: &str) -> bool {
 
 #[derive(Clone, Copy, Debug)]
 struct ReasoningSearchBudget {
-    max_model_calls: usize,
-    max_expansions: usize,
-    max_nodes: usize,
-    max_depth: usize,
-    max_estimated_state_tokens: usize,
+    model_calls: usize,
+    expansions: usize,
+    nodes: usize,
+    depth: usize,
+    estimated_state_tokens: usize,
 }
 
 /// Request-shape-aware compute allocation. This is intentionally a scheduling
@@ -1114,7 +1116,7 @@ struct ReasoningSearchBudget {
 /// Plan remains the hard limit; deeper/longer requests receive more expansion
 /// opportunities, while easy tasks retain a minimum useful search width.
 fn reasoning_search_budget(plan: &Plan, strategy: Strategy) -> ReasoningSearchBudget {
-    let max_model_calls = plan.max_model_calls(strategy).max(1);
+    let model_calls = plan.max_model_calls(strategy).max(1);
     let has_hard_verifier = plan.verify_schema || plan.task_profile.has_deterministic_verifier();
     let requested_expansions = match (plan.complexity, has_hard_verifier) {
         (0..=1, true) => 3,
@@ -1122,13 +1124,13 @@ fn reasoning_search_budget(plan: &Plan, strategy: Strategy) -> ReasoningSearchBu
         (2..=3, _) => 5,
         _ => 6,
     };
-    let max_expansions = requested_expansions.min(max_model_calls.saturating_sub(1));
+    let expansions = requested_expansions.min(model_calls.saturating_sub(1));
     ReasoningSearchBudget {
-        max_model_calls,
-        max_expansions,
-        max_nodes: (1 + max_expansions * 3).clamp(4, 40),
-        max_depth: (4 + usize::from(plan.complexity)).clamp(4, 8),
-        max_estimated_state_tokens: max_expansions.saturating_mul(768),
+        model_calls,
+        expansions,
+        nodes: (1 + expansions * 3).clamp(4, 40),
+        depth: (4 + usize::from(plan.complexity)).clamp(4, 8),
+        estimated_state_tokens: expansions.saturating_mul(768),
     }
 }
 
@@ -1157,15 +1159,15 @@ async fn run_local_search_inner(
         .unwrap_or(&engine.name)
         .to_string();
     let budget = reasoning_search_budget(&plan, strategy);
-    let max_calls = budget.max_model_calls;
-    let expansion_budget = budget.max_expansions;
+    let max_calls = budget.model_calls;
+    let expansion_budget = budget.expansions;
     let mut tree = crate::reasoning_search::SearchTree::new(
         "root",
         crate::reasoning_search::SearchConfig {
-            max_nodes: budget.max_nodes,
-            max_depth: budget.max_depth,
+            max_nodes: budget.nodes,
+            max_depth: budget.depth,
             max_expansions: expansion_budget,
-            max_tokens: budget.max_estimated_state_tokens,
+            max_tokens: budget.estimated_state_tokens,
             branch_factor: 3,
             exploration: 1.6,
             uncertainty_bonus: 0.45,
@@ -1304,16 +1306,16 @@ async fn run_local_search_inner(
     let Ok(mut final_body) = serde_json::from_slice::<Value>(&current.body) else {
         return Ok(rebuild_response(
             current,
-            &format!("mode=deep strategy=prefix_puct stop=unparseable_final"),
+            "mode=deep strategy=prefix_puct stop=unparseable_final",
         ));
     };
-    if let Some(answer) = selected_answer.as_deref() {
-        if !install_search_answer(&mut final_body, answer) {
-            return Err(crate::mcp::teaching_error(
-                axum::http::StatusCode::BAD_GATEWAY,
-                "reasoning search response was missing the OpenAI chat response envelope",
-            ));
-        }
+    if let Some(answer) = selected_answer.as_deref()
+        && !install_search_answer(&mut final_body, answer)
+    {
+        return Err(crate::mcp::teaching_error(
+            axum::http::StatusCode::BAD_GATEWAY,
+            "reasoning search response was missing the OpenAI chat response envelope",
+        ));
     }
     patch_usage(&mut final_body, usage_total);
     current.body = axum::body::Bytes::from(
@@ -1322,25 +1324,25 @@ async fn run_local_search_inner(
     let schema_verified = plan
         .verify_schema
         .then(|| schema_violation(state, &plan, schema.as_ref(), &final_body).is_none());
-    let stats = tree.stats();
+    let search_stats = tree.stats();
     let verified = selected_verification == Some(crate::reasoning_search::Verification::Passed);
     let search_receipt = format!(
         "algorithm=prefix_puct value_source={} prior_source=generator_proposal_heuristic verified={verified} allocated_model_calls={} allocated_expansions={} allocated_nodes={} allocated_depth={} allocated_state_tokens={} nodes={} expansions={} depth={} estimated_state_tokens={} duplicate_states={} prm_evaluated_nodes={} prm_calibrated_nodes={} best_value={:.3} uncertainty={:.3} stop={stop_reason}",
         value_model.source(),
-        budget.max_model_calls,
-        budget.max_expansions,
-        budget.max_nodes,
-        budget.max_depth,
-        budget.max_estimated_state_tokens,
-        stats.nodes,
-        stats.expansions,
-        stats.max_depth_reached,
-        stats.estimated_state_tokens,
-        stats.duplicate_states,
-        stats.prm_evaluated_nodes,
-        stats.prm_calibrated_nodes,
-        stats.best_value,
-        stats.best_uncertainty,
+        budget.model_calls,
+        budget.expansions,
+        budget.nodes,
+        budget.depth,
+        budget.estimated_state_tokens,
+        search_stats.nodes,
+        search_stats.expansions,
+        search_stats.max_depth_reached,
+        search_stats.estimated_state_tokens,
+        search_stats.duplicate_states,
+        search_stats.prm_evaluated_nodes,
+        search_stats.prm_calibrated_nodes,
+        search_stats.best_value,
+        search_stats.best_uncertainty,
     );
     if let Ok(value) = axum::http::HeaderValue::from_str(&search_receipt) {
         current.headers.insert("x-blazar-adaptive-search", value);
@@ -1349,7 +1351,7 @@ async fn run_local_search_inner(
         &plan,
         strategy,
         model_calls,
-        stats.nodes.saturating_sub(1),
+        search_stats.nodes.saturating_sub(1),
         schema_verified,
         revisions,
         None,
@@ -1795,15 +1797,15 @@ async fn run_remote_search_inner(
         .cloned();
     let original_request = request.clone();
     let budget = reasoning_search_budget(&plan, strategy);
-    let max_calls = budget.max_model_calls;
-    let expansion_budget = budget.max_expansions;
+    let max_calls = budget.model_calls;
+    let expansion_budget = budget.expansions;
     let mut tree = crate::reasoning_search::SearchTree::new(
         "root",
         crate::reasoning_search::SearchConfig {
-            max_nodes: budget.max_nodes,
-            max_depth: budget.max_depth,
+            max_nodes: budget.nodes,
+            max_depth: budget.depth,
             max_expansions: expansion_budget,
-            max_tokens: budget.max_estimated_state_tokens,
+            max_tokens: budget.estimated_state_tokens,
             branch_factor: 3,
             exploration: 1.6,
             uncertainty_bonus: 0.45,
@@ -1950,16 +1952,16 @@ async fn run_remote_search_inner(
     let Ok(mut final_body) = serde_json::from_slice::<Value>(&current.body) else {
         return Ok(rebuild_axum_response(
             current,
-            &format!("mode=deep strategy=prefix_puct stop=unparseable_final"),
+            "mode=deep strategy=prefix_puct stop=unparseable_final",
         ));
     };
-    if let Some(answer) = selected_answer.as_deref() {
-        if !install_search_answer(&mut final_body, answer) {
-            return Err(crate::mcp::teaching_error(
-                axum::http::StatusCode::BAD_GATEWAY,
-                "reasoning search response was missing the OpenAI chat response envelope",
-            ));
-        }
+    if let Some(answer) = selected_answer.as_deref()
+        && !install_search_answer(&mut final_body, answer)
+    {
+        return Err(crate::mcp::teaching_error(
+            axum::http::StatusCode::BAD_GATEWAY,
+            "reasoning search response was missing the OpenAI chat response envelope",
+        ));
     }
     patch_usage(&mut final_body, usage_total);
     current.body = axum::body::Bytes::from(
@@ -1968,25 +1970,25 @@ async fn run_remote_search_inner(
     let schema_verified = plan
         .verify_schema
         .then(|| schema_violation(state, &plan, schema.as_ref(), &final_body).is_none());
-    let stats = tree.stats();
+    let search_stats = tree.stats();
     let verified = selected_verification == Some(crate::reasoning_search::Verification::Passed);
     let search_receipt = format!(
         "algorithm=prefix_puct value_source={} prior_source=generator_proposal_heuristic verified={verified} allocated_model_calls={} allocated_expansions={} allocated_nodes={} allocated_depth={} allocated_state_tokens={} nodes={} expansions={} depth={} estimated_state_tokens={} duplicate_states={} prm_evaluated_nodes={} prm_calibrated_nodes={} best_value={:.3} uncertainty={:.3} stop={stop_reason}",
         value_model.source(),
-        budget.max_model_calls,
-        budget.max_expansions,
-        budget.max_nodes,
-        budget.max_depth,
-        budget.max_estimated_state_tokens,
-        stats.nodes,
-        stats.expansions,
-        stats.max_depth_reached,
-        stats.estimated_state_tokens,
-        stats.duplicate_states,
-        stats.prm_evaluated_nodes,
-        stats.prm_calibrated_nodes,
-        stats.best_value,
-        stats.best_uncertainty,
+        budget.model_calls,
+        budget.expansions,
+        budget.nodes,
+        budget.depth,
+        budget.estimated_state_tokens,
+        search_stats.nodes,
+        search_stats.expansions,
+        search_stats.max_depth_reached,
+        search_stats.estimated_state_tokens,
+        search_stats.duplicate_states,
+        search_stats.prm_evaluated_nodes,
+        search_stats.prm_calibrated_nodes,
+        search_stats.best_value,
+        search_stats.best_uncertainty,
     );
     if let Ok(value) = axum::http::HeaderValue::from_str(&search_receipt) {
         current.headers.insert("x-blazar-adaptive-search", value);
@@ -1995,7 +1997,7 @@ async fn run_remote_search_inner(
         &plan,
         strategy,
         model_calls,
-        stats.nodes.saturating_sub(1),
+        search_stats.nodes.saturating_sub(1),
         schema_verified,
         revisions,
         None,
@@ -2009,6 +2011,8 @@ async fn run_remote_search_inner(
     ))
 }
 
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::result_large_err)] // Axum Response is the gateway handler's error currency.
 async fn run_remote_chat_inner(
     state: &std::sync::Arc<crate::state::AppState>,
     model: &str,
@@ -2513,11 +2517,11 @@ mod tests {
         let long_plan = Plan::for_request(Mode::Deep, &long);
         let easy_budget = reasoning_search_budget(&easy_plan, Strategy::ParallelVerifiedCandidates);
         let long_budget = reasoning_search_budget(&long_plan, Strategy::ParallelVerifiedCandidates);
-        assert!(easy_budget.max_expansions < long_budget.max_expansions);
-        assert!(long_budget.max_expansions <= 6);
-        assert!(long_budget.max_model_calls <= 7);
-        assert!(long_budget.max_nodes <= 40);
-        assert!(long_budget.max_depth <= 8);
+        assert!(easy_budget.expansions < long_budget.expansions);
+        assert!(long_budget.expansions <= 6);
+        assert!(long_budget.model_calls <= 7);
+        assert!(long_budget.nodes <= 40);
+        assert!(long_budget.depth <= 8);
     }
 
     #[test]
