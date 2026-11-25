@@ -251,7 +251,12 @@ pub(crate) async fn fan_out(
     let schema = request_schema(&parsed);
     FANOUT_ACTIVE.fetch_add(1, Ordering::Relaxed);
     let t0 = std::time::Instant::now();
-    let sends = (0..n).map(|_| {
+    // The concurrent-issue seam shared with the adaptive Parallel
+    // stage; the candidate bodies stay identical here, so the issue
+    // index is unused. `n` is already clamped to MAX_BEST_OF by the
+    // resolve/degrade ladder above, so the narrowing cast cannot lose
+    // a candidate.
+    let results = crate::burst::issue(u32::try_from(n).unwrap_or(u32::MAX), |_| {
         let rb = crate::proxy::child_auth(
             crate::state::child_client(state, &engine.endpoint)
                 .post(url)
@@ -260,8 +265,8 @@ pub(crate) async fn fan_out(
             engine,
         );
         crate::proxy::child_send(state, engine, rb.send())
-    });
-    let results = futures::future::join_all(sends).await;
+    })
+    .await;
     if results.first().is_some_and(std::result::Result::is_err) {
         tracing::warn!(
             target: "blazar::bestof",

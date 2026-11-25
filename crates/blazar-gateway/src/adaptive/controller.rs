@@ -1115,8 +1115,11 @@ async fn issue_burst(
     if remaining.is_zero() {
         return Burst::Deadline;
     }
-    let sends = (1..=count).map(|offset| {
-        let sample = varied_request(request, sample_base + offset);
+    // The same concurrent-issue seam the Best-of-N fan-out runs on:
+    // every round is built from its issue index (sample numbering and
+    // varied sampling included) and all of them run together.
+    let sends = crate::burst::issue(count, |offset| {
+        let sample = varied_request(request, sample_base + 1 + offset);
         async move {
             match tokio::time::timeout(remaining, transport.round(&sample)).await {
                 Ok(Ok(response)) => Some(response),
@@ -1124,11 +1127,7 @@ async fn issue_burst(
             }
         }
     });
-    let responses: Vec<BufferedResponse> = futures::future::join_all(sends)
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
+    let responses: Vec<BufferedResponse> = sends.await.into_iter().flatten().collect();
     // The burst consumed `count` attempts even when some were lost at
     // the transport level: the budget is spent when the call is made.
     Burst::Rounds(BurstResult {

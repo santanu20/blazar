@@ -7,6 +7,7 @@ pub mod audit;
 pub mod batch;
 pub mod benchmarks;
 pub mod bestof;
+pub mod burst;
 pub mod cache_bust;
 pub mod capacity;
 pub mod cascade;
