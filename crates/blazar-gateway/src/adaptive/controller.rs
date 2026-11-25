@@ -408,6 +408,81 @@ impl Sample {
     }
 }
 
+/// The router context for the pre-answer plan (v3 §2,
+/// `FirstAttempt::Pending`), resolved from the same inputs wherever
+/// the plan question is asked. The lane's streaming-acceptance probe
+/// and the controller's own draw must never disagree about what a
+/// request may do; only the headroom reading differs between them, and
+/// the ladder's stages never depend on it (only the burst size does).
+fn pending_context<'a>(
+    config: &blazar_core::Config,
+    mode: Mode,
+    ceilings: Option<BudgetCeilings>,
+    features: &'a features::RequestFeatures,
+    verifier_configured: bool,
+    headroom: Headroom,
+) -> RouteContext<'a> {
+    RouteContext {
+        mode: AdaptiveMode::from(mode),
+        server: config.adaptive,
+        header: ceilings,
+        features,
+        // C1 boundary: the thinking re-ask and decomposition arrive
+        // with pass D2, so the lane reports a model that cannot think
+        // and resolves no usable context yet - the router then never
+        // draws those stages.
+        capabilities: ModelCapabilities {
+            can_think: false,
+            can_call_tools: false,
+            usable_context_tokens: None,
+        },
+        headroom,
+        // Learned gating is pass D1's consumer; C1 only records.
+        learned: None,
+        first_attempt: FirstAttempt::Pending,
+        verifier_configured,
+        prm_calibrated: config
+            .reasoning_prm
+            .as_ref()
+            .is_some_and(|prm| prm.calibration_id.is_some()),
+    }
+}
+
+/// Whether a streaming chat request enters the controller (v3 §3): a
+/// plan that may leave the first attempt does, and the finished answer
+/// is then delivered as a synthesized `OpenAI` SSE stream; a
+/// Direct-only plan keeps the lane's legacy streaming path untouched -
+/// same chunks, same timing, no receipt. Drawn from the same
+/// pre-answer plan the controller draws. The neutral headroom reading
+/// is enough here: the ladder's stages never depend on live capacity,
+/// only the burst size does, and the controller re-reads the real
+/// headroom when it runs.
+pub(crate) fn streaming_enters_controller(
+    state: &Arc<AppState>,
+    mode: Mode,
+    request: &Value,
+    ceilings: Option<BudgetCeilings>,
+) -> bool {
+    let config = state.cfg();
+    let features = features::inspect(request);
+    // A configured-but-unusable verifier abstains inside the run, so
+    // it abstains here too: the ladder must not disagree with the
+    // controller about whether a trusted check exists.
+    let verifier_configured = config
+        .reasoning_verifier
+        .as_ref()
+        .is_some_and(|v| HttpVerifier::from_config(v, state.adaptive_runtime.eval()).is_ok());
+    let ctx = pending_context(
+        &config,
+        mode,
+        ceilings,
+        &features,
+        verifier_configured,
+        router::headroom::derive(0, u32::MAX, 0, None, "normal"),
+    );
+    !router::plan(&ctx).is_direct_only()
+}
+
 /// Run one adaptive request to its final answer. The first attempt is
 /// `transport`'s round of `request` as the caller wrote it; every later
 /// call is the controller's. `headroom` is the lane's live reading
@@ -425,7 +500,6 @@ pub(crate) async fn run(
 ) -> Result<RunOutcome, axum::response::Response> {
     let started = Instant::now();
     let config = state.cfg();
-    let server = config.adaptive;
     let features = features::inspect(request);
     let schema_request = request
         .get("response_format")
@@ -443,30 +517,14 @@ pub(crate) async fn run(
         None => None,
     };
     let trusted_check = schema_request.is_some() || verifier.is_some();
-    let ctx = RouteContext {
-        mode: AdaptiveMode::from(mode),
-        server,
-        header: ceilings,
-        features: &features,
-        // C1 boundary: the thinking re-ask and decomposition arrive
-        // with pass D2, so the lane reports a model that cannot think
-        // and resolves no usable context yet - the router then never
-        // draws those stages.
-        capabilities: ModelCapabilities {
-            can_think: false,
-            can_call_tools: false,
-            usable_context_tokens: None,
-        },
+    let ctx = pending_context(
+        &config,
+        mode,
+        ceilings,
+        &features,
+        verifier.is_some(),
         headroom,
-        // Learned gating is pass D1's consumer; C1 only records.
-        learned: None,
-        first_attempt: FirstAttempt::Pending,
-        verifier_configured: verifier.is_some(),
-        prm_calibrated: config
-            .reasoning_prm
-            .as_ref()
-            .is_some_and(|prm| prm.calibration_id.is_some()),
-    };
+    );
     let mut plan = router::plan(&ctx);
     let deadline = started + Duration::from_millis(plan.budget.deadline_ms);
 

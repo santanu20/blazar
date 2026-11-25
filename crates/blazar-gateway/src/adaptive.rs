@@ -26,6 +26,7 @@ pub mod eval;
 pub mod router;
 pub mod runtime;
 pub mod search;
+pub mod sse;
 pub mod stats;
 pub mod transport;
 pub mod verifier;

@@ -868,13 +868,15 @@ pub async fn openai_proxy(
     } else {
         blazar_core::AdaptiveMode::Off
     };
-    // The router keeps streaming, tool-carrying and multi-completion
-    // requests on their legacy path (v3 §2 rule 1); the C1 controller
-    // accepts non-streaming requests only.
+    // The router keeps tool-carrying and multi-completion requests on
+    // their legacy path (v3 §2 rule 1). A streaming request is routable
+    // too (v3 §3): a plan that may leave the first attempt enters the
+    // controller and is answered as a synthesized SSE stream, while a
+    // Direct-only plan keeps the legacy streaming path untouched.
     let routable = effective_mode != blazar_core::AdaptiveMode::Off
         && parsed_body.as_ref().is_some_and(|body| {
             let features = crate::adaptive::router::features::inspect(body);
-            !features.stream && !features.caller_tools && features.n == 1
+            !features.caller_tools && features.n == 1
         });
     let budget_ceilings = if routable {
         match headers
@@ -943,17 +945,70 @@ pub async fn openai_proxy(
                 }
                 Ok(None) => {}
             }
-            crate::adaptive::run_remote_chat(
-                &state,
-                &model,
-                &method,
-                &path_and_query(&uri),
-                &headers,
-                request,
-                mode,
-                budget_ceilings,
-            )
-            .await
+            // v3 §3 on the remote lane: a streaming request enters the
+            // controller only when its plan may leave the first
+            // attempt; a Direct-only plan keeps the byte-faithful
+            // forward - the upstream's own stream, no receipt.
+            let wants_stream = request
+                .get("stream")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if wants_stream
+                && !crate::adaptive::controller::streaming_enters_controller(
+                    &state,
+                    mode,
+                    request,
+                    budget_ceilings,
+                )
+            {
+                crate::remotes::forward_with_health(
+                    &state,
+                    &model,
+                    &method,
+                    &path_and_query(&uri),
+                    &headers,
+                    body,
+                )
+                .await
+            } else if wants_stream {
+                // The controller mediates buffered rounds, so the child
+                // never sees stream:true; the finished answer is then
+                // re-rendered as the SSE stream the caller asked for.
+                let include_usage = request
+                    .pointer("/stream_options/include_usage")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let mut buffered = request.clone();
+                buffered["stream"] = serde_json::Value::Bool(false);
+                let out = crate::adaptive::run_remote_chat(
+                    &state,
+                    &model,
+                    &method,
+                    &path_and_query(&uri),
+                    &headers,
+                    &buffered,
+                    mode,
+                    budget_ceilings,
+                )
+                .await;
+                // Swap BEFORE charging so the usage sniffer reads the
+                // synthesized stream: exact through the usage chunk
+                // when the caller asked for one, frame-counted without
+                // one - the same terms a native stream charges under.
+                crate::adaptive::sse::as_stream(out, include_usage).await
+            } else {
+                crate::adaptive::run_remote_chat(
+                    &state,
+                    &model,
+                    &method,
+                    &path_and_query(&uri),
+                    &headers,
+                    request,
+                    mode,
+                    budget_ceilings,
+                )
+                .await
+            }
         } else {
             crate::remotes::forward_with_health(
                 &state,
@@ -1293,19 +1348,40 @@ pub async fn openai_proxy(
             Ok(sel) => sel,
             Err(msg) => return openai_error(400, &msg),
         };
-        if adaptive_mode.is_some() || sel.is_some() {
+        // v3 §3: a streaming request enters the controller only when
+        // its plan may leave the first attempt; a Direct-only plan
+        // keeps the legacy streaming path untouched - same chunks,
+        // same timing, no receipt, byte-identical.
+        let wants_stream = v["stream"].as_bool().unwrap_or(false);
+        let adaptive_enters = adaptive_mode.is_some_and(|mode| {
+            !wants_stream
+                || crate::adaptive::controller::streaming_enters_controller(
+                    &state,
+                    mode,
+                    v,
+                    budget_ceilings,
+                )
+        });
+        if adaptive_enters || sel.is_some() {
             if recipe_lane.is_some() {
                 return openai_error(
                     400,
                     "adaptive/MCP execution is unavailable on the recipe-rendered completion lane; clear the prompt_recipe pin or use a native chat lane",
                 );
             }
-            if v["stream"].as_bool().unwrap_or(false) {
+            if wants_stream && sel.is_some() {
                 return openai_error(
                     400,
-                    "adaptive/MCP execution requires stream:false; the gateway mediates buffered rounds",
+                    "MCP execution requires stream:false; the gateway mediates buffered rounds",
                 );
             }
+            // The controller mediates buffered rounds, so the child
+            // never sees stream:true; the finished answer is then
+            // re-rendered as the SSE stream the caller asked for.
+            let include_usage = v
+                .pointer("/stream_options/include_usage")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             v["stream"] = serde_json::Value::Bool(false);
             let child = if let Some(mode) = adaptive_mode {
                 crate::adaptive::execute_chat(
@@ -1355,14 +1431,20 @@ pub async fn openai_proxy(
                             builder = builder.header(name, value);
                         }
                     }
-                    builder
-                        .body(axum::body::Body::from(bytes))
-                        .unwrap_or_else(|error| {
-                            openai_error(
-                                502,
-                                &format!("adaptive/MCP response rebuild failed: {error}"),
-                            )
-                        })
+                    let response =
+                        builder
+                            .body(axum::body::Body::from(bytes))
+                            .unwrap_or_else(|error| {
+                                openai_error(
+                                    502,
+                                    &format!("adaptive/MCP response rebuild failed: {error}"),
+                                )
+                            });
+                    if wants_stream {
+                        crate::adaptive::sse::as_stream(response, include_usage).await
+                    } else {
+                        response
+                    }
                 }
                 Err(response) => response,
             };
