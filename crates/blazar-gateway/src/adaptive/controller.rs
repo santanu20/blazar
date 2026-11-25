@@ -144,6 +144,7 @@ pub(crate) enum Move {
 
 /// The counters the decision core reads. Snapshotted after every
 /// stage; unit tests construct them directly.
+#[allow(clippy::struct_excessive_bools)] // the run's four flags ARE its state; a nested struct would only relocate them
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TurnState {
     /// A trusted check applies (requested schema or configured
@@ -188,7 +189,12 @@ pub(crate) fn next_move(plan: &RoutePlan, state: &TurnState) -> Move {
     let no_calls_left = state.calls >= plan.budget.max_calls;
     for stage in plan.ladder.iter().skip(1) {
         match stage {
-            Stage::Direct => continue,
+            // Neither is actionable here: `Direct` already happened
+            // before the loop consults the ladder, and Think and
+            // Decompose arrive with pass D2 - the C1 route context
+            // never draws them (the lane reports the model cannot
+            // think and resolves no usable context yet).
+            Stage::Direct | Stage::Think | Stage::Decompose(_) => {}
             Stage::Repair => {
                 if !state.failing || state.repaired {
                     continue;
@@ -209,10 +215,6 @@ pub(crate) fn next_move(plan: &RoutePlan, state: &TurnState) -> Move {
                     count: burst_size(plan, state.calls),
                 };
             }
-            // Think and Decompose arrive with pass D2; the C1 route
-            // context never draws them (the lane reports the model
-            // cannot think and resolves no usable context yet).
-            Stage::Think | Stage::Decompose(_) => continue,
             Stage::Search => {
                 if !state.failing {
                     continue;
@@ -411,6 +413,7 @@ impl Sample {
 /// call is the controller's. `headroom` is the lane's live reading
 /// (local: real; remote: unbounded - the remote's own limits govern).
 #[allow(clippy::too_many_lines)] // one cohesive evaluate-then-escalate state machine
+#[allow(clippy::result_large_err)] // Axum Response is the gateway handler's error currency.
 pub(crate) async fn run(
     state: &Arc<AppState>,
     transport: &dyn ChatRound,
@@ -704,8 +707,11 @@ pub(crate) async fn run(
                     calls = calls.saturating_add(burst.attempts);
                     receipt.calls = calls;
                     let mut passer: Option<usize> = None;
+                    // Sample numbering is receipt vocabulary, so it
+                    // stays u32 end to end; a burst is bounded well
+                    // below the u32 range by the budget.
                     for (offset, (response, _body)) in
-                        responses_bodies(burst.responses).into_iter().enumerate()
+                        (0_u32..).zip(responses_bodies(burst.responses))
                     {
                         let index = samples.len();
                         push_sample(
@@ -717,7 +723,7 @@ pub(crate) async fn run(
                             response,
                             &mut usage_total,
                             &mut samples,
-                            number_base.saturating_add(1 + offset as u32),
+                            number_base.saturating_add(1 + offset),
                         )
                         .await;
                         if passer.is_none() && samples[index].checks_passed {
@@ -799,7 +805,7 @@ pub(crate) async fn run(
                     calls = calls.saturating_add(burst.attempts);
                     receipt.calls = calls;
                     for (offset, (response, _body)) in
-                        responses_bodies(burst.responses).into_iter().enumerate()
+                        (0_u32..).zip(responses_bodies(burst.responses))
                     {
                         push_sample(
                             state,
@@ -810,7 +816,7 @@ pub(crate) async fn run(
                             response,
                             &mut usage_total,
                             &mut samples,
-                            number_base.saturating_add(1 + offset as u32),
+                            number_base.saturating_add(1 + offset),
                         )
                         .await;
                     }
@@ -938,6 +944,7 @@ fn top_key_of(keys: &[Option<u64>]) -> Option<u64> {
 /// Record one finished request into the (model, task family) averages
 /// (v3 §5). The family is derived from the request's shape, not its
 /// outcome, so one pair's numbers stay comparable.
+#[allow(clippy::too_many_arguments)] // one terminal recording; a struct would only relocate it
 fn record_outcome(
     state: &Arc<AppState>,
     model: &str,
@@ -1217,6 +1224,7 @@ fn inspect_body(
 
 /// Buffer one round, evaluate every applicable check, and file it as a
 /// sample. Usage is summed as rounds arrive.
+#[allow(clippy::too_many_arguments)] // one filing pipeline; a struct would only relocate it
 async fn push_sample(
     state: &Arc<AppState>,
     ctx: &crate::sentinel::RequestCtx,

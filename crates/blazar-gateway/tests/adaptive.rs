@@ -1,6 +1,6 @@
-//! End-to-end coverage for the adaptive controller on the OpenAI chat
-//! lane: a scripted OpenAI-compatible remote for the remote lane, the
-//! stub engine for the local lane, and verifier/PRM stubs for the
+//! End-to-end coverage for the adaptive controller on the `OpenAI`
+//! chat lane: a scripted OpenAI-compatible remote for the remote lane,
+//! the stub engine for the local lane, and verifier/PRM stubs for the
 //! trusted checks. Every scenario pins the receipt vocabulary the
 //! controller owns (stops, selection, agreement) and the call counts
 //! the budget allowed.
@@ -82,18 +82,18 @@ impl Drop for ScriptedHttp {
 }
 
 fn serve_scripted(
-    listener: TcpListener,
-    script: Arc<Vec<Reply>>,
-    requests: Arc<Mutex<Vec<Value>>>,
-    stop: Arc<AtomicBool>,
+    listener: &TcpListener,
+    script: &Arc<Vec<Reply>>,
+    requests: &Arc<Mutex<Vec<Value>>>,
+    stop: &Arc<AtomicBool>,
 ) {
     for stream in listener.incoming() {
         if stop.load(Ordering::SeqCst) {
             return;
         }
         let Ok(stream) = stream else { continue };
-        let script = Arc::clone(&script);
-        let requests = Arc::clone(&requests);
+        let script = Arc::clone(script);
+        let requests = Arc::clone(requests);
         std::thread::spawn(move || {
             if let Err(error) = serve_scripted_connection(stream, &script, &requests) {
                 eprintln!("scripted server connection error: {error}");
@@ -136,7 +136,7 @@ fn serve_scripted_connection(
         let method = parts.next().unwrap_or("").to_string();
         let path = parts.next().unwrap_or("/").to_string();
         let reply = route_scripted(&method, &path, &body, script, requests);
-        write_reply(&mut writer, reply)?;
+        write_reply(&mut writer, &reply)?;
     }
 }
 
@@ -189,7 +189,7 @@ fn route_scripted(
         .unwrap_or_else(|| Reply::completion(""))
 }
 
-fn write_reply(writer: &mut TcpStream, reply: Reply) -> std::io::Result<()> {
+fn write_reply(writer: &mut TcpStream, reply: &Reply) -> std::io::Result<()> {
     write!(
         writer,
         "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
@@ -206,9 +206,12 @@ fn spawn_scripted(script: Vec<Reply>) -> ScriptedHttp {
     let stop = Arc::new(AtomicBool::new(false));
     let thread_requests = Arc::clone(&requests);
     let thread_stop = Arc::clone(&stop);
+    let thread_script = Arc::new(script);
     std::thread::Builder::new()
         .name("scripted-remote".into())
-        .spawn(move || serve_scripted(listener, Arc::new(script), thread_requests, thread_stop))
+        .spawn(move || {
+            serve_scripted(&listener, &thread_script, &thread_requests, &thread_stop);
+        })
         .unwrap();
     ScriptedHttp {
         base: format!("http://{addr}"),
@@ -551,7 +554,7 @@ async fn e2e__deep_consensus_plurality_replaces_the_first_answer() {
 }
 
 /// 6. Deep, no check, all samples disagree: the first sample is kept
-/// with stop=no_consensus.
+/// with `stop=no_consensus`.
 #[tokio::test]
 async fn e2e__deep_consensus_split_keeps_the_first_sample() {
     let remote = spawn_scripted(vec![

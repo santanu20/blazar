@@ -45,6 +45,8 @@ pub(crate) struct SearchStageOutcome {
 /// deadline. `calls_before` is what the earlier stages spent; every
 /// expansion counts against `max_calls` like any other model call.
 #[allow(clippy::too_many_arguments)] // one cohesive search loop; the parameters are its inputs
+#[allow(clippy::too_many_lines)] // one cohesive search loop; splitting would scatter its stop conditions
+#[allow(clippy::result_large_err)] // Axum Response is the gateway handler's error currency.
 pub(crate) async fn search_stage(
     state: &Arc<AppState>,
     transport: &dyn ChatRound,
@@ -182,25 +184,28 @@ pub(crate) async fn search_stage(
         None => None,
     };
 
-    let stats = tree.stats();
-    let verified = answer
+    // Named for their source, not their role: `stats` and `verified`
+    // read as one edit away from the `state`/`verifier` parameters
+    // above.
+    let tree_stats = tree.stats();
+    let verified_answer = answer
         .as_ref()
-        .is_some_and(|_| stats.verified_terminals > 0);
+        .is_some_and(|_| tree_stats.verified_terminals > 0);
     let receipt = format!(
         "algorithm=prefix_puct value_source={} prior_source=generator_proposal_heuristic \
-         verified={verified} nodes={} expansions={} depth={} estimated_state_tokens={} \
+         verified={verified_answer} nodes={} expansions={} depth={} estimated_state_tokens={} \
          duplicate_states={} prm_evaluated_nodes={} prm_calibrated_nodes={} \
          best_value={:.3} uncertainty={:.3} stop={}",
         value_model.source(),
-        stats.nodes,
-        stats.expansions,
-        stats.max_depth_reached,
-        stats.estimated_state_tokens,
-        stats.duplicate_states,
-        stats.prm_evaluated_nodes,
-        stats.prm_calibrated_nodes,
-        stats.best_value,
-        stats.best_uncertainty,
+        tree_stats.nodes,
+        tree_stats.expansions,
+        tree_stats.max_depth_reached,
+        tree_stats.estimated_state_tokens,
+        tree_stats.duplicate_states,
+        tree_stats.prm_evaluated_nodes,
+        tree_stats.prm_calibrated_nodes,
+        tree_stats.best_value,
+        tree_stats.best_uncertainty,
         stop.as_str(),
     );
     Ok(SearchStageOutcome {
@@ -324,9 +329,9 @@ async fn verify_terminal(
             Ok(instance) => state.sentinel.schema_check(schema, &instance).is_none(),
             Err(_) => false,
         },
-        SchemaRequest::JsonObject => serde_json::from_str::<Value>(answer)
-            .map(|instance| instance.is_object())
-            .unwrap_or(false),
+        SchemaRequest::JsonObject => {
+            serde_json::from_str::<Value>(answer).is_ok_and(|instance| instance.is_object())
+        }
     });
     if schema_request.is_some() && !schema_ok {
         return Verification::Failed;
@@ -340,15 +345,12 @@ async fn verify_terminal(
     };
     // The verifier call also sits under the request deadline.
     let remaining = deadline.saturating_duration_since(Instant::now());
-    let verdict = match tokio::time::timeout(remaining, verifier.verify(task, answer)).await {
-        Ok(verdict) => verdict,
-        Err(_) => {
-            return if schema_request.is_some() {
-                Verification::Passed
-            } else {
-                Verification::Unknown
-            };
-        }
+    let Ok(verdict) = tokio::time::timeout(remaining, verifier.verify(task, answer)).await else {
+        return if schema_request.is_some() {
+            Verification::Passed
+        } else {
+            Verification::Unknown
+        };
     };
     match verdict.passed {
         Some(true) => Verification::Passed,
@@ -379,6 +381,14 @@ async fn parse_search_expansion(
     branch_limit: usize,
     deadline: Instant,
 ) -> Vec<SearchProposal> {
+    // One proposal per branch, built before the token-budget filter
+    // below drops the ones that do not fit.
+    struct Prepared {
+        state_text: String,
+        answer: Option<String>,
+        prior: f64,
+        estimated_state_tokens: usize,
+    }
     let Some(content) = response
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
@@ -398,13 +408,6 @@ async fn parse_search_expansion(
     let Some(branches) = parsed.get("branches").and_then(Value::as_array) else {
         return Vec::new();
     };
-
-    struct Prepared {
-        state_text: String,
-        answer: Option<String>,
-        prior: f64,
-        estimated_state_tokens: usize,
-    }
     let mut prepared = Vec::new();
     for branch in branches.iter().take(branch_limit) {
         let Some(step) = branch.get("step").and_then(Value::as_str).map(str::trim) else {

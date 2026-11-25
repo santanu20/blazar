@@ -126,14 +126,10 @@ impl HttpVerifier {
             },
             Some("fail") => Verdict {
                 passed: Some(false),
-                detail: parsed
-                    .get("feedback")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .map(|feedback| truncate_chars(&feedback, MAX_FEEDBACK_CHARS))
-                    .unwrap_or_else(|| {
-                        "the answer verifier rejected the answer without feedback".into()
-                    }),
+                detail: parsed.get("feedback").and_then(Value::as_str).map_or_else(
+                    || "the answer verifier rejected the answer without feedback".into(),
+                    |feedback| truncate_chars(feedback, MAX_FEEDBACK_CHARS),
+                ),
                 source: Check::Verifier,
             },
             // Any other shape is the endpoint misbehaving, not the
@@ -180,9 +176,8 @@ mod tests {
                 if let Some(at) = seen.windows(4).position(|window| window == b"\r\n\r\n") {
                     break at + 4;
                 }
-                let read = match stream.read(&mut scratch) {
-                    Ok(read) => read,
-                    Err(_) => return,
+                let Ok(read) = stream.read(&mut scratch) else {
+                    return;
                 };
                 if read == 0 {
                     return;
@@ -198,9 +193,8 @@ mod tests {
                 })
                 .unwrap_or(0);
             while seen.len() < header_end + length {
-                let read = match stream.read(&mut scratch) {
-                    Ok(read) => read,
-                    Err(_) => break,
+                let Ok(read) = stream.read(&mut scratch) else {
+                    break;
                 };
                 if read == 0 {
                     break;

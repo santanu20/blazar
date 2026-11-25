@@ -315,6 +315,7 @@ pub(crate) async fn run_local_chat(
 /// Local engines and remotes share the same controller, checks and
 /// receipts; remote selection/health/affinity remain owned by Blazar's
 /// existing remote forwarder.
+#[allow(clippy::too_many_arguments)] // one remote dispatch; a struct would only relocate it
 pub(crate) async fn run_remote_chat(
     state: &std::sync::Arc<crate::state::AppState>,
     model: &str,

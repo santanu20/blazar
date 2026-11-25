@@ -37,7 +37,7 @@ pub(crate) trait ChatRound: Send + Sync {
 /// Local rounds: Blazar's own proxy pipeline with the adaptive direct
 /// single-flight gate, so every internal call still participates in key
 /// budget reservation, usage sniffing, Sentinel and telemetry. The
-/// InFlightGuard for the whole adaptive request is held by the caller
+/// `InFlightGuard` for the whole adaptive request is held by the caller
 /// (the lane's admission), not by individual rounds.
 pub(crate) struct LocalRounds<'a> {
     state: &'a Arc<AppState>,
@@ -165,6 +165,7 @@ impl ChatRound for RemoteRounds<'_> {
 }
 
 /// Buffer one local proxy response.
+#[allow(clippy::result_large_err)] // Axum Response is the gateway handler's error currency.
 async fn buffer(
     response: axum::response::Response,
 ) -> Result<BufferedResponse, axum::response::Response> {
