@@ -1440,11 +1440,12 @@ async fn e2e__stats_endpoint_serves_pairs_and_breakers_under_the_key_policy() {
 }
 
 /// 21. The pass-B skip: `headroom::snapshot` reads live state off a
-/// real `AppState` - an idle gateway has no queue and no TTFT sample,
-/// a warm model has both a slot reading and a fresh TTFT.
+/// real `AppState` - an idle gateway has no resident instance, no queue
+/// and no TTFT sample; a warmed lane reports its free slots and a fresh
+/// TTFT.
 #[tokio::test]
 async fn e2e__headroom_snapshot_reads_live_state_off_the_app_state() {
-    let ts = start(deep_config()).await;
+    let ts = start(config_with_keys()).await;
     let idle = blazar_gateway::adaptive::router::headroom::snapshot(&ts.state, "m1");
     assert_eq!(idle.queue_depth, 0, "nothing is parked at rest");
     assert_eq!(idle.slot_headroom, 0, "no resident instance yet");
@@ -1454,7 +1455,12 @@ async fn e2e__headroom_snapshot_reads_live_state_off_the_app_state() {
     assert_eq!(idle.ttft, None, "no sample yet");
     assert_eq!(idle.request_load, 0);
 
-    // One warm request: the model is resident and a TTFT sample lands.
+    // One warm (legacy-path) request: a TTFT sample lands and the
+    // lane's readings stay coherent. The instance idles to `Sleeping`
+    // once the response drained, and `slot_headroom` counts `Ready`
+    // replicas only (a sleeping one must be woken before it serves) -
+    // so the warm reading stays 0 while the TTFT the burst sizer reads
+    // is now live.
     let outcome = chat(
         &ts.base,
         &json!({
@@ -1469,10 +1475,12 @@ async fn e2e__headroom_snapshot_reads_live_state_off_the_app_state() {
     assert_eq!(outcome.status, reqwest::StatusCode::OK);
     let warm = blazar_gateway::adaptive::router::headroom::snapshot(&ts.state, "m1");
     assert_eq!(warm.queue_depth, 0);
-    assert!(
-        warm.slot_headroom >= 1,
-        "the resident Ready instance has a free slot: {warm:?}"
+    assert_eq!(
+        warm.slot_headroom, 0,
+        "a sleeping replica is not free capacity: {warm:?}"
     );
+    assert_eq!(warm.parallel, 0);
+    assert_eq!(warm.reason, Some("headroom"));
     let ttft = warm.ttft.expect("the warm request left a TTFT sample");
     assert!(
         ttft.within_target(),
@@ -1541,4 +1549,265 @@ async fn e2e__learned_gating_strips_the_vote_once_the_gain_measures_zero() {
         "no vote was taken: {}",
         gated.receipt
     );
+}
+
+// ---- MCP on the router's budgets ----
+
+/// A stdio MCP server that lists one `read_file` tool and answers every
+/// `tools/call` with `tool-ok:read_file`. The sh/PowerShell pair must
+/// stay behavior-identical (same contract as the gateway suite's
+/// speaker).
+fn mcp_fs_server() -> blazar_core::config::McpServer {
+    let speaker = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"fs","version":"1"}}}\n' "$id" ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"read_file","description":"read","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+    *'"method":"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"tool-ok:read_file"}]}}\n' "$id" ;;
+  esac
+done
+"#;
+    let ps_speaker = r#"
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { break }
+  $id = ''
+  if ($line -match '"id":(\d+)') { $id = $Matches[1] }
+  if ($line -match '"method":"initialize"') {
+    [Console]::Out.WriteLine('{"jsonrpc":"2.0","id":' + $id + ',"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"fs","version":"1"}}}')
+  } elseif ($line -match '"method":"tools/list"') {
+    [Console]::Out.WriteLine('{"jsonrpc":"2.0","id":' + $id + ',"result":{"tools":[{"name":"read_file","description":"read","inputSchema":{"type":"object"}}]}}')
+  } elseif ($line -match '"method":"tools/call"') {
+    [Console]::Out.WriteLine('{"jsonrpc":"2.0","id":' + $id + ',"result":{"content":[{"type":"text","text":"tool-ok:read_file"}]}}')
+  }
+  [Console]::Out.Flush()
+}
+"#;
+    let (command, env) = if cfg!(windows) {
+        let mut env = std::collections::HashMap::new();
+        env.insert("BLZ_PS".to_string(), ps_speaker.to_string());
+        (
+            vec![
+                "powershell".into(),
+                "-NoProfile".into(),
+                "-Command".into(),
+                "Invoke-Expression $env:BLZ_PS".into(),
+            ],
+            env,
+        )
+    } else {
+        (
+            vec!["sh".into(), "-c".into(), speaker.into()],
+            std::collections::HashMap::new(),
+        )
+    };
+    blazar_core::config::McpServer {
+        name: "fs".into(),
+        command,
+        url: None,
+        env,
+        timeout_secs: 30,
+        env_clear: Some(false),
+        allowed_env: Vec::new(),
+        cwd: None,
+        max_output_bytes: None,
+        follow_redirects: false,
+        validate_args: true,
+    }
+}
+
+/// The stub-llama-server env that makes every mediated loop exercise the
+/// tool round: the model names the injected tool once, then reflects
+/// the executed result in its final answer.
+fn mcp_stub_env() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("STUB_TOOL_CALL", "1"),
+        ("STUB_TOOL_CALL_NAME", "mcp__fs__read_file"),
+        ("STUB_REFLECT_TOOL", "1"),
+    ]
+}
+
+/// An OpenAI-lane chat request with the MCP selector header.
+fn mcp_request(prompt: &str) -> Value {
+    json!({
+        "model": "m1",
+        "stream": false,
+        "messages": [{"role": "user", "content": prompt}],
+    })
+}
+
+/// 23. The mediated MCP loop runs one tool round and stamps the
+/// adaptive receipt describing the router's budget it ran under; the
+/// legacy selector (no adaptive opt-in) answers without one.
+#[tokio::test]
+async fn e2e__mcp_adaptive_stamps_the_budget_receipt_and_legacy_does_not() {
+    // Adaptive: the receipt names the mode, the ceiling, and what the
+    // loop spent.
+    let mut cfg = config_with_keys();
+    cfg.mcp = vec![mcp_fs_server()];
+    let ts = start_env(cfg, &mcp_stub_env()).await;
+    let outcome = chat(
+        &ts.base,
+        &mcp_request("use the tool"),
+        &[("x-blazar-mcp", "fs"), ("x-blazar-adaptive", "auto")],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert!(
+        outcome.content().contains("tool-ok:read_file"),
+        "the reply reflects the executed tool result: {}",
+        outcome.content()
+    );
+    for expected in [
+        "mode=auto",
+        "max_calls=7",
+        "rounds=1",
+        "tool_calls=1",
+        "schema=not_requested",
+        "repairs=0",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+    // The outcome was recorded: one adaptive request, one pair.
+    let snapshot = ts
+        .state
+        .adaptive_runtime
+        .snapshot()
+        .expect("statistics are readable");
+    assert_eq!(snapshot.len(), 1, "one (model, family) pair: {snapshot:?}");
+    assert_eq!(snapshot[0].model, "m1");
+    assert_eq!(snapshot[0].task_family, "plain");
+    assert_eq!(snapshot[0].stats.requests, 1);
+    assert!((snapshot[0].stats.first_pass - 1.0).abs() < 1e-12);
+
+    // Legacy: same tool round, no adaptive receipt, no statistics.
+    let mut cfg = config_with_keys();
+    cfg.mcp = vec![mcp_fs_server()];
+    let ts = start_env(cfg, &mcp_stub_env()).await;
+    let outcome = chat(
+        &ts.base,
+        &mcp_request("use the tool"),
+        &[("x-blazar-mcp", "fs")],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert!(
+        outcome.content().contains("tool-ok:read_file"),
+        "the reply reflects the executed tool result: {}",
+        outcome.content()
+    );
+    assert!(
+        outcome.receipt.is_empty(),
+        "the legacy mediated loop stamps no adaptive receipt: {}",
+        outcome.receipt
+    );
+    let snapshot = ts
+        .state
+        .adaptive_runtime
+        .snapshot()
+        .expect("statistics are readable");
+    assert!(snapshot.is_empty(), "nothing was recorded: {snapshot:?}");
+}
+
+/// 24. A tightened budget leaves no room for tool rounds: the loop
+/// refuses on its first tool round and the error names the knob that
+/// actually bound it - the model-call budget, not the wall clock.
+#[tokio::test]
+async fn e2e__mcp_budget_without_room_for_tools_names_the_real_knob() {
+    let mut cfg = config_with_keys();
+    cfg.mcp = vec![mcp_fs_server()];
+    let ts = start_env(cfg, &mcp_stub_env()).await;
+    let outcome = chat(
+        &ts.base,
+        &mcp_request("use the tool"),
+        &[
+            ("x-blazar-mcp", "fs"),
+            ("x-blazar-adaptive", "auto"),
+            (
+                "x-blazar-adaptive-budget",
+                "max_calls=1;max_parallel=2;deadline_ms=60000",
+            ),
+        ],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(
+        outcome.status,
+        reqwest::StatusCode::BAD_GATEWAY,
+        "the tool round was refused, not silently dropped"
+    );
+    let message = outcome.body["error"]["message"]
+        .as_str()
+        .or_else(|| outcome.body["error"].as_str())
+        .unwrap_or_default();
+    assert!(
+        message.contains("exceeded 0 tool rounds"),
+        "the refusal states the ceiling it hit: {message}"
+    );
+    assert!(
+        message.contains("max_calls"),
+        "the refusal names the budget knob: {message}"
+    );
+    assert!(
+        !message.contains("mcp_max_request_secs"),
+        "the wall clock was never the bound: {message}"
+    );
+}
+
+/// 25. The mediated loop's schema repair is bounded to one attempt (the
+/// controller's own bound, built by the shared repair helper), even in
+/// deep mode where the PR's static table allowed three.
+#[tokio::test]
+async fn e2e__mcp_schema_repair_runs_exactly_once_even_in_deep_mode() {
+    let mut cfg = config_with_keys();
+    cfg.mcp = vec![mcp_fs_server()];
+    let ts = start_env(cfg, &mcp_stub_env()).await;
+    let mut request = mcp_request("use the tool");
+    request["response_format"] = json!({
+        "type": "json_schema",
+        "json_schema": {"name": "echo", "schema": {
+            "type": "object",
+            "properties": {"answer": {"type": "string"}},
+            "required": ["answer"]
+        }}
+    });
+    let outcome = chat(
+        &ts.base,
+        &request,
+        &[("x-blazar-mcp", "fs"), ("x-blazar-adaptive", "deep")],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    // The reflected tool text is not JSON: the schema check fails, the
+    // one repair runs, the second candidate still fails, and the
+    // receipt says exactly one repair.
+    for expected in ["mode=deep", "rounds=1", "schema=fail", "repairs=1"] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+    // The recorded outcome: a schema-family pair that failed.
+    let snapshot = ts
+        .state
+        .adaptive_runtime
+        .snapshot()
+        .expect("statistics are readable");
+    assert_eq!(snapshot.len(), 1, "one (model, family) pair: {snapshot:?}");
+    assert_eq!(snapshot[0].task_family, "schema");
+    assert_eq!(snapshot[0].stats.requests, 1);
+    assert!((snapshot[0].stats.repairs - 1.0).abs() < 1e-12);
+    assert!((snapshot[0].stats.first_pass - 0.0).abs() < 1e-12);
 }

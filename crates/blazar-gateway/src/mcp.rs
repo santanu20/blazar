@@ -17,8 +17,10 @@
 //! `Mcp-Session-Id` carried on every request after initialize).
 //!
 //! Bounds: legacy requests retain `MCP_MAX_ROUNDS`; adaptive requests
-//! use a request-shape budget capped at six rounds and twenty tool calls.
-//! The configured aggregate request deadline and per-server
+//! take their tool-round and tool-call ceilings from the router's
+//! budget for the request - the server ceilings the caller's
+//! `X-Blazar-Adaptive-Budget` header tightened, never a request-shape
+//! table. The configured aggregate request deadline and per-server
 //! `timeout_secs` remain hard ceilings. Streaming requests are refused
 //! with a teaching 400 (the loop is buffered by design in this release).
 
@@ -39,6 +41,44 @@ use crate::state::AppState;
 pub const MCP_TOOL_PREFIX: &str = "mcp__";
 const MCP_MAX_ROUNDS: usize = 4;
 const INIT_TIMEOUT_SECS: u64 = 20;
+
+/// The adaptive framing a mediated request runs under: the mode it
+/// opted into and the budget the router drew for it - the server
+/// ceilings, tightened by the caller's budget header, sized by live
+/// headroom and the learned gate (see `adaptive::controller::
+/// pre_answer_plan`, which draws it). `None` on the legacy path.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AdaptiveFraming {
+    pub(crate) mode: crate::adaptive::Mode,
+    pub(crate) budget: crate::adaptive::budget::Budget,
+    /// Which limit bound the budget last, echoed in the receipt.
+    pub(crate) budget_source: &'static str,
+}
+
+/// Ceilings the mediated loop runs under. Legacy requests keep the
+/// static round bound and no tool-call cap (main's behaviour). Adaptive
+/// requests derive theirs from the router's budget: every engine round
+/// is one model call, so one call is reserved for the final answer and
+/// one more for the single repair attempt when a schema is verified -
+/// the rest are tool rounds - and each round may carry at most the
+/// burst ceiling's parallel calls, so the product bounds the total
+/// external actions.
+fn loop_ceilings(
+    framing: Option<&AdaptiveFraming>,
+    schema_verified: bool,
+) -> (usize, Option<usize>) {
+    match framing {
+        None => (MCP_MAX_ROUNDS, None),
+        Some(framing) => {
+            let calls = usize::try_from(framing.budget.max_calls).unwrap_or(usize::MAX);
+            let reserve = 1 + usize::from(schema_verified);
+            let tool_rounds = calls.saturating_sub(reserve);
+            let tool_calls = tool_rounds
+                .saturating_mul(usize::try_from(framing.budget.max_parallel).unwrap_or(usize::MAX));
+            (tool_rounds, Some(tool_calls))
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Registry
@@ -1253,12 +1293,12 @@ pub(crate) async fn chat_via_mcp(
     openai_body: &mut Value,
     sel: &str,
     key: Option<&crate::keys::KeyCtx>,
-    adaptive_mode: Option<crate::adaptive::Mode>,
+    framing: Option<AdaptiveFraming>,
 ) -> Result<reqwest::Response, Response> {
     let budget = std::time::Duration::from_secs(state.mcp.max_request_secs());
     match tokio::time::timeout(
         budget,
-        chat_via_mcp_inner(state, engine, openai_body, sel, key, adaptive_mode),
+        chat_via_mcp_inner(state, engine, openai_body, sel, key, framing),
     )
     .await
     {
@@ -1283,7 +1323,7 @@ async fn chat_via_mcp_inner(
     openai_body: &mut Value,
     sel: &str,
     key: Option<&crate::keys::KeyCtx>,
-    adaptive_mode: Option<crate::adaptive::Mode>,
+    framing: Option<AdaptiveFraming>,
 ) -> Result<reqwest::Response, Response> {
     // Hard posture first: a key with mcp_access = "off" never engages
     // MCP at all - any selector (including the config default) is
@@ -1386,18 +1426,17 @@ async fn chat_via_mcp_inner(
         }
     }
 
-    // Compute the plan only after the authorized MCP catalog has been
-    // injected. Tool definitions affect complexity, but never authority.
-    let adaptive_plan =
-        adaptive_mode.map(|mode| crate::adaptive::Plan::for_request(mode, openai_body));
-    let response_schema = adaptive_plan
-        .as_ref()
-        .filter(|plan| plan.verify_schema)
-        .and_then(|_| {
-            openai_body
-                .pointer("/response_format/json_schema/schema")
-                .cloned()
-        });
+    // The loop's schema check and its ceilings are fixed after the
+    // authorized catalog is injected; tool definitions affect what the
+    // model can name, never the budget or the authority.
+    let response_schema = if framing.is_some() {
+        openai_body
+            .pointer("/response_format/json_schema/schema")
+            .cloned()
+            .filter(serde_json::Value::is_object)
+    } else {
+        None
+    };
 
     let url = format!(
         "{}/v1/chat/completions",
@@ -1407,9 +1446,8 @@ async fn chat_via_mcp_inner(
     // Computed once: the constraint receipt the proxy lane would stamp.
     let so_kind = crate::proxy::structured_output_kind(Some(openai_body));
     let mut rounds = 0usize;
-    let max_tool_rounds = adaptive_plan
-        .as_ref()
-        .map_or(MCP_MAX_ROUNDS, |plan| plan.max_tool_rounds);
+    let (max_tool_rounds, max_tool_calls) =
+        loop_ceilings(framing.as_ref(), response_schema.is_some());
     let mut tool_calls_total = 0usize;
     let mut verification_retries = 0usize;
     let mut schema_verified = None;
@@ -1447,6 +1485,16 @@ async fn chat_via_mcp_inner(
                 Some(openai_body),
                 &body_bytes,
             );
+            if let Some(framing) = framing.as_ref() {
+                record_adaptive_outcome(
+                    state,
+                    openai_body,
+                    framing,
+                    rounds,
+                    verification_retries,
+                    schema_verified,
+                );
+            }
             return Ok(rebuild(
                 status,
                 &headers,
@@ -1454,7 +1502,8 @@ async fn chat_via_mcp_inner(
                 rounds,
                 so_kind,
                 RebuildMeta {
-                    adaptive_plan: adaptive_plan.as_ref(),
+                    framing: framing.as_ref(),
+                    schema_requested: response_schema.is_some(),
                     tool_calls: tool_calls_total,
                     schema_verified,
                     schema_retries: verification_retries,
@@ -1477,12 +1526,15 @@ async fn chat_via_mcp_inner(
             .cloned()
             .collect();
         if mcp_calls.is_empty() {
-            // Adaptive structured-output verification is deterministic and
-            // bounded to one repair attempt. The intermediate candidate and
-            // validation detail stay inside this request-local body.
+            // Adaptive structured-output verification is deterministic
+            // and bounded to one repair attempt (v2 §6 - the same bound
+            // the controller's repair stage runs under). The repair
+            // turn is built by the controller's shared helper, so the
+            // prompt shape never diverges between the two loops, and
+            // the intermediate candidate and validation detail stay
+            // inside this request-local body.
             if calls.is_empty()
-                && let (Some(plan), Some(schema)) =
-                    (adaptive_plan.as_ref(), response_schema.as_ref())
+                && let Some(schema) = response_schema.as_ref()
             {
                 let content = parsed
                     .pointer("/choices/0/message/content")
@@ -1498,30 +1550,24 @@ async fn chat_via_mcp_inner(
                     ),
                 };
                 if let Some(why) = violation {
-                    if verification_retries < plan.max_schema_retries {
+                    if verification_retries < 1 {
                         verification_retries += 1;
-                        if let Some(messages) = openai_body["messages"].as_array_mut() {
-                            let mut assistant = parsed
-                                .pointer("/choices/0/message")
-                                .cloned()
-                                .unwrap_or_else(|| json!({"role": "assistant", "content": ""}));
-                            assistant["role"] = json!("assistant");
-                            messages.push(assistant);
-                            let detail = why.chars().take(512).collect::<String>();
-                            let feedback = format!("Validation feedback: {detail}");
-                            let repair_prompt = [
-                                "The previous response did not satisfy the requested JSON schema.",
-                                &feedback,
-                                "Return only a corrected JSON object that satisfies the schema.",
-                                "Do not include commentary.",
-                            ]
-                            .join(" ");
-                            messages.push(json!({
-                                "role": "user",
-                                "content": repair_prompt
-                            }));
-                            continue;
+                        let assistant = parsed
+                            .pointer("/choices/0/message")
+                            .cloned()
+                            .unwrap_or_else(|| json!({"role": "assistant", "content": ""}));
+                        let detail: String = why.chars().take(512).collect();
+                        if let Err(error) = crate::adaptive::controller::append_revision_prompt(
+                            openai_body,
+                            &assistant,
+                            Some(&detail),
+                        ) {
+                            return Err(teaching_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                &format!("the mcp schema repair turn could not be built: {error}"),
+                            ));
                         }
+                        continue;
                     }
                     schema_verified = Some(false);
                 } else {
@@ -1537,6 +1583,16 @@ async fn chat_via_mcp_inner(
                 Some(openai_body),
                 &body_bytes,
             );
+            if let Some(framing) = framing.as_ref() {
+                record_adaptive_outcome(
+                    state,
+                    openai_body,
+                    framing,
+                    rounds,
+                    verification_retries,
+                    schema_verified,
+                );
+            }
             return Ok(rebuild(
                 status,
                 &headers,
@@ -1544,7 +1600,8 @@ async fn chat_via_mcp_inner(
                 rounds,
                 so_kind,
                 RebuildMeta {
-                    adaptive_plan: adaptive_plan.as_ref(),
+                    framing: framing.as_ref(),
+                    schema_requested: response_schema.is_some(),
                     tool_calls: tool_calls_total,
                     schema_verified,
                     schema_retries: verification_retries,
@@ -1553,24 +1610,46 @@ async fn chat_via_mcp_inner(
         }
         rounds += 1;
         if rounds > max_tool_rounds {
-            return Err(teaching_error(
-                StatusCode::BAD_GATEWAY,
-                &format!(
-                    "mcp loop exceeded {max_tool_rounds} tool rounds - lower X-Blazar-Adaptive to auto or raise mcp_max_request_secs if the task needs more time"
+            // The error names the knob that actually bound the loop:
+            // the legacy bound is the gateway's own; the adaptive bound
+            // is the model-call budget this request carries.
+            let hint = match framing.as_ref() {
+                None => format!(
+                    "mcp loop exceeded {max_tool_rounds} tool rounds - the legacy tool loop is \
+                     bounded by the gateway; send X-Blazar-Adaptive with a larger max_calls \
+                     budget if the task legitimately needs more rounds"
                 ),
-            ));
+                Some(framing) => format!(
+                    "mcp loop exceeded {max_tool_rounds} tool rounds - the adaptive budget \
+                     allows {} model calls for this request (tighten or raise \
+                     X-Blazar-Adaptive-Budget max_calls within the [adaptive] ceilings)",
+                    framing.budget.max_calls
+                ),
+            };
+            if let Some(framing) = framing.as_ref() {
+                record_adaptive_outcome(
+                    state,
+                    openai_body,
+                    framing,
+                    rounds,
+                    verification_retries,
+                    schema_verified,
+                );
+            }
+            return Err(teaching_error(StatusCode::BAD_GATEWAY, &hint));
         }
         // Execute every gateway-namespaced call (parallel calls in one
         // response are served sequentially; per-server timeouts bound it).
         let mut results = Vec::with_capacity(mcp_calls.len());
         for call in &mcp_calls {
-            if adaptive_plan
-                .as_ref()
-                .is_some_and(|plan| tool_calls_total >= plan.max_tool_calls)
+            if let Some(cap) = max_tool_calls
+                && tool_calls_total >= cap
             {
-                results.push(Err(
-                    "adaptive tool-call budget exhausted; this call was not executed".into(),
-                ));
+                results.push(Err(format!(
+                    "adaptive tool-call budget exhausted ({cap} calls: the router's \
+                     max_calls x max_parallel for this request); this call was not executed - \
+                     raise the budget if the task legitimately needs more tool calls"
+                )));
                 continue;
             }
             tool_calls_total = tool_calls_total.saturating_add(1);
@@ -1677,10 +1756,86 @@ async fn chat_via_mcp_inner(
     }
 }
 
+/// File the mediated loop's outcome for one adaptive request (v3 §5):
+/// every adaptive request records exactly one `RequestOutcome`, so the
+/// loop's pair joins the same averages the controller's pairs live in.
+/// The family keys on the loop's own trusted check - the schema it
+/// verifies - never on the outcome.
+fn record_adaptive_outcome(
+    state: &Arc<AppState>,
+    openai_body: &Value,
+    framing: &AdaptiveFraming,
+    rounds: usize,
+    repairs: usize,
+    schema_verified: Option<bool>,
+) {
+    let model = openai_body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let schema_requested = openai_body
+        .pointer("/response_format/json_schema/schema")
+        .is_some_and(Value::is_object);
+    // Engine sends = tool rounds + the final answer round + repairs.
+    let calls = u32::try_from(rounds + repairs + 1).unwrap_or(u32::MAX);
+    let first_pass = repairs == 0 && schema_verified != Some(false);
+    let rescued = repairs > 0 && schema_verified == Some(true);
+    state.adaptive_runtime.record(
+        crate::adaptive::stats::StatsKey {
+            model: model.to_string(),
+            task_family: crate::adaptive::controller::family_for(framing.mode, schema_requested)
+                .to_string(),
+        },
+        crate::adaptive::stats::RequestOutcome {
+            first_pass,
+            repairs: u32::try_from(repairs).unwrap_or(u32::MAX),
+            repair_gained: rescued,
+            samples: 0,
+            agreement: None,
+            rescued,
+            think_used: false,
+            decompose_used: false,
+            extra_calls: calls.saturating_sub(1),
+        },
+    );
+}
+
+/// The mediated loop's adaptive receipt: it describes the tool loop the
+/// gateway ran, not the evaluate-then-escalate ladder, so it keeps its
+/// own vocabulary - the mode, the budget the rounds were bounded by,
+/// what was spent, and the schema verdict. Never contains request
+/// content, tool arguments or validation details.
+fn adaptive_receipt(
+    framing: &AdaptiveFraming,
+    rounds: usize,
+    tool_calls: usize,
+    schema_requested: bool,
+    schema_verified: Option<bool>,
+    schema_retries: usize,
+) -> String {
+    let schema = match (schema_requested, schema_verified) {
+        (false, _) => "not_requested",
+        (true, Some(true)) => "pass",
+        (true, Some(false)) => "fail",
+        (true, None) => "not_checked",
+    };
+    format!(
+        "mode={} budget_source={} max_calls={} rounds={} tool_calls={} schema={} repairs={}",
+        framing.mode.as_str(),
+        framing.budget_source,
+        framing.budget.max_calls,
+        rounds,
+        tool_calls,
+        schema,
+        schema_retries
+    )
+}
+
 /// Optional receipts and accounting metadata for a rebuilt mediated response.
 #[derive(Clone, Copy, Default)]
 struct RebuildMeta<'a> {
-    adaptive_plan: Option<&'a crate::adaptive::Plan>,
+    framing: Option<&'a AdaptiveFraming>,
+    schema_requested: bool,
     tool_calls: usize,
     schema_verified: Option<bool>,
     schema_retries: usize,
@@ -1706,12 +1861,14 @@ fn rebuild(
         builder = builder.header(k, v);
     }
     builder = builder.header("x-blazar-mcp", format!("rounds={rounds}"));
-    if let Some(plan) = meta.adaptive_plan {
+    if let Some(framing) = meta.framing {
         builder = builder.header(
             "x-blazar-adaptive-result",
-            plan.receipt(
+            adaptive_receipt(
+                framing,
                 rounds,
                 meta.tool_calls,
+                meta.schema_requested,
                 meta.schema_verified,
                 meta.schema_retries,
             ),
@@ -2109,16 +2266,15 @@ mod tests {
     #[allow(non_snake_case)]
     #[test]
     fn unit__rebuild__adaptive_receipt_is_sanitized() {
-        let plan = crate::adaptive::Plan::for_request(
-            crate::adaptive::Mode::Auto,
-            &json!({
-                "messages": [{"role": "user", "content": "private prompt"}],
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": {"schema": {"type": "object"}}
-                }
-            }),
-        );
+        let framing = AdaptiveFraming {
+            mode: crate::adaptive::Mode::Auto,
+            budget: crate::adaptive::budget::Budget {
+                max_calls: 7,
+                max_parallel: 4,
+                deadline_ms: 120_000,
+            },
+            budget_source: crate::adaptive::budget::source::STATIC,
+        };
         let resp = rebuild(
             reqwest::StatusCode::OK,
             &reqwest::header::HeaderMap::new(),
@@ -2126,7 +2282,8 @@ mod tests {
             1,
             None,
             RebuildMeta {
-                adaptive_plan: Some(&plan),
+                framing: Some(&framing),
+                schema_requested: true,
                 tool_calls: 2,
                 schema_verified: Some(true),
                 schema_retries: 1,
@@ -2137,11 +2294,56 @@ mod tests {
             .get("x-blazar-adaptive-result")
             .and_then(|v| v.to_str().ok())
             .expect("adaptive receipt is present");
-        assert!(receipt.contains("mode=auto"));
-        assert!(receipt.contains("rounds=1"));
-        assert!(receipt.contains("calls=2"));
-        assert!(receipt.contains("schema=pass"));
+        for expected in [
+            "mode=auto",
+            "budget_source=static",
+            "max_calls=7",
+            "rounds=1",
+            "tool_calls=2",
+            "schema=pass",
+            "repairs=1",
+        ] {
+            assert!(
+                receipt.contains(expected),
+                "receipt must contain {expected}: {receipt}"
+            );
+        }
+        // The private prompt that shaped the request never rides along.
         assert!(!receipt.contains("private prompt"));
+    }
+
+    #[allow(non_snake_case)]
+    #[test]
+    fn unit__loop_ceilings__legacy_keeps_mcp_max_rounds_adaptive_follows_the_budget() {
+        // Legacy: the static bound and no tool-call cap (main's shape).
+        assert_eq!(loop_ceilings(None, false), (MCP_MAX_ROUNDS, None));
+        assert_eq!(loop_ceilings(None, true), (MCP_MAX_ROUNDS, None));
+
+        let framing = |max_calls: u32, max_parallel: u32| AdaptiveFraming {
+            mode: crate::adaptive::Mode::Auto,
+            budget: crate::adaptive::budget::Budget {
+                max_calls,
+                max_parallel,
+                deadline_ms: 120_000,
+            },
+            budget_source: crate::adaptive::budget::source::STATIC,
+        };
+        // No schema: one call reserved for the final answer round.
+        let (rounds, calls) = loop_ceilings(Some(&framing(7, 4)), false);
+        assert_eq!(rounds, 6);
+        assert_eq!(calls, Some(24), "the round ceiling times the burst size");
+        // A verified schema also reserves the one repair attempt.
+        let (rounds, calls) = loop_ceilings(Some(&framing(7, 4)), true);
+        assert_eq!(rounds, 5);
+        assert_eq!(calls, Some(20));
+        // A tightened budget leaves no room for tools at all.
+        let (rounds, calls) = loop_ceilings(Some(&framing(1, 2)), false);
+        assert_eq!(rounds, 0);
+        assert_eq!(calls, Some(0));
+        // The one-round case: the final answer only.
+        let (rounds, calls) = loop_ceilings(Some(&framing(2, 2)), false);
+        assert_eq!(rounds, 1);
+        assert_eq!(calls, Some(2));
     }
 
     #[allow(non_snake_case)]

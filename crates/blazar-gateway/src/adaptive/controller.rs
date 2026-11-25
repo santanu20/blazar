@@ -481,6 +481,35 @@ fn gate_for(
         .gate(model, family_for(mode, trusted_check))
 }
 
+/// Draw the pre-answer plan for one request exactly the way the
+/// controller draws its own: the same feature inspection, verifier
+/// posture, learned gate and headroom inputs. Lanes that need only the
+/// budget (the mediated MCP tool loop) read their ceilings from here,
+/// so their bounds and the controller's can never diverge.
+pub(crate) fn pre_answer_plan(
+    state: &Arc<AppState>,
+    mode: Mode,
+    request: &Value,
+    ceilings: Option<BudgetCeilings>,
+    verifier_configured: bool,
+    headroom: Headroom,
+) -> RoutePlan {
+    let features = features::inspect(request);
+    let trusted_check = features.schema_requested() || verifier_configured;
+    let model = request.get("model").and_then(Value::as_str).unwrap_or("");
+    let learned = gate_for(state, model, mode, trusted_check);
+    let ctx = pending_context(
+        &state.cfg(),
+        mode,
+        ceilings,
+        &features,
+        verifier_configured,
+        headroom,
+        learned,
+    );
+    router::plan(&ctx)
+}
+
 /// Whether a streaming chat request enters the controller (v3 §3): a
 /// plan that may leave the first attempt does, and the finished answer
 /// is then delivered as a synthesized `OpenAI` SSE stream; a
@@ -496,33 +525,30 @@ pub(crate) fn streaming_enters_controller(
     request: &Value,
     ceilings: Option<BudgetCeilings>,
 ) -> bool {
-    let config = state.cfg();
-    let features = features::inspect(request);
     // A configured-but-unusable verifier abstains inside the run, so
     // it abstains here too: the ladder must not disagree with the
-    // controller about whether a trusted check exists.
-    let verifier_configured = config
+    // controller about whether a trusted check exists. The plan is the
+    // same one the controller draws - the same learned gate included,
+    // because a stripped vote can turn a plan Direct-only, and the
+    // streaming probe must agree before routing the request into the
+    // buffered controller. The neutral headroom reading is enough
+    // here: the ladder's stages never depend on live capacity, only
+    // the burst size does, and the controller re-reads the real
+    // headroom when it runs.
+    let verifier_configured = state
+        .cfg()
         .reasoning_verifier
         .as_ref()
         .is_some_and(|v| HttpVerifier::from_config(v, state.adaptive_runtime.eval()).is_ok());
-    // The same learned gate the controller's own draw reads: a pair
-    // whose measured gain is about zero has its vote stripped from the
-    // ladder, which can turn the plan Direct-only - the streaming
-    // probe must agree before it routes the request into the buffered
-    // controller.
-    let model = request.get("model").and_then(Value::as_str).unwrap_or("");
-    let trusted_check = features.schema_requested() || verifier_configured;
-    let learned = gate_for(state, model, mode, trusted_check);
-    let ctx = pending_context(
-        &config,
+    let plan = pre_answer_plan(
+        state,
         mode,
+        request,
         ceilings,
-        &features,
         verifier_configured,
         router::headroom::derive(0, u32::MAX, 0, None, "normal"),
-        learned,
     );
-    !router::plan(&ctx).is_direct_only()
+    !plan.is_direct_only()
 }
 
 /// Run one adaptive request to its final answer. The first attempt is
