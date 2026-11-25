@@ -102,7 +102,18 @@ pub async fn start(config: Config) -> TestServer {
 /// `start` with extra env stamped onto every spawned stub child - the
 /// sentinel suite's `engine.child_env` pattern, factored for tests that
 /// need marker modes (`STUB_TOOL_CALL`, `STUB_EMPTY`, ...).
-pub async fn start_env(config: Config, stub_env: &[(&str, &str)]) -> TestServer {
+///
+/// The server future holds the whole `Config` argument and the
+/// supervisor by value and sits right at clippy's `large_futures`
+/// limit, so it is boxed here once instead of at every call site.
+pub fn start_env<'a>(
+    config: Config,
+    stub_env: &'a [(&str, &str)],
+) -> impl std::future::Future<Output = TestServer> + 'a {
+    Box::pin(boot_test_server(config, stub_env))
+}
+
+async fn boot_test_server(config: Config, stub_env: &[(&str, &str)]) -> TestServer {
     let tmp = tempfile::tempdir().unwrap();
     let dirs = BlazarDirs {
         config_dir: tmp.path().join("c"),

@@ -76,6 +76,7 @@ def main() -> int:
     tracked = {
         "Config": "Config",
         "ReasoningPrmConfig": "ReasoningPrmConfig",
+        "AdaptiveConfig": "AdaptiveConfig",
         "MistralrsTuning": "MistralrsTuning",
         "SglangTuning": "SglangTuning",
         "ModelOverride": "ModelOverride",

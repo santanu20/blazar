@@ -1031,6 +1031,11 @@ pub struct Config {
     /// when the response `calibration_id` matches this pinned value.
     #[serde(default)]
     pub reasoning_prm: Option<ReasoningPrmConfig>,
+    /// Adaptive inference router (`[adaptive]`): server ceilings and
+    /// stage switches for spending extra model calls on one request.
+    /// The default leaves every lane on its legacy path.
+    #[serde(default)]
+    pub adaptive: AdaptiveConfig,
     /// Ordered failover chains (`[[failover]]`): a virtual `alias`
     /// served by the first healthy target, escalating on failure with
     /// anti-flap benching. See `FailoverChain`.
@@ -3533,6 +3538,108 @@ impl Default for ReasoningPrmConfig {
     }
 }
 
+/// `[adaptive]` `mode`: the router switch for every chat request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdaptiveMode {
+    /// Every request takes its legacy path unless its own
+    /// `X-Blazar-Adaptive` header says otherwise.
+    #[default]
+    Off,
+    /// Extra model calls only when a trusted check fails or the input
+    /// does not fit.
+    Auto,
+    /// `auto` plus consensus sampling, the thinking re-ask and
+    /// decomposition.
+    Deep,
+}
+
+impl AdaptiveMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::Deep => "deep",
+        }
+    }
+}
+
+/// `[adaptive]` `decompose_mode`: the decomposition that runs for an
+/// input that does not fit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecomposeMode {
+    /// One sub-call per chunk of the offloaded text, then one reduce
+    /// call; needs no tool calling.
+    #[default]
+    MapReduce,
+    /// An orchestrator loop over gateway-built tools; needs a model
+    /// that can call tools.
+    Agent,
+}
+
+impl DecomposeMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MapReduce => "map_reduce",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+/// `[adaptive]`: server ceilings and stage switches for the adaptive
+/// router. They bound what one request may spend; a request still runs
+/// the stages only when it opted in (its header, or `mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+// One switch per stage is the product surface, not an accident to pack
+// into a bitfield.
+#[allow(clippy::struct_excessive_bools)]
+pub struct AdaptiveConfig {
+    /// Router switch for every chat request.
+    pub mode: AdaptiveMode,
+    /// Model calls the router may add to one request.
+    pub max_extra_calls: u32,
+    /// Ceiling on concurrent samples in one burst.
+    pub max_parallel: u32,
+    /// Wall-clock ceiling for one request.
+    pub deadline_secs: u64,
+    /// Allow the targeted-repair stage.
+    pub repair: bool,
+    /// Allow sampling, consensus and map-reduce.
+    pub parallel: bool,
+    /// Allow one thinking-enabled re-ask (local lanes).
+    pub think: bool,
+    /// Extra completion room granted to a thinking re-ask.
+    pub think_max_tokens: u32,
+    /// Allow decomposition of inputs that do not fit.
+    pub decompose: bool,
+    /// Which decomposition runs.
+    pub decompose_mode: DecomposeMode,
+    /// Allow tree search; it still needs a value signal to run.
+    pub experimental_search: bool,
+}
+
+impl Default for AdaptiveConfig {
+    fn default() -> Self {
+        Self {
+            mode: AdaptiveMode::Off,
+            max_extra_calls: 6,
+            max_parallel: 4,
+            deadline_secs: 120,
+            repair: true,
+            parallel: true,
+            think: true,
+            think_max_tokens: 2048,
+            decompose: true,
+            decompose_mode: DecomposeMode::MapReduce,
+            experimental_search: false,
+        }
+    }
+}
+
 /// One external OpenAI-compatible server (another blazar, vLLM, MLX
 /// server, llamactl - anything speaking `/v1/*`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -4296,6 +4403,7 @@ impl Default for Config {
             otlp_service: String::new(),
             remotes: Vec::new(),
             reasoning_prm: None,
+            adaptive: AdaptiveConfig::default(),
             cache_type: String::new(),
             cache_type_k: String::new(),
             cache_type_v: String::new(),
@@ -5659,6 +5767,31 @@ impl Config {
                         .into(),
                 ));
             }
+        }
+        let adaptive = &self.adaptive;
+        if adaptive.max_extra_calls > 32 {
+            return Err(CoreError::Config(format!(
+                "adaptive.max_extra_calls must be in 0..=32, got {}",
+                adaptive.max_extra_calls
+            )));
+        }
+        if !(1..=16).contains(&adaptive.max_parallel) {
+            return Err(CoreError::Config(format!(
+                "adaptive.max_parallel must be in 1..=16, got {}",
+                adaptive.max_parallel
+            )));
+        }
+        if !(1..=600).contains(&adaptive.deadline_secs) {
+            return Err(CoreError::Config(format!(
+                "adaptive.deadline_secs must be in 1..=600, got {}",
+                adaptive.deadline_secs
+            )));
+        }
+        if !(64..=32_768).contains(&adaptive.think_max_tokens) {
+            return Err(CoreError::Config(format!(
+                "adaptive.think_max_tokens must be in 64..=32768, got {}",
+                adaptive.think_max_tokens
+            )));
         }
         // Model pools: labels must be unique, members must name a real
         // lane (`local` or a configured remote) and a concrete model -
@@ -9922,6 +10055,189 @@ rpc_servers = "127.0.0.1:51001,127.0.0.1:51002"
             err.contains("unknown field") && err.contains("api_key"),
             "error must name the rejected field: {err}"
         );
+    }
+
+    #[test]
+    fn unit__validation__adaptive_defaults_match_the_documented_switches() {
+        let defaults = AdaptiveConfig::default();
+        assert_eq!(defaults.mode, AdaptiveMode::Off);
+        assert_eq!(defaults.max_extra_calls, 6);
+        assert_eq!(defaults.max_parallel, 4);
+        assert_eq!(defaults.deadline_secs, 120);
+        assert_eq!(defaults.think_max_tokens, 2048);
+        assert_eq!(defaults.decompose_mode, DecomposeMode::MapReduce);
+        assert!(
+            defaults.repair && defaults.parallel && defaults.think && defaults.decompose,
+            "every stage is allowed by default"
+        );
+        assert!(!defaults.experimental_search, "search is opt-in");
+        // A config file written before the section existed still parses,
+        // to exactly these values.
+        let legacy = Config::from_toml("port = 11435\n").expect("config without [adaptive]");
+        assert_eq!(legacy.adaptive, defaults);
+        assert_eq!(Config::default().adaptive, defaults);
+    }
+
+    #[test]
+    fn unit__validation__adaptive_bounds_are_inclusive() {
+        let with_bounds = |max_extra_calls: u32,
+                           max_parallel: u32,
+                           deadline_secs: u64,
+                           think_max_tokens: u32| Config {
+            adaptive: AdaptiveConfig {
+                max_extra_calls,
+                max_parallel,
+                deadline_secs,
+                think_max_tokens,
+                ..AdaptiveConfig::default()
+            },
+            ..Config::default()
+        };
+        for (calls, parallel, secs, think) in
+            [(0, 1, 1, 64), (32, 16, 600, 32_768), (6, 4, 120, 2048)]
+        {
+            with_bounds(calls, parallel, secs, think)
+                .validate()
+                .unwrap_or_else(|e| {
+                    panic!("bounds ({calls}, {parallel}, {secs}, {think}) must validate: {e}")
+                });
+        }
+        let rejected = |label: &str, cfg: Config, field: &str| {
+            let err = cfg.validate().expect_err(label).to_string();
+            assert!(
+                err.contains(field),
+                "{label}: error must name {field}: {err}"
+            );
+        };
+        // One step past each edge of every bounded field. `max_extra_calls`
+        // has no "one below": its floor is 0 and the unsigned type refuses
+        // negatives before validation runs (pinned by its own test).
+        rejected(
+            "max_extra_calls above",
+            with_bounds(33, 4, 120, 2048),
+            "adaptive.max_extra_calls",
+        );
+        rejected(
+            "max_parallel below",
+            with_bounds(6, 0, 120, 2048),
+            "adaptive.max_parallel",
+        );
+        rejected(
+            "max_parallel above",
+            with_bounds(6, 17, 120, 2048),
+            "adaptive.max_parallel",
+        );
+        rejected(
+            "deadline_secs below",
+            with_bounds(6, 4, 0, 2048),
+            "adaptive.deadline_secs",
+        );
+        rejected(
+            "deadline_secs above",
+            with_bounds(6, 4, 601, 2048),
+            "adaptive.deadline_secs",
+        );
+        rejected(
+            "think_max_tokens below",
+            with_bounds(6, 4, 120, 63),
+            "adaptive.think_max_tokens",
+        );
+        rejected(
+            "think_max_tokens above",
+            with_bounds(6, 4, 120, 32_769),
+            "adaptive.think_max_tokens",
+        );
+    }
+
+    #[test]
+    fn unit__validation__adaptive_negative_call_count_is_refused_at_parse_time() {
+        let err = toml::from_str::<Config>("[adaptive]\nmax_extra_calls = -1\n")
+            .expect_err("a negative call count must not parse")
+            .to_string();
+        assert!(
+            err.contains("max_extra_calls"),
+            "error must name the field: {err}"
+        );
+    }
+
+    #[test]
+    fn unit__validation__adaptive_toml_round_trip() {
+        let cfg = Config {
+            adaptive: AdaptiveConfig {
+                mode: AdaptiveMode::Deep,
+                max_extra_calls: 9,
+                max_parallel: 8,
+                deadline_secs: 45,
+                repair: false,
+                parallel: true,
+                think: false,
+                think_max_tokens: 4096,
+                decompose: true,
+                decompose_mode: DecomposeMode::Agent,
+                experimental_search: true,
+            },
+            ..Config::default()
+        };
+        cfg.validate().expect("explicit config must validate");
+        let encoded = cfg.to_toml().expect("serialize config");
+        let decoded = Config::from_toml(&encoded).expect("deserialize config");
+        assert_eq!(decoded, cfg, "struct round-trip must be lossless");
+        let table: Vec<&str> = encoded
+            .split("[adaptive]\n")
+            .nth(1)
+            .expect("[adaptive] table is written")
+            .lines()
+            .take_while(|line| !line.starts_with('['))
+            .collect();
+        for line in [
+            "mode = \"deep\"",
+            "max_extra_calls = 9",
+            "max_parallel = 8",
+            "deadline_secs = 45",
+            "repair = false",
+            "think = false",
+            "think_max_tokens = 4096",
+            "decompose_mode = \"agent\"",
+            "experimental_search = true",
+        ] {
+            assert!(
+                table.iter().any(|row| row == &line),
+                "table must carry {line:?}: {table:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unit__validation__adaptive_unknown_field_rejected() {
+        let err = toml::from_str::<Config>("[adaptive]\nmode = \"auto\"\nmax_call = 3\n")
+            .expect_err("typo'd field must hard-error, not be ignored")
+            .to_string();
+        assert!(
+            err.contains("unknown field") && err.contains("max_call"),
+            "error must name the rejected field: {err}"
+        );
+    }
+
+    #[test]
+    fn unit__validation__adaptive_unknown_mode_strings_rejected() {
+        for (field, raw) in [
+            ("mode", "[adaptive]\nmode = \"deep2\"\n"),
+            ("mode", "[adaptive]\nmode = \"ON\"\n"),
+            ("decompose_mode", "[adaptive]\ndecompose_mode = \"chain\"\n"),
+        ] {
+            let err = toml::from_str::<Config>(raw)
+                .expect_err("an unknown variant must hard-error")
+                .to_string();
+            assert!(
+                err.contains("unknown variant") && err.contains(field),
+                "error must name {field}: {err}"
+            );
+        }
+        for mode in ["off", "auto", "deep"] {
+            let parsed: AdaptiveConfig = toml::from_str(&format!("mode = \"{mode}\"\n"))
+                .unwrap_or_else(|e| panic!("mode {mode} must parse: {e}"));
+            assert_eq!(parsed.mode.as_str(), mode);
+        }
     }
 
     #[test]
