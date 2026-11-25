@@ -145,9 +145,10 @@ impl ChatRound for RemoteRounds<'_> {
         let bytes = axum::body::to_bytes(body, MAX_ADAPTIVE_RESPONSE_BYTES)
             .await
             .map_err(|error| {
-                crate::mcp::teaching_error(
+                super::error(
                     axum::http::StatusCode::BAD_GATEWAY,
-                    &format!("remote adaptive response body failed: {error}"),
+                    "remote adaptive response body failed",
+                    &format!("round=read transport=remote: {error}"),
                 )
             })?;
         let status = reqwest::StatusCode::from_u16(parts.status.as_u16())
@@ -173,9 +174,10 @@ async fn buffer(
     let bytes = axum::body::to_bytes(body, MAX_ADAPTIVE_RESPONSE_BYTES)
         .await
         .map_err(|error| {
-            crate::mcp::teaching_error(
+            super::error(
                 axum::http::StatusCode::BAD_GATEWAY,
-                &format!("adaptive proxy response body failed: {error}"),
+                "adaptive proxy response body failed",
+                &format!("round=read transport=local: {error}"),
             )
         })?;
     let status = reqwest::StatusCode::from_u16(parts.status.as_u16())

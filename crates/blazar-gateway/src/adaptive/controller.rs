@@ -490,9 +490,13 @@ pub(crate) async fn run(
         Round::Response(response) => response,
         Round::Lane(response) => return Err(response),
         Round::Deadline => {
-            return Err(crate::mcp::teaching_error(
+            return Err(super::error(
                 axum::http::StatusCode::GATEWAY_TIMEOUT,
                 "adaptive inference hit its wall-clock deadline before the first answer arrived",
+                &format!(
+                    "stage=first_attempt deadline_ms={}",
+                    plan.budget.deadline_ms
+                ),
             ));
         }
     };
@@ -630,9 +634,10 @@ pub(crate) async fn run(
                     .unwrap_or_else(|| serde_json::json!({"role": "assistant", "content": ""}));
                 append_revision_prompt(&mut repair_request, &assistant, Some(&detail)).map_err(
                     |error| {
-                        crate::mcp::teaching_error(
+                        super::error(
                             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                            &error,
+                            "the adaptive repair turn could not be built",
+                            &format!("stage=repair: {error}"),
                         )
                     },
                 )?;

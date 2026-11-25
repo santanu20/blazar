@@ -101,7 +101,11 @@ pub(crate) async fn search_stage(
         let mut expansion_request = request.clone();
         append_search_expansion_prompt(&mut expansion_request, &parent_state, branch_limit)
             .map_err(|error| {
-                crate::mcp::teaching_error(axum::http::StatusCode::INTERNAL_SERVER_ERROR, &error)
+                super::error(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "the reasoning search expansion prompt could not be built",
+                    &format!("stage=search: {error}"),
+                )
             })?;
         let response = match round_within(transport, &expansion_request, deadline).await {
             Round::Response(response) => response,
@@ -167,15 +171,17 @@ pub(crate) async fn search_stage(
     let answer = match best {
         Some((answer, _verification)) => {
             let Some(response) = current else {
-                return Err(crate::mcp::teaching_error(
+                return Err(super::error(
                     axum::http::StatusCode::BAD_GATEWAY,
                     "reasoning search produced an answer without a response envelope",
+                    "stage=search_answer",
                 ));
             };
             let Ok(mut body) = serde_json::from_slice::<Value>(&response.body) else {
-                return Err(crate::mcp::teaching_error(
+                return Err(super::error(
                     axum::http::StatusCode::BAD_GATEWAY,
                     "reasoning search response body could not be re-read",
+                    "stage=search_answer",
                 ));
             };
             install_search_answer(&mut body, &answer);

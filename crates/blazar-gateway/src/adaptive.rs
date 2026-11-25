@@ -226,6 +226,36 @@ pub(crate) fn stamp(response: &mut axum::response::Response, receipt: Option<&st
     }
 }
 
+/// One adaptive-lane error, in the gateway's structured envelope:
+/// `message` is the stable summary a client reads, `details` the
+/// trigger-specific extra (which header, which stage, which ceiling)
+/// that can be keyed on without parsing prose. The wire shape is the
+/// lanes' `error.message` / `type` / `code` / `blazar_code` family;
+/// adaptive owns this builder so `mcp::teaching_error` stops being its
+/// generic error currency.
+pub(crate) fn error(
+    status: axum::http::StatusCode,
+    message: &str,
+    details: &str,
+) -> axum::response::Response {
+    let body = serde_json::json!({
+        "error": {
+            "message": message,
+            "type": "blazar_error",
+            "code": status.as_u16(),
+            "blazar_code": crate::error_codes::generic_for_status(status.as_u16()).as_str(),
+            "details": details,
+        }
+    });
+    axum::response::Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::to_vec(&body).expect("a JSON error body always serializes"),
+        ))
+        .expect("the status and content-type are constant, valid header values")
+}
+
 #[allow(clippy::result_large_err)] // Admission failures use the gateway's standard Axum response.
 async fn adaptive_admission_guard(
     state: &std::sync::Arc<crate::state::AppState>,
@@ -333,13 +363,18 @@ pub(crate) async fn run_remote_chat(
     {
         Ok(selector) => selector,
         Err(message) => {
-            return crate::mcp::teaching_error(axum::http::StatusCode::BAD_REQUEST, &message);
+            return error(
+                axum::http::StatusCode::BAD_REQUEST,
+                "the request's MCP selection could not be resolved",
+                &message,
+            );
         }
     };
     if selector.is_some() {
-        return crate::mcp::teaching_error(
+        return error(
             axum::http::StatusCode::BAD_REQUEST,
             "gateway MCP execution is available on local engine lanes; adaptive inference itself supports OpenAI-compatible remotes",
+            "lane=remote mcp=selected",
         );
     }
     let transport = transport::RemoteRounds::new(state, model, method, path_query, headers);
@@ -447,6 +482,36 @@ mod tests {
         assert_eq!(lane_mode(&headers), Ok(None));
         headers.insert(HEADER, "deep".parse().unwrap());
         assert_eq!(lane_mode(&headers), Ok(Some(Mode::Deep)));
+    }
+
+    #[tokio::test]
+    async fn unit__error__carries_the_structured_envelope_with_details() {
+        let response = error(
+            axum::http::StatusCode::BAD_GATEWAY,
+            "remote adaptive response body failed",
+            "round=read transport=remote: connection reset",
+        );
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_GATEWAY);
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        assert_eq!(content_type, "application/json");
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("the error body reads");
+        let body: Value = serde_json::from_slice(&bytes).expect("the error body is JSON");
+        assert_eq!(
+            body["error"]["message"],
+            json!("remote adaptive response body failed")
+        );
+        assert_eq!(body["error"]["type"], json!("blazar_error"));
+        assert_eq!(body["error"]["blazar_code"], json!("BAD_GATEWAY"));
+        assert_eq!(
+            body["error"]["details"],
+            json!("round=read transport=remote: connection reset")
+        );
     }
 
     #[test]
