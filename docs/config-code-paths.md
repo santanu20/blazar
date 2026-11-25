@@ -147,7 +147,7 @@ token quality are surfaced as drift.
 | otlp_service | String::new() | gateway-http | `crates/blazar-gateway/src/otlp.rs:38` in `new`; `crates/blazar-gateway/src/otlp.rs:38` in `new` |
 | remotes | Vec::new() | gateway-http + cli | `crates/blazar-gateway/src/ollama.rs:708` in `ps`; `crates/blazar-gateway/src/ollama.rs:708` in `ps`; `crates/blazar-cli/src/main.rs:9469` in `doctor_remotes`; `crates/blazar-cli/src/main.rs:9469` in `doctor_remotes` |
 | reasoning_prm | None | gateway-http | `crates/blazar-gateway/src/adaptive.rs` in `configured_process_reward_model`; `crates/blazar-gateway/src/reasoning_search.rs` in `HttpProcessRewardModel::new` (HTTPS/loopback endpoint, environment-held bearer token and calibration ID) |
-| adaptive | AdaptiveConfig::default() | gateway-http | `crates/blazar-core/src/config.rs` (validator: call budget 0..=32, parallel width 1..=16, deadline 1..=600 s, thinking room 64..=32768 tokens) |
+| adaptive | AdaptiveConfig::default() | gateway-http | `crates/blazar-gateway/src/adaptive/budget.rs:38` in `from_config` (server ceilings the per-request budget starts from); `crates/blazar-gateway/src/adaptive/router.rs:212` in `plan` (stage switches); per-field sites in the AdaptiveConfig table |
 | engine_env | BTreeMap::new() | runtime/gateway + cli | `crates/blazar-runtime/src/supervisor.rs:6014` in `resolve_routed_engine`; `crates/blazar-cli/tests/config_set.rs:26` in `seed`; `crates/blazar-cli/tests/config_set.rs:36` in `e2e__config_set_string_value_quoted_and_placed_above_tables` |
 | model_overrides | BTreeMap::new() | runtime/gateway + engine-argv + gateway-http + cli | `crates/blazar-runtime/tests/replicas.rs:86` in `supervisor`; `crates/blazar-runtime/src/supervisor.rs:6326` in `spawn_instance_forced`; `crates/blazar-core/src/profile.rs:264` in `compile`; `blazar-core/src/profile.rs:1718` in `the`; `crates/blazar-gateway/src/latechunk.rs:206` in `guard_token_budget`; `crates/blazar-gateway/src/preflight.rs:132` in `enforce_prompt_fits`; `blazar-cli/src/main.rs:750` in `?`; `crates/blazar-cli/src/main.rs:18203` in `create_cmd` |
 | spec_draft_cpu_range | String::new() | engine-argv | `blazar-core/src/profile.rs:958` in `the`; `blazar-core/src/profile.rs:963` in `the` |
@@ -320,21 +320,21 @@ token quality are surfaced as drift.
 | calibration_id | None | gateway-http | `crates/blazar-gateway/src/reasoning_search.rs` in `HttpProcessRewardModel::new` (only an exact configured ID match marks a value calibrated) |
 | timeout_ms | 750 | gateway-http | `crates/blazar-gateway/src/reasoning_search.rs` in `HttpProcessRewardModel::new` (per-evaluation HTTP timeout) |
 
-## AdaptiveConfig ([adaptive]) - 11 fields, 5 dead
+## AdaptiveConfig ([adaptive]) - 11 fields, 1 dead
 
 | field | default | lane | consumption site (fn) |
 |---|---|---|---|
-| mode | AdaptiveMode::default() | gateway-http | `crates/blazar-core/src/config.rs` (serde enum: `off`, `auto`, `deep`; any other string fails to parse) |
-| max_extra_calls | 6 | gateway-http | `crates/blazar-core/src/config.rs` (validator: 0..=32) |
-| max_parallel | 4 | gateway-http | `crates/blazar-core/src/config.rs` (validator: 1..=16) |
-| deadline_secs | 120 | gateway-http | `crates/blazar-core/src/config.rs` (validator: 1..=600) |
-| repair | true | gateway-http | (no reader yet: the adaptive router's targeted-repair stage) |
-| parallel | true | gateway-http | (no reader yet: the adaptive router's sampling stage) |
-| think | true | gateway-http | (no reader yet: the adaptive router's thinking re-ask) |
-| think_max_tokens | 2048 | gateway-http | `crates/blazar-core/src/config.rs` (validator: 64..=32768) |
-| decompose | true | gateway-http | (no reader yet: the adaptive router's decomposition stage) |
-| decompose_mode | DecomposeMode::default() | gateway-http | `crates/blazar-core/src/config.rs` (serde enum: `map_reduce`, `agent`; any other string fails to parse) |
-| experimental_search | false | gateway-http | (no reader yet: the adaptive router's search gate) |
+| mode | AdaptiveMode::default() | gateway-http | `crates/blazar-gateway/src/adaptive/router.rs:203` in `effective_mode` (the request header wins when present, else this switch); `crates/blazar-gateway/src/adaptive/router.rs:242` in `legacy_reasons` (`off` keeps the request on its legacy path). Serde enum: `off`, `auto`, `deep`; any other string fails to parse |
+| max_extra_calls | 6 | gateway-http | `crates/blazar-gateway/src/adaptive/budget.rs:38` in `from_config` (total calls = one for the first attempt plus this many) |
+| max_parallel | 4 | gateway-http | `crates/blazar-gateway/src/adaptive/budget.rs:38` in `from_config` (ceiling on concurrent samples; the request header can only lower it) |
+| deadline_secs | 120 | gateway-http | `crates/blazar-gateway/src/adaptive/budget.rs:38` in `from_config` (wall-clock ceiling, in milliseconds) |
+| repair | true | gateway-http | `crates/blazar-gateway/src/adaptive/router.rs:299` in `escalation` (`false` removes the Repair stage) |
+| parallel | true | gateway-http | `crates/blazar-gateway/src/adaptive/router.rs:299` in `escalation` (`false` removes the Parallel stage) |
+| think | true | gateway-http | `crates/blazar-gateway/src/adaptive/router.rs:343` in `thinks` (`false` removes the Think stage) |
+| think_max_tokens | 2048 | gateway-http | `crates/blazar-core/src/config.rs` (validator: 64..=32768). No runtime reader yet: the thinking re-ask that would spend this room is not in the tree |
+| decompose | true | gateway-http | `crates/blazar-gateway/src/adaptive/router.rs:268` in `decompose_lead` (`false` leaves an input that does not fit to the engine) |
+| decompose_mode | DecomposeMode::default() | gateway-http | `crates/blazar-gateway/src/adaptive/router.rs:268` in `decompose_lead` (`agent` needs a tool-calling model; otherwise `map_reduce` runs). Serde enum: `map_reduce`, `agent`; any other string fails to parse |
+| experimental_search | false | gateway-http | `crates/blazar-gateway/src/adaptive/router.rs:357` in `append_search` (`true` still needs `deep` mode, a trusted check and a value signal) |
 
 ## MistralrsTuning ([mistralrs]) - 27 fields, 0 dead
 
@@ -606,4 +606,4 @@ token quality are surfaced as drift.
 | max_output_bytes_per_batch | 0 | gateway-http | `crates/blazar-gateway/src/batch.rs:568` in `create_batch`; `crates/blazar-gateway/src/batch.rs:1387` in `anthropic_batches_create`; enforced in `write_row` (`blazar-gateway/src/batch.rs:789`) and `run_anthropic_batch` (`blazar-gateway/src/batch.rs:1245`) |
 | retention_secs | 86400 | gateway-http | `crates/blazar-gateway/src/batch.rs:416` in `upload_file`; `crates/blazar-gateway/src/batch.rs:568` in `create_batch`; `crates/blazar-gateway/src/batch.rs:1387` in `anthropic_batches_create`; sweep body `crates/blazar-gateway/src/batch.rs:277` in `sweep_expired` |
 
-_Total: 5 dead fields across all structs (the five `[adaptive]` stage switches; the router that reads them is not in the tree yet)._
+_Total: 1 dead field across all structs (`think_max_tokens`: the thinking re-ask that would read it is not in the tree yet)._

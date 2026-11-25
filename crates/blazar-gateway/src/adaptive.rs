@@ -17,6 +17,9 @@ use std::fmt::Write as _;
 use axum::http::HeaderMap;
 use serde_json::Value;
 
+pub mod budget;
+pub mod router;
+
 pub(crate) const HEADER: &str = "x-blazar-adaptive";
 const MAX_TOOL_ROUNDS: usize = 6;
 const MAX_TOOL_CALLS: usize = 20;
