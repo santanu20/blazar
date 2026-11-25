@@ -1,0 +1,104 @@
+//! The adaptive runtime: the piece of [`crate::state::AppState`] that
+//! outlives one request. It holds the per-(model, task family)
+//! statistics the router will learn from (v2 §9: no globals, no
+//! background task) and the shared evaluator HTTP base with its
+//! per-endpoint circuit breakers.
+
+use std::sync::{Arc, Mutex};
+
+use super::eval::EvalHttp;
+use super::stats::{AdaptiveStats, FamilySnapshot, RequestOutcome, StatsKey};
+
+/// Request-scoped statistics plus the shared evaluator transport, all
+/// behind one `Arc` in `AppState` so response paths can record outcomes
+/// without cloning the gateway state.
+#[derive(Debug)]
+pub struct AdaptiveRuntime {
+    stats: Mutex<AdaptiveStats>,
+    /// One pooled client and one breaker per evaluator endpoint, shared
+    /// by every request in the process.
+    eval: Arc<EvalHttp>,
+}
+
+impl AdaptiveRuntime {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            stats: Mutex::new(AdaptiveStats::default()),
+            eval: Arc::new(EvalHttp::new()),
+        }
+    }
+
+    /// The shared evaluator base, for adapters that need the pooled
+    /// client and the per-endpoint breakers.
+    #[must_use]
+    pub fn eval(&self) -> Arc<EvalHttp> {
+        Arc::clone(&self.eval)
+    }
+
+    /// Fold one finished adaptive request into its pair's averages.
+    /// Poisoning (a panic while holding the lock) must not take the
+    /// lane down: the outcome is dropped and the next request records
+    /// over the recovered map.
+    pub fn record(&self, key: StatsKey, outcome: RequestOutcome) {
+        let mut stats = self
+            .stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        stats.record(key, outcome);
+    }
+
+    /// Every pair in (model, task family) order. `None` while a reader
+    /// holds a poisoned lock; callers treat that as "no statistics
+    /// available", the same cold start as a fresh process.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<Vec<FamilySnapshot>> {
+        self.stats.lock().ok().map(|stats| stats.snapshot())
+    }
+}
+
+impl Default for AdaptiveRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(non_snake_case)] // suite convention: unit__scenario__expected
+
+    use super::super::stats::RequestOutcome;
+    use super::*;
+
+    fn pair(model: &str, family: &str) -> StatsKey {
+        StatsKey {
+            model: model.into(),
+            task_family: family.into(),
+        }
+    }
+
+    #[test]
+    fn unit__runtime__records_and_snapshots_one_outcome() {
+        let runtime = AdaptiveRuntime::new();
+        assert_eq!(runtime.snapshot().expect("readable"), Vec::new());
+        runtime.record(
+            pair("m", "schema"),
+            RequestOutcome {
+                first_pass: true,
+                ..RequestOutcome::default()
+            },
+        );
+        let snapshot = runtime.snapshot().expect("readable");
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].stats.requests, 1);
+        assert!(snapshot[0].stats.first_pass > 0.99);
+    }
+
+    #[test]
+    fn unit__runtime__exposes_the_shared_evaluator_base() {
+        // The runtime owns one base for the whole process; a fresh one
+        // has no breaker state because no evaluator was contacted yet.
+        let runtime = AdaptiveRuntime::new();
+        assert_eq!(runtime.eval().breaker("https://eval.example/score"), None);
+    }
+}

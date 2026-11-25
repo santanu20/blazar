@@ -368,6 +368,11 @@ pub struct AppState {
     /// never feeds a gate, so a stale or missing sample can only make
     /// the surface less informed, never wrong.
     pub admission: std::sync::Arc<AdmissionAccuracy>,
+    /// Adaptive-inference runtime: per-(model, task family) outcome
+    /// statistics plus the shared evaluator HTTP base (one pooled
+    /// client, one circuit breaker per endpoint). No background task;
+    /// every write happens on a request path.
+    pub adaptive_runtime: std::sync::Arc<crate::adaptive::runtime::AdaptiveRuntime>,
 }
 
 /// One predicted-vs-actual VRAM sample for a resident engine child.
@@ -669,6 +674,7 @@ impl AppState {
             mcp,
             usage,
             admission: Arc::new(AdmissionAccuracy::default()),
+            adaptive_runtime: Arc::new(crate::adaptive::runtime::AdaptiveRuntime::new()),
             singleflight: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),

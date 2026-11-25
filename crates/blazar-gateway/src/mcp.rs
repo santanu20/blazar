@@ -702,8 +702,9 @@ const DEFAULT_HTTP_BODY_CAP: u64 = 64 * 1024 * 1024;
 
 /// Read an HTTP response body with a hard byte budget - chunk-wise, so
 /// a lying/absent content-length cannot smuggle an unbounded read past
-/// the precheck.
-async fn read_body_capped(
+/// the precheck. Shared with the adaptive evaluators, which hold the
+/// same distrust of external HTTP bodies.
+pub(crate) async fn read_body_capped(
     mut resp: reqwest::Response,
     cap: Option<u64>,
     what: &str,

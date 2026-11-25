@@ -97,13 +97,27 @@ impl ProcessRewardModel for UncalibratedValueModel {
     }
 }
 
+/// HTTP process-reward adapter. Data egress, documented per the design
+/// contract: the task text (at most 8,192 characters) and the partial
+/// state text are sent to the configured endpoint. Nothing else leaves
+/// the gateway. All requests share one pooled client and one
+/// circuit breaker per endpoint (see `crate::adaptive::eval`), so a
+/// dead PRM degrades search to uncalibrated values in one round trip
+/// instead of one timeout per proposal.
 #[derive(Clone)]
 pub struct HttpProcessRewardModel {
-    client: reqwest::Client,
+    eval: std::sync::Arc<crate::adaptive::eval::EvalHttp>,
     endpoint: String,
     bearer_token: Option<String>,
     expected_calibration_id: Option<String>,
+    timeout: Duration,
 }
+
+/// Task text sent to the PRM endpoint, capped.
+const MAX_TASK_CHARS: usize = 8_192;
+/// Partial-state text sent to the PRM endpoint, capped so one runaway
+/// generation cannot turn a score request into a payload of its own.
+const MAX_STATE_CHARS: usize = 16_384;
 
 #[derive(Serialize)]
 struct ProcessRewardRequest<'a> {
@@ -120,7 +134,10 @@ struct ProcessRewardResponse {
 }
 
 impl HttpProcessRewardModel {
-    pub fn new(config: &blazar_core::ReasoningPrmConfig) -> Result<Self, String> {
+    pub fn new(
+        config: &blazar_core::ReasoningPrmConfig,
+        eval: std::sync::Arc<crate::adaptive::eval::EvalHttp>,
+    ) -> Result<Self, String> {
         if config.url.trim().is_empty() {
             return Err("reasoning_prm.url is empty".into());
         }
@@ -135,15 +152,12 @@ impl HttpProcessRewardModel {
                     config.api_key_env
                 )
             })?;
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(config.timeout_ms))
-            .build()
-            .map_err(|error| format!("build reasoning PRM HTTP client: {error}"))?;
         Ok(Self {
-            client,
+            eval,
             endpoint: config.url.clone(),
             bearer_token,
             expected_calibration_id: config.calibration_id.clone(),
+            timeout: Duration::from_millis(config.timeout_ms),
         })
     }
 }
@@ -151,34 +165,37 @@ impl HttpProcessRewardModel {
 #[async_trait::async_trait]
 impl ProcessRewardModel for HttpProcessRewardModel {
     async fn evaluate(&self, task: &str, partial_state: &str) -> ValueEstimate {
+        let task: String = task.chars().take(MAX_TASK_CHARS).collect();
+        let state: String = partial_state.chars().take(MAX_STATE_CHARS).collect();
         let payload = ProcessRewardRequest {
             protocol: "blazar-process-reward-v1",
-            task,
-            partial_state,
+            task: &task,
+            partial_state: &state,
         };
-        let mut request = self.client.post(&self.endpoint).json(&payload);
-        if let Some(token) = self.bearer_token.as_deref() {
-            request = request.bearer_auth(token);
-        }
-        let response = match request.send().await {
-            Ok(response) if response.status().is_success() => response,
-            Ok(response) => {
+        // Every transport-level failure - refused connection, timeout,
+        // non-200, oversized body, open breaker - is one uncalibrated
+        // estimate: the PRM abstains, it never fabricates a score.
+        let body = match self
+            .eval
+            .post_json(
+                &self.endpoint,
+                self.bearer_token.as_deref(),
+                self.timeout,
+                &payload,
+            )
+            .await
+        {
+            Ok(body) => body,
+            Err(failure) => {
                 tracing::debug!(
-                    status = %response.status(),
-                    "reasoning PRM returned a non-success status; using uncalibrated fallback"
+                    endpoint = %self.endpoint,
+                    reason = failure.as_str(),
+                    "reasoning PRM unavailable; using uncalibrated fallback"
                 );
                 return ValueEstimate::uncalibrated();
             }
-            Err(error) => {
-                tracing::debug!(%error, "reasoning PRM request failed; using uncalibrated fallback");
-                return ValueEstimate::uncalibrated();
-            }
         };
-        let bytes = match response.bytes().await {
-            Ok(bytes) if bytes.len() <= 8_192 => bytes,
-            _ => return ValueEstimate::uncalibrated(),
-        };
-        let Ok(result) = serde_json::from_slice::<ProcessRewardResponse>(&bytes) else {
+        let Ok(result) = serde_json::from_str::<ProcessRewardResponse>(&body) else {
             return ValueEstimate::uncalibrated();
         };
         if !result.score.is_finite()

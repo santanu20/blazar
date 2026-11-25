@@ -19,7 +19,9 @@ use serde_json::Value;
 
 pub mod budget;
 pub mod checks;
+pub mod eval;
 pub mod router;
+pub mod runtime;
 pub mod stats;
 
 pub(crate) const HEADER: &str = "x-blazar-adaptive";
@@ -1038,7 +1040,13 @@ fn configured_process_reward_model(
     let Some(prm_config) = config.reasoning_prm.as_ref() else {
         return Box::new(crate::reasoning_search::UncalibratedValueModel);
     };
-    match crate::reasoning_search::HttpProcessRewardModel::new(prm_config) {
+    // One shared client and breaker per endpoint, owned by the adaptive
+    // runtime: every request reuses the same pool instead of building
+    // its own.
+    match crate::reasoning_search::HttpProcessRewardModel::new(
+        prm_config,
+        state.adaptive_runtime.eval(),
+    ) {
         Ok(model) => Box::new(model),
         Err(error) => {
             tracing::warn!(%error, "configured process-reward model unavailable; using uncalibrated fallback");
