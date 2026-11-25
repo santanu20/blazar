@@ -20,11 +20,14 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use support::{client, config_with_keys, start, start_env, with_remote};
 
-/// One scripted reply: a status line and a JSON body.
+/// One scripted reply: a status line and a JSON body. `park` models an
+/// upstream that accepts the request and never answers, so a
+/// deadline-bounded caller times out first.
 #[derive(Clone)]
 struct Reply {
     status: &'static str,
     body: String,
+    park: Option<Duration>,
 }
 
 impl Reply {
@@ -45,11 +48,26 @@ impl Reply {
                 "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
             })
             .to_string(),
+            park: None,
         }
     }
 
     fn json(status: &'static str, body: String) -> Self {
-        Self { status, body }
+        Self {
+            status,
+            body,
+            park: None,
+        }
+    }
+
+    /// An upstream that never answers: the connection parks far beyond
+    /// any deadline the test sets.
+    fn parked() -> Self {
+        Self {
+            status: "200 OK",
+            body: String::new(),
+            park: Some(Duration::from_secs(3600)),
+        }
     }
 }
 
@@ -136,6 +154,12 @@ fn serve_scripted_connection(
         let method = parts.next().unwrap_or("").to_string();
         let path = parts.next().unwrap_or("/").to_string();
         let reply = route_scripted(&method, &path, &body, script, requests);
+        // The request is recorded before the park, so a parked round
+        // still counts as spent; the connection thread dies when the
+        // process does.
+        if let Some(park) = reply.park {
+            std::thread::sleep(park);
+        }
         write_reply(&mut writer, &reply)?;
     }
 }
@@ -262,6 +286,69 @@ async fn chat(base: &str, request: &Value, extra_headers: &[(&str, &str)]) -> Ou
         body,
         receipt: header("x-blazar-adaptive-result"),
         search: header("x-blazar-adaptive-search"),
+    }
+}
+
+/// One streamed reply: the raw body text plus its `data:` payloads in
+/// order (`[DONE]` included as the final payload).
+struct StreamOutcome {
+    status: reqwest::StatusCode,
+    content_type: String,
+    receipt: String,
+    events: Vec<String>,
+    raw: String,
+}
+
+impl StreamOutcome {
+    /// The answer text reassembled from the content deltas.
+    fn content(&self) -> String {
+        self.events
+            .iter()
+            .filter_map(|event| serde_json::from_str::<Value>(event).ok())
+            .filter_map(|payload| {
+                payload
+                    .pointer("/choices/0/delta/content")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+}
+
+async fn chat_stream(base: &str, request: &Value, extra_headers: &[(&str, &str)]) -> StreamOutcome {
+    let mut call = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("plm_admin")
+        .json(request);
+    for (name, value) in extra_headers {
+        call = call.header(*name, *value);
+    }
+    let response = call.send().await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let raw = response.text().await.unwrap();
+    let content_type = headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let receipt = headers
+        .get("x-blazar-adaptive-result")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let events = raw
+        .split("\n\n")
+        .filter(|frame| !frame.is_empty())
+        .filter_map(|frame| frame.strip_prefix("data: "))
+        .map(str::to_string)
+        .collect();
+    StreamOutcome {
+        status,
+        content_type,
+        receipt,
+        events,
+        raw,
     }
 }
 
@@ -938,4 +1025,349 @@ async fn e2e__deadline_504s_a_hanging_upstream_and_the_next_request_succeeds() {
     );
     let _ = std::fs::remove_file(&hang_file);
     ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// 13. Streaming under `deep` on the remote lane: the controller runs
+/// the consensus vote, and the finished answer is delivered as a
+/// well-formed SSE stream with the receipt as a real response header -
+/// never inside the chunks.
+#[tokio::test]
+async fn e2e__streaming_deep_delivers_a_well_formed_sse_stream_with_the_receipt_as_a_header() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("3600"),
+        Reply::completion("60 minutes"),
+        Reply::completion("60 minutes"),
+    ]);
+    let cfg = with_remote(deep_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let mut request = plain_request(UNIT_PROMPT);
+    request["stream"] = json!(true);
+    request["stream_options"] = json!({"include_usage": true});
+    let outcome = chat_stream(
+        &ts.base,
+        &request,
+        &[(
+            "x-blazar-adaptive-budget",
+            "max_calls=3;max_parallel=3;deadline_ms=5000",
+        )],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert!(
+        outcome.content_type.starts_with("text/event-stream"),
+        "content type: {}",
+        outcome.content_type
+    );
+    // Chunk sequence: role, content, finish, usage, [DONE].
+    assert_eq!(outcome.events.len(), 5, "{:?}", outcome.events);
+    let role: Value = serde_json::from_str(&outcome.events[0]).expect("role frame is JSON");
+    assert_eq!(role["object"], json!("chat.completion.chunk"));
+    assert_eq!(role["model"], json!("m1"));
+    assert_eq!(role["choices"][0]["delta"]["role"], json!("assistant"));
+    assert_eq!(role["choices"][0]["finish_reason"], serde_json::Value::Null);
+    let content: Value = serde_json::from_str(&outcome.events[1]).expect("content frame is JSON");
+    assert_eq!(
+        content["choices"][0]["delta"]["content"],
+        json!("60 minutes")
+    );
+    let finish: Value = serde_json::from_str(&outcome.events[2]).expect("finish frame is JSON");
+    assert_eq!(finish["choices"][0]["delta"], json!({}));
+    assert_eq!(finish["choices"][0]["finish_reason"], json!("stop"));
+    let usage: Value = serde_json::from_str(&outcome.events[3]).expect("usage frame is JSON");
+    assert_eq!(usage["choices"], json!([]));
+    // Three rounds of prompt 10 / completion 5, summed by the controller.
+    assert_eq!(usage["usage"]["prompt_tokens"], json!(30));
+    assert_eq!(usage["usage"]["completion_tokens"], json!(15));
+    assert_eq!(usage["usage"]["total_tokens"], json!(45));
+    assert_eq!(outcome.events[4], "[DONE]");
+    assert_eq!(outcome.content(), "60 minutes", "the plurality answer wins");
+    for expected in [
+        "mode=deep",
+        "route=direct>parallel",
+        "selection=consensus",
+        "agreement=2/3",
+        "stop=consensus",
+        "calls=3",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+    // The receipts never ride inside the chunks.
+    assert!(
+        !outcome.raw.contains("x-blazar-adaptive"),
+        "receipt leaked into the stream: {}",
+        outcome.raw
+    );
+    assert!(!outcome.raw.contains("mode=deep"), "{}", outcome.raw);
+}
+
+/// 14. Streaming under `auto` with no trusted check on the remote lane:
+/// a Direct-only plan keeps the legacy forward - no receipt, the
+/// upstream's own answer relayed unchanged, stream flag untouched.
+#[tokio::test]
+async fn e2e__streaming_auto_direct_only_keeps_the_legacy_remote_answer() {
+    let remote = spawn_scripted(vec![Reply::completion("60 minutes")]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let mut request = plain_request(UNIT_PROMPT);
+    request["stream"] = json!(true);
+    let outcome = chat_stream(&ts.base, &request, &[("x-blazar-adaptive", "auto")]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert!(
+        outcome.receipt.is_empty(),
+        "no receipt on the legacy streaming path: {}",
+        outcome.receipt
+    );
+    // The legacy forward relays the upstream's own answer shape: the
+    // scripted remote answers a buffered completion, so the caller
+    // gets exactly that JSON body, not a synthesized stream.
+    assert!(
+        outcome.content_type.starts_with("application/json"),
+        "content type: {}",
+        outcome.content_type
+    );
+    assert_eq!(remote.calls(), 1, "one upstream call, nothing else");
+    assert_eq!(
+        remote.request(0)["stream"],
+        json!(true),
+        "the forward keeps stream:true untouched"
+    );
+    let body: Value =
+        serde_json::from_str(&outcome.raw).expect("the relayed body is the upstream JSON");
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        json!("60 minutes")
+    );
+}
+
+/// 15. A streaming request that needs repair: two upstream calls, both
+/// buffered, and the streamed answer is the repaired one.
+#[tokio::test]
+async fn e2e__streaming_schema_repair_streams_the_repaired_answer() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("not json at all"),
+        Reply::completion(r#"{"city": "Oslo"}"#),
+    ]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let mut request = schema_request("Name one city.");
+    request["stream"] = json!(true);
+    let outcome = chat_stream(&ts.base, &request, &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert!(
+        outcome.content_type.starts_with("text/event-stream"),
+        "content type: {}",
+        outcome.content_type
+    );
+    assert_eq!(
+        outcome.content(),
+        r#"{"city": "Oslo"}"#,
+        "the streamed answer is the repaired one"
+    );
+    assert_eq!(remote.calls(), 2, "one attempt plus one targeted repair");
+    assert_eq!(
+        outcome.events.last(),
+        Some(&"[DONE]".to_string()),
+        "the stream terminates: {:?}",
+        outcome.events
+    );
+    // The controller mediates buffered rounds: the upstream never saw
+    // stream:true.
+    for call in 0..2 {
+        assert_eq!(
+            remote.request(call)["stream"],
+            json!(false),
+            "child round {call} was buffered"
+        );
+    }
+    for expected in [
+        "mode=auto",
+        "route=direct>repair",
+        "stop=repaired",
+        "selection=repair",
+        "calls=2",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+}
+
+/// 16. Deadline mid-repair on a streaming request: the best answer so
+/// far streams out with the honest stop value.
+#[tokio::test]
+async fn e2e__streaming_deadline_mid_repair_streams_the_best_answer_so_far() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("not json at all"),
+        // The repair round never answers.
+        Reply::parked(),
+    ]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let mut request = schema_request("Name one city.");
+    request["stream"] = json!(true);
+    let began = std::time::Instant::now();
+    let outcome = chat_stream(
+        &ts.base,
+        &request,
+        &[(
+            "x-blazar-adaptive-budget",
+            "max_calls=3;max_parallel=2;deadline_ms=1000",
+        )],
+    )
+    .await;
+    let elapsed = began.elapsed();
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(
+        outcome.status,
+        reqwest::StatusCode::OK,
+        "a mid-run deadline still streams the best answer, in {elapsed:?}"
+    );
+    assert!(
+        outcome.content_type.starts_with("text/event-stream"),
+        "content type: {}",
+        outcome.content_type
+    );
+    assert_eq!(
+        outcome.content(),
+        "not json at all",
+        "the best answer so far is the first attempt"
+    );
+    assert_eq!(
+        remote.calls(),
+        2,
+        "the first attempt plus the parked repair attempt"
+    );
+    for expected in ["stop=deadline", "selection=first_attempt"] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "the stop value is honest: {}",
+            outcome.receipt
+        );
+    }
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "bounded by the deadline, took {elapsed:?}"
+    );
+}
+
+/// 17. Budget exhaustion mid-run on a streaming request: the same
+/// honest delivery - the best answer, `stop=budget`.
+#[tokio::test]
+async fn e2e__streaming_budget_exhaustion_streams_the_best_answer() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("not json"),
+        Reply::completion("still not json"),
+    ]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let mut request = schema_request("Name one city.");
+    request["stream"] = json!(true);
+    let outcome = chat_stream(
+        &ts.base,
+        &request,
+        &[(
+            "x-blazar-adaptive-budget",
+            "max_calls=2;max_parallel=2;deadline_ms=5000",
+        )],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(
+        outcome.content(),
+        "not json",
+        "the first answer stands when the budget runs out"
+    );
+    assert_eq!(remote.calls(), 2, "the tightened budget bound the calls");
+    assert!(
+        outcome.receipt.contains("stop=budget"),
+        "the stop value is honest: {}",
+        outcome.receipt
+    );
+}
+
+/// 18. The local lane: streaming under `deep` enters the controller
+/// (the consensus vote runs on the deterministic stub answer), and the
+/// synthesized stream carries the receipt as a header.
+#[tokio::test]
+async fn e2e__streaming_local_deep_enters_the_controller_and_streams_sse() {
+    let ts = start(deep_config()).await;
+    let request = json!({
+        "model": "m1",
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "messages": [{"role": "user", "content": "hello stream"}],
+    });
+    let outcome = chat_stream(&ts.base, &request, &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert!(
+        outcome.content_type.starts_with("text/event-stream"),
+        "content type: {}",
+        outcome.content_type
+    );
+    assert_eq!(outcome.content(), "stub:m1:hello stream");
+    assert_eq!(
+        outcome.events.last(),
+        Some(&"[DONE]".to_string()),
+        "the stream terminates: {:?}",
+        outcome.events
+    );
+    // The stub's two identical samples agree at 2/2.
+    for expected in ["mode=deep", "stop=consensus", "agreement=2/2", "calls=2"] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+    assert!(
+        !outcome.raw.contains("x-blazar-adaptive"),
+        "{}",
+        outcome.raw
+    );
+}
+
+/// 19. The local lane legacy pin: streaming under `auto` (a Direct-only
+/// plan) is byte-identical to streaming without the header - same
+/// chunks, same framing, no receipt.
+#[tokio::test]
+async fn e2e__streaming_local_auto_direct_only_is_byte_identical_legacy() {
+    let ts = start(auto_config()).await;
+    let request = json!({
+        "model": "m1",
+        "stream": true,
+        "messages": [{"role": "user", "content": "legacy stream baseline"}],
+    });
+    let baseline = chat_stream(&ts.base, &request, &[]).await;
+    let adaptive = chat_stream(&ts.base, &request, &[("x-blazar-adaptive", "auto")]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(baseline.status, reqwest::StatusCode::OK);
+    assert!(
+        baseline.content_type.starts_with("text/event-stream"),
+        "content type: {}",
+        baseline.content_type
+    );
+    assert!(
+        baseline.raw.ends_with("data: [DONE]\n\n"),
+        "the stub's own stream terminates: {}",
+        baseline.raw
+    );
+    // Byte-identical body: same chunks, same order, no synthesized
+    // framing and no receipt.
+    assert_eq!(
+        baseline.raw, adaptive.raw,
+        "a Direct-only plan must not change one byte of the legacy stream"
+    );
+    assert!(baseline.receipt.is_empty());
+    assert!(adaptive.receipt.is_empty());
 }
