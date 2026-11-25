@@ -138,7 +138,7 @@ token quality are surfaced as drift.
 | sdcpp_model_args | None | engine-argv | `crates/blazar-core/src/profile.rs:4313` in `push_sdcpp_tuning`; `crates/blazar-core/src/profile.rs:18144` in `unit__compile_sdcpp__tuning_knobs_emitted_and_gated` |
 | sdcpp_tensor_type_rules | None | engine-argv | `crates/blazar-core/src/profile.rs:4313` in `push_sdcpp_tuning`; `crates/blazar-core/src/profile.rs:18144` in `unit__compile_sdcpp__tuning_knobs_emitted_and_gated` |
 | media_job_wait_secs | 900 | gateway-http | `crates/blazar-gateway/src/images.rs:1990` in `await_native_job`; `crates/blazar-gateway/src/images.rs:1990` in `await_native_job` |
-| sentinel_enforce | false | gateway-http | `crates/blazar-gateway/src/sentinel.rs:1526` in `enforce_enabled`; `crates/blazar-gateway/tests/sentinel.rs:734` in `integration__sentinel__enforce_config_global_and_ollama_path` |
+| sentinel_enforce | false | gateway-http | `crates/blazar-gateway/src/sentinel.rs:1569` in `enforce_enabled`; `crates/blazar-gateway/tests/sentinel.rs:734` in `integration__sentinel__enforce_config_global_and_ollama_path` |
 | audit_log | true | gateway-http | `crates/blazar-gateway/tests/compat.rs:1082` in `client__audit_log__generation_lines_written`; `crates/blazar-gateway/src/state.rs:50` in `new` |
 | tls_cert | String::new() | gateway-http | `crates/blazar-gateway/src/lib.rs:1388` in `well_known`; `crates/blazar-gateway/src/lib.rs:1553` in `serve` |
 | tls_key | String::new() | gateway-http | `crates/blazar-gateway/src/lib.rs:2156` in `rustls_server_config`; `crates/blazar-gateway/src/lib.rs:2156` in `rustls_server_config` |

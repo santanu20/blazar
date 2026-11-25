@@ -1,0 +1,414 @@
+//! Per-(model, task family) statistics for the adaptive router. Every
+//! number except the request count is an exponential moving average, so
+//! the learned gate reads what a pair does lately, not what it did when
+//! it was first seen. Bounded by construction: past the cap, the pair
+//! that went longest without an update makes room.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+
+/// Pairs kept before the oldest one leaves.
+pub const MAX_ENTRIES: usize = 256;
+
+/// Share of the previous average kept per update. 0.98 gives a half-life
+/// of about 34 requests (0.98 to the 34th is 0.50): long enough that the
+/// learned gate's 30-request floor reads a settled rate, short enough
+/// that a new model's behaviour shows within a session.
+pub const DECAY: f64 = 0.98;
+
+/// Which pair a set of averages belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct StatsKey {
+    /// Serving model name.
+    pub model: String,
+    /// Task family the request was routed under, as the controller names it.
+    pub task_family: String,
+}
+
+/// What one finished request used. Counts and yes/no observations; the
+/// averages are taken over requests.
+#[derive(Debug, Clone, Copy, Default)]
+// Four independent yes/no observations per request; a bitfield would hide them.
+#[allow(clippy::struct_excessive_bools)]
+pub struct RequestOutcome {
+    /// The first attempt passed every applicable check.
+    pub first_pass: bool,
+    /// Repair rounds the request ran (at most one).
+    pub repairs: u32,
+    /// A repair turned a failing answer into a passing one.
+    pub repair_gained: bool,
+    /// Extra samples the request issued.
+    pub samples: u32,
+    /// `Some(true)` when a vote agreed, `Some(false)` when it split,
+    /// `None` when none was taken.
+    pub agreement: Option<bool>,
+    /// The request ran a thinking re-ask.
+    pub think_used: bool,
+    /// The request decomposed its input.
+    pub decompose_used: bool,
+    /// Model calls beyond the first attempt.
+    pub extra_calls: u32,
+}
+
+/// Averages of one pair.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct FamilyStats {
+    /// Requests recorded for the pair. A plain total: it is the sample
+    /// count the learned gate's floor reads.
+    pub requests: u64,
+    /// Share of requests whose first attempt passed.
+    pub first_pass: f64,
+    /// Repair rounds per request.
+    pub repairs: f64,
+    /// Share of requests where a repair produced a passing answer.
+    pub repair_gained: f64,
+    /// Extra samples per request.
+    pub samples: f64,
+    /// Share of votes that agreed; `None` until the pair takes one.
+    pub agreement: Option<f64>,
+    /// Share of requests that ran a thinking re-ask.
+    pub think_used: f64,
+    /// Share of requests that decomposed their input.
+    pub decompose_used: f64,
+    /// Extra model calls per request.
+    pub extra_calls: f64,
+}
+
+impl FamilyStats {
+    fn observe(&mut self, outcome: RequestOutcome) {
+        let flag = |on: bool| f64::from(u8::from(on));
+        // The first sample seeds every average. Starting from zero would
+        // read as a poor pair until the decay forgot the zero.
+        if self.requests == 0 {
+            *self = Self {
+                requests: 1,
+                first_pass: flag(outcome.first_pass),
+                repairs: f64::from(outcome.repairs),
+                repair_gained: flag(outcome.repair_gained),
+                samples: f64::from(outcome.samples),
+                agreement: outcome.agreement.map(flag),
+                think_used: flag(outcome.think_used),
+                decompose_used: flag(outcome.decompose_used),
+                extra_calls: f64::from(outcome.extra_calls),
+            };
+            return;
+        }
+        self.requests += 1;
+        self.first_pass = step(self.first_pass, flag(outcome.first_pass));
+        self.repairs = step(self.repairs, f64::from(outcome.repairs));
+        self.repair_gained = step(self.repair_gained, flag(outcome.repair_gained));
+        self.samples = step(self.samples, f64::from(outcome.samples));
+        if let Some(agreed) = outcome.agreement {
+            let sample = flag(agreed);
+            self.agreement = Some(match self.agreement {
+                Some(previous) => step(previous, sample),
+                None => sample,
+            });
+        }
+        self.think_used = step(self.think_used, flag(outcome.think_used));
+        self.decompose_used = step(self.decompose_used, flag(outcome.decompose_used));
+        self.extra_calls = step(self.extra_calls, f64::from(outcome.extra_calls));
+    }
+}
+
+/// One step of an average: mostly the past, a little the new sample.
+fn step(previous: f64, sample: f64) -> f64 {
+    DECAY * previous + (1.0 - DECAY) * sample
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Entry {
+    stats: FamilyStats,
+    /// Stamp of the last update; the smallest one is the oldest pair.
+    last_update: u64,
+}
+
+/// One pair's averaged counters, flattened for the stats endpoint.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FamilySnapshot {
+    /// Serving model name.
+    pub model: String,
+    /// Task family the averages belong to.
+    pub task_family: String,
+    /// The averaged counters, as flat fields beside the key.
+    #[serde(flatten)]
+    pub stats: FamilyStats,
+}
+
+/// The statistics of every pair the router has seen.
+#[derive(Debug, Default)]
+pub struct AdaptiveStats {
+    entries: BTreeMap<StatsKey, Entry>,
+    /// Advances on every update; never 0, so a stamp is never "unset".
+    clock: u64,
+}
+
+impl AdaptiveStats {
+    /// Fold one finished request into its pair's averages, creating the
+    /// pair when it is new. Past [`MAX_ENTRIES`] pairs, the one updated
+    /// longest ago makes room.
+    pub fn record(&mut self, key: StatsKey, outcome: RequestOutcome) {
+        self.clock = self.clock.wrapping_add(1).max(1);
+        let stamp = self.clock;
+        let pairs_before = self.entries.len();
+        let entry = self.entries.entry(key).or_default();
+        entry.stats.observe(outcome);
+        entry.last_update = stamp;
+        let arrived = self.entries.len() > pairs_before;
+        if arrived && self.entries.len() > MAX_ENTRIES {
+            self.evict_oldest();
+        }
+    }
+
+    /// Every pair in (model, task family) order.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<FamilySnapshot> {
+        self.entries
+            .iter()
+            .map(|(key, entry)| FamilySnapshot {
+                model: key.model.clone(),
+                task_family: key.task_family.clone(),
+                stats: entry.stats,
+            })
+            .collect()
+    }
+
+    /// Pairs currently held.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// True when no pair is held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Drop the pair that went longest without an update.
+    fn evict_oldest(&mut self) {
+        let oldest = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_update)
+            .map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest {
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(non_snake_case)] // suite convention: unit__scenario__expected
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn nearly(a: f64, b: f64) -> bool {
+        (a - b).abs() <= 1e-12
+    }
+
+    fn pair(model: &str, task_family: &str) -> StatsKey {
+        StatsKey {
+            model: model.into(),
+            task_family: task_family.into(),
+        }
+    }
+
+    fn passed() -> RequestOutcome {
+        RequestOutcome {
+            first_pass: true,
+            ..RequestOutcome::default()
+        }
+    }
+
+    fn failed(extra_calls: u32) -> RequestOutcome {
+        RequestOutcome {
+            first_pass: false,
+            extra_calls,
+            ..RequestOutcome::default()
+        }
+    }
+
+    fn agreement_of(stats: &AdaptiveStats) -> f64 {
+        stats.snapshot()[0]
+            .stats
+            .agreement
+            .expect("a vote was taken")
+    }
+
+    #[test]
+    fn unit__record__averages_decay_toward_the_new_value() {
+        let mut stats = AdaptiveStats::default();
+        stats.record(pair("m", "schema"), passed());
+        // The first sample seeds the average.
+        let first = stats.snapshot()[0].stats;
+        assert!(nearly(first.first_pass, 1.0));
+        assert!(nearly(first.extra_calls, 0.0));
+        assert_eq!(first.requests, 1);
+
+        // Three failures in a row. Closed form for a constant sample: the
+        // start keeps DECAY^n and the sample takes the rest.
+        stats.record(pair("m", "schema"), failed(2));
+        let after_one = stats.snapshot()[0].stats;
+        assert!(
+            nearly(after_one.first_pass, DECAY),
+            "{}",
+            after_one.first_pass
+        );
+        for _ in 0..2 {
+            stats.record(pair("m", "schema"), failed(2));
+        }
+        let later = stats.snapshot()[0].stats;
+        let three_steps = DECAY * DECAY * DECAY;
+        assert!(
+            nearly(later.first_pass, three_steps),
+            "{}",
+            later.first_pass
+        );
+        assert!(
+            nearly(later.extra_calls, (1.0 - three_steps) * 2.0),
+            "{}",
+            later.extra_calls
+        );
+        assert_eq!(later.requests, 4);
+
+        // Another pair carries its own history.
+        stats.record(pair("m", "consensus"), passed());
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(
+            (snapshot[1].model.as_str(), snapshot[1].task_family.as_str()),
+            ("m", "schema")
+        );
+        assert!(nearly(snapshot[1].stats.first_pass, three_steps));
+        assert!(nearly(snapshot[0].stats.first_pass, 1.0));
+    }
+
+    #[test]
+    fn unit__record__the_257th_pair_evicts_the_one_updated_longest_ago() {
+        let mut stats = AdaptiveStats::default();
+        for index in 0..MAX_ENTRIES {
+            stats.record(pair("m", &index.to_string()), passed());
+        }
+        assert_eq!(stats.len(), MAX_ENTRIES);
+        let families = |stats: &AdaptiveStats| -> Vec<String> {
+            stats
+                .snapshot()
+                .iter()
+                .map(|entry| entry.task_family.clone())
+                .collect()
+        };
+
+        // Touch the first pair, so the second is now the one updated
+        // longest ago, then let a new pair arrive.
+        stats.record(pair("m", "0"), passed());
+        stats.record(pair("m", &MAX_ENTRIES.to_string()), passed());
+        assert_eq!(stats.len(), MAX_ENTRIES, "the cap holds");
+        let kept = families(&stats);
+        assert!(
+            !kept.iter().any(|family| family == "1"),
+            "the pair updated longest ago leaves"
+        );
+        assert!(
+            kept.iter().any(|family| family == "0"),
+            "the touched pair stays"
+        );
+        assert!(
+            kept.iter().any(|family| family == &MAX_ENTRIES.to_string()),
+            "the new pair stays"
+        );
+
+        // The next arrival takes the next oldest.
+        stats.record(pair("m", &(MAX_ENTRIES + 1).to_string()), passed());
+        let kept = families(&stats);
+        assert_eq!(kept.len(), MAX_ENTRIES);
+        assert!(!kept.iter().any(|family| family == "2"));
+        assert!(
+            kept.iter()
+                .any(|family| family == &(MAX_ENTRIES + 1).to_string())
+        );
+    }
+
+    #[test]
+    fn unit__record__agreement_averages_only_over_votes() {
+        let mut stats = AdaptiveStats::default();
+        stats.record(pair("m", "consensus"), passed());
+        assert_eq!(stats.snapshot()[0].stats.agreement, None, "no vote yet");
+
+        // A split vote starts the average at zero; a request without a
+        // vote leaves it where it is.
+        let split = RequestOutcome {
+            agreement: Some(false),
+            ..passed()
+        };
+        stats.record(pair("m", "consensus"), split);
+        assert!(nearly(agreement_of(&stats), 0.0));
+        stats.record(pair("m", "consensus"), passed());
+        assert!(nearly(agreement_of(&stats), 0.0));
+        assert_eq!(stats.snapshot()[0].stats.requests, 3);
+
+        // One agreeing vote moves it by exactly one step.
+        let agreed = RequestOutcome {
+            agreement: Some(true),
+            ..passed()
+        };
+        stats.record(pair("m", "consensus"), agreed);
+        assert!(nearly(agreement_of(&stats), 1.0 - DECAY));
+    }
+
+    #[test]
+    fn unit__snapshot__lists_pairs_in_key_order_with_flat_counters() {
+        let mut stats = AdaptiveStats::default();
+        assert!(stats.is_empty());
+        assert!(stats.snapshot().is_empty());
+        stats.record(pair("b", "schema"), passed());
+        stats.record(pair("a", "verifier"), passed());
+        stats.record(pair("a", "consensus"), passed());
+
+        let snapshot = stats.snapshot();
+        let order: Vec<(&str, &str)> = snapshot
+            .iter()
+            .map(|entry| (entry.model.as_str(), entry.task_family.as_str()))
+            .collect();
+        assert_eq!(
+            order,
+            [("a", "consensus"), ("a", "verifier"), ("b", "schema")]
+        );
+
+        let json = serde_json::to_value(&snapshot).expect("snapshot serializes");
+        let first = &json.as_array().expect("a list")[0];
+        let mut keys: Vec<&str> = first
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "agreement",
+                "decompose_used",
+                "extra_calls",
+                "first_pass",
+                "model",
+                "repair_gained",
+                "repairs",
+                "requests",
+                "samples",
+                "task_family",
+                "think_used",
+            ]
+        );
+        assert_eq!(first["model"], "a");
+        assert_eq!(first["task_family"], "consensus");
+        assert_eq!(first["requests"], json!(1));
+        assert_eq!(first["first_pass"], json!(1.0));
+        assert_eq!(first["agreement"], serde_json::Value::Null);
+        assert_eq!(stats.len(), 3);
+    }
+}

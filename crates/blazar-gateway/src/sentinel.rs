@@ -1464,6 +1464,49 @@ impl Sentinel {
     pub(crate) fn schema_check(&self, schema: &Value, instance: &Value) -> Option<String> {
         self.schema_violation(schema, instance)
     }
+
+    /// Pure probe for the adaptive checks (no detection recording, no
+    /// commit): the shared predicates over one buffered body, keeping
+    /// the soft codes `judge` drops (an empty reply, reasoning without
+    /// an answer) and the answer text and finish reason beside them.
+    pub fn inspect(&self, ctx: &RequestCtx, body: &[u8], status: u16) -> Inspection {
+        let mut acc = Accum::default();
+        if let Ok(value) = serde_json::from_slice::<Value>(body) {
+            if ctx.route == "openai-responses" {
+                acc.apply_responses(&value);
+            } else {
+                acc.apply(&value);
+            }
+        }
+        let detections = self.finalize(ctx, &acc, status);
+        let answer = if acc.content.is_empty() {
+            acc.text
+        } else {
+            acc.content
+        };
+        Inspection {
+            status,
+            finish: acc.finish,
+            answer,
+            detections,
+        }
+    }
+}
+
+/// One buffered answer as the shared detection predicates saw it. Built
+/// by `Sentinel::inspect`; the adaptive checks read it so that every
+/// check judges the same reading of a body.
+#[derive(Debug, Clone)]
+pub struct Inspection {
+    /// HTTP status the engine answered with.
+    pub status: u16,
+    /// Engine `finish_reason` of the last choice read.
+    pub finish: Option<String>,
+    /// Answer text: `message.content`, or the legacy completions `text`
+    /// when the content is empty.
+    pub answer: String,
+    /// Every detection the shared predicates raised.
+    pub detections: Vec<Detection>,
 }
 
 /// Assemble the finalized record (shared by the async analyzer and the

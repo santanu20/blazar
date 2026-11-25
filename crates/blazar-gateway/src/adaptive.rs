@@ -18,7 +18,9 @@ use axum::http::HeaderMap;
 use serde_json::Value;
 
 pub mod budget;
+pub mod checks;
 pub mod router;
+pub mod stats;
 
 pub(crate) const HEADER: &str = "x-blazar-adaptive";
 const MAX_TOOL_ROUNDS: usize = 6;
