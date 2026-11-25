@@ -30,7 +30,6 @@ pub mod sse;
 pub mod stats;
 pub mod transport;
 pub mod verifier;
-
 pub(crate) const HEADER: &str = "x-blazar-adaptive";
 /// Per-request budget ceilings (`X-Blazar-Adaptive-Budget`): the caller
 /// may tighten the server's ceilings, never loosen them.
@@ -255,6 +254,52 @@ pub(crate) fn error(
             serde_json::to_vec(&body).expect("a JSON error body always serializes"),
         ))
         .expect("the status and content-type are constant, valid header values")
+}
+
+/// `GET /api/adaptive/stats`: the adaptive runtime as JSON (v2 §9) -
+/// the per-(model, task family) averages the learned gate reads, plus
+/// the evaluator-endpoint breaker states. Model names and evaluator
+/// endpoints are control-plane data, so this follows `/api/mcp`'s key
+/// policy: an unscoped admin key when keys exist, the open gateway
+/// otherwise. Bearer authentication itself rides the shared `/api`
+/// middleware like every sibling endpoint.
+pub async fn stats_api(
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::state::AppState>>,
+    key_ext: Option<axum::extract::Extension<crate::keys::KeyCtx>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    if let Err((code, msg)) = crate::keys::control_plane_authorized(&state.keys, key_ext.as_deref())
+    {
+        return crate::error_response(code, &msg);
+    }
+    // A poisoned recorder lock is a failure to observe, not an empty
+    // statistic: an empty list would read as "no adaptive traffic
+    // ever", which is the one thing this endpoint must never claim
+    // when it did not look.
+    let Some(pairs) = state.adaptive_runtime.snapshot() else {
+        return crate::error_response(
+            500,
+            "adaptive statistics are unavailable: a panic left the recorder lock poisoned",
+        );
+    };
+    let breakers: std::collections::BTreeMap<String, Value> = state
+        .adaptive_runtime
+        .eval()
+        .breakers()
+        .into_iter()
+        .map(|(endpoint, snapshot)| {
+            (
+                endpoint,
+                serde_json::to_value(snapshot).unwrap_or_else(|_| serde_json::json!({})),
+            )
+        })
+        .collect();
+    axum::Json(serde_json::json!({
+        "object": "blazar.adaptive.stats",
+        "pairs": pairs,
+        "breakers": breakers,
+    }))
+    .into_response()
 }
 
 #[allow(clippy::result_large_err)] // Admission failures use the gateway's standard Axum response.

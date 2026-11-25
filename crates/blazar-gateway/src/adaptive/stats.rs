@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+use super::router::learned::LearnedGate;
+
 /// Pairs kept before the oldest one leaves.
 pub const MAX_ENTRIES: usize = 256;
 
@@ -43,6 +45,10 @@ pub struct RequestOutcome {
     /// `Some(true)` when a vote agreed, `Some(false)` when it split,
     /// `None` when none was taken.
     pub agreement: Option<bool>,
+    /// A stage rescued the request: the repair was accepted, or a
+    /// resample (a passing sample, or a consensus plurality) replaced
+    /// the first answer. This is the numerator of `gain`.
+    pub rescued: bool,
     /// The request ran a thinking re-ask.
     pub think_used: bool,
     /// The request decomposed its input.
@@ -67,6 +73,13 @@ pub struct FamilyStats {
     pub samples: f64,
     /// Share of votes that agreed; `None` until the pair takes one.
     pub agreement: Option<f64>,
+    /// Gain derivation: the share of adaptive requests that a stage
+    /// rescued - the repair was accepted, or a resample replaced the
+    /// baseline (a passing sample, or a consensus plurality) - divided
+    /// by the adaptive requests recorded for the pair. It is the number
+    /// the learned gate reads: extra calls bought a better answer this
+    /// often, so a pair near zero should stop paying for them.
+    pub gain: f64,
     /// Share of requests that ran a thinking re-ask.
     pub think_used: f64,
     /// Share of requests that decomposed their input.
@@ -88,6 +101,7 @@ impl FamilyStats {
                 repair_gained: flag(outcome.repair_gained),
                 samples: f64::from(outcome.samples),
                 agreement: outcome.agreement.map(flag),
+                gain: flag(outcome.rescued),
                 think_used: flag(outcome.think_used),
                 decompose_used: flag(outcome.decompose_used),
                 extra_calls: f64::from(outcome.extra_calls),
@@ -106,6 +120,7 @@ impl FamilyStats {
                 None => sample,
             });
         }
+        self.gain = step(self.gain, flag(outcome.rescued));
         self.think_used = step(self.think_used, flag(outcome.think_used));
         self.decompose_used = step(self.decompose_used, flag(outcome.decompose_used));
         self.extra_calls = step(self.extra_calls, f64::from(outcome.extra_calls));
@@ -178,6 +193,22 @@ impl AdaptiveStats {
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// The learned-gate reading for one pair: the gain it measured and
+    /// the request count that gain rests on. `None` while the pair is a
+    /// cold start - the router then runs at full size. The lookup is
+    /// exact: a pair recorded under another family never gates this one.
+    #[must_use]
+    pub fn gate(&self, model: &str, task_family: &str) -> Option<LearnedGate> {
+        let entry = self.entries.get(&StatsKey {
+            model: model.to_string(),
+            task_family: task_family.to_string(),
+        })?;
+        Some(LearnedGate {
+            gain: entry.stats.gain,
+            samples: entry.stats.requests,
+        })
     }
 
     /// True when no pair is held.
@@ -395,6 +426,7 @@ mod tests {
                 "decompose_used",
                 "extra_calls",
                 "first_pass",
+                "gain",
                 "model",
                 "repair_gained",
                 "repairs",
@@ -408,7 +440,67 @@ mod tests {
         assert_eq!(first["task_family"], "consensus");
         assert_eq!(first["requests"], json!(1));
         assert_eq!(first["first_pass"], json!(1.0));
+        assert_eq!(first["gain"], json!(0.0));
         assert_eq!(first["agreement"], serde_json::Value::Null);
         assert_eq!(stats.len(), 3);
+    }
+
+    #[test]
+    fn unit__record__gain_averages_the_rescued_share() {
+        let mut stats = AdaptiveStats::default();
+        // A rescued request seeds the average at one.
+        stats.record(
+            pair("m", "schema"),
+            RequestOutcome {
+                rescued: true,
+                ..passed()
+            },
+        );
+        assert!(nearly(stats.snapshot()[0].stats.gain, 1.0));
+        // Three unrepaired, unrescued requests decay it toward zero.
+        for _ in 0..3 {
+            stats.record(pair("m", "schema"), passed());
+        }
+        let decayed = DECAY * DECAY * DECAY;
+        assert!(
+            nearly(stats.snapshot()[0].stats.gain, decayed),
+            "{}",
+            stats.snapshot()[0].stats.gain
+        );
+        // A repair-gained request is a rescue by definition (the
+        // controller sets `rescued` alongside `repair_gained`).
+        let mut stats = AdaptiveStats::default();
+        stats.record(
+            pair("m", "schema"),
+            RequestOutcome {
+                repair_gained: true,
+                rescued: true,
+                ..failed(1)
+            },
+        );
+        assert!(nearly(stats.snapshot()[0].stats.gain, 1.0));
+        // A plain first-pass never counts as a rescue.
+        let mut stats = AdaptiveStats::default();
+        stats.record(pair("m", "schema"), passed());
+        assert!(nearly(stats.snapshot()[0].stats.gain, 0.0));
+    }
+
+    #[test]
+    fn unit__gate__reads_one_pair_and_cold_starts_read_none() {
+        let mut stats = AdaptiveStats::default();
+        assert_eq!(stats.gate("m", "schema"), None, "no pair yet");
+        stats.record(
+            pair("m", "schema"),
+            RequestOutcome {
+                rescued: true,
+                ..passed()
+            },
+        );
+        let gate = stats.gate("m", "schema").expect("the pair is held");
+        assert!(nearly(gate.gain, 1.0));
+        assert_eq!(gate.samples, 1);
+        // Another family, even on the same model, is a different pair.
+        assert_eq!(stats.gate("m", "consensus"), None);
+        assert_eq!(stats.gate("other", "schema"), None);
     }
 }

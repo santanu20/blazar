@@ -152,3 +152,59 @@ fn e2e__config_set_invalid_scalar_no_misleading_hint() {
         .stderr(predicates::str::contains("rejected, file unchanged"))
         .stderr(predicates::str::contains("hint").not());
 }
+
+/// The `[adaptive]` section's knobs round-trip through `config set`:
+/// dotted keys land inside their table (not appended into whatever
+/// table the file ends with), the enum knob teaches on a bad value,
+/// and bounds reject out-of-range integers with the file unchanged.
+#[test]
+fn e2e__config_set_adaptive_knobs_land_in_the_table_and_validate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_root = tmp.path();
+    seed(cfg_root);
+
+    // The mode switch: a string enum inside the [adaptive] table.
+    blazar(cfg_root)
+        .args(["config", "set", "adaptive.mode", "deep"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("adaptive.mode = \"deep\""));
+    let raw = std::fs::read_to_string(cfg_root.join("blazar/config.toml")).unwrap();
+    let table_pos = raw.find("[adaptive]").expect("the [adaptive] table exists");
+    let key_pos = raw.rfind("mode = \"deep\"").expect("the key was written");
+    assert!(
+        key_pos > table_pos,
+        "the key must land inside its table, not the file tail:\n{raw}"
+    );
+    // The next config command must still work and read it back.
+    blazar(cfg_root)
+        .args(["config", "get", "adaptive.mode"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("deep"));
+
+    // A bounded integer knob replaces its own line.
+    blazar(cfg_root)
+        .args(["config", "set", "adaptive.max_extra_calls", "12"])
+        .assert()
+        .success();
+    let raw = std::fs::read_to_string(cfg_root.join("blazar/config.toml")).unwrap();
+    assert_eq!(raw.matches("max_extra_calls =").count(), 1, "{raw}");
+    assert!(raw.contains("max_extra_calls = 12"));
+
+    // Validation: a bad enum value and an out-of-range integer are both
+    // rejected with the file unchanged.
+    let before = std::fs::read_to_string(cfg_root.join("blazar/config.toml")).unwrap();
+    blazar(cfg_root)
+        .args(["config", "set", "adaptive.mode", "swarm"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("rejected, file unchanged"));
+    blazar(cfg_root)
+        .args(["config", "set", "adaptive.max_extra_calls", "99"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("rejected, file unchanged"));
+    let after = std::fs::read_to_string(cfg_root.join("blazar/config.toml")).unwrap();
+    assert_eq!(before, after, "rejected sets must not mutate the file");
+}

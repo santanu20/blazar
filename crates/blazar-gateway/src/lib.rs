@@ -744,6 +744,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/failover/{chain}/pin", post(failover::pin))
         .route("/api/failover/{chain}/unpin", post(failover::unpin))
         .route("/api/mcp", get(mcp::mcp_status))
+        // Adaptive runtime statistics (v2 §9): the learned pairs plus
+        // the evaluator breakers, under /api/mcp's control-plane key
+        // policy.
+        .route("/api/adaptive/stats", get(adaptive::stats_api))
         .route("/api/fabric", get(fabric::fabric))
         .route("/api/quantiles", get(quantiles::quantiles))
         .route("/api/engines", get(engines::engines))

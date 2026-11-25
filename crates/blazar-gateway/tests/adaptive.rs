@@ -539,7 +539,7 @@ async fn e2e__schema_violation_is_repaired_once_with_the_detail_quoted() {
         );
     }
     // One outcome per adaptive request lands in the runtime's
-    // statistics (no endpoint yet - pass D1's surface).
+    // statistics (the stats endpoint's own pins are below).
     let snapshot = ts
         .state
         .adaptive_runtime
@@ -1369,4 +1369,176 @@ async fn e2e__streaming_local_auto_direct_only_is_byte_identical_legacy() {
     );
     assert!(baseline.receipt.is_empty());
     assert!(adaptive.receipt.is_empty());
+}
+
+/// 20. The stats endpoint: pairs and evaluator breakers as JSON, under
+/// the `/api` family's key policy (admin reads, a scoped inference key
+/// is refused, a missing key is a 401 from the shared middleware).
+#[tokio::test]
+async fn e2e__stats_endpoint_serves_pairs_and_breakers_under_the_key_policy() {
+    let verifier = spawn_scripted(vec![Reply::json(
+        "500 Internal Server Error",
+        String::new(),
+    )]);
+    let remote = spawn_scripted(vec![Reply::completion("60 minutes")]);
+    let mut cfg = auto_config();
+    cfg.reasoning_verifier = Some(blazar_core::ReasoningVerifierConfig {
+        url: format!("{}/score", verifier.base),
+        ..blazar_core::ReasoningVerifierConfig::default()
+    });
+    let cfg = with_remote(cfg, "far", &remote.base);
+    let ts = start(cfg).await;
+    // One adaptive request: the contract passes, the verifier abstains
+    // (its endpoint answered 500), and the pair + the breaker entry
+    // both land in the runtime.
+    let outcome = chat(&ts.base, &plain_request(UNIT_PROMPT), &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(verifier.calls(), 1);
+
+    let admin = client()
+        .get(format!("{}/api/adaptive/stats", ts.base))
+        .bearer_auth("plm_admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin.status(), reqwest::StatusCode::OK);
+    let stats: Value = admin.json().await.unwrap();
+    assert_eq!(stats["object"], json!("blazar.adaptive.stats"));
+    let pairs = stats["pairs"].as_array().expect("pairs is a list");
+    assert_eq!(pairs.len(), 1, "one (model, family) pair: {stats}");
+    assert_eq!(pairs[0]["model"], json!("far:m1"));
+    assert_eq!(pairs[0]["task_family"], json!("schema"));
+    assert_eq!(pairs[0]["requests"], json!(1));
+    assert_eq!(pairs[0]["first_pass"], json!(1.0));
+    assert_eq!(pairs[0]["gain"], json!(0.0), "nothing rescued the answer");
+    let breakers = stats["breakers"]
+        .as_object()
+        .expect("breakers is an object");
+    let endpoint = format!("{}/score", verifier.base);
+    let breaker = breakers
+        .get(&endpoint)
+        .unwrap_or_else(|| panic!("breaker entry for {endpoint}: {stats}"));
+    assert_eq!(breaker["state"], json!("closed"));
+    assert_eq!(breaker["failures"], json!(1));
+
+    // A model-scoped key is control-plane refused; a missing key is the
+    // middleware's 401.
+    let scoped = client()
+        .get(format!("{}/api/adaptive/stats", ts.base))
+        .bearer_auth("plm_ci")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(scoped.status(), reqwest::StatusCode::FORBIDDEN);
+    let unauthenticated = client()
+        .get(format!("{}/api/adaptive/stats", ts.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated.status(), reqwest::StatusCode::UNAUTHORIZED);
+}
+
+/// 21. The pass-B skip: `headroom::snapshot` reads live state off a
+/// real `AppState` - an idle gateway has no queue and no TTFT sample,
+/// a warm model has both a slot reading and a fresh TTFT.
+#[tokio::test]
+async fn e2e__headroom_snapshot_reads_live_state_off_the_app_state() {
+    let ts = start(deep_config()).await;
+    let idle = blazar_gateway::adaptive::router::headroom::snapshot(&ts.state, "m1");
+    assert_eq!(idle.queue_depth, 0, "nothing is parked at rest");
+    assert_eq!(idle.slot_headroom, 0, "no resident instance yet");
+    assert_eq!(idle.parallel, 0, "fewer than two free slots: no capacity");
+    assert_eq!(idle.reason, Some("headroom"));
+    assert_eq!(idle.host_pressure, "normal");
+    assert_eq!(idle.ttft, None, "no sample yet");
+    assert_eq!(idle.request_load, 0);
+
+    // One warm request: the model is resident and a TTFT sample lands.
+    let outcome = chat(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "stream": false,
+            "messages": [{"role": "user", "content": "warm the lane"}],
+        }),
+        &[],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    let warm = blazar_gateway::adaptive::router::headroom::snapshot(&ts.state, "m1");
+    assert_eq!(warm.queue_depth, 0);
+    assert!(
+        warm.slot_headroom >= 1,
+        "the resident Ready instance has a free slot: {warm:?}"
+    );
+    let ttft = warm.ttft.expect("the warm request left a TTFT sample");
+    assert!(
+        ttft.within_target(),
+        "the stub answers inside the target: {ttft:?}"
+    );
+    // The structural fields survive the round trip.
+    assert_eq!(warm.host_pressure, "normal");
+    assert_eq!(warm.request_load, 0, "the request finished");
+}
+
+/// 22. Learned gating end to end (v3 §2): a deep-consensus pair whose
+/// vote never changes the answer measures zero gain; once the sample
+/// floor is past, the router strips the vote, the burst disappears and
+/// the receipt says the statistics did it.
+#[tokio::test]
+async fn e2e__learned_gating_strips_the_vote_once_the_gain_measures_zero() {
+    let ts = start(deep_config()).await;
+    let request = json!({
+        "model": "m1",
+        "stream": false,
+        "messages": [{"role": "user", "content": "settled answer"}],
+    });
+    // The stub is deterministic: every vote agrees at 2/2 and the first
+    // answer always stands - a rescue never happens. MIN_SAMPLES is 30,
+    // so the 31st request is the first one the gate may judge.
+    let floor = blazar_gateway::adaptive::router::learned::MIN_SAMPLES;
+    for _ in 0..floor {
+        let outcome = chat(&ts.base, &request, &[]).await;
+        assert_eq!(outcome.status, reqwest::StatusCode::OK);
+        assert!(
+            outcome.receipt.contains("agreement=2/2"),
+            "the vote ran: {}",
+            outcome.receipt
+        );
+    }
+    let gate = ts
+        .state
+        .adaptive_runtime
+        .gate("m1", "consensus")
+        .expect("the pair is measured by now");
+    assert_eq!(gate.samples, floor);
+    assert!(
+        gate.gain < 0.01,
+        "the vote never rescued anything: {gate:?}"
+    );
+
+    let gated = chat(&ts.base, &request, &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(gated.status, reqwest::StatusCode::OK);
+    for expected in [
+        "route=direct",
+        "route_reason=no_trusted_check,deep_consensus,learned_no_gain",
+        "budget_source=learned",
+        "gain=yes",
+        "calls=1",
+        "stop=first_pass",
+    ] {
+        assert!(
+            gated.receipt.contains(expected),
+            "the gated receipt must contain {expected}: {}",
+            gated.receipt
+        );
+    }
+    assert!(
+        !gated.receipt.contains("agreement="),
+        "no vote was taken: {}",
+        gated.receipt
+    );
 }

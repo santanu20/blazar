@@ -7,6 +7,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::eval::EvalHttp;
+use super::router::learned::LearnedGate;
 use super::stats::{AdaptiveStats, FamilySnapshot, RequestOutcome, StatsKey};
 
 /// Request-scoped statistics plus the shared evaluator transport, all
@@ -55,6 +56,19 @@ impl AdaptiveRuntime {
     pub fn snapshot(&self) -> Option<Vec<FamilySnapshot>> {
         self.stats.lock().ok().map(|stats| stats.snapshot())
     }
+
+    /// The learned-gate reading the router sizes one request's burst
+    /// from (v3 §2). `None` while the pair is a cold start or a reader
+    /// holds a poisoned lock - the same recovery posture as
+    /// [`Self::snapshot`]: statistics can only shrink a plan, so
+    /// reading none is the safe default.
+    #[must_use]
+    pub fn gate(&self, model: &str, task_family: &str) -> Option<LearnedGate> {
+        self.stats
+            .lock()
+            .ok()
+            .and_then(|stats| stats.gate(model, task_family))
+    }
 }
 
 impl Default for AdaptiveRuntime {
@@ -100,5 +114,22 @@ mod tests {
         // has no breaker state because no evaluator was contacted yet.
         let runtime = AdaptiveRuntime::new();
         assert_eq!(runtime.eval().breaker("https://eval.example/score"), None);
+    }
+
+    #[test]
+    fn unit__runtime__hands_the_router_the_gate_for_one_pair() {
+        let runtime = AdaptiveRuntime::new();
+        assert_eq!(runtime.gate("m", "schema"), None, "cold start");
+        runtime.record(
+            pair("m", "schema"),
+            RequestOutcome {
+                rescued: true,
+                ..RequestOutcome::default()
+            },
+        );
+        let gate = runtime.gate("m", "schema").expect("the pair is held");
+        assert!((gate.gain - 1.0).abs() < 1e-12);
+        assert_eq!(gate.samples, 1);
+        assert_eq!(runtime.gate("m", "consensus"), None);
     }
 }

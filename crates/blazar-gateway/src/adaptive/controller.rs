@@ -27,6 +27,7 @@ use super::budget::BudgetCeilings;
 use super::checks::{self, Check, SchemaRequest, Verdict};
 use super::router::features;
 use super::router::headroom::Headroom;
+use super::router::learned::LearnedGate;
 use super::router::{self, FirstAttempt, ModelCapabilities, RouteContext, RoutePlan, Stage};
 use super::stats::{RequestOutcome, StatsKey};
 use super::transport::{BufferedResponse, ChatRound};
@@ -335,6 +336,10 @@ struct AdaptiveReceipt {
     stage: &'static str,
     selection: String,
     agreement: Option<(u32, u32)>,
+    /// `yes` when the learned gate scaled this request's burst, `no`
+    /// when the pair was measured and kept its full size, `n/a` on a
+    /// cold start (v3 §4).
+    gain: &'static str,
     stop: &'static str,
     elapsed_ms: u64,
 }
@@ -366,12 +371,10 @@ impl AdaptiveReceipt {
         if let Some((votes, samples)) = self.agreement {
             let _ = write!(out, " agreement={votes}/{samples}");
         }
-        // Learned gating arrives with pass D1; until then the burst was
-        // never scaled by statistics.
         let _ = write!(
             out,
-            " gain=n/a stop={} elapsed_ms={}",
-            self.stop, self.elapsed_ms
+            " gain={} stop={} elapsed_ms={}",
+            self.gain, self.stop, self.elapsed_ms
         );
         out
     }
@@ -408,12 +411,28 @@ impl Sample {
     }
 }
 
+/// The task family a request runs under: the vocabulary the statistics
+/// and the learned gate key on (v3 §5). Derived from the request's
+/// shape - never from its outcome - so one pair's numbers stay
+/// comparable. `schema` pairs carry a trusted check, `consensus` pairs
+/// are deep votes, `plain` pairs are everything else.
+pub(crate) fn family_for(mode: Mode, trusted_check: bool) -> &'static str {
+    if trusted_check {
+        "schema"
+    } else if mode == Mode::Deep {
+        "consensus"
+    } else {
+        "plain"
+    }
+}
+
 /// The router context for the pre-answer plan (v3 §2,
 /// `FirstAttempt::Pending`), resolved from the same inputs wherever
 /// the plan question is asked. The lane's streaming-acceptance probe
 /// and the controller's own draw must never disagree about what a
 /// request may do; only the headroom reading differs between them, and
 /// the ladder's stages never depend on it (only the burst size does).
+/// `learned` is the pair's gate reading; `None` on a cold start.
 fn pending_context<'a>(
     config: &blazar_core::Config,
     mode: Mode,
@@ -421,6 +440,7 @@ fn pending_context<'a>(
     features: &'a features::RequestFeatures,
     verifier_configured: bool,
     headroom: Headroom,
+    learned: Option<LearnedGate>,
 ) -> RouteContext<'a> {
     RouteContext {
         mode: AdaptiveMode::from(mode),
@@ -437,8 +457,7 @@ fn pending_context<'a>(
             usable_context_tokens: None,
         },
         headroom,
-        // Learned gating is pass D1's consumer; C1 only records.
-        learned: None,
+        learned,
         first_attempt: FirstAttempt::Pending,
         verifier_configured,
         prm_calibrated: config
@@ -446,6 +465,20 @@ fn pending_context<'a>(
             .as_ref()
             .is_some_and(|prm| prm.calibration_id.is_some()),
     }
+}
+
+/// The learned-gate reading for one request's pair: the (model, task
+/// family) the outcome will be recorded under, so the plan and the
+/// recording always agree on which pair is being measured.
+fn gate_for(
+    state: &Arc<AppState>,
+    model: &str,
+    mode: Mode,
+    trusted_check: bool,
+) -> Option<LearnedGate> {
+    state
+        .adaptive_runtime
+        .gate(model, family_for(mode, trusted_check))
 }
 
 /// Whether a streaming chat request enters the controller (v3 §3): a
@@ -472,6 +505,14 @@ pub(crate) fn streaming_enters_controller(
         .reasoning_verifier
         .as_ref()
         .is_some_and(|v| HttpVerifier::from_config(v, state.adaptive_runtime.eval()).is_ok());
+    // The same learned gate the controller's own draw reads: a pair
+    // whose measured gain is about zero has its vote stripped from the
+    // ladder, which can turn the plan Direct-only - the streaming
+    // probe must agree before it routes the request into the buffered
+    // controller.
+    let model = request.get("model").and_then(Value::as_str).unwrap_or("");
+    let trusted_check = features.schema_requested() || verifier_configured;
+    let learned = gate_for(state, model, mode, trusted_check);
     let ctx = pending_context(
         &config,
         mode,
@@ -479,6 +520,7 @@ pub(crate) fn streaming_enters_controller(
         &features,
         verifier_configured,
         router::headroom::derive(0, u32::MAX, 0, None, "normal"),
+        learned,
     );
     !router::plan(&ctx).is_direct_only()
 }
@@ -517,6 +559,7 @@ pub(crate) async fn run(
         None => None,
     };
     let trusted_check = schema_request.is_some() || verifier.is_some();
+    let learned = gate_for(state, model, mode, trusted_check);
     let ctx = pending_context(
         &config,
         mode,
@@ -524,10 +567,21 @@ pub(crate) async fn run(
         &features,
         verifier.is_some(),
         headroom,
+        learned,
     );
     let mut plan = router::plan(&ctx);
     let deadline = started + Duration::from_millis(plan.budget.deadline_ms);
 
+    // The receipt's gain flag (v3 §4): `yes` only when the learned gate
+    // bound the budget, `no` when the pair was measured and its full
+    // burst stood, `n/a` on a cold start.
+    let gain = if plan.budget_source == super::budget::source::LEARNED {
+        "yes"
+    } else if learned.is_some_and(|gate| gate.samples >= super::router::learned::MIN_SAMPLES) {
+        "no"
+    } else {
+        "n/a"
+    };
     let mut receipt = AdaptiveReceipt {
         mode: mode.as_str(),
         route: vec!["direct"],
@@ -539,6 +593,7 @@ pub(crate) async fn run(
         stage: "direct",
         selection: Selection::FirstAttempt.as_str(),
         agreement: None,
+        gain,
         stop: Stop::FirstPass.as_str(),
         elapsed_ms: 0,
     };
@@ -546,8 +601,34 @@ pub(crate) async fn run(
     // ---- first attempt: the adapter's existing buffered round ----
     let first = match round_within(transport, request, deadline).await {
         Round::Response(response) => response,
-        Round::Lane(response) => return Err(response),
+        Round::Lane(response) => {
+            record_terminal(
+                state,
+                model,
+                mode,
+                trusted_check,
+                Stop::RoundError,
+                0,
+                false,
+                false,
+                1,
+                0,
+            );
+            return Err(response);
+        }
         Round::Deadline => {
+            record_terminal(
+                state,
+                model,
+                mode,
+                trusted_check,
+                Stop::Deadline,
+                0,
+                false,
+                false,
+                1,
+                0,
+            );
             return Err(super::error(
                 axum::http::StatusCode::GATEWAY_TIMEOUT,
                 "adaptive inference hit its wall-clock deadline before the first answer arrived",
@@ -565,6 +646,18 @@ pub(crate) async fn run(
         // receipt saying the body was unreadable.
         receipt.stop = Stop::InvalidResponse.as_str();
         receipt.elapsed_ms = elapsed_ms(started);
+        record_terminal(
+            state,
+            model,
+            mode,
+            trusted_check,
+            Stop::InvalidResponse,
+            0,
+            false,
+            false,
+            calls,
+            0,
+        );
         return Ok(RunOutcome {
             response: first,
             receipt: receipt.render(),
@@ -591,9 +684,11 @@ pub(crate) async fn run(
     if message_has_tool_calls(&samples[0].body) {
         // Caller-owned function calls remain handoffs; the controller
         // does not execute them or mistake them for an answer.
-        return Ok(settle(
+        return Ok(settle_and_record(
             state,
             model,
+            mode,
+            trusted_check,
             request,
             samples,
             0,
@@ -604,14 +699,20 @@ pub(crate) async fn run(
             Selection::FirstAttempt,
             None,
             None,
+            0,
+            false,
+            calls,
+            0,
         ));
     }
     if !samples[0].response.status.is_success() {
         // The engine answered an error: repairing a dead engine wastes
         // the budget, so the answer is terminal (the PR's behaviour).
-        return Ok(settle(
+        return Ok(settle_and_record(
             state,
             model,
+            mode,
+            trusted_check,
             request,
             samples,
             0,
@@ -622,6 +723,10 @@ pub(crate) async fn run(
             Selection::FirstAttempt,
             None,
             None,
+            0,
+            false,
+            calls,
+            0,
         ));
     }
 
@@ -644,9 +749,11 @@ pub(crate) async fn run(
     } else if trusted_check || !plan.ladder.contains(&Stage::Parallel) {
         // Every check passed and no consensus vote is due: the first
         // response is the answer.
-        return Ok(settle(
+        return Ok(settle_and_record(
             state,
             model,
+            mode,
+            trusted_check,
             request,
             samples,
             0,
@@ -657,6 +764,10 @@ pub(crate) async fn run(
             Selection::FirstAttempt,
             None,
             None,
+            0,
+            false,
+            calls,
+            0,
         ));
     }
 
@@ -930,6 +1041,18 @@ pub(crate) async fn run(
                     // The search answer replaces the ladder's answer;
                     // its envelope is the last expansion response with
                     // the tree's answer installed.
+                    record_terminal(
+                        state,
+                        model,
+                        mode,
+                        trusted_check,
+                        stop,
+                        repairs,
+                        repair_gained,
+                        rescued_by(stop, repair_gained, selection),
+                        outcome.calls,
+                        extra_samples,
+                    );
                     return Ok(settle_with_answer(
                         state,
                         model,
@@ -954,9 +1077,11 @@ pub(crate) async fn run(
         }
     }
 
-    let outcome = settle(
+    Ok(settle_and_record(
         state,
         model,
+        mode,
+        trusted_check,
         request,
         samples,
         winner,
@@ -967,19 +1092,11 @@ pub(crate) async fn run(
         selection,
         agreement,
         search_receipt,
-    );
-    record_outcome(
-        state,
-        model,
-        mode,
-        trusted_check,
-        stop,
         repairs,
         repair_gained,
         calls,
         extra_samples,
-    );
-    Ok(outcome)
+    ))
 }
 
 /// The earliest contract-passing sample beyond the first that holds the
@@ -1005,10 +1122,13 @@ fn top_key_of(keys: &[Option<u64>]) -> Option<u64> {
 }
 
 /// Record one finished request into the (model, task family) averages
-/// (v3 §5). The family is derived from the request's shape, not its
-/// outcome, so one pair's numbers stay comparable.
+/// (v3 §5). Every adaptive request files exactly one outcome, whatever
+/// stop it ended on: the gain the learned gate reads is a share of
+/// recorded requests, so requests the controller could not save must
+/// count in the denominator. The family is derived from the request's
+/// shape, not its outcome, so one pair's numbers stay comparable.
 #[allow(clippy::too_many_arguments)] // one terminal recording; a struct would only relocate it
-fn record_outcome(
+fn record_terminal(
     state: &Arc<AppState>,
     model: &str,
     mode: Mode,
@@ -1016,6 +1136,7 @@ fn record_outcome(
     stop: Stop,
     repairs: u32,
     repair_gained: bool,
+    rescued: bool,
     calls: u32,
     samples_issued: u32,
 ) {
@@ -1025,13 +1146,7 @@ fn record_outcome(
         Stop::NoConsensus | Stop::NoCandidate => Some(false),
         _ => None,
     };
-    let task_family = if trusted_check {
-        "schema"
-    } else if mode == Mode::Deep {
-        "consensus"
-    } else {
-        "plain"
-    };
+    let task_family = family_for(mode, trusted_check);
     state.adaptive_runtime.record(
         StatsKey {
             model: model.to_string(),
@@ -1043,11 +1158,72 @@ fn record_outcome(
             repair_gained,
             samples: samples_issued,
             agreement,
+            rescued,
             think_used: false,
             decompose_used: false,
             extra_calls: calls.saturating_sub(1),
         },
     );
+}
+
+/// Gain derivation (v3 §5, documented on `FamilyStats::gain`): a stage
+/// rescued the request when the repair was accepted, or when a
+/// resample replaced the baseline - a passing sample, or a consensus
+/// plurality that replaced the first answer.
+fn rescued_by(stop: Stop, repair_gained: bool, selection: Selection) -> bool {
+    repair_gained || matches!(stop, Stop::Resampled) || selection == Selection::Consensus
+}
+
+/// Settle the run and file its one outcome. Every terminal path of
+/// [`run`] goes through here (or through [`record_terminal`] when
+/// there is no answer to settle), so a request counts exactly once.
+#[allow(clippy::too_many_arguments)] // settle plus its recording; a struct would only relocate it
+fn settle_and_record(
+    state: &Arc<AppState>,
+    model: &str,
+    mode: Mode,
+    trusted_check: bool,
+    request: &Value,
+    samples: Vec<Sample>,
+    winner: usize,
+    usage_total: Option<Value>,
+    receipt: AdaptiveReceipt,
+    started: Instant,
+    stop: Stop,
+    selection: Selection,
+    agreement: Option<(u32, u32)>,
+    search_receipt: Option<String>,
+    repairs: u32,
+    repair_gained: bool,
+    calls: u32,
+    extra_samples: u32,
+) -> RunOutcome {
+    record_terminal(
+        state,
+        model,
+        mode,
+        trusted_check,
+        stop,
+        repairs,
+        repair_gained,
+        rescued_by(stop, repair_gained, selection),
+        calls,
+        extra_samples,
+    );
+    settle(
+        state,
+        model,
+        request,
+        samples,
+        winner,
+        usage_total,
+        receipt,
+        started,
+        stop,
+        selection,
+        agreement,
+        search_receipt,
+    )
 }
 
 fn applicable_checks(schema: bool, verifier: bool) -> Vec<&'static str> {
@@ -1403,8 +1579,11 @@ pub(crate) fn patch_usage(body: &mut Value, usage: Option<Value>) {
 
 /// Append the assistant answer and one user turn that quotes the failed
 /// check's detail and asks for a corrected answer. The turn itself
-/// never contains an answer (v2 §6).
-fn append_revision_prompt(
+/// never contains an answer (v2 §6). One shared builder for every
+/// controller consumer - the evaluate-then-escalate loop and the
+/// mediated MCP tool loop - so the repair turn stays byte-identical
+/// wherever the gateway re-asks.
+pub(crate) fn append_revision_prompt(
     request: &mut Value,
     assistant_message: &Value,
     detail: Option<&str>,
@@ -1892,6 +2071,7 @@ pub(crate) mod tests {
             stage: "parallel",
             selection: "sample_1".into(),
             agreement: Some((2, 3)),
+            gain: "yes",
             stop: "resampled",
             elapsed_ms: 42,
         };
@@ -1907,7 +2087,7 @@ pub(crate) mod tests {
             "stage=parallel",
             "selection=sample_1",
             "agreement=2/3",
-            "gain=n/a",
+            "gain=yes",
             "stop=resampled",
             "elapsed_ms=42",
         ] {
@@ -1924,6 +2104,43 @@ pub(crate) mod tests {
             ..receipt
         };
         assert!(!without.render().contains("agreement="));
+    }
+
+    #[test]
+    fn unit__rescued_by__counts_repairs_and_replacements_only() {
+        // The gain numerator (v3 §5): the repair was accepted, or a
+        // resample replaced the baseline.
+        assert!(rescued_by(Stop::Repaired, true, Selection::Repair));
+        assert!(rescued_by(Stop::Resampled, false, Selection::Sample(2)));
+        assert!(rescued_by(Stop::Consensus, false, Selection::Consensus));
+        // A first answer that stands, a split vote, a search answer, or
+        // an outright failure is never a rescue.
+        assert!(!rescued_by(Stop::FirstPass, false, Selection::FirstAttempt));
+        assert!(!rescued_by(
+            Stop::NoConsensus,
+            false,
+            Selection::FirstAttempt
+        ));
+        assert!(!rescued_by(
+            Stop::NoCandidate,
+            false,
+            Selection::FirstAttempt
+        ));
+        assert!(!rescued_by(Stop::Consensus, false, Selection::FirstAttempt));
+        assert!(!rescued_by(
+            Stop::Search(crate::reasoning_search::StopReason::VerifiedAnswer),
+            false,
+            Selection::Search
+        ));
+        assert!(!rescued_by(Stop::Repaired, false, Selection::Repair));
+    }
+
+    #[test]
+    fn unit__family_for__names_the_statistic_pairs() {
+        assert_eq!(family_for(Mode::Auto, true), "schema");
+        assert_eq!(family_for(Mode::Deep, true), "schema");
+        assert_eq!(family_for(Mode::Deep, false), "consensus");
+        assert_eq!(family_for(Mode::Auto, false), "plain");
     }
 
     #[test]

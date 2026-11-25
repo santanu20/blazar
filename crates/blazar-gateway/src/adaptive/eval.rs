@@ -62,9 +62,9 @@ enum Breaker {
     HalfOpen,
 }
 
-/// Counters and state for one endpoint, as tests and the future stats
+/// Counters and state for one endpoint, as tests and the stats
 /// endpoint read them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct BreakerSnapshot {
     /// Current state as a stable label.
     pub state: &'static str,
@@ -193,6 +193,36 @@ impl EvalHttp {
             failures: entry.counters.failures,
             successes: entry.counters.successes,
         })
+    }
+
+    /// Every endpoint the base holds breaker state for, in endpoint
+    /// order, with the same counters [`Self::breaker`] reads. The stats
+    /// endpoint serves this so an operator can see a dead evaluator
+    /// without tailing logs.
+    #[must_use]
+    pub fn breakers(&self) -> Vec<(String, BreakerSnapshot)> {
+        let breakers = self
+            .breakers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out: Vec<(String, BreakerSnapshot)> = breakers
+            .iter()
+            .map(|(endpoint, entry)| {
+                (
+                    endpoint.clone(),
+                    BreakerSnapshot {
+                        state: breaker_label(&entry.breaker),
+                        consecutive_failures: entry.consecutive,
+                        state_changes: entry.counters.state_changes,
+                        rejected: entry.counters.rejected,
+                        failures: entry.counters.failures,
+                        successes: entry.counters.successes,
+                    },
+                )
+            })
+            .collect();
+        out.sort_by(|left, right| left.0.cmp(&right.0));
+        out
     }
 
     /// Whether the breaker lets a request through right now; a half-open
@@ -421,6 +451,25 @@ mod tests {
             base.breaker("https://a.example/score").map(|b| b.state),
             Some("open")
         );
+    }
+
+    #[test]
+    fn unit__breakers__lists_every_endpoint_in_endpoint_order() {
+        let base = EvalHttp::new();
+        assert!(base.breakers().is_empty(), "nothing contacted yet");
+        drive(&base, "https://b.example/score", 1, 0);
+        drive(&base, "https://a.example/score", 2, 0);
+        let listed = base.breakers();
+        let endpoints: Vec<&str> = listed
+            .iter()
+            .map(|(endpoint, _)| endpoint.as_str())
+            .collect();
+        assert_eq!(
+            endpoints,
+            ["https://a.example/score", "https://b.example/score"]
+        );
+        assert_eq!(listed[0].1.failures, 2);
+        assert_eq!(listed[1].1.failures, 1);
     }
 
     /// One request/response exchange against a throwaway local server.
