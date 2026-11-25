@@ -1031,6 +1031,13 @@ pub struct Config {
     /// when the response `calibration_id` matches this pinned value.
     #[serde(default)]
     pub reasoning_prm: Option<ReasoningPrmConfig>,
+    /// Optional independently hosted answer-verifier endpoint for the
+    /// adaptive trusted check. Protocol `blazar-answer-verifier-v1`: the
+    /// task text and the candidate answer are sent to the configured URL,
+    /// and the verdict (with bounded feedback) comes back. The API key is
+    /// read from the named environment variable and is never persisted.
+    #[serde(default)]
+    pub reasoning_verifier: Option<ReasoningVerifierConfig>,
     /// Adaptive inference router (`[adaptive]`): server ceilings and
     /// stage switches for spending extra model calls on one request.
     /// The default leaves every lane on its legacy path.
@@ -3538,6 +3545,34 @@ impl Default for ReasoningPrmConfig {
     }
 }
 
+/// Optional external answer-verification service for the adaptive
+/// trusted check. Protocol: POST JSON to url with
+/// `{protocol, task, answer}`; response JSON is
+/// `{verdict: "pass"|"fail", feedback?: string}`. A transport error, a
+/// non-200 status or an open circuit breaker reads as "unavailable",
+/// never as a failed answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReasoningVerifierConfig {
+    /// Absolute HTTPS endpoint or loopback HTTP endpoint.
+    pub url: String,
+    /// Environment variable name holding the bearer key; the key itself is
+    /// never stored in config.toml.
+    pub api_key_env: Option<String>,
+    /// Per-verification timeout in milliseconds. Must be in 100..=5000.
+    pub timeout_ms: u64,
+}
+
+impl Default for ReasoningVerifierConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            api_key_env: None,
+            timeout_ms: 750,
+        }
+    }
+}
+
 /// `[adaptive]` `mode`: the router switch for every chat request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -4403,6 +4438,7 @@ impl Default for Config {
             otlp_service: String::new(),
             remotes: Vec::new(),
             reasoning_prm: None,
+            reasoning_verifier: None,
             adaptive: AdaptiveConfig::default(),
             cache_type: String::new(),
             cache_type_k: String::new(),
@@ -5766,6 +5802,56 @@ impl Config {
                     "reasoning_prm.calibration_id must be 1..=128 ASCII letters, digits, _, - or ."
                         .into(),
                 ));
+            }
+        }
+        if let Some(verifier) = &self.reasoning_verifier {
+            // Same transport-safety rules as the PRM: an answer verifier
+            // receives task text, so its endpoint must not leak over
+            // cleartext LAN links and its key must come from the
+            // environment, never from the config file.
+            if verifier.url.trim().is_empty() {
+                return Err(CoreError::Config(
+                    "reasoning_verifier.url must be a non-empty absolute endpoint".into(),
+                ));
+            }
+            if !matches!(
+                remote_scheme_policy(&verifier.url),
+                RemoteSchemePolicy::HttpsOk | RemoteSchemePolicy::LoopbackHttpOk
+            ) {
+                return Err(CoreError::Config(
+                    "reasoning_verifier.url must use HTTPS or loopback HTTP; cleartext LAN/public endpoints are refused"
+                        .into(),
+                ));
+            }
+            let authority = verifier
+                .url
+                .split_once("://")
+                .map(|(_, rest)| rest.split('/').next().unwrap_or_default())
+                .unwrap_or_default();
+            if authority.contains('@') {
+                return Err(CoreError::Config(
+                    "reasoning_verifier.url must not embed credentials; use api_key_env".into(),
+                ));
+            }
+            if !(100..=5_000).contains(&verifier.timeout_ms) {
+                return Err(CoreError::Config(
+                    "reasoning_verifier.timeout_ms must be in 100..=5000".into(),
+                ));
+            }
+            if let Some(env_name) = verifier.api_key_env.as_deref() {
+                let mut chars = env_name.chars();
+                let first_is_valid = chars
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_uppercase() || ch == '_');
+                if env_name.len() > 128
+                    || !first_is_valid
+                    || !chars.all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
+                {
+                    return Err(CoreError::Config(
+                        "reasoning_verifier.api_key_env must be an environment-variable name (A-Z, 0-9, _)"
+                            .into(),
+                    ));
+                }
             }
         }
         let adaptive = &self.adaptive;
@@ -10055,6 +10141,125 @@ rpc_servers = "127.0.0.1:51001,127.0.0.1:51002"
             err.contains("unknown field") && err.contains("api_key"),
             "error must name the rejected field: {err}"
         );
+    }
+
+    #[test]
+    fn unit__validation__reasoning_verifier_requires_secure_endpoint_and_env_key() {
+        let verifier = ReasoningVerifierConfig {
+            url: "https://verify.example.net/v1/score".into(),
+            api_key_env: Some("BLAZAR_VERIFIER_KEY".into()),
+            timeout_ms: 1_000,
+        };
+        let cfg = Config {
+            reasoning_verifier: Some(verifier.clone()),
+            ..Config::default()
+        };
+        cfg.validate()
+            .expect("HTTPS verifier config should validate");
+
+        let encoded = toml::to_string(&cfg).expect("serialize config");
+        let decoded: Config = toml::from_str(&encoded).expect("deserialize config");
+        assert_eq!(decoded.reasoning_verifier.as_ref(), Some(&verifier));
+
+        let bad_url = Config {
+            reasoning_verifier: Some(ReasoningVerifierConfig {
+                url: "http://10.0.0.7:8000/score".into(),
+                ..verifier.clone()
+            }),
+            ..Config::default()
+        };
+        assert!(bad_url.validate().is_err());
+
+        let embedded_credentials = Config {
+            reasoning_verifier: Some(ReasoningVerifierConfig {
+                url: "https://user:secret@verify.example.net/score".into(),
+                ..verifier.clone()
+            }),
+            ..Config::default()
+        };
+        assert!(embedded_credentials.validate().is_err());
+
+        let invalid_env = Config {
+            reasoning_verifier: Some(ReasoningVerifierConfig {
+                api_key_env: Some("BLAZAR-VERIFIER-KEY".into()),
+                ..verifier.clone()
+            }),
+            ..Config::default()
+        };
+        assert!(invalid_env.validate().is_err());
+
+        let invalid_timeout = Config {
+            reasoning_verifier: Some(ReasoningVerifierConfig {
+                timeout_ms: 10_000,
+                ..verifier
+            }),
+            ..Config::default()
+        };
+        assert!(invalid_timeout.validate().is_err());
+    }
+
+    #[test]
+    fn unit__validation__reasoning_verifier_timeout_bounds_are_inclusive() {
+        let with_timeout_ms = |timeout_ms: u64| Config {
+            reasoning_verifier: Some(ReasoningVerifierConfig {
+                url: "https://verify.example.net/v1/score".into(),
+                timeout_ms,
+                ..ReasoningVerifierConfig::default()
+            }),
+            ..Config::default()
+        };
+        for timeout_ms in [100, 5_000] {
+            with_timeout_ms(timeout_ms)
+                .validate()
+                .unwrap_or_else(|e| panic!("timeout_ms {timeout_ms} must validate: {e}"));
+        }
+        for timeout_ms in [99, 5_001] {
+            let err = with_timeout_ms(timeout_ms)
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("reasoning_verifier.timeout_ms"),
+                "error must name timeout_ms for {timeout_ms}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn unit__validation__reasoning_verifier_loopback_http_endpoint_accepted() {
+        let cfg = Config {
+            reasoning_verifier: Some(ReasoningVerifierConfig {
+                url: "http://127.0.0.1:8080/score".into(),
+                ..ReasoningVerifierConfig::default()
+            }),
+            ..Config::default()
+        };
+        cfg.validate()
+            .unwrap_or_else(|e| panic!("loopback verifier endpoint must validate: {e}"));
+    }
+
+    #[test]
+    fn unit__validation__reasoning_verifier_unknown_field_rejected() {
+        let err = toml::from_str::<Config>(
+            "[reasoning_verifier]\nurl = \"https://verify.example.net/v1/score\"\napi_key = \"secret\"\n",
+        )
+        .expect_err("typo'd field must hard-error, not be ignored")
+        .to_string();
+        assert!(
+            err.contains("unknown field") && err.contains("api_key"),
+            "error must name the rejected field: {err}"
+        );
+    }
+
+    #[test]
+    fn unit__validation__reasoning_verifier_defaults_and_legacy_configs() {
+        assert_eq!(ReasoningVerifierConfig::default().timeout_ms, 750);
+        // A config written before the section existed still parses with
+        // the verifier absent.
+        let legacy =
+            Config::from_toml("port = 11435\n").expect("config without [reasoning_verifier]");
+        assert!(legacy.reasoning_verifier.is_none());
+        assert!(Config::default().reasoning_verifier.is_none());
     }
 
     #[test]

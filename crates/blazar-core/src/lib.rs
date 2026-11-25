@@ -31,8 +31,8 @@ pub mod tls;
 pub use catalog::{catalog, pair_for_spec_mode, resolve, spec_pair_for, spec_pair_for_typed};
 pub use config::{
     AdaptiveConfig, AdaptiveMode, AgentPolicy, ApiKey, Config, ConfigHandle, DecomposeMode,
-    ModelOverride, ReasoningPrmConfig, Remote, SemanticCacheConfig, is_valid_spec_mode,
-    persist_config,
+    ModelOverride, ReasoningPrmConfig, ReasoningVerifierConfig, Remote, SemanticCacheConfig,
+    is_valid_spec_mode, persist_config,
 };
 pub use dirs::BlazarDirs;
 pub use error::{CoreError, CoreResult};
