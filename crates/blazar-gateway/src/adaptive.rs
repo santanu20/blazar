@@ -67,7 +67,6 @@ pub(crate) struct Plan {
     pub max_tool_calls: usize,
     pub max_schema_retries: usize,
     pub verify_schema: bool,
-    pub task_profile: crate::reasoning::TaskProfile,
 }
 
 impl Plan {
@@ -98,7 +97,6 @@ impl Plan {
                 0
             },
             verify_schema,
-            task_profile: crate::reasoning::TaskProfile::from_request(request),
         }
     }
 
@@ -213,11 +211,7 @@ impl Plan {
             // not only JSON Schema tasks. Explicit deterministic sampling retains
             // a single path.
             Strategy::ParallelVerifiedCandidates
-        } else if self.verify_schema
-            || self.task_profile.has_deterministic_verifier()
-            || self.mode == Mode::Deep
-            || self.complexity >= 3
-        {
+        } else if self.verify_schema || self.mode == Mode::Deep || self.complexity >= 3 {
             // Auto must retain one repair call for invalid structured output,
             // even when the request is otherwise classified as simple.
             Strategy::SequentialRevision
@@ -521,16 +515,15 @@ impl CandidateSummary {
     }
 }
 
-/// Contract-level assessment distinguishes deterministic checks (schema and
-/// recognized arithmetic) from answer agreement, which is only a consistency
-/// signal and never proof of factual correctness.
+/// Contract-level assessment. A requested schema is a deterministic check;
+/// answer agreement is only a consistency signal and never proof of
+/// factual correctness.
 #[allow(clippy::struct_excessive_bools)] // Independent response-contract gates.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct CandidateQuality {
     http_success: bool,
     parseable: bool,
     schema_valid: Option<bool>,
-    task_valid: Option<bool>,
     complete: bool,
     non_empty: bool,
     agreement: usize,
@@ -543,19 +536,14 @@ impl CandidateQuality {
     }
 
     fn has_majority(self) -> bool {
-        self.candidates <= 1
-            || self.task_valid == Some(true)
-            || self.agreement.saturating_mul(2) > self.candidates
+        self.candidates <= 1 || self.agreement.saturating_mul(2) > self.candidates
     }
 
-    fn rank(self) -> (u8, u8, u8, u8, u8, usize, u8, u8) {
+    fn rank(self) -> (u8, u8, u8, usize, u8, u8) {
         let schema_ok = u8::from(self.schema_valid != Some(false));
-        let math_ok = u8::from(self.task_valid != Some(false));
         (
             u8::from(self.http_success),
-            schema_ok + math_ok,
             schema_ok,
-            math_ok,
             u8::from(self.complete),
             self.consensus_score(),
             u8::from(self.non_empty),
@@ -571,7 +559,6 @@ impl CandidateQuality {
         self.http_success
             && self.parseable
             && self.schema_valid != Some(false)
-            && self.task_valid != Some(false)
             && self.complete
             && self.non_empty
             && self.has_majority()
@@ -580,7 +567,6 @@ impl CandidateQuality {
     fn needs_revision(self) -> bool {
         self.http_success
             && (self.schema_valid == Some(false)
-                || self.task_valid == Some(false)
                 || !self.complete
                 || !self.non_empty
                 || !self.has_majority())
@@ -601,7 +587,6 @@ fn assess_candidate(
         None
     };
     let content = response_content(body).unwrap_or_default();
-    let task_valid = plan.task_profile.task_valid(content);
     let finish_reason = body
         .pointer("/choices/0/finish_reason")
         .and_then(Value::as_str);
@@ -610,7 +595,6 @@ fn assess_candidate(
         http_success: status.is_success(),
         parseable: true,
         schema_valid,
-        task_valid,
         complete,
         non_empty: !content.trim().is_empty(),
         agreement: summary.agreement_for(body),
@@ -624,14 +608,10 @@ fn reasoning_receipt(
     summary: &CandidateSummary,
     body: &Value,
 ) -> String {
-    let judge = if plan.task_profile.math_expected().is_some() {
-        "math_exact"
-    } else if plan.task_profile.table_label().is_some() {
-        "table_lookup_exact"
-    } else if plan.verify_schema {
-        "json_schema+answer_consensus"
-    } else if summary.fanout {
-        "answer_consensus"
+    // A requested schema is the only check the gateway ran on the answer.
+    // Everything else was held to the response contract alone.
+    let judge = if plan.verify_schema {
+        "json_schema"
     } else {
         "response_contract"
     };
@@ -642,16 +622,7 @@ fn reasoning_receipt(
     )
 }
 
-fn revision_feedback(
-    quality: CandidateQuality,
-    schema_feedback: Option<&str>,
-    task_feedback: Option<&str>,
-) -> Option<String> {
-    if quality.task_valid == Some(false) {
-        return task_feedback.map(str::to_string).or_else(|| {
-            Some("The deterministic task verifier rejected the answer. Re-evaluate the original task and return the verified result.".into())
-        });
-    }
+fn revision_feedback(quality: CandidateQuality, schema_feedback: Option<&str>) -> Option<String> {
     if let Some(feedback) = schema_feedback {
         return Some(feedback.to_string());
     }
@@ -896,26 +867,17 @@ fn verify_search_answer(
     schema: Option<&Value>,
     answer: &str,
 ) -> crate::reasoning_search::Verification {
-    let mut applicable = false;
-    let mut valid = true;
-    if let Some(task_valid) = plan.task_profile.task_valid(answer) {
-        applicable = true;
-        valid &= task_valid;
+    if !plan.verify_schema {
+        return crate::reasoning_search::Verification::Unknown;
     }
-    if plan.verify_schema {
-        applicable = true;
-        let schema_valid = schema
-            .and_then(|schema| {
-                serde_json::from_str::<Value>(answer)
-                    .ok()
-                    .map(|value| state.sentinel.schema_check(schema, &value).is_none())
-            })
-            .unwrap_or(false);
-        valid &= schema_valid;
-    }
-    if !applicable {
-        crate::reasoning_search::Verification::Unknown
-    } else if valid {
+    let schema_valid = schema
+        .and_then(|schema| {
+            serde_json::from_str::<Value>(answer)
+                .ok()
+                .map(|value| state.sentinel.schema_check(schema, &value).is_none())
+        })
+        .unwrap_or(false);
+    if schema_valid {
         crate::reasoning_search::Verification::Passed
     } else {
         crate::reasoning_search::Verification::Failed
@@ -1117,8 +1079,8 @@ struct ReasoningSearchBudget {
 /// opportunities, while easy tasks retain a minimum useful search width.
 fn reasoning_search_budget(plan: &Plan, strategy: Strategy) -> ReasoningSearchBudget {
     let model_calls = plan.max_model_calls(strategy).max(1);
-    let has_hard_verifier = plan.verify_schema || plan.task_profile.has_deterministic_verifier();
-    let requested_expansions = match (plan.complexity, has_hard_verifier) {
+    let schema_requested = plan.verify_schema;
+    let requested_expansions = match (plan.complexity, schema_requested) {
         (0..=1, true) => 3,
         (0..=1, false) => 4,
         (2..=3, _) => 5,
@@ -1135,8 +1097,8 @@ fn reasoning_search_budget(plan: &Plan, strategy: Strategy) -> ReasoningSearchBu
 }
 
 /// Deep mode expands partial reasoning states with budgeted PUCT search.
-/// Model-provided value hints are explicitly uncalibrated; only exact task
-/// verifiers and requested schemas can mark an answer as independently verified.
+/// Model-provided value hints are explicitly uncalibrated; only a requested
+/// schema can mark an answer as independently verified.
 #[allow(clippy::too_many_lines, clippy::result_large_err)]
 async fn run_local_search_inner(
     state: &std::sync::Arc<crate::state::AppState>,
@@ -1466,11 +1428,7 @@ async fn run_local_chat_inner(
             } else {
                 None
             };
-            let feedback = revision_feedback(
-                best_quality,
-                schema_detail.as_deref(),
-                plan.task_profile.task_feedback().as_deref(),
-            );
+            let feedback = revision_feedback(best_quality, schema_detail.as_deref());
             let Some(feedback) = feedback else {
                 stop_reason = "quality_gate_pass".into();
                 break;
@@ -1706,7 +1664,7 @@ async fn remote_candidate_rounds(
     let schema = request
         .pointer("/response_format/json_schema/schema")
         .filter(|value| value.is_object());
-    let decision = crate::reasoning::pick_candidate(&state.sentinel, &parsed, schema, request);
+    let decision = crate::reasoning::pick_candidate(&state.sentinel, &parsed, schema);
     let mut winner = responses.swap_remove(decision.winner_index);
     if let Ok(mut body) = serde_json::from_slice::<Value>(&winner.body) {
         patch_usage(&mut body, usage_total);
@@ -1740,9 +1698,9 @@ async fn remote_candidate_rounds(
 }
 
 /// Adaptive execution for an explicitly configured OpenAI-compatible remote.
-/// Local engines and remotes therefore share the same request profiler,
-/// verification and revision policy; remote selection/health/affinity remain
-/// owned by Blazar's existing remote forwarder.
+/// Local engines and remotes therefore share the same plan, verification
+/// and revision policy; remote selection/health/affinity remain owned by
+/// Blazar's existing remote forwarder.
 pub(crate) async fn run_remote_chat(
     state: &std::sync::Arc<crate::state::AppState>,
     model: &str,
@@ -2135,11 +2093,7 @@ async fn run_remote_chat_inner(
             } else {
                 None
             };
-            let feedback = revision_feedback(
-                best_quality,
-                schema_detail.as_deref(),
-                plan.task_profile.task_feedback().as_deref(),
-            );
+            let feedback = revision_feedback(best_quality, schema_detail.as_deref());
             let Some(feedback) = feedback else {
                 stop_reason = "quality_gate_pass".into();
                 break;
@@ -2539,31 +2493,22 @@ mod tests {
     }
 
     #[test]
-    fn unit__auto_math__gets_a_bounded_verifier_repair() {
-        let request = json!({
-            "messages": [{
-                "role": "user",
-                "content": "Calculate 17 * (23 - 8) + 144 / 12. Return only the number."
-            }]
-        });
-        let plan = Plan::for_request(Mode::Auto, &request);
-        assert_eq!(plan.task_profile.math_expected(), Some(267.0));
-        assert_eq!(plan.strategy(&request), Strategy::SequentialRevision);
-        assert_eq!(plan.max_model_calls(Strategy::SequentialRevision), 2);
-    }
-
-    #[test]
-    fn unit__auto_table__gets_a_bounded_verifier_repair() {
-        let request = json!({
-            "messages": [{
-                "role": "user",
-                "content": "Oak=12, Pine=19, Birch=26. Return the highest label and value."
-            }]
-        });
-        let plan = Plan::for_request(Mode::Auto, &request);
-        assert_eq!(plan.task_profile.table_label(), Some("Birch"));
-        assert_eq!(plan.strategy(&request), Strategy::SequentialRevision);
-        assert_eq!(plan.max_model_calls(Strategy::SequentialRevision), 2);
+    fn unit__strategy__prompt_arithmetic_and_tables_never_add_a_verifier() {
+        // Reading a calculation or a table out of the prompt is not a
+        // check the gateway can trust, so none of these prompts buys an
+        // extra model call.
+        for content in [
+            "What is 60 * 60 seconds in minutes?",
+            "Calculate 17 * (23 - 8) + 144 / 12. Return only the number.",
+            "Oak=12, Pine=19, Birch=26. Return the highest label and value.",
+        ] {
+            let request = json!({"messages": [{"role": "user", "content": content}]});
+            assert_eq!(
+                Plan::for_request(Mode::Auto, &request).strategy(&request),
+                Strategy::Direct,
+                "{content}"
+            );
+        }
     }
 
     #[test]
@@ -2637,24 +2582,57 @@ mod tests {
     }
 
     #[test]
-    fn unit__candidate_quality__exact_math_overrides_wrong_answer_consensus() {
-        let wrong_consensus = CandidateQuality {
+    fn unit__revision_feedback__explains_contract_failures_without_inventing_an_answer() {
+        let truncated = CandidateQuality {
             http_success: true,
             parseable: true,
-            schema_valid: None,
-            task_valid: Some(false),
-            complete: true,
+            complete: false,
             non_empty: true,
-            agreement: 3,
-            candidates: 3,
+            ..CandidateQuality::default()
         };
-        let verified_answer = CandidateQuality {
-            task_valid: Some(true),
-            agreement: 1,
-            ..wrong_consensus
+        let feedback =
+            revision_feedback(truncated, None).expect("a truncated answer needs a repair turn");
+        assert!(feedback.contains("finish_reason"), "{feedback}");
+        let satisfied = CandidateQuality {
+            complete: true,
+            ..truncated
         };
-        assert!(verified_answer.is_better_than(wrong_consensus));
-        assert!(verified_answer.is_satisfied());
+        assert_eq!(revision_feedback(satisfied, None), None);
+        assert_eq!(
+            revision_feedback(satisfied, Some("schema detail")),
+            Some("schema detail".into())
+        );
+    }
+
+    #[test]
+    fn unit__reasoning_receipt__judge_names_the_check_that_ran() {
+        let request = |content: &str| json!({"messages": [{"role": "user", "content": content}]});
+        let plain = Plan::for_request(Mode::Auto, &request("What is 60 * 60 seconds in minutes?"));
+        let plain_receipt =
+            reasoning_receipt("base", &plain, &CandidateSummary::default(), &json!({}));
+        assert!(
+            plain_receipt.contains("judge=response_contract "),
+            "{plain_receipt}"
+        );
+
+        let structured = json!({
+            "messages": [{"role": "user", "content": "Return a JSON object."}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"schema": {"type": "object"}}
+            }
+        });
+        let structured_plan = Plan::for_request(Mode::Auto, &structured);
+        let structured_receipt = reasoning_receipt(
+            "base",
+            &structured_plan,
+            &CandidateSummary::default(),
+            &json!({}),
+        );
+        assert!(
+            structured_receipt.contains("judge=json_schema "),
+            "{structured_receipt}"
+        );
     }
 
     #[test]
