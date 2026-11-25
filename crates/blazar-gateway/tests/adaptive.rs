@@ -5,7 +5,6 @@
 //! controller owns (stops, selection, agreement) and the call counts
 //! the budget allowed.
 
-#![allow(dead_code)]
 #![allow(non_snake_case)] // suite convention: e2e__scenario__expected
 
 mod support;

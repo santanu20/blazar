@@ -70,7 +70,11 @@ impl ChatRound for LocalRounds<'_> {
         child_headers.remove("x-blazar-mcp");
         child_headers.remove("x-blazar-adaptive-result");
         child_headers.remove("x-blazar-adaptive-budget");
-        let body = axum::body::Bytes::from(serde_json::to_vec(request).unwrap_or_default());
+        // A `Value` is always serializable and the Vec writer never
+        // fails; an empty round body would silently 400 at the child.
+        let body = axum::body::Bytes::from(
+            serde_json::to_vec(request).expect("a JSON value always serializes"),
+        );
         // Intermediate drafts must not create completion metadata cards;
         // the controller persists one card for the final answer.
         let response = crate::proxy::proxy_request(
@@ -131,7 +135,9 @@ impl ChatRound for RemoteRounds<'_> {
         outbound.remove(crate::adaptive::HEADER);
         outbound.remove("x-blazar-mcp");
         outbound.remove("x-blazar-adaptive-budget");
-        let bytes = serde_json::to_vec(request).unwrap_or_default();
+        // A `Value` is always serializable and the Vec writer never
+        // fails; an empty round body would silently fail at the remote.
+        let bytes = serde_json::to_vec(request).expect("a JSON value always serializes");
         let response = crate::remotes::forward_with_health(
             self.state,
             self.model,

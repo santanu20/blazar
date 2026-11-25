@@ -265,7 +265,9 @@ async fn adaptive_admission_guard(
     headers: &HeaderMap,
     key: Option<&crate::keys::KeyCtx>,
 ) -> Result<crate::proxy::InFlightGuard, axum::response::Response> {
-    let body = serde_json::to_vec(request).unwrap_or_default();
+    // A `Value` is always serializable and the Vec writer never fails;
+    // an empty admission body would silently mis-classify the request.
+    let body = serde_json::to_vec(request).expect("a JSON value always serializes");
     let has_tools = request
         .get("tools")
         .and_then(Value::as_array)
