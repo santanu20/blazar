@@ -186,7 +186,7 @@ pub async fn messages(
             "best_of requires stream=false - a winner cannot be judged before completion",
         );
     }
-    let adaptive_mode = match crate::adaptive::mode_from_headers(&headers) {
+    let adaptive_mode = match crate::adaptive::lane_mode(&headers) {
         Ok(mode) => mode,
         Err(msg) => return anthropic_error(400, "invalid_request_error", &msg),
     };
@@ -470,6 +470,7 @@ pub async fn messages(
                 key: key_ext.as_deref(),
                 headers: &headers,
                 acquire_slo_guard: false,
+                budget_ceilings: None,
             },
         )
         .await

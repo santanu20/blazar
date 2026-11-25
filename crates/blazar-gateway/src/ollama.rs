@@ -1347,7 +1347,7 @@ pub async fn chat(
         Ok(v) => v,
         Err(e) => return api_error(400, &format!("invalid JSON: {e}")),
     };
-    let adaptive_mode = match crate::adaptive::mode_from_headers(&headers) {
+    let adaptive_mode = match crate::adaptive::lane_mode(&headers) {
         Ok(mode) => mode,
         Err(msg) => return api_error(400, &msg),
     };
@@ -2701,6 +2701,7 @@ async fn proxy_core_chat(
                     key: mcp_key.as_ref(),
                     headers: &adaptive_headers,
                     acquire_slo_guard: false,
+                    budget_ceilings: None,
                 },
             )
             .await

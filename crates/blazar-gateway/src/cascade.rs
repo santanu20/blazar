@@ -165,7 +165,7 @@ pub(crate) async fn run(
         Ok(Some(c)) => c,
         Err(msg) => return Some(crate::ollama::api_error(400, &msg)),
     };
-    if crate::adaptive::mode_from_headers(&headers)
+    if crate::adaptive::lane_mode(&headers)
         .ok()
         .flatten()
         .is_some()

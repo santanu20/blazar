@@ -1,0 +1,484 @@
+//! The search stage: budgeted PUCT over partial reasoning states, moved
+//! here from the duplicated per-lane loops so local and remote run one
+//! implementation through the same [`ChatRound`] transport.
+//!
+//! The tree is model-agnostic (see `reasoning_search`): the transport
+//! proposes next states, the process-reward adapter estimates their
+//! value, and the trusted checks (requested schema, configured
+//! verifier) accept or reject terminal answers. Model-provided value
+//! hints are explicitly uncalibrated; only the PRM adapter's
+//! calibration pin can mark a value calibrated, and a PRM that never
+//! calibrates aborts the search back to the ladder (v2 §6).
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde_json::Value;
+
+use crate::state::AppState;
+
+use super::checks::SchemaRequest;
+use super::controller::{Stop, merge_usage};
+use super::transport::{BufferedResponse, ChatRound};
+use super::verifier::HttpVerifier;
+
+use crate::reasoning_search::{
+    ProcessRewardModel, SearchConfig, SearchProposal, SearchTree, UncalibratedValueModel,
+    Verification,
+};
+
+/// What the search stage produced.
+pub(crate) struct SearchStageOutcome {
+    /// Total model calls after the search (prior stages included).
+    pub(crate) calls: u32,
+    /// The search's answer as (response envelope with the answer
+    /// installed, parsed body), when the tree produced a terminal;
+    /// `None` means the ladder's answer stands.
+    pub(crate) answer: Option<(BufferedResponse, Value)>,
+    /// Why the search ended.
+    pub(crate) stop: Stop,
+    /// `x-blazar-adaptive-search`, rendered once.
+    pub(crate) receipt: String,
+}
+
+/// Run the search stage under the request's remaining budget and
+/// deadline. `calls_before` is what the earlier stages spent; every
+/// expansion counts against `max_calls` like any other model call.
+#[allow(clippy::too_many_arguments)] // one cohesive search loop; the parameters are its inputs
+pub(crate) async fn search_stage(
+    state: &Arc<AppState>,
+    transport: &dyn ChatRound,
+    request: &Value,
+    schema_request: Option<SchemaRequest<'_>>,
+    verifier: Option<&HttpVerifier>,
+    task: &str,
+    deadline: Instant,
+    max_calls: u32,
+    calls_before: u32,
+    usage_total: &mut Option<Value>,
+) -> Result<SearchStageOutcome, axum::response::Response> {
+    let remaining_calls = max_calls.saturating_sub(calls_before);
+    let expansions = usize::try_from(remaining_calls.max(1)).unwrap_or(1);
+    let value_model = configured_value_model(state);
+    let pin_configured = state
+        .cfg()
+        .reasoning_prm
+        .as_ref()
+        .is_some_and(|prm| prm.calibration_id.is_some());
+    // The search's shape comes from the live budget, not a static
+    // request-shape table: every expansion is one model call, the node
+    // and token ceilings follow from the expansions the budget allows.
+    let mut tree = SearchTree::new(
+        "root",
+        SearchConfig {
+            max_nodes: (1 + expansions.saturating_mul(3)).clamp(4, 40),
+            max_depth: 6,
+            max_expansions: expansions,
+            max_tokens: expansions.saturating_mul(768).max(1),
+            branch_factor: 3,
+            exploration: 1.6,
+            uncertainty_bonus: 0.45,
+        },
+    );
+    let mut calls = calls_before;
+    let mut current: Option<BufferedResponse> = None;
+    let mut stop: Option<Stop> = None;
+    let mut expansions_run = 0_u32;
+
+    while calls < max_calls {
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            stop = Some(Stop::Deadline);
+            break;
+        }
+        let Some(leaf) = tree.select_leaf() else {
+            stop = Some(Stop::Search(tree.finish()));
+            break;
+        };
+        let parent_state = tree.nodes()[leaf].state.clone();
+        let branch_limit = tree.current_branch_limit();
+        let mut expansion_request = request.clone();
+        append_search_expansion_prompt(&mut expansion_request, &parent_state, branch_limit)
+            .map_err(|error| {
+                crate::mcp::teaching_error(axum::http::StatusCode::INTERNAL_SERVER_ERROR, &error)
+            })?;
+        let response = match round_within(transport, &expansion_request, deadline).await {
+            Round::Response(response) => response,
+            Round::Lane | Round::Deadline => {
+                // A lost expansion is a dead branch, not a failed
+                // search: the tree keeps what it learned, the budget
+                // counts the attempt, and the loop continues.
+                let _ = tree.expand(leaf, Vec::new());
+                calls = calls.saturating_add(1);
+                continue;
+            }
+        };
+        calls = calls.saturating_add(1);
+        expansions_run = expansions_run.saturating_add(1);
+        if !response.status.is_success() {
+            let _ = tree.expand(leaf, Vec::new());
+            continue;
+        }
+        let Ok(expansion_body) = serde_json::from_slice::<Value>(&response.body) else {
+            let _ = tree.expand(leaf, Vec::new());
+            continue;
+        };
+        if !has_chat_response_envelope(&expansion_body) {
+            let _ = tree.expand(leaf, Vec::new());
+            continue;
+        }
+        merge_usage(usage_total, &expansion_body);
+        let proposals = parse_search_expansion(
+            state,
+            schema_request,
+            verifier,
+            value_model.as_ref(),
+            task,
+            &parent_state,
+            &expansion_body,
+            branch_limit,
+            deadline,
+        )
+        .await;
+        let added = tree.expand(leaf, proposals).unwrap_or_default();
+        current = Some(response);
+        // A PRM with a pin that never calibrates aborts the search
+        // after the first expansion and the run falls back to the
+        // ladder without the search stage (v2 §6).
+        if expansions_run == 1 && pin_configured && tree.stats().prm_calibrated_nodes == 0 {
+            stop = Some(Stop::SearchAborted);
+            break;
+        }
+        if tree.stats().verified_terminals > 0 {
+            stop = Some(Stop::Search(tree.finish()));
+            break;
+        }
+        if added.is_empty() && !tree.has_open_frontier() {
+            stop = Some(Stop::Search(tree.finish()));
+            break;
+        }
+    }
+    let stop = stop.unwrap_or_else(|| Stop::Search(tree.finish()));
+
+    let best = tree
+        .best_answer()
+        .map(|(_id, answer, verification)| (answer.to_string(), verification));
+    let answer = match best {
+        Some((answer, _verification)) => {
+            let Some(response) = current else {
+                return Err(crate::mcp::teaching_error(
+                    axum::http::StatusCode::BAD_GATEWAY,
+                    "reasoning search produced an answer without a response envelope",
+                ));
+            };
+            let Ok(mut body) = serde_json::from_slice::<Value>(&response.body) else {
+                return Err(crate::mcp::teaching_error(
+                    axum::http::StatusCode::BAD_GATEWAY,
+                    "reasoning search response body could not be re-read",
+                ));
+            };
+            install_search_answer(&mut body, &answer);
+            Some((response, body))
+        }
+        None => None,
+    };
+
+    let stats = tree.stats();
+    let verified = answer
+        .as_ref()
+        .is_some_and(|_| stats.verified_terminals > 0);
+    let receipt = format!(
+        "algorithm=prefix_puct value_source={} prior_source=generator_proposal_heuristic \
+         verified={verified} nodes={} expansions={} depth={} estimated_state_tokens={} \
+         duplicate_states={} prm_evaluated_nodes={} prm_calibrated_nodes={} \
+         best_value={:.3} uncertainty={:.3} stop={}",
+        value_model.source(),
+        stats.nodes,
+        stats.expansions,
+        stats.max_depth_reached,
+        stats.estimated_state_tokens,
+        stats.duplicate_states,
+        stats.prm_evaluated_nodes,
+        stats.prm_calibrated_nodes,
+        stats.best_value,
+        stats.best_uncertainty,
+        stop.as_str(),
+    );
+    Ok(SearchStageOutcome {
+        calls,
+        answer,
+        stop,
+        receipt,
+    })
+}
+
+/// One model round bounded by the remaining deadline (the controller's
+/// own helper, duplicated here so the search loop reads linearly).
+enum Round {
+    Response(BufferedResponse),
+    Lane,
+    Deadline,
+}
+
+async fn round_within(transport: &dyn ChatRound, request: &Value, deadline: Instant) -> Round {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match tokio::time::timeout(remaining, transport.round(request)).await {
+        Ok(Ok(response)) => Round::Response(response),
+        Ok(Err(_)) => Round::Lane,
+        Err(_) => Round::Deadline,
+    }
+}
+
+/// The PRM adapter, or the uncalibrated fallback when none is
+/// configured. Both share the gateway's single evaluator HTTP base.
+fn configured_value_model(state: &Arc<AppState>) -> Box<dyn ProcessRewardModel> {
+    let config = state.cfg();
+    let Some(prm) = config.reasoning_prm.as_ref() else {
+        return Box::new(UncalibratedValueModel);
+    };
+    match crate::reasoning_search::HttpProcessRewardModel::new(prm, state.adaptive_runtime.eval()) {
+        Ok(model) => Box::new(model),
+        Err(error) => {
+            tracing::warn!(%error, "configured process-reward model unavailable; using uncalibrated fallback");
+            Box::new(UncalibratedValueModel)
+        }
+    }
+}
+
+/// Extend the request with the expansion prompt for one partial state.
+fn append_search_expansion_prompt(
+    request: &mut Value,
+    partial_state: &str,
+    branch_limit: usize,
+) -> Result<(), String> {
+    let messages = request
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "reasoning search request lost its messages array".to_string())?;
+    let state = if partial_state.trim().is_empty() {
+        "No partial solution has been generated yet.".to_string()
+    } else {
+        partial_state.chars().take(8_000).collect()
+    };
+    messages.push(serde_json::json!({
+        "role": "user",
+        "content": format!(
+            "Continue solving the original task by expanding this partial solution state:\n\n{state}\n\n             Return a JSON object with a branches array containing at most {branch_limit} distinct next states.              Each branch must have: step (a concise, checkable progress summary, not private chain-of-thought),              prior (0..1 estimate of how promising this branch is), and final_answer (a complete final answer string              only when this branch is ready, otherwise null). Explore meaningfully different approaches when possible.              Do not repeat an existing state. If no valid continuation exists, return an empty branches array. JSON only."
+        )
+    }));
+    request["response_format"] = serde_json::json!({"type": "json_object"});
+    // Limit each internal expansion response. The aggregate model-call
+    // and request deadline budgets remain the authoritative compute
+    // ceilings.
+    request["max_tokens"] = Value::from(512_u64);
+    if let Some(object) = request.as_object_mut() {
+        for field in [
+            "max_completion_tokens",
+            "max_output_tokens",
+            "n",
+            "logprobs",
+        ] {
+            object.remove(field);
+        }
+    }
+    Ok(())
+}
+
+fn has_chat_response_envelope(body: &Value) -> bool {
+    body.pointer("/choices/0/message")
+        .is_some_and(Value::is_object)
+}
+
+/// Install the search's answer into a chat response envelope; search
+/// never returns an internal JSON trace to the caller.
+fn install_search_answer(body: &mut Value, answer: &str) -> bool {
+    let Some(message) = body.pointer_mut("/choices/0/message") else {
+        return false;
+    };
+    message["role"] = Value::String("assistant".to_string());
+    message["content"] = Value::String(answer.to_string());
+    if let Some(object) = message.as_object_mut() {
+        object.remove("tool_calls");
+        object.remove("function_call");
+        object.remove("reasoning_content");
+    }
+    if let Some(choice) = body.pointer_mut("/choices/0") {
+        choice["finish_reason"] = Value::String("stop".to_string());
+    }
+    true
+}
+
+/// Verify one terminal answer with every trusted check that applies:
+/// the requested schema first (local, deterministic), then the
+/// configured verifier on top of it. Neither configured means no
+/// independent verification exists (v2 §5).
+async fn verify_terminal(
+    state: &Arc<AppState>,
+    schema_request: Option<SchemaRequest<'_>>,
+    verifier: Option<&HttpVerifier>,
+    task: &str,
+    answer: &str,
+    deadline: Instant,
+) -> Verification {
+    let schema_ok = schema_request.is_some_and(|request| match request {
+        SchemaRequest::JsonSchema(schema) => match serde_json::from_str::<Value>(answer) {
+            Ok(instance) => state.sentinel.schema_check(schema, &instance).is_none(),
+            Err(_) => false,
+        },
+        SchemaRequest::JsonObject => serde_json::from_str::<Value>(answer)
+            .map(|instance| instance.is_object())
+            .unwrap_or(false),
+    });
+    if schema_request.is_some() && !schema_ok {
+        return Verification::Failed;
+    }
+    let Some(verifier) = verifier else {
+        return if schema_request.is_some() {
+            Verification::Passed
+        } else {
+            Verification::Unknown
+        };
+    };
+    // The verifier call also sits under the request deadline.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let verdict = match tokio::time::timeout(remaining, verifier.verify(task, answer)).await {
+        Ok(verdict) => verdict,
+        Err(_) => {
+            return if schema_request.is_some() {
+                Verification::Passed
+            } else {
+                Verification::Unknown
+            };
+        }
+    };
+    match verdict.passed {
+        Some(true) => Verification::Passed,
+        Some(false) => Verification::Failed,
+        // The verifier abstained: the schema's verdict stands alone.
+        None => {
+            if schema_request.is_some() {
+                Verification::Passed
+            } else {
+                Verification::Unknown
+            }
+        }
+    }
+}
+
+/// Parse one expansion response into tree proposals. Process-reward
+/// calls for one expansion are concurrent but bounded by the branch
+/// limit; terminal answers are verified by the trusted checks.
+#[allow(clippy::too_many_arguments)] // one parse pipeline; the parameters are its inputs
+async fn parse_search_expansion(
+    state: &Arc<AppState>,
+    schema_request: Option<SchemaRequest<'_>>,
+    verifier: Option<&HttpVerifier>,
+    value_model: &dyn ProcessRewardModel,
+    task_context: &str,
+    parent_state: &str,
+    response: &Value,
+    branch_limit: usize,
+    deadline: Instant,
+) -> Vec<SearchProposal> {
+    let Some(content) = response
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+    else {
+        return Vec::new();
+    };
+    let content = content
+        .trim()
+        .strip_prefix("```json")
+        .or_else(|| content.trim().strip_prefix("```"))
+        .unwrap_or(content.trim())
+        .trim_end_matches('`')
+        .trim();
+    let Ok(parsed) = serde_json::from_str::<Value>(content) else {
+        return Vec::new();
+    };
+    let Some(branches) = parsed.get("branches").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+
+    struct Prepared {
+        state_text: String,
+        answer: Option<String>,
+        prior: f64,
+        estimated_state_tokens: usize,
+    }
+    let mut prepared = Vec::new();
+    for branch in branches.iter().take(branch_limit) {
+        let Some(step) = branch.get("step").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if step.is_empty() || step.len() > 4_096 {
+            continue;
+        }
+        let answer = branch
+            .get("final_answer")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|answer| !answer.is_empty() && answer.len() <= 16_384)
+            .map(str::to_string);
+        let mut state_text = String::with_capacity(parent_state.len() + step.len() + 8);
+        if !parent_state.is_empty() {
+            state_text.push_str(parent_state);
+            state_text.push('\n');
+        }
+        state_text.push_str(step);
+        if state_text.len() > 16_384 {
+            continue;
+        }
+        let prior = branch.get("prior").and_then(Value::as_f64).unwrap_or(0.5);
+        let estimated_state_tokens = step
+            .len()
+            .saturating_add(answer.as_ref().map_or(0, String::len))
+            .div_ceil(4)
+            .max(1);
+        prepared.push(Prepared {
+            state_text,
+            answer,
+            prior,
+            estimated_state_tokens,
+        });
+    }
+
+    // A failed evaluator returns an uncalibrated neutral estimate and
+    // cannot block exact terminal verifiers.
+    let estimates = futures::future::join_all(
+        prepared
+            .iter()
+            .map(|item| value_model.evaluate(task_context, &item.state_text)),
+    )
+    .await;
+    let verifications = futures::future::join_all(prepared.iter().map(|item| async {
+        match item.answer.as_deref() {
+            Some(answer) => {
+                verify_terminal(
+                    state,
+                    schema_request,
+                    verifier,
+                    task_context,
+                    answer,
+                    deadline,
+                )
+                .await
+            }
+            None => Verification::Unknown,
+        }
+    }))
+    .await;
+
+    prepared
+        .into_iter()
+        .zip(estimates)
+        .zip(verifications)
+        .map(|((item, value), verification)| SearchProposal {
+            state: item.state_text,
+            answer: item.answer,
+            prior: item.prior,
+            value,
+            verification,
+            estimated_state_tokens: item.estimated_state_tokens,
+        })
+        .collect()
+}

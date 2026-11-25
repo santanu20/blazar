@@ -842,32 +842,58 @@ pub async fn openai_proxy(
     {
         return rej.to_response();
     }
-    // Gateway-wide adaptive inference header. The controller runs after
-    // model routing; local engines and OpenAI-compatible remotes share it.
-    let adaptive_mode = match crate::adaptive::mode_from_headers(&headers) {
+    // Gateway-wide adaptive inference (v3 §1): the request header wins
+    // over the `[adaptive]` switch, and `off` from either source keeps
+    // the legacy path byte-for-byte - one header lookup and one config
+    // read, nothing else. The switch governs chat completions; every
+    // other surface stays header-gated until its own pass wires it.
+    let chat_path = uri.path().ends_with("/chat/completions");
+    let header_mode = match crate::adaptive::mode_from_headers(&headers) {
         Ok(mode) => mode,
         Err(msg) => return openai_error(400, &msg),
     };
-    if adaptive_mode.is_some() {
-        if !uri.path().ends_with("/chat/completions") {
-            return openai_error(
-                400,
-                "X-Blazar-Adaptive is supported on /v1/chat/completions only",
-            );
-        }
-        if parsed_body.is_none()
-            || parsed_body
-                .as_ref()
-                .and_then(|value| value.get("stream"))
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
-        {
-            return openai_error(
-                400,
-                "X-Blazar-Adaptive requires a JSON request with stream:false",
-            );
-        }
+    if header_mode.is_some_and(|mode| mode != blazar_core::AdaptiveMode::Off) && !chat_path {
+        return openai_error(
+            400,
+            "X-Blazar-Adaptive is supported on /v1/chat/completions only",
+        );
     }
+    if header_mode.is_some_and(|mode| mode != blazar_core::AdaptiveMode::Off)
+        && parsed_body.is_none()
+    {
+        return openai_error(400, "adaptive request body must be JSON");
+    }
+    let effective_mode = if chat_path {
+        crate::adaptive::router::effective_mode(header_mode, state.cfg().adaptive.mode)
+    } else {
+        blazar_core::AdaptiveMode::Off
+    };
+    // The router keeps streaming, tool-carrying and multi-completion
+    // requests on their legacy path (v3 §2 rule 1); the C1 controller
+    // accepts non-streaming requests only.
+    let routable = effective_mode != blazar_core::AdaptiveMode::Off
+        && parsed_body.as_ref().is_some_and(|body| {
+            let features = crate::adaptive::router::features::inspect(body);
+            !features.stream && !features.caller_tools && features.n == 1
+        });
+    let budget_ceilings = if routable {
+        match headers
+            .get(crate::adaptive::BUDGET_HEADER)
+            .and_then(|value| value.to_str().ok())
+        {
+            None => None,
+            Some(raw) => match crate::adaptive::budget::parse_budget_header(raw) {
+                Ok(ceilings) => Some(ceilings),
+                Err(msg) => return openai_error(400, &msg),
+            },
+        }
+    } else {
+        None
+    };
+    let adaptive_mode = match (routable, crate::adaptive::lane_mode_of(effective_mode)) {
+        (true, mode) => mode,
+        (false, _) => None,
+    };
 
     // Remote routing: `<remote-name>:<model>` never loads locally.
     // Strict-lane reservation runs BEFORE the forward (same contract
@@ -883,9 +909,14 @@ pub async fn openai_proxy(
             let default_tokens = state.cfg().reserve_default_tokens;
             let estimate = parsed_body.as_ref().map_or(default_tokens, |v| {
                 let per_call = crate::keys::completion_ceiling(v, default_tokens);
-                let call_multiplier = adaptive_mode.map_or(1_u64, |mode| {
-                    let plan = crate::adaptive::Plan::for_request(mode, v);
-                    u64::try_from(plan.max_model_calls(plan.strategy(v))).unwrap_or(1)
+                // An adaptive request may spend its whole call budget:
+                // the reserve holds that ceiling up front.
+                let call_multiplier = adaptive_mode.map_or(1_u64, |_| {
+                    let ceilings =
+                        crate::adaptive::budget::BudgetCeilings::from_config(&state.cfg().adaptive);
+                    let effective =
+                        budget_ceilings.map_or(ceilings, |caller| ceilings.tightened_by(caller));
+                    u64::from(effective.max_calls)
                 });
                 per_call.saturating_mul(call_multiplier)
             });
@@ -920,6 +951,7 @@ pub async fn openai_proxy(
                 &headers,
                 request,
                 mode,
+                budget_ceilings,
             )
             .await
         } else {
@@ -1286,6 +1318,7 @@ pub async fn openai_proxy(
                         key: key_ext.as_deref(),
                         headers: &headers,
                         acquire_slo_guard: true,
+                        budget_ceilings,
                     },
                 )
                 .await
@@ -1293,7 +1326,14 @@ pub async fn openai_proxy(
                 crate::mcp::chat_via_mcp(&state, &engine, v, selector, key_ext.as_deref(), None)
                     .await
             } else {
-                unreachable!("adaptive or MCP selector entered the dispatch branch")
+                // Unreachable in practice: the branch above only opens
+                // for an adaptive mode or an MCP selector. Fail loud
+                // instead of panicking the worker if a future refactor
+                // breaks that invariant.
+                return openai_error(
+                    500,
+                    "adaptive dispatch reached without a mode or MCP selector",
+                );
             };
             return match child {
                 Ok(child) => {

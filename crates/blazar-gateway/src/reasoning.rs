@@ -4,97 +4,6 @@
 //! JSON Schema is the only trusted check; agreement between normalized
 //! answers is a self-consistency signal, never proof of correctness.
 
-use std::cmp::Reverse;
-use std::collections::HashMap;
-
-use serde_json::Value;
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CandidateDecision {
-    pub(crate) winner_index: usize,
-    pub(crate) agreement: usize,
-    pub(crate) candidates: usize,
-    pub(crate) answer_hash: Option<u64>,
-    pub(crate) vote_tallies: Vec<(u64, usize)>,
-    pub(crate) verifier: &'static str,
-}
-
-/// Select a candidate by HTTP success, schema validity, completion,
-/// non-empty content and then answer agreement. Consensus is only a
-/// tie-breaker / confidence signal; it is never described as factual
-/// verification.
-pub(crate) fn pick_candidate(
-    sentinel: &crate::sentinel::Sentinel,
-    candidates: &[(u16, Value)],
-    schema: Option<&Value>,
-) -> CandidateDecision {
-    let answer_keys: Vec<Option<String>> = candidates
-        .iter()
-        .map(|(_, body)| response_content(body).and_then(normalize_answer))
-        .collect();
-    let mut counts = HashMap::<String, usize>::new();
-    for key in answer_keys.iter().flatten() {
-        *counts.entry(key.clone()).or_default() += 1;
-    }
-
-    let score = |index: usize| {
-        let (status, body) = &candidates[index];
-        let http_success = (200..300).contains(status);
-        let schema_valid = schema.is_none_or(|schema| {
-            response_content(body)
-                .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                .is_some_and(|instance| sentinel.schema_check(schema, &instance).is_none())
-        });
-        let finish_reason = body
-            .pointer("/choices/0/finish_reason")
-            .and_then(Value::as_str);
-        let complete = matches!(finish_reason, Some("stop" | "content_filter") | None);
-        let non_empty = response_content(body).is_some_and(|text| !text.trim().is_empty());
-        let votes = answer_keys[index]
-            .as_ref()
-            .and_then(|key| counts.get(key))
-            .copied()
-            .unwrap_or(0);
-        (
-            u8::from(http_success),
-            u8::from(schema_valid),
-            u8::from(complete),
-            u8::from(non_empty),
-            votes,
-            Reverse(index),
-        )
-    };
-
-    let winner_index = (0..candidates.len())
-        .max_by_key(|index| score(*index))
-        .unwrap_or(0);
-    let winning_key = answer_keys.get(winner_index).and_then(Option::as_ref);
-    let agreement = winning_key
-        .and_then(|key| counts.get(key))
-        .copied()
-        .unwrap_or(0);
-    let verifier = if schema.is_some() {
-        "json_schema+consensus"
-    } else {
-        "answer_consensus"
-    };
-
-    let mut vote_tallies: Vec<(u64, usize)> = counts
-        .iter()
-        .map(|(answer, count)| (stable_hash(answer), *count))
-        .collect();
-    vote_tallies.sort_unstable_by_key(|(hash, _)| *hash);
-
-    CandidateDecision {
-        winner_index,
-        agreement,
-        candidates: candidates.len(),
-        answer_hash: winning_key.map(|key| stable_hash(key)),
-        vote_tallies,
-        verifier,
-    }
-}
-
 /// Extract a final-answer span without treating arbitrary chain-of-thought
 /// text as an answer. If no explicit marker is present, the last non-empty
 /// line is the bounded fallback.
@@ -147,11 +56,6 @@ pub(crate) fn answer_hash(content: &str) -> Option<u64> {
     answer_text(content)
         .and_then(|answer| normalize_answer(&answer))
         .map(|answer| stable_hash(&answer))
-}
-
-fn response_content(body: &Value) -> Option<&str> {
-    body.pointer("/choices/0/message/content")
-        .and_then(Value::as_str)
 }
 
 /// Map an answer to a key that is equal for two spellings of the same
@@ -259,14 +163,6 @@ fn format_number(value: f64) -> String {
 mod tests {
     #![allow(non_snake_case)]
     use super::*;
-    use serde_json::json;
-
-    fn candidate(content: &str) -> (u16, Value) {
-        (
-            200,
-            json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}]}),
-        )
-    }
 
     #[test]
     fn unit__answer_text__prefers_boxed_and_final_answer_markers() {
@@ -311,45 +207,5 @@ mod tests {
         assert_ne!(normalize_answer("1,5"), normalize_answer("15"));
         assert_eq!(normalize_answer("2 + 2"), Some("text:2 2".into()));
         assert_ne!(normalize_answer("2 + 2"), normalize_answer("4"));
-    }
-
-    #[test]
-    fn unit__pick_candidate__consensus_breaks_general_answer_ties() {
-        let sentinel = crate::sentinel::Sentinel::new(false, 0, None);
-        let candidates = vec![
-            candidate("Final answer: Paris"),
-            candidate("Final answer: Rome"),
-            candidate("Final answer: Paris"),
-        ];
-        let decision = pick_candidate(&sentinel, &candidates, None);
-        assert_eq!(decision.winner_index, 0);
-        assert_eq!(decision.agreement, 2);
-        assert_eq!(decision.candidates, 3);
-        assert_eq!(decision.verifier, "answer_consensus");
-        assert_eq!(decision.vote_tallies.len(), 2);
-        assert_eq!(
-            decision
-                .vote_tallies
-                .iter()
-                .map(|(_, votes)| votes)
-                .sum::<usize>(),
-            3
-        );
-    }
-
-    #[test]
-    fn unit__pick_candidate__unit_conversion_majority_beats_bare_product() {
-        // The candidate list takes no request, so nothing about the prompt
-        // can promote the minority that only multiplied the two numbers.
-        let sentinel = crate::sentinel::Sentinel::new(false, 0, None);
-        let candidates = vec![
-            candidate("60 minutes"),
-            candidate("60 minutes"),
-            candidate("3600"),
-        ];
-        let decision = pick_candidate(&sentinel, &candidates, None);
-        assert_eq!(decision.winner_index, 0);
-        assert_eq!(decision.agreement, 2);
-        assert_eq!(decision.verifier, "answer_consensus");
     }
 }

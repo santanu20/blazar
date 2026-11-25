@@ -1,0 +1,249 @@
+//! One transport for every adaptive model call. The controller's loop
+//! is lane-agnostic: local rounds go through the normal proxy pipeline
+//! (admission, usage sniffing, Sentinel), remote rounds through the
+//! health-checked forwarder. Both produce the same buffered response,
+//! so repair, consensus, resampling and search run identically on
+//! either lane.
+
+use std::sync::Arc;
+
+use axum::http::HeaderMap;
+use serde_json::Value;
+
+use crate::state::AppState;
+
+/// Bodies above this size are refused rather than buffered: a
+/// controller that holds every round in memory needs one hard ceiling.
+pub(crate) const MAX_ADAPTIVE_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// One buffered model round: status, headers and body, read to the end.
+#[derive(Debug)]
+pub(crate) struct BufferedResponse {
+    pub(crate) status: reqwest::StatusCode,
+    pub(crate) headers: reqwest::header::HeaderMap,
+    pub(crate) body: axum::body::Bytes,
+}
+
+/// One buffered model round, protocol-agnostic.
+#[async_trait::async_trait]
+pub(crate) trait ChatRound: Send + Sync {
+    /// Run one OpenAI-format chat request through the lane and buffer
+    /// the answer. An `Err` is a lane-level failure the caller surfaces
+    /// as the gateway's error response; a non-2xx status inside the
+    /// `Ok` is an upstream answer the controller judges.
+    async fn round(&self, request: &Value) -> Result<BufferedResponse, axum::response::Response>;
+}
+
+/// Local rounds: Blazar's own proxy pipeline with the adaptive direct
+/// single-flight gate, so every internal call still participates in key
+/// budget reservation, usage sniffing, Sentinel and telemetry. The
+/// InFlightGuard for the whole adaptive request is held by the caller
+/// (the lane's admission), not by individual rounds.
+pub(crate) struct LocalRounds<'a> {
+    state: &'a Arc<AppState>,
+    engine: &'a blazar_runtime::EngineRef,
+    headers: &'a HeaderMap,
+    key: Option<&'a crate::keys::KeyCtx>,
+}
+
+impl<'a> LocalRounds<'a> {
+    pub(crate) fn new(
+        state: &'a Arc<AppState>,
+        engine: &'a blazar_runtime::EngineRef,
+        headers: &'a HeaderMap,
+        key: Option<&'a crate::keys::KeyCtx>,
+    ) -> Self {
+        Self {
+            state,
+            engine,
+            headers,
+            key,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ChatRound for LocalRounds<'_> {
+    async fn round(&self, request: &Value) -> Result<BufferedResponse, axum::response::Response> {
+        let mut child_headers = self.headers.clone();
+        child_headers.remove(crate::adaptive::HEADER);
+        child_headers.remove("x-blazar-mcp");
+        child_headers.remove("x-blazar-adaptive-result");
+        child_headers.remove("x-blazar-adaptive-budget");
+        let body = axum::body::Bytes::from(serde_json::to_vec(request).unwrap_or_default());
+        // Intermediate drafts must not create completion metadata cards;
+        // the controller persists one card for the final answer.
+        let response = crate::proxy::proxy_request(
+            self.state,
+            self.engine,
+            &self.engine.name,
+            &axum::http::Method::POST,
+            "/v1/chat/completions",
+            &child_headers,
+            body,
+            0,
+            None,
+            None,
+            self.key.cloned(),
+            None,
+            crate::proxy::SfGate::AdaptiveDirect,
+            None,
+        )
+        .await;
+        buffer(response).await
+    }
+}
+
+/// Remote rounds: the health-checked forwarder with selection, circuit
+/// state and affinity owned by the remotes module. Charging happens on
+/// the lane around the controller, exactly as it did around the
+/// forward.
+pub(crate) struct RemoteRounds<'a> {
+    state: &'a Arc<AppState>,
+    model: &'a str,
+    method: &'a axum::http::Method,
+    path_query: &'a str,
+    headers: &'a HeaderMap,
+}
+
+impl<'a> RemoteRounds<'a> {
+    pub(crate) fn new(
+        state: &'a Arc<AppState>,
+        model: &'a str,
+        method: &'a axum::http::Method,
+        path_query: &'a str,
+        headers: &'a HeaderMap,
+    ) -> Self {
+        Self {
+            state,
+            model,
+            method,
+            path_query,
+            headers,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ChatRound for RemoteRounds<'_> {
+    async fn round(&self, request: &Value) -> Result<BufferedResponse, axum::response::Response> {
+        let mut outbound = self.headers.clone();
+        outbound.remove(crate::adaptive::HEADER);
+        outbound.remove("x-blazar-mcp");
+        outbound.remove("x-blazar-adaptive-budget");
+        let bytes = serde_json::to_vec(request).unwrap_or_default();
+        let response = crate::remotes::forward_with_health(
+            self.state,
+            self.model,
+            self.method,
+            self.path_query,
+            &outbound,
+            axum::body::Bytes::from(bytes),
+        )
+        .await;
+        let (parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, MAX_ADAPTIVE_RESPONSE_BYTES)
+            .await
+            .map_err(|error| {
+                crate::mcp::teaching_error(
+                    axum::http::StatusCode::BAD_GATEWAY,
+                    &format!("remote adaptive response body failed: {error}"),
+                )
+            })?;
+        let status = reqwest::StatusCode::from_u16(parts.status.as_u16())
+            .unwrap_or(reqwest::StatusCode::BAD_GATEWAY);
+        // Never trust provider-supplied Blazar control-plane receipts:
+        // the gateway stamps its own after judging the answer.
+        let mut response_headers = parts.headers;
+        response_headers.remove("x-blazar-adaptive-result");
+        Ok(BufferedResponse {
+            status,
+            headers: response_headers,
+            body: bytes,
+        })
+    }
+}
+
+/// Buffer one local proxy response.
+async fn buffer(
+    response: axum::response::Response,
+) -> Result<BufferedResponse, axum::response::Response> {
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, MAX_ADAPTIVE_RESPONSE_BYTES)
+        .await
+        .map_err(|error| {
+            crate::mcp::teaching_error(
+                axum::http::StatusCode::BAD_GATEWAY,
+                &format!("adaptive proxy response body failed: {error}"),
+            )
+        })?;
+    let status = reqwest::StatusCode::from_u16(parts.status.as_u16())
+        .unwrap_or(reqwest::StatusCode::BAD_GATEWAY);
+    Ok(BufferedResponse {
+        status,
+        headers: parts.headers,
+        body: bytes,
+    })
+}
+
+/// Rebuild the local lane's `reqwest` response around the outcome:
+/// the winning round's headers, both receipts, and the patched body.
+pub(crate) fn rebuild_response(
+    outcome: super::controller::RunOutcome,
+    structured_output_kind: Option<String>,
+) -> reqwest::Response {
+    let mut builder = axum::http::Response::builder().status(
+        axum::http::StatusCode::from_u16(outcome.response.status.as_u16())
+            .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+    );
+    for (name, value) in &outcome.response.headers {
+        if name == reqwest::header::CONTENT_LENGTH
+            || name == reqwest::header::TRANSFER_ENCODING
+            || name == reqwest::header::CONNECTION
+            || name.as_str() == "x-blazar-adaptive-result"
+            || name.as_str() == "x-blazar-adaptive-search"
+        {
+            continue;
+        }
+        builder = builder.header(name, value);
+    }
+    builder = builder.header("x-blazar-adaptive-result", &outcome.receipt);
+    if let Some(search) = &outcome.search_receipt {
+        builder = builder.header("x-blazar-adaptive-search", search);
+    }
+    if let Some(kind) = structured_output_kind {
+        builder = builder.header("x-blazar-structured-output", kind);
+    }
+    let http_response = builder
+        .body(outcome.response.body)
+        .unwrap_or_else(|_| axum::http::Response::new(axum::body::Bytes::new()));
+    reqwest::Response::from(http_response)
+}
+
+/// Rebuild the remote lane's axum response around the outcome.
+pub(crate) fn rebuild_axum_response(
+    outcome: super::controller::RunOutcome,
+) -> axum::response::Response {
+    let mut builder = axum::http::Response::builder().status(
+        axum::http::StatusCode::from_u16(outcome.response.status.as_u16())
+            .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+    );
+    for (name, value) in &outcome.response.headers {
+        if name == reqwest::header::CONTENT_LENGTH
+            || name == reqwest::header::TRANSFER_ENCODING
+            || name == reqwest::header::CONNECTION
+            || name.as_str() == "x-blazar-adaptive-result"
+            || name.as_str() == "x-blazar-adaptive-search"
+        {
+            continue;
+        }
+        builder = builder.header(name, value);
+    }
+    builder = builder.header("x-blazar-adaptive-result", &outcome.receipt);
+    if let Some(search) = &outcome.search_receipt {
+        builder = builder.header("x-blazar-adaptive-search", search);
+    }
+    builder
+        .body(axum::body::Body::from(outcome.response.body))
+        .unwrap_or_else(|_| axum::response::Response::new(axum::body::Body::empty()))
+}

@@ -1,0 +1,1949 @@
+//! The adaptive controller: evaluate, then escalate (v2 §6, v3 §3).
+//!
+//! The first attempt is the adapter's existing buffered round. After an
+//! answer exists the controller owns every later call through one
+//! [`ChatRound`] transport, walking the router's ladder in order:
+//! Direct, Repair, Parallel (a resample under a trusted check, a
+//! consensus vote without one), Search. Every model call counts against
+//! the budget and every await sits under the request deadline.
+//!
+//! The decision core is pure ([`next_move`], [`burst_size`],
+//! [`consensus_vote`]): the loop drives it with the run's counters, and
+//! the unit tests drive the whole table without a transport.
+//!
+//! Receipts (v3 §4) are built once per request and rendered once; they
+//! never contain request content.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use blazar_core::AdaptiveMode;
+
+use crate::state::AppState;
+
+use super::budget::BudgetCeilings;
+use super::checks::{self, Check, SchemaRequest, Verdict};
+use super::router::features;
+use super::router::headroom::Headroom;
+use super::router::{self, FirstAttempt, ModelCapabilities, RouteContext, RoutePlan, Stage};
+use super::stats::{RequestOutcome, StatsKey};
+use super::transport::{BufferedResponse, ChatRound};
+use super::verifier::HttpVerifier;
+
+use crate::adaptive::Mode;
+
+/// The run's final answer plus the receipts that describe how it was
+/// produced. The lane adapters rebuild their response shape around it.
+pub(crate) struct RunOutcome {
+    /// The winning round's response, usage summed over every call.
+    pub(crate) response: BufferedResponse,
+    /// `x-blazar-adaptive-result`, rendered exactly once.
+    pub(crate) receipt: String,
+    /// `x-blazar-adaptive-search`, only when the search stage ran.
+    pub(crate) search_receipt: Option<String>,
+}
+
+/// Why the run ended. Every label is stable receipt vocabulary; tests
+/// pin the spellings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// Every applicable check passed on the first attempt.
+    FirstPass,
+    /// The one targeted repair settled the answer.
+    Repaired,
+    /// A resample candidate passed every applicable check.
+    Resampled,
+    /// The consensus vote settled (immediate agreement or plurality).
+    Consensus,
+    /// The vote split without a strict plurality.
+    NoConsensus,
+    /// The resample ran and nothing passed; the consensus fallback
+    /// decided the final answer.
+    NoCandidate,
+    /// No trusted check existed to justify escalating a failing answer
+    /// (`auto` without schema or verifier): the first response stands.
+    NoTrustedCheck,
+    /// Wall clock ran out; the best response so far is returned.
+    Deadline,
+    /// The call budget ran out before a settling stage could run.
+    Budget,
+    /// The model answered with a tool call.
+    ToolHandoff,
+    /// The engine answered a non-2xx status.
+    UpstreamError,
+    /// The response body was not JSON.
+    InvalidResponse,
+    /// A later round failed at the transport level.
+    RoundError,
+    /// The search aborted (the PRM never calibrated) back to the ladder.
+    SearchAborted,
+    /// The search stage's own reason, from the tree's `finish()`.
+    Search(crate::reasoning_search::StopReason),
+}
+
+impl Stop {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::FirstPass => "first_pass",
+            Self::Repaired => "repaired",
+            Self::Resampled => "resampled",
+            Self::Consensus => "consensus",
+            Self::NoConsensus => "no_consensus",
+            Self::NoCandidate => "no_candidate_passed",
+            Self::NoTrustedCheck => "no_trusted_check",
+            Self::Deadline => "deadline",
+            Self::Budget => "budget",
+            Self::ToolHandoff => "tool_handoff",
+            Self::UpstreamError => "upstream_error",
+            Self::InvalidResponse => "invalid_response",
+            Self::RoundError => "round_error",
+            Self::SearchAborted => "search_aborted",
+            Self::Search(reason) => reason.as_str(),
+        }
+    }
+}
+
+/// What the final answer is, as the receipt names it (v3 §4:
+/// `selection=first_attempt|repair|sample_i|consensus|think|decompose|search`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    FirstAttempt,
+    Repair,
+    /// The i-th extra sample of the request, counted from 1.
+    Sample(u32),
+    Consensus,
+    Search,
+}
+
+impl Selection {
+    fn as_str(self) -> String {
+        match self {
+            Self::FirstAttempt => "first_attempt".into(),
+            Self::Repair => "repair".into(),
+            Self::Sample(index) => format!("sample_{index}"),
+            Self::Consensus => "consensus".into(),
+            Self::Search => "search".into(),
+        }
+    }
+}
+
+/// What the controller decided to do next. The pure core's output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Move {
+    /// One targeted repair round.
+    Repair,
+    /// One burst of at most `count` varied samples.
+    Samples { count: u32 },
+    /// The search stage.
+    Search,
+    /// The run is settled or cannot continue.
+    Finish(Stop),
+}
+
+/// The counters the decision core reads. Snapshotted after every
+/// stage; unit tests construct them directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TurnState {
+    /// A trusted check applies (requested schema or configured
+    /// verifier): the parallel stage is a resample, run only while the
+    /// answer keeps failing. Without one it is the `deep` consensus
+    /// vote, which always runs.
+    pub(crate) trusted_check: bool,
+    /// The current best answer failed at least one applicable check.
+    pub(crate) failing: bool,
+    /// Model calls spent, the first attempt included.
+    pub(crate) calls: u32,
+    /// The one allowed repair round already ran.
+    pub(crate) repaired: bool,
+    /// The resample stage already ran (a consensus vote is terminal;
+    /// the resample may still be followed by the search stage).
+    pub(crate) resampled: bool,
+    /// Wall clock left, in milliseconds. Zero means the deadline hit.
+    pub(crate) remaining_ms: u64,
+}
+
+impl TurnState {
+    /// The state after the first attempt, before any escalation.
+    pub(crate) fn after_first(trusted_check: bool, failing: bool) -> Self {
+        Self {
+            trusted_check,
+            failing,
+            calls: 1,
+            repaired: false,
+            resampled: false,
+            remaining_ms: u64::MAX,
+        }
+    }
+}
+
+/// The decision table: given the plan and where the run stands, what
+/// runs next. `Direct` never appears - the first attempt has already
+/// happened by the time the loop consults this.
+pub(crate) fn next_move(plan: &RoutePlan, state: &TurnState) -> Move {
+    if state.remaining_ms == 0 {
+        return Move::Finish(Stop::Deadline);
+    }
+    let no_calls_left = state.calls >= plan.budget.max_calls;
+    for stage in plan.ladder.iter().skip(1) {
+        match stage {
+            Stage::Direct => continue,
+            Stage::Repair => {
+                if !state.failing || state.repaired {
+                    continue;
+                }
+                if no_calls_left {
+                    return Move::Finish(Stop::Budget);
+                }
+                return Move::Repair;
+            }
+            Stage::Parallel => {
+                if state.trusted_check && (!state.failing || state.resampled) {
+                    continue;
+                }
+                if no_calls_left {
+                    return Move::Finish(Stop::Budget);
+                }
+                return Move::Samples {
+                    count: burst_size(plan, state.calls),
+                };
+            }
+            // Think and Decompose arrive with pass D2; the C1 route
+            // context never draws them (the lane reports the model
+            // cannot think and resolves no usable context yet).
+            Stage::Think | Stage::Decompose(_) => continue,
+            Stage::Search => {
+                if !state.failing {
+                    continue;
+                }
+                if no_calls_left {
+                    return Move::Finish(Stop::Budget);
+                }
+                return Move::Search;
+            }
+        }
+    }
+    // The ladder ran out: a clean answer finished first_pass. An
+    // unsettled one under a trusted check is the resample that found
+    // nothing; without one it is `auto` with nothing that could judge
+    // or fix the answer (a `deep` consensus vote is terminal inside
+    // its own stage, so this path is unreachable there).
+    Move::Finish(if !state.failing {
+        Stop::FirstPass
+    } else if state.trusted_check {
+        Stop::NoCandidate
+    } else {
+        Stop::NoTrustedCheck
+    })
+}
+
+/// How many samples one burst may issue: the parallel budget (zero
+/// headroom leaves one call at a time) capped by the calls that remain.
+pub(crate) fn burst_size(plan: &RoutePlan, calls_spent: u32) -> u32 {
+    plan.budget
+        .max_parallel
+        .min(plan.budget.max_calls.saturating_sub(calls_spent).max(1))
+}
+
+/// The outcome of one consensus vote over everything the request
+/// produced. The first response is the baseline; a different sample
+/// replaces it only with a strict plurality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConsensusOutcome {
+    /// `votes` of `samples` agree; the winner is (or stays) the first
+    /// response.
+    FirstKept { votes: u32, samples: u32 },
+    /// A strict plurality belongs to a later sample: it replaces the
+    /// first response.
+    Replaced { votes: u32, samples: u32 },
+    /// No strict plurality: the first response stays (`no_consensus`).
+    Split { votes: u32, samples: u32 },
+}
+
+impl ConsensusOutcome {
+    /// The `a/b` pair the receipt reports.
+    pub(crate) fn tally(&self) -> (u32, u32) {
+        match self {
+            Self::FirstKept { votes, samples }
+            | Self::Replaced { votes, samples }
+            | Self::Split { votes, samples } => (*votes, *samples),
+        }
+    }
+}
+
+/// Vote over the normalized answers, in issue order (index 0 is the
+/// first attempt). `None` is a sample with no readable answer: it
+/// counts toward the total but votes for nothing. The earliest sample
+/// holding the winning key wins ties, the same direction as everywhere
+/// else in the search tree.
+pub(crate) fn consensus_vote(keys: &[Option<u64>]) -> ConsensusOutcome {
+    let total = u32::try_from(keys.len()).unwrap_or(u32::MAX);
+    let mut counts = std::collections::HashMap::<u64, u32>::new();
+    for key in keys.iter().flatten() {
+        *counts.entry(*key).or_default() += 1;
+    }
+    let Some((top_key, top)) = counts
+        .iter()
+        .max_by_key(|(key, count)| (**count, std::cmp::Reverse(**key)))
+        .map(|(key, count)| (*key, *count))
+    else {
+        return ConsensusOutcome::Split {
+            votes: 0,
+            samples: total,
+        };
+    };
+    // The runner-up is the second-highest count, ties included: two
+    // answers with equal votes have no strict plurality.
+    let mut sorted: Vec<u32> = counts.values().copied().collect();
+    sorted.sort_unstable_by(|left, right| right.cmp(left));
+    let runner_up = sorted.get(1).copied().unwrap_or(0);
+    if top >= 2 && top > runner_up {
+        // The earliest sample holding the winning key decides whose
+        // answer the run returns.
+        let first_holder = keys.iter().position(|key| *key == Some(top_key));
+        return if first_holder.unwrap_or(0) == 0 {
+            ConsensusOutcome::FirstKept {
+                votes: top,
+                samples: total,
+            }
+        } else {
+            ConsensusOutcome::Replaced {
+                votes: top,
+                samples: total,
+            }
+        };
+    }
+    ConsensusOutcome::Split {
+        votes: top,
+        samples: total,
+    }
+}
+
+/// The receipt, accumulated once per request and rendered once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AdaptiveReceipt {
+    mode: &'static str,
+    route: Vec<&'static str>,
+    route_reason: Vec<&'static str>,
+    budget_source: &'static str,
+    checks: Vec<&'static str>,
+    calls: u32,
+    parallel: u32,
+    stage: &'static str,
+    selection: String,
+    agreement: Option<(u32, u32)>,
+    stop: &'static str,
+    elapsed_ms: u64,
+}
+
+impl AdaptiveReceipt {
+    fn render(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(256);
+        let route = self.route.join(">");
+        let reasons = self.route_reason.join(",");
+        let checks = if self.checks.is_empty() {
+            "none".to_string()
+        } else {
+            self.checks.join(",")
+        };
+        let _ = write!(
+            out,
+            "mode={} route={} route_reason={} budget_source={} checks={} calls={} parallel={} stage={} selection={}",
+            self.mode,
+            route,
+            reasons,
+            self.budget_source,
+            checks,
+            self.calls,
+            self.parallel,
+            self.stage,
+            self.selection
+        );
+        if let Some((votes, samples)) = self.agreement {
+            let _ = write!(out, " agreement={votes}/{samples}");
+        }
+        // Learned gating arrives with pass D1; until then the burst was
+        // never scaled by statistics.
+        let _ = write!(
+            out,
+            " gain=n/a stop={} elapsed_ms={}",
+            self.stop, self.elapsed_ms
+        );
+        out
+    }
+}
+
+/// One model round as the controller sees it: the buffered response,
+/// its parsed body, its normalized answer key, and what the trusted
+/// checks said about it.
+struct Sample {
+    response: BufferedResponse,
+    body: Value,
+    /// Normalized answer key, when the body carries readable content.
+    key: Option<u64>,
+    /// The contract check passed and the round is a plain text answer:
+    /// eligible to be the final response.
+    contract_ok: bool,
+    /// Every applicable trusted check passed.
+    checks_passed: bool,
+    /// Every applicable check's verdict, in receipt order.
+    verdicts: Vec<Verdict>,
+    /// 1-based number among the extra samples (0 for the first attempt
+    /// and the repair; the receipt's `sample_i`).
+    number: u32,
+}
+
+impl Sample {
+    /// The first failing check's detail, specific enough to quote in a
+    /// repair turn.
+    fn repair_detail(&self) -> Option<&str> {
+        self.verdicts
+            .iter()
+            .find(|verdict| verdict.failed())
+            .map(|verdict| verdict.detail.as_str())
+    }
+}
+
+/// Run one adaptive request to its final answer. The first attempt is
+/// `transport`'s round of `request` as the caller wrote it; every later
+/// call is the controller's. `headroom` is the lane's live reading
+/// (local: real; remote: unbounded - the remote's own limits govern).
+#[allow(clippy::too_many_lines)] // one cohesive evaluate-then-escalate state machine
+pub(crate) async fn run(
+    state: &Arc<AppState>,
+    transport: &dyn ChatRound,
+    mode: Mode,
+    model: &str,
+    request: &Value,
+    ceilings: Option<BudgetCeilings>,
+    headroom: Headroom,
+) -> Result<RunOutcome, axum::response::Response> {
+    let started = Instant::now();
+    let config = state.cfg();
+    let server = config.adaptive;
+    let features = features::inspect(request);
+    let schema_request = request
+        .get("response_format")
+        .and_then(SchemaRequest::from_response_format);
+    let verifier = match config.reasoning_verifier.as_ref() {
+        Some(verifier_config) => {
+            match HttpVerifier::from_config(verifier_config, state.adaptive_runtime.eval()) {
+                Ok(verifier) => Some(verifier),
+                Err(error) => {
+                    tracing::warn!(%error, "configured answer verifier unavailable; the check abstains");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let trusted_check = schema_request.is_some() || verifier.is_some();
+    let ctx = RouteContext {
+        mode: AdaptiveMode::from(mode),
+        server,
+        header: ceilings,
+        features: &features,
+        // C1 boundary: the thinking re-ask and decomposition arrive
+        // with pass D2, so the lane reports a model that cannot think
+        // and resolves no usable context yet - the router then never
+        // draws those stages.
+        capabilities: ModelCapabilities {
+            can_think: false,
+            can_call_tools: false,
+            usable_context_tokens: None,
+        },
+        headroom,
+        // Learned gating is pass D1's consumer; C1 only records.
+        learned: None,
+        first_attempt: FirstAttempt::Pending,
+        verifier_configured: verifier.is_some(),
+        prm_calibrated: config
+            .reasoning_prm
+            .as_ref()
+            .is_some_and(|prm| prm.calibration_id.is_some()),
+    };
+    let mut plan = router::plan(&ctx);
+    let deadline = started + Duration::from_millis(plan.budget.deadline_ms);
+
+    let mut receipt = AdaptiveReceipt {
+        mode: mode.as_str(),
+        route: vec!["direct"],
+        route_reason: plan.reasons.clone(),
+        budget_source: plan.budget_source,
+        checks: applicable_checks(schema_request.is_some(), verifier.is_some()),
+        calls: 1,
+        parallel: 0,
+        stage: "direct",
+        selection: Selection::FirstAttempt.as_str(),
+        agreement: None,
+        stop: Stop::FirstPass.as_str(),
+        elapsed_ms: 0,
+    };
+
+    // ---- first attempt: the adapter's existing buffered round ----
+    let first = match round_within(transport, request, deadline).await {
+        Round::Response(response) => response,
+        Round::Lane(response) => return Err(response),
+        Round::Deadline => {
+            return Err(crate::mcp::teaching_error(
+                axum::http::StatusCode::GATEWAY_TIMEOUT,
+                "adaptive inference hit its wall-clock deadline before the first answer arrived",
+            ));
+        }
+    };
+    let mut calls: u32 = 1;
+    let mut usage_total = None;
+    if serde_json::from_slice::<Value>(&first.body).is_err() {
+        // Nothing to judge or patch: the raw bytes go back with the
+        // receipt saying the body was unreadable.
+        receipt.stop = Stop::InvalidResponse.as_str();
+        receipt.elapsed_ms = elapsed_ms(started);
+        return Ok(RunOutcome {
+            response: first,
+            receipt: receipt.render(),
+            search_receipt: None,
+        });
+    }
+    let (request_ctx, _warnings) =
+        crate::sentinel::request_ctx(state, "openai-chat", model, &first.body, None, false);
+    let task = task_context(request);
+    let mut samples: Vec<Sample> = Vec::new();
+    push_sample(
+        state,
+        &request_ctx,
+        schema_request,
+        verifier.as_ref(),
+        &task,
+        first,
+        &mut usage_total,
+        &mut samples,
+        0,
+    )
+    .await;
+
+    if message_has_tool_calls(&samples[0].body) {
+        // Caller-owned function calls remain handoffs; the controller
+        // does not execute them or mistake them for an answer.
+        return Ok(settle(
+            state,
+            model,
+            request,
+            samples,
+            0,
+            usage_total,
+            receipt,
+            started,
+            Stop::ToolHandoff,
+            Selection::FirstAttempt,
+            None,
+            None,
+        ));
+    }
+    if !samples[0].response.status.is_success() {
+        // The engine answered an error: repairing a dead engine wastes
+        // the budget, so the answer is terminal (the PR's behaviour).
+        return Ok(settle(
+            state,
+            model,
+            request,
+            samples,
+            0,
+            usage_total,
+            receipt,
+            started,
+            Stop::UpstreamError,
+            Selection::FirstAttempt,
+            None,
+            None,
+        ));
+    }
+
+    // ---- evaluate, then escalate ----
+    let failing = !samples[0].checks_passed;
+    if failing {
+        // The plan is drawn again now that the first answer exists: a
+        // contract failure shapes the later ladder (v3 §2).
+        let contract_failed = samples[0]
+            .verdicts
+            .iter()
+            .any(|verdict| verdict.failed() && verdict.source == Check::Contract);
+        if contract_failed {
+            plan = router::plan(&RouteContext {
+                first_attempt: FirstAttempt::ContractFailed,
+                ..ctx
+            });
+            receipt.route_reason = plan.reasons.clone();
+        }
+    } else if trusted_check || !plan.ladder.contains(&Stage::Parallel) {
+        // Every check passed and no consensus vote is due: the first
+        // response is the answer.
+        return Ok(settle(
+            state,
+            model,
+            request,
+            samples,
+            0,
+            usage_total,
+            receipt,
+            started,
+            Stop::FirstPass,
+            Selection::FirstAttempt,
+            None,
+            None,
+        ));
+    }
+
+    let mut winner = 0_usize;
+    let mut repairs: u32 = 0;
+    let mut repair_gained = false;
+    let mut extra_samples: u32 = 0;
+    let mut stop = Stop::FirstPass;
+    let mut selection = Selection::FirstAttempt;
+    let mut search_receipt: Option<String> = None;
+    let mut agreement: Option<(u32, u32)> = None;
+    let mut turn = TurnState::after_first(trusted_check, failing);
+    let mut resampled = false;
+    loop {
+        turn.failing = failing;
+        turn.calls = calls;
+        turn.repaired = repairs > 0;
+        turn.resampled = resampled;
+        turn.remaining_ms = remaining_ms(deadline);
+        match next_move(&plan, &turn) {
+            Move::Repair => {
+                let detail = samples[winner]
+                    .repair_detail()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(512)
+                    .collect::<String>();
+                let mut repair_request = request.clone();
+                let assistant = samples[winner]
+                    .body
+                    .pointer("/choices/0/message")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({"role": "assistant", "content": ""}));
+                append_revision_prompt(&mut repair_request, &assistant, Some(&detail)).map_err(
+                    |error| {
+                        crate::mcp::teaching_error(
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            &error,
+                        )
+                    },
+                )?;
+                let revised = match round_within(transport, &repair_request, deadline).await {
+                    Round::Response(response) => response,
+                    Round::Lane(_) => {
+                        tracing::warn!(
+                            model,
+                            "adaptive repair round failed at the transport level; retaining the first response"
+                        );
+                        stop = Stop::RoundError;
+                        break;
+                    }
+                    Round::Deadline => {
+                        stop = Stop::Deadline;
+                        selection = Selection::FirstAttempt;
+                        break;
+                    }
+                };
+                calls = calls.saturating_add(1);
+                receipt.calls = calls;
+                repairs = 1;
+                receipt.route.push("repair");
+                receipt.stage = "repair";
+                let index = samples.len();
+                push_sample(
+                    state,
+                    &request_ctx,
+                    schema_request,
+                    verifier.as_ref(),
+                    &task,
+                    revised,
+                    &mut usage_total,
+                    &mut samples,
+                    0,
+                )
+                .await;
+                if message_has_tool_calls(&samples[index].body) {
+                    winner = index;
+                    stop = Stop::ToolHandoff;
+                    break;
+                }
+                if samples[index].checks_passed {
+                    winner = index;
+                    repair_gained = true;
+                    stop = Stop::Repaired;
+                    selection = Selection::Repair;
+                    break;
+                }
+                // Still failing: the first response stays the baseline
+                // (v2 §6); the repair answer joins the vote pool.
+            }
+            Move::Samples { count } => {
+                receipt.route.push("parallel");
+                receipt.stage = "parallel";
+                receipt.parallel = receipt.parallel.max(count);
+                if trusted_check {
+                    // Resample: one burst; the first candidate to pass
+                    // every applicable check wins (v2 §6).
+                    let burst =
+                        match issue_burst(transport, request, deadline, extra_samples, count).await
+                        {
+                            Burst::Rounds(burst) => burst,
+                            Burst::Deadline => {
+                                stop = Stop::Deadline;
+                                selection = Selection::FirstAttempt;
+                                break;
+                            }
+                        };
+                    let number_base = extra_samples;
+                    extra_samples = extra_samples.saturating_add(burst.attempts);
+                    calls = calls.saturating_add(burst.attempts);
+                    receipt.calls = calls;
+                    let mut passer: Option<usize> = None;
+                    for (offset, (response, _body)) in
+                        responses_bodies(burst.responses).into_iter().enumerate()
+                    {
+                        let index = samples.len();
+                        push_sample(
+                            state,
+                            &request_ctx,
+                            schema_request,
+                            verifier.as_ref(),
+                            &task,
+                            response,
+                            &mut usage_total,
+                            &mut samples,
+                            number_base.saturating_add(1 + offset as u32),
+                        )
+                        .await;
+                        if passer.is_none() && samples[index].checks_passed {
+                            passer = Some(index);
+                        }
+                    }
+                    if let Some(passer) = passer {
+                        winner = passer;
+                        stop = Stop::Resampled;
+                        selection = Selection::Sample(samples[passer].number);
+                        break;
+                    }
+                    // Nothing passed: the consensus rule over everything
+                    // the request produced decides the fallback (v2 §6).
+                    // The ladder continues afterwards - the search stage
+                    // may still run, and the fallback's winner stands if
+                    // it settles nothing.
+                    let keys: Vec<Option<u64>> = samples.iter().map(|sample| sample.key).collect();
+                    let outcome = consensus_vote(&keys);
+                    agreement = Some(outcome.tally());
+                    if let ConsensusOutcome::Replaced { .. } = outcome
+                        && let Some(index) = plurality_replacement(&samples, &keys)
+                    {
+                        winner = index;
+                        selection = Selection::Consensus;
+                    }
+                    resampled = true;
+                    continue;
+                }
+                // Consensus: one extra first; agreement settles at 2/2.
+                let first = match issue_burst(transport, request, deadline, extra_samples, 1).await
+                {
+                    Burst::Rounds(burst) => burst,
+                    Burst::Deadline => {
+                        stop = Stop::Deadline;
+                        break;
+                    }
+                };
+                calls = calls.saturating_add(first.attempts);
+                extra_samples = extra_samples.saturating_add(first.attempts);
+                receipt.calls = calls;
+                let first_pair = responses_bodies(first.responses);
+                if let Some((response, _body)) = first_pair.into_iter().next() {
+                    let index = samples.len();
+                    push_sample(
+                        state,
+                        &request_ctx,
+                        schema_request,
+                        verifier.as_ref(),
+                        &task,
+                        response,
+                        &mut usage_total,
+                        &mut samples,
+                        extra_samples,
+                    )
+                    .await;
+                    if samples[0].key.is_some() && samples[0].key == samples[index].key {
+                        agreement = Some((2, 2));
+                        stop = Stop::Consensus;
+                        break;
+                    }
+                }
+                // Disagreement (or a lost round): take the rest of the
+                // call budget, then vote.
+                while calls < plan.budget.max_calls {
+                    let size = burst_size(&plan, calls);
+                    let burst = match issue_burst(transport, request, deadline, extra_samples, size)
+                        .await
+                    {
+                        Burst::Rounds(burst) => burst,
+                        Burst::Deadline => {
+                            stop = Stop::Deadline;
+                            break;
+                        }
+                    };
+                    receipt.parallel = receipt.parallel.max(size);
+                    let number_base = extra_samples;
+                    extra_samples = extra_samples.saturating_add(burst.attempts);
+                    calls = calls.saturating_add(burst.attempts);
+                    receipt.calls = calls;
+                    for (offset, (response, _body)) in
+                        responses_bodies(burst.responses).into_iter().enumerate()
+                    {
+                        push_sample(
+                            state,
+                            &request_ctx,
+                            schema_request,
+                            verifier.as_ref(),
+                            &task,
+                            response,
+                            &mut usage_total,
+                            &mut samples,
+                            number_base.saturating_add(1 + offset as u32),
+                        )
+                        .await;
+                    }
+                }
+                if stop == Stop::Deadline {
+                    break;
+                }
+                let keys: Vec<Option<u64>> = samples.iter().map(|sample| sample.key).collect();
+                let outcome = consensus_vote(&keys);
+                agreement = Some(outcome.tally());
+                stop = match outcome {
+                    ConsensusOutcome::Replaced { .. } => {
+                        if let Some(index) = plurality_replacement(&samples, &keys) {
+                            winner = index;
+                            selection = Selection::Consensus;
+                        }
+                        Stop::Consensus
+                    }
+                    ConsensusOutcome::FirstKept { .. } => Stop::Consensus,
+                    ConsensusOutcome::Split { .. } => Stop::NoConsensus,
+                };
+                break;
+            }
+            Move::Search => {
+                let outcome = super::search::search_stage(
+                    state,
+                    transport,
+                    request,
+                    schema_request,
+                    verifier.as_ref(),
+                    &task,
+                    deadline,
+                    plan.budget.max_calls,
+                    calls,
+                    &mut usage_total,
+                )
+                .await?;
+                calls = outcome.calls;
+                receipt.calls = calls;
+                receipt.route.push("search");
+                receipt.stage = "search";
+                search_receipt = Some(outcome.receipt);
+                stop = outcome.stop;
+                if outcome.answer.is_some() {
+                    selection = Selection::Search;
+                }
+                if let Some((response, body)) = outcome.answer {
+                    // The search answer replaces the ladder's answer;
+                    // its envelope is the last expansion response with
+                    // the tree's answer installed.
+                    return Ok(settle_with_answer(
+                        state,
+                        model,
+                        request,
+                        response,
+                        body,
+                        usage_total,
+                        receipt,
+                        started,
+                        stop,
+                        selection,
+                        agreement,
+                        search_receipt,
+                    ));
+                }
+                break;
+            }
+            Move::Finish(reason) => {
+                stop = reason;
+                break;
+            }
+        }
+    }
+
+    let outcome = settle(
+        state,
+        model,
+        request,
+        samples,
+        winner,
+        usage_total,
+        receipt,
+        started,
+        stop,
+        selection,
+        agreement,
+        search_receipt,
+    );
+    record_outcome(
+        state,
+        model,
+        mode,
+        trusted_check,
+        stop,
+        repairs,
+        repair_gained,
+        calls,
+        extra_samples,
+    );
+    Ok(outcome)
+}
+
+/// The earliest contract-passing sample beyond the first that holds the
+/// winning key, when a strict plurality belongs to a later answer.
+fn plurality_replacement(samples: &[Sample], keys: &[Option<u64>]) -> Option<usize> {
+    let top = top_key_of(keys)?;
+    keys.iter()
+        .enumerate()
+        .zip(samples)
+        .find(|((index, key), sample)| *index > 0 && **key == Some(top) && sample.contract_ok)
+        .map(|((index, _), _)| index)
+}
+
+fn top_key_of(keys: &[Option<u64>]) -> Option<u64> {
+    let mut counts = std::collections::HashMap::<u64, u32>::new();
+    for key in keys.iter().flatten() {
+        *counts.entry(*key).or_default() += 1;
+    }
+    counts
+        .iter()
+        .max_by_key(|(key, count)| (**count, std::cmp::Reverse(**key)))
+        .map(|(key, _)| *key)
+}
+
+/// Record one finished request into the (model, task family) averages
+/// (v3 §5). The family is derived from the request's shape, not its
+/// outcome, so one pair's numbers stay comparable.
+fn record_outcome(
+    state: &Arc<AppState>,
+    model: &str,
+    mode: Mode,
+    trusted_check: bool,
+    stop: Stop,
+    repairs: u32,
+    repair_gained: bool,
+    calls: u32,
+    samples_issued: u32,
+) {
+    let first_pass = stop == Stop::FirstPass;
+    let agreement = match stop {
+        Stop::Consensus => Some(true),
+        Stop::NoConsensus | Stop::NoCandidate => Some(false),
+        _ => None,
+    };
+    let task_family = if trusted_check {
+        "schema"
+    } else if mode == Mode::Deep {
+        "consensus"
+    } else {
+        "plain"
+    };
+    state.adaptive_runtime.record(
+        StatsKey {
+            model: model.to_string(),
+            task_family: task_family.to_string(),
+        },
+        RequestOutcome {
+            first_pass,
+            repairs,
+            repair_gained,
+            samples: samples_issued,
+            agreement,
+            think_used: false,
+            decompose_used: false,
+            extra_calls: calls.saturating_sub(1),
+        },
+    );
+}
+
+fn applicable_checks(schema: bool, verifier: bool) -> Vec<&'static str> {
+    let mut checks = Vec::with_capacity(3);
+    if schema {
+        checks.push("schema");
+    }
+    checks.push("contract");
+    if verifier {
+        checks.push("verifier");
+    }
+    checks
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn remaining_ms(deadline: Instant) -> u64 {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Patch summed usage into the final body, persist the metadata card,
+/// and render the receipt exactly once.
+#[allow(clippy::too_many_arguments)] // one terminal assembly; a struct would only relocate it
+fn settle(
+    state: &Arc<AppState>,
+    model: &str,
+    request: &Value,
+    mut samples: Vec<Sample>,
+    winner: usize,
+    usage_total: Option<Value>,
+    receipt: AdaptiveReceipt,
+    started: Instant,
+    stop: Stop,
+    selection: Selection,
+    agreement: Option<(u32, u32)>,
+    search_receipt: Option<String>,
+) -> RunOutcome {
+    let sample = samples.swap_remove(winner);
+    settle_with_answer(
+        state,
+        model,
+        request,
+        sample.response,
+        sample.body,
+        usage_total,
+        receipt,
+        started,
+        stop,
+        selection,
+        agreement,
+        search_receipt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // one terminal assembly; a struct would only relocate it
+fn settle_with_answer(
+    state: &Arc<AppState>,
+    model: &str,
+    request: &Value,
+    mut response: BufferedResponse,
+    mut body: Value,
+    usage_total: Option<Value>,
+    mut receipt: AdaptiveReceipt,
+    started: Instant,
+    stop: Stop,
+    selection: Selection,
+    agreement: Option<(u32, u32)>,
+    search_receipt: Option<String>,
+) -> RunOutcome {
+    receipt.stop = stop.as_str();
+    receipt.selection = selection.as_str();
+    receipt.agreement = agreement;
+    receipt.elapsed_ms = elapsed_ms(started);
+    patch_usage(&mut body, usage_total);
+    response.body = axum::body::Bytes::from(
+        serde_json::to_vec(&body).unwrap_or_else(|_| response.body.to_vec()),
+    );
+    crate::metadata_card::persist_from_response(state, model, Some(request), &response.body);
+    RunOutcome {
+        response,
+        receipt: receipt.render(),
+        search_receipt,
+    }
+}
+
+/// One model round bounded by the remaining deadline.
+enum Round {
+    Response(BufferedResponse),
+    Lane(axum::response::Response),
+    Deadline,
+}
+
+async fn round_within(transport: &dyn ChatRound, request: &Value, deadline: Instant) -> Round {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match tokio::time::timeout(remaining, transport.round(request)).await {
+        Ok(Ok(response)) => Round::Response(response),
+        Ok(Err(response)) => Round::Lane(response),
+        Err(_) => Round::Deadline,
+    }
+}
+
+/// One concurrent burst of varied samples. Every round is individually
+/// bounded by the deadline; lost rounds count as spent attempts but
+/// contribute no response. `sample_base` is the number of extra samples
+/// already issued: sample i of this burst is `sample_base + i`, which
+/// also seeds its varied sampling.
+struct BurstResult {
+    attempts: u32,
+    responses: Vec<BufferedResponse>,
+}
+
+enum Burst {
+    Rounds(BurstResult),
+    Deadline,
+}
+
+async fn issue_burst(
+    transport: &dyn ChatRound,
+    request: &Value,
+    deadline: Instant,
+    sample_base: u32,
+    count: u32,
+) -> Burst {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Burst::Deadline;
+    }
+    let sends = (1..=count).map(|offset| {
+        let sample = varied_request(request, sample_base + offset);
+        async move {
+            match tokio::time::timeout(remaining, transport.round(&sample)).await {
+                Ok(Ok(response)) => Some(response),
+                Ok(Err(_)) | Err(_) => None,
+            }
+        }
+    });
+    let responses: Vec<BufferedResponse> = futures::future::join_all(sends)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+    // The burst consumed `count` attempts even when some were lost at
+    // the transport level: the budget is spent when the call is made.
+    Burst::Rounds(BurstResult {
+        attempts: count,
+        responses,
+    })
+}
+
+/// Extra samples need non-greedy sampling (v2 §6): a seeded request
+/// samples at `seed + index`, and a request without a temperature (or
+/// with zero) samples at 0.7. The first attempt is never modified.
+fn varied_request(base: &Value, index: u32) -> Value {
+    let mut sample = base.clone();
+    if let Some(seed) = base.get("seed").and_then(Value::as_i64) {
+        sample["seed"] = serde_json::json!(seed + i64::from(index));
+    }
+    let temperature = base.get("temperature").and_then(Value::as_f64);
+    if temperature.is_none() || temperature == Some(0.0) {
+        sample["temperature"] = serde_json::json!(0.7);
+    }
+    sample
+}
+
+fn responses_bodies(responses: Vec<BufferedResponse>) -> Vec<(BufferedResponse, Value)> {
+    responses
+        .into_iter()
+        .map(|response| {
+            let body = serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
+            (response, body)
+        })
+        .collect()
+}
+
+fn message_has_tool_calls(body: &Value) -> bool {
+    body.pointer("/choices/0/message/tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|calls| !calls.is_empty())
+        || body.pointer("/choices/0/message/function_call").is_some()
+        || body
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            .is_some_and(|reason| reason == "tool_calls" || reason == "function_call")
+}
+
+/// The latest user turn, at most 8,192 characters: the task text the
+/// verifier and the search egress send to their endpoints.
+pub(crate) fn task_context(request: &Value) -> String {
+    let Some(messages) = request.get("messages").and_then(Value::as_array) else {
+        return String::new();
+    };
+    let Some(latest_user) = messages
+        .iter()
+        .rev()
+        .find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+    else {
+        return String::new();
+    };
+    match latest_user.get("content") {
+        Some(Value::String(text)) => text.chars().take(8_192).collect(),
+        Some(Value::Array(parts)) => {
+            let mut output = String::new();
+            for part in parts {
+                if part.get("type").and_then(Value::as_str) != Some("text") {
+                    continue;
+                }
+                let Some(text) = part.get("text").and_then(Value::as_str) else {
+                    continue;
+                };
+                let remaining = 8_192usize.saturating_sub(output.len());
+                if remaining == 0 {
+                    break;
+                }
+                output.push_str(&text.chars().take(remaining).collect::<String>());
+                if output.len() < 8_192 {
+                    output.push('\n');
+                }
+            }
+            output
+        }
+        _ => String::new(),
+    }
+}
+
+fn inspect_body(
+    state: &Arc<AppState>,
+    ctx: &crate::sentinel::RequestCtx,
+    response: &BufferedResponse,
+) -> crate::sentinel::Inspection {
+    state
+        .sentinel
+        .inspect(ctx, &response.body, response.status.as_u16())
+}
+
+/// Buffer one round, evaluate every applicable check, and file it as a
+/// sample. Usage is summed as rounds arrive.
+async fn push_sample(
+    state: &Arc<AppState>,
+    ctx: &crate::sentinel::RequestCtx,
+    schema: Option<SchemaRequest<'_>>,
+    verifier: Option<&HttpVerifier>,
+    task: &str,
+    response: BufferedResponse,
+    usage_total: &mut Option<Value>,
+    samples: &mut Vec<Sample>,
+    number: u32,
+) {
+    let body = serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
+    merge_usage(usage_total, &body);
+    let verdicts = evaluate(state, ctx, schema, verifier, task, &response, &body).await;
+    let tool_handoff = message_has_tool_calls(&body);
+    let contract_ok = !tool_handoff
+        && !verdicts
+            .iter()
+            .any(|verdict| verdict.failed() && verdict.source == Check::Contract);
+    let checks_passed = contract_ok && !verdicts.iter().any(Verdict::failed);
+    let key = if tool_handoff {
+        None
+    } else {
+        crate::reasoning::answer_hash(
+            body.pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )
+    };
+    samples.push(Sample {
+        response,
+        body,
+        key,
+        contract_ok,
+        checks_passed,
+        verdicts,
+        number,
+    });
+}
+
+/// Evaluate every applicable trusted check on one buffered answer, in
+/// receipt order (schema, contract, verifier).
+async fn evaluate(
+    state: &Arc<AppState>,
+    ctx: &crate::sentinel::RequestCtx,
+    schema: Option<SchemaRequest<'_>>,
+    verifier: Option<&HttpVerifier>,
+    task: &str,
+    response: &BufferedResponse,
+    body: &Value,
+) -> Vec<Verdict> {
+    let inspection = inspect_body(state, ctx, response);
+    let mut verdicts = Vec::with_capacity(3);
+    if let Some(schema) = schema {
+        verdicts.push(checks::schema(&state.sentinel, schema, &inspection));
+    }
+    verdicts.push(checks::contract(&inspection));
+    if let Some(verifier) = verifier {
+        // A tool handoff is not an answer to verify.
+        let answer = body
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        verdicts.push(verifier.verify(task, answer).await);
+    }
+    verdicts
+}
+
+// ---- usage accounting ----
+
+fn usage_from_body(body: &Value) -> Option<Value> {
+    body.get("usage").filter(|usage| usage.is_object()).cloned()
+}
+
+fn merge_json_counters(total: &mut Value, next: &Value) {
+    if let (Some(left), Some(right)) = (total.as_u64(), next.as_u64()) {
+        *total = Value::from(left.saturating_add(right));
+        return;
+    }
+    if let (Some(total_fields), Some(next_fields)) = (total.as_object_mut(), next.as_object()) {
+        for (key, value) in next_fields {
+            match total_fields.get_mut(key) {
+                Some(existing) => merge_json_counters(existing, value),
+                None => {
+                    total_fields.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Sum usage across rounds so the client sees the true cost of every
+/// call the request spent.
+pub(crate) fn merge_usage(total: &mut Option<Value>, body: &Value) {
+    let Some(next) = usage_from_body(body) else {
+        return;
+    };
+    match total {
+        Some(current) => merge_json_counters(current, &next),
+        None => *total = Some(next),
+    }
+}
+
+pub(crate) fn patch_usage(body: &mut Value, usage: Option<Value>) {
+    if let Some(mut usage) = usage {
+        let prompt = usage.get("prompt_tokens").and_then(Value::as_u64);
+        let completion = usage.get("completion_tokens").and_then(Value::as_u64);
+        if let (Some(prompt), Some(completion)) = (prompt, completion) {
+            usage["total_tokens"] = Value::from(prompt.saturating_add(completion));
+        }
+        body["usage"] = usage;
+    }
+}
+
+/// Append the assistant answer and one user turn that quotes the failed
+/// check's detail and asks for a corrected answer. The turn itself
+/// never contains an answer (v2 §6).
+fn append_revision_prompt(
+    request: &mut Value,
+    assistant_message: &Value,
+    detail: Option<&str>,
+) -> Result<(), String> {
+    let messages = request
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "adaptive chat request lost its messages array".to_string())?;
+    let mut assistant = assistant_message.clone();
+    assistant["role"] = Value::String("assistant".into());
+    messages.push(assistant);
+    let prompt = if let Some(detail) = detail {
+        format!(
+            "The previous candidate failed an objective response-contract check. \
+             Validation feedback: {detail} Address this specific defect while preserving \
+             all already-correct information. Return only the complete final answer."
+        )
+    } else {
+        "The previous candidate was incomplete or empty according to the gateway's \
+         response-completion checks. Produce a complete answer to the original request. \
+         Preserve correct information and do not add unsupported claims. Return only \
+         the final answer."
+            .to_string()
+    };
+    messages.push(serde_json::json!({"role": "user", "content": prompt}));
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    #![allow(non_snake_case)] // suite convention: unit__scenario__expected
+
+    use super::*;
+    use blazar_core::{AdaptiveConfig, AdaptiveMode, DecomposeMode};
+    use serde_json::json;
+
+    /// A routable plan drawn the way the controller draws it for a
+    /// schema request: [Direct, Repair, Parallel] (thinking and
+    /// decomposition never enter a C1 ladder).
+    fn schema_plan(max_calls: u32, max_parallel: u32) -> RoutePlan {
+        RoutePlan {
+            ladder: vec![Stage::Direct, Stage::Repair, Stage::Parallel],
+            budget: super::super::budget::Budget {
+                max_calls,
+                max_parallel,
+                deadline_ms: 120_000,
+            },
+            budget_source: super::super::budget::source::STATIC,
+            reasons: vec![router::reason::TRUSTED_CHECK],
+        }
+    }
+
+    /// A deep, no-trusted-check plan: [Direct, Parallel] - the
+    /// consensus vote.
+    fn consensus_plan(max_calls: u32, max_parallel: u32) -> RoutePlan {
+        RoutePlan {
+            ladder: vec![Stage::Direct, Stage::Parallel],
+            budget: super::super::budget::Budget {
+                max_calls,
+                max_parallel,
+                deadline_ms: 120_000,
+            },
+            budget_source: super::super::budget::source::STATIC,
+            reasons: vec![
+                router::reason::NO_TRUSTED_CHECK,
+                router::reason::DEEP_CONSENSUS,
+            ],
+        }
+    }
+
+    fn search_plan(max_calls: u32) -> RoutePlan {
+        RoutePlan {
+            ladder: vec![Stage::Direct, Stage::Repair, Stage::Parallel, Stage::Search],
+            budget: super::super::budget::Budget {
+                max_calls,
+                max_parallel: 4,
+                deadline_ms: 120_000,
+            },
+            budget_source: super::super::budget::source::STATIC,
+            reasons: vec![router::reason::TRUSTED_CHECK, router::reason::SEARCH],
+        }
+    }
+
+    fn turn(trusted_check: bool, failing: bool, calls: u32, repaired: bool) -> TurnState {
+        TurnState {
+            trusted_check,
+            failing,
+            calls,
+            repaired,
+            resampled: false,
+            remaining_ms: 60_000,
+        }
+    }
+
+    /// The same turn with the resample stage already behind it.
+    fn turn_resampled(trusted_check: bool, failing: bool, calls: u32) -> TurnState {
+        TurnState {
+            trusted_check,
+            failing,
+            calls,
+            repaired: true,
+            resampled: true,
+            remaining_ms: 60_000,
+        }
+    }
+
+    #[test]
+    fn unit__next_move__a_clean_first_attempt_under_a_trusted_check_finishes() {
+        let plan = schema_plan(7, 4);
+        let state = turn(true, false, 1, false);
+        assert_eq!(next_move(&plan, &state), Move::Finish(Stop::FirstPass));
+    }
+
+    #[test]
+    fn unit__next_move__a_failing_first_attempt_runs_the_repair_stage() {
+        let plan = schema_plan(7, 4);
+        let state = turn(true, true, 1, false);
+        assert_eq!(next_move(&plan, &state), Move::Repair);
+    }
+
+    #[test]
+    fn unit__next_move__the_repair_runs_at_most_once() {
+        let plan = schema_plan(7, 4);
+        let state = turn(true, true, 2, true);
+        assert_eq!(
+            next_move(&plan, &state),
+            Move::Samples {
+                count: burst_size(&plan, 2)
+            }
+        );
+    }
+
+    #[test]
+    fn unit__next_move__a_failing_repair_resamples_afterwards() {
+        let plan = schema_plan(7, 4);
+        // After direct + repair, two calls spent; the burst is capped
+        // by the remaining budget.
+        let state = turn(true, true, 2, true);
+        assert_eq!(
+            next_move(&plan, &state),
+            Move::Samples {
+                count: burst_size(&plan, 2)
+            }
+        );
+    }
+
+    #[test]
+    fn unit__next_move__the_consensus_vote_runs_even_after_a_clean_answer() {
+        let plan = consensus_plan(7, 4);
+        // `deep` without a trusted check always votes.
+        let state = turn(false, false, 1, false);
+        assert_eq!(
+            next_move(&plan, &state),
+            Move::Samples { count: 4 },
+            "the consensus stage runs regardless of the contract verdict"
+        );
+    }
+
+    #[test]
+    fn unit__next_move__search_runs_after_the_resample_while_failing() {
+        let plan = search_plan(7);
+        // Before the resample, the parallel stage owns the next move.
+        assert_eq!(
+            next_move(&plan, &turn(true, true, 6, true)),
+            Move::Samples { count: 1 },
+            "the resample comes before the search"
+        );
+        // After it found nothing, the search runs.
+        assert_eq!(
+            next_move(&plan, &turn_resampled(true, true, 6)),
+            Move::Search,
+            "the unsettled run reaches the search stage"
+        );
+        // A settled run never searches.
+        assert_eq!(
+            next_move(&plan, &turn_resampled(true, false, 6)),
+            Move::Finish(Stop::FirstPass),
+            "a settled run never searches"
+        );
+    }
+
+    #[test]
+    fn unit__next_move__zero_headroom_leaves_one_sample_at_a_time() {
+        // Zero headroom resolves the parallel budget to one: the stage
+        // still runs, one call at a time.
+        let mut plan = schema_plan(7, 1);
+        plan.budget.max_parallel = 1;
+        let state = turn(true, true, 2, true);
+        assert_eq!(next_move(&plan, &state), Move::Samples { count: 1 });
+    }
+
+    #[test]
+    fn unit__next_move__budget_exhaustion_finishes_with_budget() {
+        let plan = schema_plan(3, 4);
+        // Repair wanted, no calls left.
+        assert_eq!(
+            next_move(&plan, &turn(true, true, 3, false)),
+            Move::Finish(Stop::Budget)
+        );
+        // Resample wanted, no calls left.
+        assert_eq!(
+            next_move(&plan, &turn(true, true, 3, true)),
+            Move::Finish(Stop::Budget)
+        );
+        // Search wanted, no calls left.
+        assert_eq!(
+            next_move(&search_plan(4), &turn(true, true, 4, true)),
+            Move::Finish(Stop::Budget)
+        );
+    }
+
+    #[test]
+    fn unit__next_move__a_single_call_budget_never_escalates() {
+        let plan = schema_plan(1, 4);
+        let state = turn(true, true, 1, false);
+        assert_eq!(next_move(&plan, &state), Move::Finish(Stop::Budget));
+    }
+
+    #[test]
+    fn unit__next_move__deadline_hit_finishes_with_deadline() {
+        let plan = schema_plan(7, 4);
+        let mut state = turn(true, true, 1, false);
+        state.remaining_ms = 0;
+        assert_eq!(next_move(&plan, &state), Move::Finish(Stop::Deadline));
+        // Even a clean answer cannot be returned past the deadline: the
+        // loop reads the best response so far.
+        state.failing = false;
+        assert_eq!(next_move(&plan, &state), Move::Finish(Stop::Deadline));
+    }
+
+    #[test]
+    fn unit__next_move__an_exhausted_ladder_names_its_terminal() {
+        // `auto` without a trusted check: a failing answer has nothing
+        // that could judge or fix it, so the first response stands.
+        let auto_plain = RoutePlan {
+            ladder: vec![Stage::Direct],
+            budget: super::super::budget::Budget {
+                max_calls: 7,
+                max_parallel: 4,
+                deadline_ms: 120_000,
+            },
+            budget_source: super::super::budget::source::STATIC,
+            reasons: vec![router::reason::NO_TRUSTED_CHECK],
+        };
+        assert_eq!(
+            next_move(&auto_plain, &turn(false, true, 1, false)),
+            Move::Finish(Stop::NoTrustedCheck)
+        );
+        // With a trusted check, the same exhaustion is the resample
+        // that found nothing.
+        let plan = RoutePlan {
+            ladder: vec![Stage::Direct, Stage::Repair, Stage::Parallel],
+            budget: super::super::budget::Budget {
+                max_calls: 2,
+                max_parallel: 4,
+                deadline_ms: 120_000,
+            },
+            budget_source: super::super::budget::source::STATIC,
+            reasons: vec![router::reason::TRUSTED_CHECK],
+        };
+        assert_eq!(
+            next_move(&plan, &turn_resampled(true, true, 2)),
+            Move::Finish(Stop::NoCandidate)
+        );
+        // The consensus vote is terminal inside its own stage: the
+        // loop breaks out of it, so an exhausted deep plan never asks
+        // `next_move` again (covered end-to-end in tests/adaptive.rs).
+    }
+
+    #[test]
+    fn unit__next_move__thinks_and_decompose_never_block_the_ladder() {
+        // A D2-shaped ladder (think and decompose present) must walk
+        // past them without consulting them: C1 draws them never, but
+        // the decision table must not stall if one appears.
+        let plan = RoutePlan {
+            ladder: vec![
+                Stage::Decompose(DecomposeMode::MapReduce),
+                Stage::Direct,
+                Stage::Think,
+                Stage::Repair,
+            ],
+            budget: super::super::budget::Budget {
+                max_calls: 7,
+                max_parallel: 4,
+                deadline_ms: 120_000,
+            },
+            budget_source: super::super::budget::source::STATIC,
+            reasons: Vec::new(),
+        };
+        assert_eq!(next_move(&plan, &turn(true, true, 1, false)), Move::Repair);
+    }
+
+    #[test]
+    fn unit__burst_size__never_exceeds_the_calls_left_or_the_parallel_budget() {
+        let plan = schema_plan(7, 4);
+        assert_eq!(burst_size(&plan, 1), 4);
+        assert_eq!(burst_size(&plan, 4), 3);
+        assert_eq!(burst_size(&plan, 6), 1);
+        // One call left: one sample.
+        assert_eq!(burst_size(&schema_plan(2, 4), 1), 1);
+    }
+
+    #[test]
+    fn unit__consensus_vote__two_of_two_agreement_keeps_the_first() {
+        let key = crate::reasoning::answer_hash("60 minutes");
+        let keys = vec![key, key];
+        assert_eq!(
+            consensus_vote(&keys),
+            ConsensusOutcome::FirstKept {
+                votes: 2,
+                samples: 2
+            }
+        );
+    }
+
+    #[test]
+    fn unit__consensus_vote__strict_plurality_replaces_the_first() {
+        let a = crate::reasoning::answer_hash("3600");
+        let b = crate::reasoning::answer_hash("60 minutes");
+        let keys = vec![a, b, b];
+        assert_eq!(
+            consensus_vote(&keys),
+            ConsensusOutcome::Replaced {
+                votes: 2,
+                samples: 3
+            }
+        );
+    }
+
+    #[test]
+    fn unit__consensus_vote__a_plurality_on_the_first_answer_keeps_it() {
+        let a = crate::reasoning::answer_hash("60 minutes");
+        let b = crate::reasoning::answer_hash("3600");
+        let keys = vec![a, b, a];
+        assert_eq!(
+            consensus_vote(&keys),
+            ConsensusOutcome::FirstKept {
+                votes: 2,
+                samples: 3
+            }
+        );
+    }
+
+    #[test]
+    fn unit__consensus_vote__a_split_vote_keeps_the_first() {
+        let a = crate::reasoning::answer_hash("one");
+        let b = crate::reasoning::answer_hash("two");
+        let c = crate::reasoning::answer_hash("three");
+        assert_eq!(
+            consensus_vote(&[a, b, c]),
+            ConsensusOutcome::Split {
+                votes: 1,
+                samples: 3
+            }
+        );
+        // A two-way tie has no strict plurality either: the earliest
+        // sample wins ties everywhere, which for the baseline means it
+        // stays.
+        assert_eq!(
+            consensus_vote(&[a, b, b, a]),
+            ConsensusOutcome::Split {
+                votes: 2,
+                samples: 4
+            },
+            "two answers with equal votes is not a strict plurality"
+        );
+    }
+
+    #[test]
+    fn unit__consensus_vote__unreadable_answers_vote_for_nothing() {
+        let a = crate::reasoning::answer_hash("Paris");
+        let keys = vec![None, a, None];
+        assert_eq!(
+            consensus_vote(&keys),
+            ConsensusOutcome::Split {
+                votes: 1,
+                samples: 3
+            },
+            "one vote of three is not a strict plurality: the first response stays"
+        );
+    }
+
+    #[test]
+    fn unit__varied_request__seeds_and_temperatures_follow_v2() {
+        let seeded = json!({
+            "seed": 7,
+            "temperature": 0.2,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let sample = varied_request(&seeded, 1);
+        assert_eq!(sample["seed"], json!(8));
+        assert_eq!(
+            sample["temperature"],
+            json!(0.2),
+            "a set temperature is kept"
+        );
+        let sample = varied_request(&seeded, 2);
+        assert_eq!(sample["seed"], json!(9));
+
+        let unseeded = json!({"messages": [{"role": "user", "content": "hi"}]});
+        let sample = varied_request(&unseeded, 1);
+        assert_eq!(sample["temperature"], json!(0.7));
+
+        let frozen = json!({
+            "temperature": 0,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let sample = varied_request(&frozen, 1);
+        assert_eq!(
+            sample["temperature"],
+            json!(0.7),
+            "greedy sampling is varied"
+        );
+
+        // The first attempt is never modified.
+        assert_eq!(unseeded.get("temperature"), None);
+        assert_eq!(seeded["seed"], json!(7));
+    }
+
+    #[test]
+    fn unit__message_has_tool_calls__recognizes_calls_and_finish_reasons() {
+        assert!(message_has_tool_calls(&json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{"id": "call_1", "type": "function"}]
+                }
+            }]
+        })));
+        assert!(message_has_tool_calls(&json!({
+            "choices": [{
+                "message": {"content": null},
+                "finish_reason": "tool_calls"
+            }]
+        })));
+        assert!(message_has_tool_calls(&json!({
+            "choices": [{
+                "message": {"function_call": {"name": "lookup"}},
+                "finish_reason": "function_call"
+            }]
+        })));
+        assert!(!message_has_tool_calls(&json!({
+            "choices": [{
+                "message": {"content": "finished"},
+                "finish_reason": "stop"
+            }]
+        })));
+    }
+
+    #[test]
+    fn unit__append_revision_prompt__quotes_the_detail_and_never_an_answer() {
+        let mut working = json!({
+            "messages": [{"role": "user", "content": "Return valid JSON."}]
+        });
+        let assistant = json!({"role": "assistant", "content": "not json"});
+        append_revision_prompt(
+            &mut working,
+            &assistant,
+            Some("response content is not valid JSON"),
+        )
+        .expect("working context should accept a repair turn");
+        assert_eq!(working["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(working["messages"][1]["role"], "assistant");
+        assert_eq!(working["messages"][2]["role"], "user");
+        let repair = working["messages"][2]["content"].as_str().unwrap();
+        assert!(repair.contains("Validation feedback"), "{repair}");
+        assert!(
+            repair.contains("response content is not valid JSON"),
+            "the turn quotes the check's detail: {repair}"
+        );
+        // The repair turn itself never contains an answer: the only
+        // answer text in the working copy is the assistant turn.
+        assert!(!repair.contains("not json"), "{repair}");
+    }
+
+    #[test]
+    fn unit__receipt__renders_the_v3_field_set_and_no_request_content() {
+        let receipt = AdaptiveReceipt {
+            mode: "auto",
+            route: vec!["direct", "repair", "parallel"],
+            route_reason: vec!["trusted_check"],
+            budget_source: "header",
+            checks: vec!["schema", "contract"],
+            calls: 3,
+            parallel: 2,
+            stage: "parallel",
+            selection: "sample_1".into(),
+            agreement: Some((2, 3)),
+            stop: "resampled",
+            elapsed_ms: 42,
+        };
+        let rendered = receipt.render();
+        for expected in [
+            "mode=auto",
+            "route=direct>repair>parallel",
+            "route_reason=trusted_check",
+            "budget_source=header",
+            "checks=schema,contract",
+            "calls=3",
+            "parallel=2",
+            "stage=parallel",
+            "selection=sample_1",
+            "agreement=2/3",
+            "gain=n/a",
+            "stop=resampled",
+            "elapsed_ms=42",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "{rendered} must contain {expected}"
+            );
+        }
+        // No prompt content ever rides in the receipt.
+        assert!(!rendered.contains("private prompt"));
+        // Agreement is omitted when no vote happened.
+        let without = AdaptiveReceipt {
+            agreement: None,
+            ..receipt
+        };
+        assert!(!without.render().contains("agreement="));
+    }
+
+    #[test]
+    fn unit__stop__labels_are_the_stable_vocabulary() {
+        assert_eq!(Stop::FirstPass.as_str(), "first_pass");
+        assert_eq!(Stop::Repaired.as_str(), "repaired");
+        assert_eq!(Stop::Resampled.as_str(), "resampled");
+        assert_eq!(Stop::Consensus.as_str(), "consensus");
+        assert_eq!(Stop::NoConsensus.as_str(), "no_consensus");
+        assert_eq!(Stop::NoCandidate.as_str(), "no_candidate_passed");
+        assert_eq!(Stop::NoTrustedCheck.as_str(), "no_trusted_check");
+        assert_eq!(Stop::Deadline.as_str(), "deadline");
+        assert_eq!(Stop::Budget.as_str(), "budget");
+        assert_eq!(
+            Stop::Search(crate::reasoning_search::StopReason::VerifiedAnswer).as_str(),
+            "verified_answer"
+        );
+        assert_eq!(Stop::SearchAborted.as_str(), "search_aborted");
+    }
+
+    #[test]
+    fn unit__task_context__takes_the_latest_user_turn_capped() {
+        let request = json!({
+            "messages": [
+                {"role": "user", "content": "old turn"},
+                {"role": "assistant", "content": "answer"},
+                {"role": "user", "content": "What is 2 + 2?"}
+            ]
+        });
+        assert_eq!(task_context(&request), "What is 2 + 2?");
+        let long = "x".repeat(9_000);
+        let request = json!({"messages": [{"role": "user", "content": long}]});
+        assert_eq!(task_context(&request).chars().count(), 8_192);
+        assert_eq!(task_context(&json!({})), "");
+        // Text parts are read; other parts are skipped.
+        let parts = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "hello "},
+            {"type": "image_url", "image_url": {"url": "x"}},
+            {"type": "text", "text": "world"}
+        ]}]});
+        // One newline joins every part, the moved helper's old shape.
+        assert_eq!(task_context(&parts), "hello \nworld\n");
+    }
+
+    #[test]
+    fn unit__turn_state__after_first_starts_uncalmed() {
+        let state = TurnState::after_first(true, true);
+        assert_eq!(state.calls, 1);
+        assert!(!state.repaired);
+        assert_eq!(state.remaining_ms, u64::MAX);
+        assert!(state.failing);
+        assert!(state.trusted_check);
+    }
+
+    /// The lane the controller accepts: an auto schema request with the
+    /// C1 capabilities draws [Direct, Repair, Parallel] and nothing else.
+    #[test]
+    fn unit__route_context__c1_capabilities_draw_no_think_or_decompose() {
+        let features = features::inspect(&json!({
+            "response_format": {"type": "json_object"},
+            "messages": [{"role": "user", "content": "Return an object."}]
+        }));
+        let ctx = RouteContext {
+            mode: AdaptiveMode::Auto,
+            server: AdaptiveConfig::default(),
+            header: None,
+            features: &features,
+            capabilities: ModelCapabilities {
+                can_think: false,
+                can_call_tools: false,
+                usable_context_tokens: None,
+            },
+            headroom: super::router::headroom::Headroom {
+                slot_headroom: 4,
+                request_load: 0,
+                queue_depth: 0,
+                ttft: None,
+                host_pressure: "normal",
+                parallel: 4,
+                reason: None,
+            },
+            learned: None,
+            first_attempt: FirstAttempt::Pending,
+            verifier_configured: false,
+            prm_calibrated: false,
+        };
+        let plan = router::plan(&ctx);
+        assert_eq!(
+            plan.ladder,
+            vec![Stage::Direct, Stage::Repair, Stage::Parallel]
+        );
+    }
+}
