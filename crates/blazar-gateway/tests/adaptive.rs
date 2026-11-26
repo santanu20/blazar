@@ -1516,7 +1516,11 @@ async fn e2e__stats_endpoint_serves_pairs_and_breakers_under_the_key_policy() {
     let pairs = stats["pairs"].as_array().expect("pairs is a list");
     assert_eq!(pairs.len(), 1, "one (model, family) pair: {stats}");
     assert_eq!(pairs[0]["model"], json!("far:m1"));
-    assert_eq!(pairs[0]["task_family"], json!("schema"));
+    // A plain request guarded only by the (abstaining) verifier lands
+    // under the `verifier` family: the D1 vocabulary split gives
+    // verifier-guarded pairs their own statistics, so their gain never
+    // rides the schema pairs' numbers.
+    assert_eq!(pairs[0]["task_family"], json!("verifier"));
     assert_eq!(pairs[0]["requests"], json!(1));
     assert_eq!(pairs[0]["first_pass"], json!(1.0));
     assert_eq!(pairs[0]["gain"], json!(0.0), "nothing rescued the answer");
@@ -2507,3 +2511,138 @@ async fn e2e__cancelled_burst_leaks_no_tasks_and_the_lane_serves_after() {
     assert_eq!(follow_up.content(), "recovered");
 }
 
+/// 36. The stats endpoint's task-family contract (v3 §5): the pairs
+/// are keyed by exactly the controller's four-word vocabulary - with a
+/// usable verifier configured, `schema` and `verifier` pairs; without
+/// one, `schema`, `consensus` and `plain`.
+#[tokio::test]
+async fn e2e__stats_task_family_vocabulary_is_schema_verifier_consensus_plain() {
+    // With a usable verifier: a plain request lands under `verifier`
+    // (its only trusted check), a schema request under `schema`.
+    let verifier = spawn_scripted(vec![Reply::json(
+        "200 OK",
+        json!({"verdict": "pass"}).to_string(),
+    )]);
+    let mut cfg = auto_config();
+    cfg.reasoning_verifier = Some(blazar_core::ReasoningVerifierConfig {
+        url: format!("{}/score", verifier.base),
+        ..blazar_core::ReasoningVerifierConfig::default()
+    });
+    let ts = start(cfg).await;
+    // The local stub serves model `m1` (plain_request targets the
+    // remote lane's `far:m1`).
+    let plain = chat(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "stream": false,
+            "messages": [{"role": "user", "content": "unit conversion"}],
+        }),
+        &[],
+    )
+    .await;
+    let schema = chat(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "stream": false,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "city", "schema": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                }}
+            },
+            "messages": [{"role": "user", "content": "Name one city."}],
+        }),
+        &[],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(plain.status, reqwest::StatusCode::OK);
+    assert_eq!(schema.status, reqwest::StatusCode::OK);
+    let families = stats_families(&ts.base).await;
+    assert_eq!(
+        families,
+        vec!["schema".to_string(), "verifier".to_string()],
+        "with a usable verifier: {families:?}"
+    );
+
+    // Without a verifier: deep votes land under `consensus`, a
+    // header-driven auto request under `plain`, schema under `schema`.
+    let ts = start(deep_config()).await;
+    let deep = chat(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "stream": false,
+            "messages": [{"role": "user", "content": "hello vote"}],
+        }),
+        &[],
+    )
+    .await;
+    let auto = chat(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "stream": false,
+            "messages": [{"role": "user", "content": "hello plain"}],
+        }),
+        &[("x-blazar-adaptive", "auto")],
+    )
+    .await;
+    let schema = chat(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "stream": false,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "city", "schema": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                }}
+            },
+            "messages": [{"role": "user", "content": "Name one city."}],
+        }),
+        &[],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(deep.status, reqwest::StatusCode::OK);
+    assert_eq!(auto.status, reqwest::StatusCode::OK);
+    assert_eq!(schema.status, reqwest::StatusCode::OK);
+    let families = stats_families(&ts.base).await;
+    assert_eq!(
+        families,
+        vec![
+            "consensus".to_string(),
+            "plain".to_string(),
+            "schema".to_string(),
+        ],
+        "without a verifier: {families:?}"
+    );
+}
+
+/// The sorted task families the stats endpoint reports for the local
+/// stub model, read through the authenticated endpoint (the contract
+/// the learned gate and the pairs share).
+async fn stats_families(base: &str) -> Vec<String> {
+    let response = client()
+        .get(format!("{base}/api/adaptive/stats"))
+        .bearer_auth("plm_admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let stats: Value = response.json().await.unwrap();
+    let pairs = stats["pairs"].as_array().expect("pairs is a list");
+    let mut families: Vec<String> = pairs
+        .iter()
+        .map(|pair| pair["task_family"].as_str().unwrap_or_default().to_string())
+        .collect();
+    families.sort();
+    families
+}

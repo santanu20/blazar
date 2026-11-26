@@ -1776,6 +1776,7 @@ fn record_adaptive_outcome(
     let schema_requested = openai_body
         .pointer("/response_format/json_schema/schema")
         .is_some_and(Value::is_object);
+    let check_family = crate::adaptive::controller::CheckFamily::schema_when(schema_requested);
     // Engine sends = tool rounds + the final answer round + repairs.
     let calls = u32::try_from(rounds + repairs + 1).unwrap_or(u32::MAX);
     let first_pass = repairs == 0 && schema_verified != Some(false);
@@ -1783,7 +1784,7 @@ fn record_adaptive_outcome(
     state.adaptive_runtime.record(
         crate::adaptive::stats::StatsKey {
             model: model.to_string(),
-            task_family: crate::adaptive::controller::family_for(framing.mode, schema_requested)
+            task_family: crate::adaptive::controller::family_for(framing.mode, check_family)
                 .to_string(),
         },
         crate::adaptive::stats::RequestOutcome {

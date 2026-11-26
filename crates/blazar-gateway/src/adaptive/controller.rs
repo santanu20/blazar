@@ -411,18 +411,44 @@ impl Sample {
     }
 }
 
+/// Which trusted check guards a request: the input the statistics
+/// family is named from (v3 §5). Schema and verifier checks have
+/// different rescue profiles - a schema repair is deterministic prompt
+/// surgery against a published contract, a verifier verdict is an
+/// external judgment - so their gains must not pollute each other's
+/// pairs. Derived from the request's shape, never its outcome.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CheckFamily {
+    Schema,
+    Verifier,
+    None,
+}
+
+impl CheckFamily {
+    /// The mediated MCP loop's family input: the only trusted check
+    /// that loop applies is the schema it verifies.
+    pub(crate) const fn schema_when(schema_requested: bool) -> Self {
+        if schema_requested {
+            Self::Schema
+        } else {
+            Self::None
+        }
+    }
+}
+
 /// The task family a request runs under: the vocabulary the statistics
 /// and the learned gate key on (v3 §5). Derived from the request's
 /// shape - never from its outcome - so one pair's numbers stay
-/// comparable. `schema` pairs carry a trusted check, `consensus` pairs
-/// are deep votes, `plain` pairs are everything else.
-pub(crate) fn family_for(mode: Mode, trusted_check: bool) -> &'static str {
-    if trusted_check {
-        "schema"
-    } else if mode == Mode::Deep {
-        "consensus"
-    } else {
-        "plain"
+/// comparable. `schema` pairs carry a schema check, `verifier` pairs
+/// are guarded by the configured verifier alone, `consensus` pairs are
+/// deep votes without a trusted check, `plain` pairs are everything
+/// else.
+pub(crate) fn family_for(mode: Mode, check: CheckFamily) -> &'static str {
+    match check {
+        CheckFamily::Schema => "schema",
+        CheckFamily::Verifier => "verifier",
+        CheckFamily::None if mode == Mode::Deep => "consensus",
+        CheckFamily::None => "plain",
     }
 }
 
@@ -474,11 +500,9 @@ fn gate_for(
     state: &Arc<AppState>,
     model: &str,
     mode: Mode,
-    trusted_check: bool,
+    check: CheckFamily,
 ) -> Option<LearnedGate> {
-    state
-        .adaptive_runtime
-        .gate(model, family_for(mode, trusted_check))
+    state.adaptive_runtime.gate(model, family_for(mode, check))
 }
 
 /// Draw the pre-answer plan for one request exactly the way the
@@ -495,9 +519,19 @@ pub(crate) fn pre_answer_plan(
     headroom: Headroom,
 ) -> RoutePlan {
     let features = features::inspect(request);
-    let trusted_check = features.schema_requested() || verifier_configured;
+    // The family input matches the controller's own derivation (v3
+    // §5): the schema check outranks the verifier when both apply, and
+    // a configured-but-unusable verifier counts for neither - callers
+    // pass the usable reading, exactly like the run does.
+    let check = if features.schema_requested() {
+        CheckFamily::Schema
+    } else if verifier_configured {
+        CheckFamily::Verifier
+    } else {
+        CheckFamily::None
+    };
     let model = request.get("model").and_then(Value::as_str).unwrap_or("");
-    let learned = gate_for(state, model, mode, trusted_check);
+    let learned = gate_for(state, model, mode, check);
     let ctx = pending_context(
         &state.cfg(),
         mode,
@@ -585,7 +619,18 @@ pub(crate) async fn run(
         None => None,
     };
     let trusted_check = schema_request.is_some() || verifier.is_some();
-    let learned = gate_for(state, model, mode, trusted_check);
+    // The statistics family (v3 §5): the schema check outranks the
+    // verifier when both apply. Same derivation `pre_answer_plan`
+    // uses, so the pair the gate reads is the pair the outcome files
+    // under.
+    let check_family = if schema_request.is_some() {
+        CheckFamily::Schema
+    } else if verifier.is_some() {
+        CheckFamily::Verifier
+    } else {
+        CheckFamily::None
+    };
+    let learned = gate_for(state, model, mode, check_family);
     let ctx = pending_context(
         &config,
         mode,
@@ -632,7 +677,7 @@ pub(crate) async fn run(
                 state,
                 model,
                 mode,
-                trusted_check,
+                check_family,
                 Stop::RoundError,
                 0,
                 false,
@@ -647,7 +692,7 @@ pub(crate) async fn run(
                 state,
                 model,
                 mode,
-                trusted_check,
+                check_family,
                 Stop::Deadline,
                 0,
                 false,
@@ -676,7 +721,7 @@ pub(crate) async fn run(
             state,
             model,
             mode,
-            trusted_check,
+            check_family,
             Stop::InvalidResponse,
             0,
             false,
@@ -714,7 +759,7 @@ pub(crate) async fn run(
             state,
             model,
             mode,
-            trusted_check,
+            check_family,
             request,
             samples,
             0,
@@ -738,7 +783,7 @@ pub(crate) async fn run(
             state,
             model,
             mode,
-            trusted_check,
+            check_family,
             request,
             samples,
             0,
@@ -779,7 +824,7 @@ pub(crate) async fn run(
             state,
             model,
             mode,
-            trusted_check,
+            check_family,
             request,
             samples,
             0,
@@ -1071,7 +1116,7 @@ pub(crate) async fn run(
                         state,
                         model,
                         mode,
-                        trusted_check,
+                        check_family,
                         stop,
                         repairs,
                         repair_gained,
@@ -1107,7 +1152,7 @@ pub(crate) async fn run(
         state,
         model,
         mode,
-        trusted_check,
+        check_family,
         request,
         samples,
         winner,
@@ -1158,7 +1203,7 @@ fn record_terminal(
     state: &Arc<AppState>,
     model: &str,
     mode: Mode,
-    trusted_check: bool,
+    check_family: CheckFamily,
     stop: Stop,
     repairs: u32,
     repair_gained: bool,
@@ -1172,7 +1217,7 @@ fn record_terminal(
         Stop::NoConsensus | Stop::NoCandidate => Some(false),
         _ => None,
     };
-    let task_family = family_for(mode, trusted_check);
+    let task_family = family_for(mode, check_family);
     state.adaptive_runtime.record(
         StatsKey {
             model: model.to_string(),
@@ -1208,7 +1253,7 @@ fn settle_and_record(
     state: &Arc<AppState>,
     model: &str,
     mode: Mode,
-    trusted_check: bool,
+    check_family: CheckFamily,
     request: &Value,
     samples: Vec<Sample>,
     winner: usize,
@@ -1228,7 +1273,7 @@ fn settle_and_record(
         state,
         model,
         mode,
-        trusted_check,
+        check_family,
         stop,
         repairs,
         repair_gained,
@@ -2163,10 +2208,18 @@ pub(crate) mod tests {
 
     #[test]
     fn unit__family_for__names_the_statistic_pairs() {
-        assert_eq!(family_for(Mode::Auto, true), "schema");
-        assert_eq!(family_for(Mode::Deep, true), "schema");
-        assert_eq!(family_for(Mode::Deep, false), "consensus");
-        assert_eq!(family_for(Mode::Auto, false), "plain");
+        use super::CheckFamily;
+        assert_eq!(family_for(Mode::Auto, CheckFamily::Schema), "schema");
+        assert_eq!(family_for(Mode::Deep, CheckFamily::Schema), "schema");
+        assert_eq!(family_for(Mode::Auto, CheckFamily::Verifier), "verifier");
+        assert_eq!(family_for(Mode::Deep, CheckFamily::Verifier), "verifier");
+        // A schema check outranks the verifier when both apply.
+        assert_eq!(
+            family_for(Mode::Deep, CheckFamily::schema_when(true)),
+            "schema"
+        );
+        assert_eq!(family_for(Mode::Deep, CheckFamily::None), "consensus");
+        assert_eq!(family_for(Mode::Auto, CheckFamily::None), "plain");
     }
 
     #[test]
