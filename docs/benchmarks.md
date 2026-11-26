@@ -146,11 +146,16 @@ measures what the ladder actually buys:
   detail, then headroom-gated parallel resampling. Without a trusted check the
   first attempt is returned unchanged unless it is an objective non-answer
   (empty, cut off by the token limit, or reasoning that never answered), which
-  gets exactly one bounded repair round.
-- **Deep:** adds parallel consensus, a think re-ask on thinking-capable local
-  models, and experimental tree search behind `adaptive.experimental_search`
-  (a calibrated `[reasoning_prm]` pin or a trusted verifier is required for
-  search to run).
+  gets exactly one bounded repair round — in buffered and streaming requests
+  alike (a streaming first attempt streams untouched until the terminal frame,
+  then a failed tail is repaired; a passing tail is released byte-identical to
+  the legacy stream, and the receipt for a recovered tail rides as an SSE
+  comment after `data: [DONE]`).
+- **Deep:** adds parallel consensus — a rescue that fires only while the
+  answer is failing, never a referee over a passing first answer — a think
+  re-ask on thinking-capable local models, and experimental tree search behind
+  `adaptive.experimental_search` (a calibrated `[reasoning_prm]` pin or a
+  trusted verifier is required for search to run).
 - **Decompose:** prompts that overflow the context window are chunked and
   answered map-reduce style (or agent style) instead of being refused.
 

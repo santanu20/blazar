@@ -30,6 +30,7 @@ use super::router::headroom::Headroom;
 use super::router::learned::LearnedGate;
 use super::router::{self, FirstAttempt, ModelCapabilities, RouteContext, RoutePlan, Stage};
 use super::stats::{RequestOutcome, StatsKey};
+use super::stream_recover::TailOutcome;
 use super::transport::{BufferedResponse, ChatRound};
 use super::verifier::HttpVerifier;
 
@@ -381,7 +382,10 @@ pub(crate) fn consensus_vote(keys: &[Option<u64>]) -> ConsensusOutcome {
 
 /// The receipt, accumulated once per request and rendered once.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct AdaptiveReceipt {
+/// The receipt the controller renders into the `x-blazar-adaptive-result`
+/// header (buffered turns) or the trailing SSE comment (tail-recovered
+/// streaming turns, which cannot grow a header after the first byte).
+pub(crate) struct AdaptiveReceipt {
     mode: &'static str,
     route: Vec<&'static str>,
     route_reason: Vec<&'static str>,
@@ -401,7 +405,60 @@ struct AdaptiveReceipt {
 }
 
 impl AdaptiveReceipt {
-    fn render(&self) -> String {
+    /// A tail recovery's receipt: the streamed first attempt, plus the
+    /// repair round it took when the first attempt was an objective
+    /// non-answer.
+    pub(crate) fn stream_repair(
+        mode: Mode,
+        reasons: &[&'static str],
+        budget_source: &'static str,
+        outcome: TailOutcome,
+        elapsed_ms: u64,
+    ) -> Self {
+        let (route, calls, stage, selection, stop) = match outcome {
+            TailOutcome::Passed => (
+                vec!["direct"],
+                1,
+                "direct",
+                "first_attempt",
+                Stop::FirstPass.as_str(),
+            ),
+            TailOutcome::Repaired => (
+                vec!["direct", "repair"],
+                2,
+                "repair",
+                "repair",
+                Stop::Repaired.as_str(),
+            ),
+            // The first attempt was an objective non-answer and the
+            // repair round did not settle it either: the original bytes
+            // stand, exactly as the legacy lane would have delivered.
+            TailOutcome::Unrepaired => (
+                vec!["direct", "repair"],
+                2,
+                "direct",
+                "first_attempt",
+                Stop::NoTrustedCheck.as_str(),
+            ),
+        };
+        Self {
+            mode: mode.as_str(),
+            route,
+            route_reason: reasons.to_vec(),
+            budget_source,
+            checks: vec!["contract"],
+            calls,
+            parallel: 0,
+            stage,
+            selection: selection.to_string(),
+            agreement: None,
+            gain: "n/a",
+            stop,
+            elapsed_ms,
+        }
+    }
+
+    pub(crate) fn render(&self) -> String {
         use std::fmt::Write as _;
         let mut out = String::with_capacity(256);
         let route = self.route.join(">");
@@ -620,20 +677,36 @@ pub(crate) fn streaming_enters_controller(
     // here: the ladder's stages never depend on live capacity, only
     // the burst size does, and the controller re-reads the real
     // headroom when it runs.
+    !direct_only_plan(state, mode, request, ceilings).is_direct_only()
+}
+
+/// The pre-answer plan for a request whose first attempt still runs on
+/// the lane's own streaming path: Direct-only today, but carrying the
+/// budget and reasons a tail recovery may spend if the streamed first
+/// attempt turns out to be an objective non-answer (an empty ramble).
+/// The neutral headroom reading is enough here for the same reason as
+/// [`streaming_enters_controller`]: the ladder's stages never depend on
+/// live capacity, and the burst size never applies to a single repair
+/// round.
+pub(crate) fn direct_only_plan(
+    state: &Arc<AppState>,
+    mode: Mode,
+    request: &Value,
+    ceilings: Option<BudgetCeilings>,
+) -> RoutePlan {
     let verifier_configured = state
         .cfg()
         .reasoning_verifier
         .as_ref()
         .is_some_and(|v| HttpVerifier::from_config(v, state.adaptive_runtime.eval()).is_ok());
-    let plan = pre_answer_plan(
+    pre_answer_plan(
         state,
         mode,
         request,
         ceilings,
         verifier_configured,
         router::headroom::derive(0, u32::MAX, 0, None, "normal"),
-    );
-    !plan.is_direct_only()
+    )
 }
 
 /// Run one adaptive request to its final answer. The first attempt is

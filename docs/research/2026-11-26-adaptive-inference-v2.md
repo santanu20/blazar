@@ -50,7 +50,27 @@ Three principles drive the v2 design:
   empty too and the outcome matches the legacy path; best case the request
   gets its answer back. A rambling thinking model burned whole token budgets
   this way in the first live campaign — every gate failure was an empty
-  `auto` answer that a single repair round would have settled.
+  `auto` answer that a single repair round would have settled. Two campaign
+  findings hardened this rule:
+  - *Streaming requests need the same recovery.* A streaming first attempt
+    that would take the direct-only path streamed its ramble to the caller
+    and never entered the controller at all. The streaming tail now streams
+    untouched until the terminal frame, holds it, judges the assembled
+     answer with the same objective contract check, and repairs a failed
+     tail in place (the repaired answer follows the forwarded chunks, the
+     `finish_reason` is corrected, and the receipt for a recovered tail
+     rides as an SSE comment after `data: [DONE]` because the response
+     headers were already committed; a passing tail is released
+     byte-identical to the legacy stream, no comment). TTFT is unchanged —
+     the caller sees the first chunk as fast as the legacy path delivered
+     it.
+  - *A vote is a rescue, not a referee.* The no-check consensus vote fired
+    unconditionally in `deep` and could replace a contract-passing first
+    answer with a wrong plurality — majority voting amplifies a model's
+    systematic error, not just its noise (arXiv 2310.01798 shows the
+    self-correction analog: feedback from the same model reinforces its
+    own bias). The vote now fires only while the answer is failing; a
+    passing first answer is final at one call.
 - **Budget discipline:** sample count can be cut with early stopping at equal
   accuracy (arXiv 2401.10480); vote accuracy is not monotonic in the number of
   calls (arXiv 2403.02419); compute-optimal strategy choice depends on request

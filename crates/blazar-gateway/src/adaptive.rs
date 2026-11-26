@@ -31,6 +31,7 @@ pub mod runtime;
 pub mod search;
 pub mod sse;
 pub mod stats;
+pub mod stream_recover;
 pub mod transport;
 pub mod verifier;
 pub(crate) const HEADER: &str = "x-blazar-adaptive";

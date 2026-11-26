@@ -948,7 +948,9 @@ pub async fn openai_proxy(
             // v3 §3 on the remote lane: a streaming request enters the
             // controller only when its plan may leave the first
             // attempt; a Direct-only plan keeps the byte-faithful
-            // forward - the upstream's own stream, no receipt.
+            // forward - the upstream's own stream, no receipt - except
+            // that the tail watcher below repairs an objective
+            // non-answer.
             let wants_stream = request
                 .get("stream")
                 .and_then(serde_json::Value::as_bool)
@@ -961,7 +963,33 @@ pub async fn openai_proxy(
                     budget_ceilings,
                 )
             {
-                crate::remotes::forward_with_health(
+                // F1: arm the tail watcher before the forward moves the
+                // body, then wrap the upstream stream with it.
+                let mut recover_request = request.clone();
+                recover_request["stream"] = serde_json::Value::Bool(false);
+                let arm = crate::adaptive::stream_recover::RecoverArm {
+                    state: state.clone(),
+                    lane: crate::adaptive::stream_recover::Lane::Remote {
+                        method: method.clone(),
+                        path_query: path_and_query(&uri),
+                    },
+                    key: None,
+                    headers: headers.clone(),
+                    mode,
+                    model: model.clone(),
+                    request: recover_request,
+                    include_usage: request
+                        .pointer("/stream_options/include_usage")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                    plan: crate::adaptive::controller::direct_only_plan(
+                        &state,
+                        mode,
+                        request,
+                        budget_ceilings,
+                    ),
+                };
+                let forwarded = crate::remotes::forward_with_health(
                     &state,
                     &model,
                     &method,
@@ -969,7 +997,8 @@ pub async fn openai_proxy(
                     &headers,
                     body,
                 )
-                .await
+                .await;
+                crate::adaptive::stream_recover::wrap(arm, forwarded)
             } else if wants_stream {
                 // The controller mediates buffered rounds, so the child
                 // never sees stream:true; the finished answer is then
@@ -1350,6 +1379,11 @@ pub async fn openai_proxy(
 
     // MCP is optional: the adaptive controller also runs for ordinary
     // chat requests with no gateway-side tool catalog.
+    // F1 tail recovery: armed for a streaming Direct-only plan so an
+    // objective non-answer (an empty ramble cut off by the token limit)
+    // can still be repaired after the stream ends; applied to the
+    // response once the proxy round returns below.
+    let mut stream_recover_arm = None;
     if uri.path().ends_with("/chat/completions")
         && let Some(v) = parsed_body.as_mut()
     {
@@ -1363,7 +1397,8 @@ pub async fn openai_proxy(
         // v3 §3: a streaming request enters the controller only when
         // its plan may leave the first attempt; a Direct-only plan
         // keeps the legacy streaming path untouched - same chunks,
-        // same timing, no receipt, byte-identical.
+        // same timing, no receipt, byte-identical - except that the
+        // tail watcher below repairs an objective non-answer.
         let wants_stream = v["stream"].as_bool().unwrap_or(false);
         let adaptive_enters = adaptive_mode.is_some_and(|mode| {
             !wants_stream
@@ -1374,6 +1409,40 @@ pub async fn openai_proxy(
                     budget_ceilings,
                 )
         });
+        if let (true, false, None, None, Some(mode)) = (
+            wants_stream,
+            adaptive_enters,
+            sel.as_ref(),
+            recipe_lane.as_ref(),
+            adaptive_mode,
+        ) {
+            // The pre-answer plan is Direct-only, so the stream keeps
+            // the legacy path; the arm carries a non-streaming copy of
+            // the request for one repair round and the plan's budget
+            // to bound it. Recipe lanes are a pinned legacy dialect
+            // and stay out of scope.
+            let mut recover_request = v.clone();
+            recover_request["stream"] = serde_json::Value::Bool(false);
+            stream_recover_arm = Some(crate::adaptive::stream_recover::RecoverArm {
+                state: state.clone(),
+                lane: crate::adaptive::stream_recover::Lane::Local(engine.clone()),
+                key: key_ext.as_ref().map(|axum::Extension(k)| k.clone()),
+                headers: headers.clone(),
+                mode,
+                model: model_name.clone(),
+                request: recover_request,
+                include_usage: v
+                    .pointer("/stream_options/include_usage")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                plan: crate::adaptive::controller::direct_only_plan(
+                    &state,
+                    mode,
+                    v,
+                    budget_ceilings,
+                ),
+            });
+        }
         if adaptive_enters || sel.is_some() {
             if recipe_lane.is_some() {
                 return openai_error(
@@ -1558,6 +1627,12 @@ pub async fn openai_proxy(
         recipe,
     )
     .await;
+    // F1: swap the engine's streaming body for the tail-recovery body.
+    // Byte-faithful until the terminal frame; the held tail decides
+    // between release and repair after the stream ends.
+    if let Some(arm) = stream_recover_arm {
+        resp = crate::adaptive::stream_recover::wrap(arm, resp);
+    }
     // Pool attribution: the member that actually serves this request
     // rides the response so the usage meter (and clients) can see
     // past the requested alias.

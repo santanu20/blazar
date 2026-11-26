@@ -37,8 +37,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-HARNESS_VERSION = "2"
+HARNESS_VERSION = "3"
 ADAPTIVE_HEADER = "X-Blazar-Adaptive"
+# Recovered streams carry their receipt as an SSE comment line.
+RECEIPT_COMMENT = "x-blazar-adaptive-result"
 MODES = ("off", "auto", "deep")
 DEFAULT_CONCURRENCY = "1,2,4,8"
 REQUEST_TIMEOUT_SECS = 150.0
@@ -221,13 +223,24 @@ def run_one(base_url: str, model: str, case: dict, mode: str, run: int) -> dict:
             parts: list[str] = []
             for raw in response:
                 line = raw.decode("utf-8", "replace").strip()
-                if not line or not line.startswith("data:"):
+                if not line:
+                    continue
+                # A repaired stream reports its receipt as an SSE comment
+                # after [DONE]: the header was already sent when the tail
+                # was still unknown. Take it as the fallback receipt.
+                if line.startswith(":") and RECEIPT_COMMENT in line:
+                    if row["receipt"] is None:
+                        row["receipt"] = line.split(RECEIPT_COMMENT, 1)[1].strip()
+                    continue
+                if not line.startswith("data:"):
                     continue
                 if row["ttft_ms"] is None:
                     row["ttft_ms"] = round((time.monotonic() - started) * 1000.0, 1)
                 payload = line.removeprefix("data:").strip()
                 if payload == "[DONE]":
-                    break
+                    # Keep reading: the receipt comment follows the DONE
+                    # marker on a recovered stream.
+                    continue
                 try:
                     chunk = json.loads(payload)
                 except (json.JSONDecodeError, ValueError):

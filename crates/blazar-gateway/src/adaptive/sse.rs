@@ -103,6 +103,81 @@ pub(crate) fn render(body: &Value, include_usage: bool) -> axum::body::Bytes {
     axum::body::Bytes::from(out)
 }
 
+/// Render the tail of a repaired stream: the content chunks, the finish
+/// chunk, the usage chunk and `[DONE]`, with no role frame - the first
+/// attempt's stream already opened the turn, so the repair continues it
+/// rather than starting a new one. Byte-compatible with [`render`] from
+/// the first content frame onward.
+pub(crate) fn render_tail(body: &Value, include_usage: bool) -> axum::body::Bytes {
+    let id = body
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("chatcmpl-adaptive");
+    let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+    let created = body
+        .get("created")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let message = body
+        .pointer("/choices/0/message")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let finish = body
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("stop");
+    let mut out = String::new();
+    // No role frame: the held stream already delivered one.
+    if let Some(reasoning) = message.get("reasoning_content").and_then(Value::as_str) {
+        out.push_str(&chunk_line(
+            id,
+            model,
+            created,
+            &serde_json::json!({"reasoning_content": reasoning}),
+            None,
+        ));
+    }
+    for line in content_lines(message.get("content")) {
+        out.push_str(&chunk_line(
+            id,
+            model,
+            created,
+            &serde_json::json!({"content": line}),
+            None,
+        ));
+    }
+    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for (index, call) in calls.iter().enumerate() {
+            let mut delta = call.clone();
+            delta["index"] = Value::from(u64::try_from(index).unwrap_or(0));
+            out.push_str(&chunk_line(
+                id,
+                model,
+                created,
+                &serde_json::json!({"tool_calls": [delta]}),
+                None,
+            ));
+        }
+    }
+    out.push_str(&chunk_line(
+        id,
+        model,
+        created,
+        &serde_json::json!({}),
+        Some(finish),
+    ));
+    if include_usage && body.get("usage").is_some_and(Value::is_object) {
+        out.push_str(&usage_line(
+            id,
+            model,
+            created,
+            body.get("usage").unwrap_or(&Value::Null),
+        ));
+    }
+    out.push_str(DONE);
+    axum::body::Bytes::from(out)
+}
+
 /// Re-render one buffered adaptive response as the `OpenAI` SSE stream
 /// the caller asked for: status and headers are kept - the receipts
 /// were already stamped, before the first byte - and the body is

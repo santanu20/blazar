@@ -68,6 +68,34 @@ impl Reply {
             park: Some(Duration::from_secs(3600)),
         }
     }
+
+    /// A rambling streaming reply: the model opens the turn, thinks out
+    /// loud, and is cut off by the token limit without ever answering -
+    /// the streaming twin of the empty finish=length completion. The
+    /// gateway's tail recovery must hold this stream's terminal frames
+    /// and repair the non-answer.
+    fn rambling_stream() -> Self {
+        let frame = |delta: &str, finish: &str| {
+            format!(
+                "{{\"id\":\"chatcmpl-scripted\",\"object\":\"chat.completion.chunk\",\
+                 \"created\":1,\"model\":\"m1\",\"choices\":[{{\"index\":0,\
+                 \"delta\":{delta},\"finish_reason\":{finish}}}]}}"
+            )
+        };
+        Self {
+            status: "200 OK",
+            body: format!(
+                "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                frame("{\"role\":\"assistant\"}", "null"),
+                frame(
+                    "{\"reasoning_content\":\"let me think about this at length\"}",
+                    "null"
+                ),
+                frame("{}", "\"length\""),
+            ),
+            park: None,
+        }
+    }
 }
 
 /// A scripted OpenAI-compatible (or evaluator) HTTP server: every POST
@@ -213,10 +241,18 @@ fn route_scripted(
 }
 
 fn write_reply(writer: &mut TcpStream, reply: &Reply) -> std::io::Result<()> {
+    // A body that opens with an SSE frame is a stream: the content type
+    // must say so, or the gateway treats the reply as buffered JSON.
+    let content_type = if reply.body.starts_with("data:") {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
     write!(
         writer,
-        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
         reply.status,
+        content_type,
         reply.body.len(),
         reply.body
     )
@@ -1258,6 +1294,118 @@ async fn e2e__streaming_auto_direct_only_keeps_the_legacy_remote_answer() {
     assert_eq!(
         body["choices"][0]["message"]["content"],
         json!("60 minutes")
+    );
+}
+
+/// 14a. Streaming under `auto` with no trusted check on the remote lane:
+/// the first stream rambles - it opens the turn, thinks, and is cut off
+/// by the token limit without answering. The gateway forwards the
+/// already-seen reasoning chunks untouched, holds the tail, repairs the
+/// non-answer with one buffered round, appends the repaired answer as
+/// new chunks with a corrected finish reason, and closes the stream with
+/// the receipt as an SSE comment after [DONE].
+#[tokio::test]
+async fn e2e__streaming_auto_repairs_a_rambling_first_attempt_in_the_tail() {
+    let remote = spawn_scripted(vec![Reply::rambling_stream(), Reply::completion("111")]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let mut request = plain_request("37 * 3 = ?");
+    request["stream"] = json!(true);
+    let outcome = chat_stream(
+        &ts.base,
+        &request,
+        &[
+            ("x-blazar-adaptive", "auto"),
+            (
+                "x-blazar-adaptive-budget",
+                "max_calls=4;max_parallel=3;deadline_ms=30000",
+            ),
+        ],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert!(
+        outcome.content_type.starts_with("text/event-stream"),
+        "content type: {}",
+        outcome.content_type
+    );
+    assert!(
+        outcome.raw.contains("let me think about this at length"),
+        "the ramble's pre-terminal chunks pass through byte-faithfully: {}",
+        outcome.raw
+    );
+    assert_eq!(outcome.content(), "111", "the tail is the repaired answer");
+    assert!(
+        !outcome.raw.contains("\"finish_reason\":\"length\""),
+        "the ramble's held terminal frame never reaches the caller: {}",
+        outcome.raw
+    );
+    assert!(
+        outcome.raw.contains("\"finish_reason\":\"stop\""),
+        "the caller sees the repaired terminal frame: {}",
+        outcome.raw
+    );
+    assert_eq!(
+        outcome.events.last(),
+        Some(&"[DONE]".to_string()),
+        "the stream terminates: {:?}",
+        outcome.events
+    );
+    // Headers precede the body, so a post-hoc receipt cannot ride one:
+    // it rides an SSE comment after [DONE], which OpenAI clients ignore.
+    assert!(
+        outcome.receipt.is_empty(),
+        "no receipt header on the streaming tail-recovery path: {}",
+        outcome.receipt
+    );
+    let done_at = outcome.raw.find("[DONE]").expect("[DONE] in the stream");
+    let receipt_at = outcome
+        .raw
+        .find(": x-blazar-adaptive-result")
+        .expect("the receipt comment in the stream");
+    assert!(
+        receipt_at > done_at,
+        "the receipt comment follows [DONE]: {}",
+        outcome.raw
+    );
+    for expected in [
+        "mode=auto",
+        "route=direct>repair",
+        "route_reason=no_trusted_check,repair_after_contract_failure",
+        "checks=contract",
+        "calls=2",
+        "selection=repair",
+        "stop=repaired",
+    ] {
+        assert!(
+            outcome.raw.contains(expected),
+            "the receipt comment must contain {expected}: {}",
+            outcome.raw
+        );
+    }
+    assert_eq!(remote.calls(), 2, "the first attempt plus one repair");
+    assert_eq!(
+        remote.request(0)["stream"],
+        json!(true),
+        "the first attempt forwards the caller's stream flag untouched"
+    );
+    assert_eq!(
+        remote.request(1)["stream"],
+        json!(false),
+        "the repair round is buffered"
+    );
+    let repair_round = remote.request(1);
+    let repair_prompt = repair_round["messages"]
+        .as_array()
+        .expect("the repair round carries messages")
+        .last()
+        .expect("the repair round appends its instruction")["content"]
+        .as_str()
+        .expect("the instruction is text");
+    assert!(
+        repair_prompt.contains("objective response-contract check"),
+        "the repair quotes the failed check: {repair_prompt}"
     );
 }
 
