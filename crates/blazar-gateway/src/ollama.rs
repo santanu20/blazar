@@ -2239,8 +2239,8 @@ pub(crate) fn think_default_off_for_lane(state: &AppState, model: &str) -> bool 
     )
 }
 
-/// Per-path cache for `template_supports_thinking`, validated by file
-/// length + mtime. The think gates run on every request that omits
+/// Per-path cache for the template-capability verdicts, validated by
+/// file length + mtime. The think gates run on every request that omits
 /// `think`, and a full GGUF metadata parse walks the whole tokenizer
 /// vocabulary - live-measured ~60ms on a 5.7 GiB model, the single
 /// largest first-token latency component on the ollama lane (parity
@@ -2248,10 +2248,26 @@ pub(crate) fn think_default_off_for_lane(state: &AppState, model: &str) -> bool 
 /// Model files are immutable once pulled; the stat guard keeps the
 /// cache honest if a path is ever replaced on disk.
 static TEMPLATE_SUPPORT_CACHE: std::sync::OnceLock<
-    dashmap::DashMap<String, (u64, std::time::SystemTime, bool)>,
+    dashmap::DashMap<String, (u64, std::time::SystemTime, TemplateVerdicts)>,
 > = std::sync::OnceLock::new();
 
-pub(crate) fn template_supports_thinking_cached(row: &blazar_core::ModelRow) -> bool {
+/// Both capabilities one template read settles: whether the chat
+/// template carries thinking machinery, and whether it renders tool
+/// calls. The adaptive router asks for the pair together, so one
+/// stat-guarded probe answers both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TemplateVerdicts {
+    /// The template has a thinking switch, `<think>` tags, or a
+    /// reasoning block.
+    pub(crate) thinks: bool,
+    /// The template renders tool definitions and tool-call turns.
+    pub(crate) calls_tools: bool,
+}
+
+/// Cached verdicts for a model row, `None` when the probe cannot be
+/// read (unknown - deliberately uncached so a later successful read
+/// can flip the answer).
+fn template_verdicts_cached(row: &blazar_core::ModelRow) -> Option<TemplateVerdicts> {
     let cache = TEMPLATE_SUPPORT_CACHE.get_or_init(dashmap::DashMap::new);
     // HF-layout lanes (sglang safetensors dirs) carry the chat template
     // in tokenizer_config.json; GGUF rows keep the metadata read. The
@@ -2264,37 +2280,45 @@ pub(crate) fn template_supports_thinking_cached(row: &blazar_core::ModelRow) -> 
         std::path::PathBuf::from(&row.path)
     };
     let key = probe.to_string_lossy().to_string();
-    let Ok(meta) = std::fs::metadata(&probe) else {
-        return false; // fail-open, same as an unreadable file below
-    };
-    let Some(mtime) = meta.modified().ok() else {
-        return false;
-    };
+    let meta = std::fs::metadata(&probe).ok()?;
+    let mtime = meta.modified().ok()?;
     if let Some(entry) = cache.get(&key) {
-        let (len, seen_mtime, supports) = *entry;
+        let (len, seen_mtime, verdicts) = *entry;
         if len == meta.len() && seen_mtime == mtime {
-            return supports;
+            return Some(verdicts);
         }
     }
     let template = if is_dir {
         // Read/parse failure is UNKNOWN, not "no template": return
         // uncached so a later successful read can flip the answer.
-        match hf_chat_template(&probe) {
-            Some(t) => t,
-            None => return false,
-        }
+        hf_chat_template(&probe)?
     } else {
         match blazar_core::read_metadata_file(std::path::Path::new(&row.path)) {
             // A readable GGUF with no chat_template field is a REAL
             // "does not support" answer - safe to cache. A read failure
             // is unknown and must not poison the entry with false.
             Ok(gguf) => gguf.chat_template.unwrap_or_default(),
-            Err(_) => return false,
+            Err(_) => return None,
         }
     };
-    let supports = template_supports_thinking(&template);
-    cache.insert(key, (meta.len(), mtime, supports));
-    supports
+    let verdicts = TemplateVerdicts {
+        thinks: template_supports_thinking(&template),
+        calls_tools: crate::sentinel::template_has_tools(&template),
+    };
+    cache.insert(key, (meta.len(), mtime, verdicts));
+    Some(verdicts)
+}
+
+/// Thinking-support gate (fail-open: an unreadable probe reads as
+/// "cannot think", never a refusal).
+pub(crate) fn template_supports_thinking_cached(row: &blazar_core::ModelRow) -> bool {
+    template_verdicts_cached(row).is_some_and(|verdicts| verdicts.thinks)
+}
+
+/// Tool-calling-support gate for the adaptive router's agent
+/// decomposition (same fail-open direction: unreadable means no).
+pub(crate) fn template_calls_tools_cached(row: &blazar_core::ModelRow) -> bool {
+    template_verdicts_cached(row).is_some_and(|verdicts| verdicts.calls_tools)
 }
 
 /// Chat template text out of an HF `tokenizer_config.json`: the field is
@@ -5529,7 +5553,7 @@ mod tests {
         std::fs::remove_dir(&probe).unwrap();
         std::fs::write(&probe, r#"{"chat_template": "yes <think> here"}"#).unwrap();
         assert!(template_supports_thinking_cached(&row));
-        assert!(cache.get(&key).is_some_and(|e| e.value().2));
+        assert!(cache.get(&key).is_some_and(|e| e.value().2.thinks));
     }
 
     #[test]

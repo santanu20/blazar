@@ -459,11 +459,13 @@ pub(crate) fn family_for(mode: Mode, check: CheckFamily) -> &'static str {
 /// request may do; only the headroom reading differs between them, and
 /// the ladder's stages never depend on it (only the burst size does).
 /// `learned` is the pair's gate reading; `None` on a cold start.
+#[allow(clippy::too_many_arguments)] // one router context; a struct would only relocate it
 fn pending_context<'a>(
     config: &blazar_core::Config,
     mode: Mode,
     ceilings: Option<BudgetCeilings>,
     features: &'a features::RequestFeatures,
+    capabilities: ModelCapabilities,
     verifier_configured: bool,
     headroom: Headroom,
     learned: Option<LearnedGate>,
@@ -473,15 +475,7 @@ fn pending_context<'a>(
         server: config.adaptive,
         header: ceilings,
         features,
-        // C1 boundary: the thinking re-ask and decomposition arrive
-        // with pass D2, so the lane reports a model that cannot think
-        // and resolves no usable context yet - the router then never
-        // draws those stages.
-        capabilities: ModelCapabilities {
-            can_think: false,
-            can_call_tools: false,
-            usable_context_tokens: None,
-        },
+        capabilities,
         headroom,
         learned,
         first_attempt: FirstAttempt::Pending,
@@ -537,6 +531,7 @@ pub(crate) fn pre_answer_plan(
         mode,
         ceilings,
         &features,
+        super::capabilities::resolve(state, model),
         verifier_configured,
         headroom,
         learned,
@@ -631,11 +626,13 @@ pub(crate) async fn run(
         CheckFamily::None
     };
     let learned = gate_for(state, model, mode, check_family);
+    let capabilities = super::capabilities::resolve(state, model);
     let ctx = pending_context(
         &config,
         mode,
         ceilings,
         &features,
+        capabilities,
         verifier.is_some(),
         headroom,
         learned,

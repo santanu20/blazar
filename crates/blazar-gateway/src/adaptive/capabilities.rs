@@ -1,0 +1,133 @@
+//! What the serving model can do, as each lane can honestly resolve it
+//! (v3 §2: the router's capability inputs). Local models are read from
+//! their chat template and live slot context - the same evidence class
+//! the think gates and prompt-fit preflight already use. Remotes have
+//! no template to read, so the router only learns what the admin pinned.
+
+use std::sync::Arc;
+
+use super::router::ModelCapabilities;
+use crate::state::AppState;
+
+/// Resolve the capabilities for the model a request names. The model
+/// string is the one the lanes route on: a `remote:model` prefix takes
+/// the remote reading, anything else the local one.
+pub(crate) fn resolve(state: &Arc<AppState>, model: &str) -> ModelCapabilities {
+    if crate::remotes::split_remote(model, &state.cfg()).is_some() {
+        remote(&state.cfg(), model)
+    } else {
+        local(state, model)
+    }
+}
+
+/// Local engines: the chat template says whether the model can think
+/// and call tools, the admission context says how many prompt tokens
+/// fit. Both readings are the ones other gateway gates already trust
+/// (the think-off default, the prompt-fit preflight), so the router can
+/// never disagree with them about the same model.
+fn local(state: &Arc<AppState>, model: &str) -> ModelCapabilities {
+    // The row resolution is the canonical one the lanes use; an
+    // unresolved name still reports honest zeros - the router simply
+    // does not route stages that need a capability it cannot prove.
+    let row = state
+        .with_store(|s| crate::proxy::resolve_model(s, model).ok())
+        .flatten();
+    let (can_think, can_call_tools) = match row.as_ref() {
+        Some(row) => (
+            crate::ollama::template_supports_thinking_cached(row),
+            crate::ollama::template_calls_tools_cached(row),
+        ),
+        // No row: the request fails model resolution on its lane long
+        // before any adaptive stage would matter; report nothing.
+        None => (false, false),
+    };
+    // The live per-slot context of a resident instance when one exists
+    // (auto-fit may have traded depth for width), the configured
+    // estimate otherwise - exactly the bound the prompt-fit preflight
+    // enforces against.
+    let usable_context_tokens = match crate::preflight::admission_ctx(state, model) {
+        0 => None,
+        ctx => Some(u64::from(ctx)),
+    };
+    ModelCapabilities {
+        can_think,
+        can_call_tools,
+        usable_context_tokens,
+    }
+}
+
+/// Remotes: no template, no slots, no probe to read. The thinking
+/// re-ask stays a local-lane stage (v3 §1), so the router never draws
+/// it here. Tool calling is unknown rather than provably absent: the
+/// `OpenAI` protocol the remote speaks carries tool definitions, and
+/// the agent loop degrades in one bounded call when the model never
+/// uses them - a `decompose_mode = agent` pin is the admin's statement
+/// that the remote's models do call tools. The usable context is read
+/// only from an explicit per-model override: an unpinned remote's real
+/// window is unknowable, and the global default would be a guess the
+/// estimate path could decompose a servable request on.
+fn remote(config: &blazar_core::Config, model: &str) -> ModelCapabilities {
+    let usable_context_tokens = config
+        .model_overrides
+        .get(model)
+        .and_then(|entry| entry.ctx)
+        .map(u64::from);
+    ModelCapabilities {
+        can_think: false,
+        can_call_tools: true,
+        usable_context_tokens,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(non_snake_case)] // suite convention: unit__scenario__expected
+
+    use super::*;
+
+    fn remote_config() -> blazar_core::Config {
+        let mut config = blazar_core::Config::default();
+        config.remotes.push(blazar_core::Remote {
+            name: "far".into(),
+            url: "http://127.0.0.1:9".into(),
+            key: String::new(),
+            allow_insecure_http: false,
+        });
+        config
+    }
+
+    #[test]
+    fn unit__remote__thinks_never_and_reads_only_an_explicit_pin() {
+        let config = remote_config();
+        let unpinned = remote(&config, "far:m1");
+        assert!(!unpinned.can_think, "the thinking re-ask is a local stage");
+        assert!(unpinned.can_call_tools, "the protocol carries tools");
+        assert_eq!(
+            unpinned.usable_context_tokens, None,
+            "an unpinned remote window is unknown, not guessed"
+        );
+
+        let mut pinned = remote_config();
+        pinned.model_overrides.insert(
+            "far:m1".to_string(),
+            blazar_core::ModelOverride {
+                ctx: Some(2048),
+                ..blazar_core::ModelOverride::default()
+            },
+        );
+        assert_eq!(remote(&pinned, "far:m1").usable_context_tokens, Some(2048));
+        // A pin on a different name never leaks onto this model.
+        assert_eq!(remote(&pinned, "far:other").usable_context_tokens, None);
+    }
+
+    #[test]
+    fn unit__remote__unrelated_local_overrides_are_not_a_remote_pin() {
+        let mut config = remote_config();
+        config.default_ctx = 512;
+        assert_eq!(
+            remote(&config, "far:m1").usable_context_tokens,
+            None,
+            "the global default_ctx is a local bound, never a remote claim"
+        );
+    }
+}
