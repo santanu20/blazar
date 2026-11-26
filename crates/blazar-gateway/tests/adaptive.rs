@@ -2367,3 +2367,143 @@ async fn e2e__anthropic_search_receipt_is_carried_onto_the_translated_response()
     );
 }
 
+/// 34. Search wiring, the positive side (v3 §2 rule 5): with the
+/// experimental switch on and a PRM whose calibration pin matches, the
+/// search stage runs after the failed ladder, its branch answer is
+/// schema-verified, and both receipts are stamped - selection=search.
+#[tokio::test]
+async fn e2e__calibrated_prm_runs_the_search_stage_and_stamps_both_receipts() {
+    let prm = spawn_scripted(vec![Reply::json(
+        "200 OK",
+        json!({"score": 0.9, "uncertainty": 0.1, "calibration_id": "math-prm-test"}).to_string(),
+    )]);
+    let remote = spawn_scripted(vec![
+        Reply::completion("not json"),
+        Reply::completion("still not json"),
+        Reply::completion("more not json"),
+        Reply::completion("even more not json"),
+        Reply::completion("not json again"),
+        Reply::completion("not json at all"),
+        // The one search expansion: a branch that is ready, carrying a
+        // final answer the schema check accepts.
+        Reply::completion(
+            &json!({"branches": [
+                {"step": "write the object", "prior": 0.9,
+                 "final_answer": "{\"city\": \"Oslo\"}"},
+            ]})
+            .to_string(),
+        ),
+    ]);
+    let mut cfg = deep_config();
+    cfg.adaptive.experimental_search = true;
+    cfg.reasoning_prm = Some(blazar_core::ReasoningPrmConfig {
+        url: format!("{}/score", prm.base),
+        calibration_id: Some("math-prm-test".into()),
+        timeout_ms: 500,
+        ..blazar_core::ReasoningPrmConfig::default()
+    });
+    let cfg = with_remote(cfg, "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(&ts.base, &schema_request("Name one city."), &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(
+        remote.calls(),
+        7,
+        "direct, repair, a burst of four, one search expansion"
+    );
+    assert_eq!(outcome.content(), "{\"city\": \"Oslo\"}");
+    for expected in [
+        "route=direct>repair>parallel>search",
+        "stop=verified_answer",
+        "selection=search",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+    assert!(
+        outcome.search.contains("algorithm=prefix_puct"),
+        "the search receipt describes the run: {}",
+        outcome.search
+    );
+    assert!(
+        outcome.search.contains("verified=true"),
+        "the terminal was verified by the schema check: {}",
+        outcome.search
+    );
+    assert!(
+        outcome.search.contains("prm_calibrated_nodes="),
+        "the calibrated PRM graded the branches: {}",
+        outcome.search
+    );
+    assert!(prm.calls() >= 1, "the PRM endpoint was consulted");
+}
+
+/// 35. Lifecycle, the cancelled burst: the deadline lands while the
+/// burst samples are in flight (both parked upstream), the response is
+/// the bounded best-answer-so-far, and the remote lane still serves a
+/// follow-up - the cancelled rounds left nothing running or held.
+#[tokio::test]
+async fn e2e__cancelled_burst_leaks_no_tasks_and_the_lane_serves_after() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("not json"),
+        Reply::completion("still not json"),
+        // The burst samples park; the deadline cancels them in flight.
+        Reply::parked(),
+        Reply::parked(),
+        // The follow-up is served after the cancelled burst.
+        Reply::completion("recovered"),
+    ]);
+    let cfg = with_remote(deep_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let began = std::time::Instant::now();
+    let outcome = chat(
+        &ts.base,
+        &schema_request("Name one city."),
+        &[(
+            "x-blazar-adaptive-budget",
+            "max_calls=6;max_parallel=2;deadline_ms=1000",
+        )],
+    )
+    .await;
+    let elapsed = began.elapsed();
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(
+        outcome.status,
+        reqwest::StatusCode::OK,
+        "the deadline still delivers the best answer"
+    );
+    assert_eq!(
+        outcome.content(),
+        "not json",
+        "the first attempt is the best answer so far"
+    );
+    assert_eq!(
+        remote.calls(),
+        4,
+        "direct, repair, and the two parked burst attempts"
+    );
+    for expected in ["stop=deadline", "selection=first_attempt"] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "the stop value is honest: {}",
+            outcome.receipt
+        );
+    }
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "bounded by the deadline, took {elapsed:?}"
+    );
+    // Nothing was left running: the lane serves the next request.
+    let follow_up = chat(&ts.base, &plain_request("follow up"), &[]).await;
+    assert_eq!(
+        follow_up.status,
+        reqwest::StatusCode::OK,
+        "the lane must serve after a cancelled burst"
+    );
+    assert_eq!(follow_up.content(), "recovered");
+}
+
