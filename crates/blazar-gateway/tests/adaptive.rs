@@ -2646,3 +2646,67 @@ async fn stats_families(base: &str) -> Vec<String> {
     families.sort();
     families
 }
+
+/// 37. The anthropic lane's upstream-failure exit: the child's 500 is
+/// terminal for the controller, and the lane's engine-error path
+/// carries the receipt out with the error - then releases the lane (a
+/// second request succeeds on the same child).
+#[tokio::test]
+async fn e2e__anthropic_upstream_500_error_path_carries_the_receipt_and_releases_the_lane() {
+    let cfg = blazar_core::Config {
+        adaptive: blazar_core::AdaptiveConfig {
+            mode: blazar_core::AdaptiveMode::Auto,
+            deadline_secs: 30,
+            ..blazar_core::AdaptiveConfig::default()
+        },
+        ..config_with_keys()
+    };
+    let ts = start_env(cfg, &[("STUB_FAIL_ON", "fail-token-9")]).await;
+    let request = json!({
+        "model": "m1",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "fail-token-9 boom"}],
+    });
+    let outcome = anthropic_messages(&ts.base, &request, &[]).await;
+    assert_eq!(
+        outcome.status,
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        "the child's 500 is the lane's answer"
+    );
+    assert!(
+        outcome.body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("stub failure marker matched"),
+        "the engine error text is honest: {}",
+        outcome.body
+    );
+    assert!(
+        outcome.receipt.contains("stop=upstream_error"),
+        "the receipt rides the error path: {}",
+        outcome.receipt
+    );
+    // Idempotent close: the guard was released, the lane still serves.
+    let second = anthropic_messages(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "plain follow-up"}],
+        }),
+        &[],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(
+        second.status,
+        reqwest::StatusCode::OK,
+        "the second request must succeed after the failure"
+    );
+    assert_eq!(
+        second.body["content"][0]["text"],
+        json!("stub:m1:plain follow-up"),
+        "the translated answer is unchanged: {}",
+        second.body
+    );
+}
