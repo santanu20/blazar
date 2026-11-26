@@ -2856,14 +2856,13 @@ async fn e2e__agent_decompose_runs_tool_rounds_then_answers() {
     }
     let carries_tool_result = remote.request(1)["messages"]
         .as_array()
-        .map(|messages| {
+        .is_some_and(|messages| {
             messages.iter().any(|message| {
                 message["role"] == "tool"
                     && message["tool_call_id"] == "call_1"
                     && !message["content"].as_str().unwrap_or("").is_empty()
             })
-        })
-        .unwrap_or(false);
+        });
     assert!(
         carries_tool_result,
         "the second round must carry the executed tool result"
