@@ -164,6 +164,15 @@ pub fn contract(inspection: &Inspection) -> Verdict {
     }
 }
 
+/// A non-answer is an objective absence: no content at all, or a
+/// finish reason that never completed one. Repair rounds treat this
+/// class differently from a wrong-but-present answer - the retry
+/// re-asks the question rather than correcting a draft.
+#[must_use]
+pub fn is_non_answer(content: &str, finish: Option<&str>) -> bool {
+    content.trim().is_empty() || matches!(finish, Some("length" | "content_filter"))
+}
+
 fn json_kind(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
@@ -461,6 +470,21 @@ mod tests {
                 "no content, tool calls, or reasoning in the response"
             )
         );
+    }
+
+    #[test]
+    fn unit__is_non_answer__classifies_objective_absence() {
+        // Empty content is a non-answer whatever the finish reason.
+        assert!(is_non_answer("", None));
+        assert!(is_non_answer("   \n  ", Some("stop")));
+        // A truncated or withheld answer never completed - retry as a
+        // re-ask even when partial content exists.
+        assert!(is_non_answer("", Some("length")));
+        assert!(is_non_answer("The capital of", Some("length")));
+        assert!(is_non_answer("", Some("content_filter")));
+        // A present answer is a correction target, not a re-ask.
+        assert!(!is_non_answer("42", Some("stop")));
+        assert!(!is_non_answer("42", None));
     }
 
     #[test]

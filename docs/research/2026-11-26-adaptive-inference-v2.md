@@ -64,13 +64,18 @@ Three principles drive the v2 design:
      byte-identical to the legacy stream, no comment). TTFT is unchanged —
      the caller sees the first chunk as fast as the legacy path delivered
      it.
-  - *A vote is a rescue, not a referee.* The no-check consensus vote fired
-    unconditionally in `deep` and could replace a contract-passing first
-    answer with a wrong plurality — majority voting amplifies a model's
-    systematic error, not just its noise (arXiv 2310.01798 shows the
-    self-correction analog: feedback from the same model reinforces its
-    own bias). The vote now fires only while the answer is failing; a
-    passing first answer is final at one call.
+   - *A vote is a rescue, not a referee.* The no-check consensus vote fired
+     unconditionally in `deep` and could replace a contract-passing first
+     answer with a wrong plurality — majority voting amplifies a model's
+     systematic error, not just its noise (arXiv 2310.01798 shows the
+     self-correction analog: feedback from the same model reinforces its
+     own bias). The vote now fires only while the answer is failing; a
+     passing first answer is final at one call.
+   - *A non-answer retry re-asks with the reasoning mode off.* When the
+     failure is an objective non-answer, the repair round carries
+     `chat_template_kwargs.thinking = false` on thinking-capable models: the
+     ramble that ate the first budget must not eat the second too. A caller
+     who already stated a `thinking` preference is never overridden.
 - **Budget discipline:** sample count can be cut with early stopping at equal
   accuracy (arXiv 2401.10480); vote accuracy is not monotonic in the number of
   calls (arXiv 2403.02419); compute-optimal strategy choice depends on request

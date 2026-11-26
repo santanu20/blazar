@@ -1138,6 +1138,21 @@ pub(crate) async fn run(
                         )
                     },
                 )?;
+                // An objective non-answer gets the retry with the
+                // template's thinking mode off: the ramble that caused
+                // it must not eat the second budget too.
+                let failed_answer = samples[winner]
+                    .body
+                    .pointer("/choices/0/message/content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let failed_finish = samples[winner]
+                    .body
+                    .pointer("/choices/0/finish_reason")
+                    .and_then(Value::as_str);
+                if checks::is_non_answer(failed_answer, failed_finish) {
+                    retry_without_thinking(&mut repair_request);
+                }
                 let revised = match round_within(transport, &repair_request, deadline).await {
                     Round::Response(response) => response,
                     Round::Lane(_) => {
@@ -2001,6 +2016,28 @@ pub(crate) fn append_revision_prompt(
     Ok(())
 }
 
+/// Qwen3-class thinking models can ramble through the whole completion
+/// budget and never reach an answer. A retry of that failure re-asks
+/// the question with the chat template's thinking mode off, so the
+/// budget goes to the answer instead. The flag is a template variable
+/// (models without a thinking mode ignore it) and an explicit
+/// `chat_template_kwargs.thinking` in the caller's request wins: the
+/// gateway never overrides a stated preference.
+pub(crate) fn retry_without_thinking(request: &mut Value) {
+    let Some(body) = request.as_object_mut() else {
+        return;
+    };
+    let kwargs = body
+        .entry("chat_template_kwargs")
+        .or_insert_with(|| serde_json::json!({}));
+    if kwargs.get("thinking").is_some() {
+        return;
+    }
+    if let Some(object) = kwargs.as_object_mut() {
+        object.insert("thinking".into(), serde_json::json!(false));
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     #![allow(non_snake_case)] // suite convention: unit__scenario__expected
@@ -2487,6 +2524,41 @@ pub(crate) mod tests {
         // The first attempt is never modified.
         assert_eq!(unseeded.get("temperature"), None);
         assert_eq!(seeded["seed"], json!(7));
+    }
+
+    #[test]
+    fn unit__retry_without_thinking__re_asks_a_non_answer_with_the_reasoning_mode_off() {
+        let mut request = json!({"messages": [{"role": "user", "content": "hi"}]});
+        retry_without_thinking(&mut request);
+        assert_eq!(
+            request.pointer("/chat_template_kwargs/thinking"),
+            Some(&json!(false))
+        );
+
+        // A caller-stated preference is never overridden.
+        let mut explicit = json!({"chat_template_kwargs": {"thinking": true}});
+        retry_without_thinking(&mut explicit);
+        assert_eq!(
+            explicit.pointer("/chat_template_kwargs/thinking"),
+            Some(&json!(true))
+        );
+
+        // Sibling template arguments survive the insertion.
+        let mut siblings = json!({"chat_template_kwargs": {"reasoning": "brief"}});
+        retry_without_thinking(&mut siblings);
+        assert_eq!(
+            siblings.pointer("/chat_template_kwargs/reasoning"),
+            Some(&json!("brief"))
+        );
+        assert_eq!(
+            siblings.pointer("/chat_template_kwargs/thinking"),
+            Some(&json!(false))
+        );
+
+        // A non-object kwargs block is left untouched rather than overwritten.
+        let mut malformed = json!({"chat_template_kwargs": "enabled"});
+        retry_without_thinking(&mut malformed);
+        assert_eq!(malformed["chat_template_kwargs"], json!("enabled"));
     }
 
     #[test]

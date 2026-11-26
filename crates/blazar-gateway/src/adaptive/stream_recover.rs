@@ -439,6 +439,15 @@ async fn judge_and_repair(
         forwarder.release().await;
         return TailOutcome::Unrepaired;
     }
+    // An objective non-answer gets the retry with the template's
+    // thinking mode off: the ramble that caused it must not eat the
+    // second budget too.
+    if checks::is_non_answer(
+        &forwarder.answer.content,
+        forwarder.answer.finish.as_deref(),
+    ) {
+        controller::retry_without_thinking(&mut repair_request);
+    }
 
     match repair_round(arm, &repair_request, started).await {
         Ok(revised) => match serde_json::from_slice::<Value>(&revised.body) {

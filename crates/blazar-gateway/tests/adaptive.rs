@@ -782,6 +782,11 @@ async fn e2e__deep_consensus_plurality_replaces_the_first_answer() {
         "consensus is never verified: {}",
         outcome.receipt
     );
+    assert_eq!(
+        remote.request(1).pointer("/chat_template_kwargs/thinking"),
+        Some(&json!(false)),
+        "the buffered retry of a non-answer re-asks with the reasoning mode off"
+    );
 }
 
 /// 6. Deep, no check: the rescue finds no plurality either, so the
@@ -1297,6 +1302,34 @@ async fn e2e__streaming_auto_direct_only_keeps_the_legacy_remote_answer() {
     );
 }
 
+/// A streaming tail that the recovery touched ends with an SSE comment
+/// receipt after [DONE]: headers precede the body, so a post-hoc receipt
+/// cannot ride one, and `OpenAI` clients ignore comment lines.
+fn assert_receipt_comment_after_done(outcome: &StreamOutcome, expected: &[&str]) {
+    assert!(
+        outcome.receipt.is_empty(),
+        "no receipt header on the streaming tail-recovery path: {}",
+        outcome.receipt
+    );
+    let done_at = outcome.raw.find("[DONE]").expect("[DONE] in the stream");
+    let receipt_at = outcome
+        .raw
+        .find(": x-blazar-adaptive-result")
+        .expect("the receipt comment in the stream");
+    assert!(
+        receipt_at > done_at,
+        "the receipt comment follows [DONE]: {}",
+        outcome.raw
+    );
+    for fragment in expected {
+        assert!(
+            outcome.raw.contains(fragment),
+            "the receipt comment must contain {fragment}: {}",
+            outcome.raw
+        );
+    }
+}
+
 /// 14a. Streaming under `auto` with no trusted check on the remote lane:
 /// the first stream rambles - it opens the turn, thinks, and is cut off
 /// by the token limit without answering. The gateway forwards the
@@ -1354,36 +1387,18 @@ async fn e2e__streaming_auto_repairs_a_rambling_first_attempt_in_the_tail() {
     );
     // Headers precede the body, so a post-hoc receipt cannot ride one:
     // it rides an SSE comment after [DONE], which OpenAI clients ignore.
-    assert!(
-        outcome.receipt.is_empty(),
-        "no receipt header on the streaming tail-recovery path: {}",
-        outcome.receipt
+    assert_receipt_comment_after_done(
+        &outcome,
+        &[
+            "mode=auto",
+            "route=direct>repair",
+            "route_reason=no_trusted_check,repair_after_contract_failure",
+            "checks=contract",
+            "calls=2",
+            "selection=repair",
+            "stop=repaired",
+        ],
     );
-    let done_at = outcome.raw.find("[DONE]").expect("[DONE] in the stream");
-    let receipt_at = outcome
-        .raw
-        .find(": x-blazar-adaptive-result")
-        .expect("the receipt comment in the stream");
-    assert!(
-        receipt_at > done_at,
-        "the receipt comment follows [DONE]: {}",
-        outcome.raw
-    );
-    for expected in [
-        "mode=auto",
-        "route=direct>repair",
-        "route_reason=no_trusted_check,repair_after_contract_failure",
-        "checks=contract",
-        "calls=2",
-        "selection=repair",
-        "stop=repaired",
-    ] {
-        assert!(
-            outcome.raw.contains(expected),
-            "the receipt comment must contain {expected}: {}",
-            outcome.raw
-        );
-    }
     assert_eq!(remote.calls(), 2, "the first attempt plus one repair");
     assert_eq!(
         remote.request(0)["stream"],
@@ -1406,6 +1421,11 @@ async fn e2e__streaming_auto_repairs_a_rambling_first_attempt_in_the_tail() {
     assert!(
         repair_prompt.contains("objective response-contract check"),
         "the repair quotes the failed check: {repair_prompt}"
+    );
+    assert_eq!(
+        repair_round.pointer("/chat_template_kwargs/thinking"),
+        Some(&json!(false)),
+        "the retry of a non-answer re-asks with the reasoning mode off"
     );
 }
 
