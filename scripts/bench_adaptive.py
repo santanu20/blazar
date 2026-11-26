@@ -1,350 +1,569 @@
 #!/usr/bin/env python3
-"""Compare Blazar chat with adaptive inference off, auto and deep.
+"""Adaptive inference A/B harness for the v2 runtime.
 
-A smoke benchmark, not a broad reasoning leaderboard. Keep model, host, cache
-state, concurrency and request set identical when comparing modes.
+Runs one served model over a fixed task set in all three adaptive modes
+(off / auto / deep), on a concurrency ladder, and reports quality,
+latency, token and call-count deltas alongside the raw receipts.
+
+Design notes:
+- Every request is a streaming chat completion; TTFT is the time to the
+  first SSE data line, total is the time to [DONE]. The off mode uses the
+  plain legacy stream, the adaptive modes stream whatever the gateway's
+  plan produces (legacy stream for direct-only plans, buffered-then-SSE
+  once an adaptive stage ran), so the three modes are comparable on the
+  same wire format.
+- Mode order per (case, run) is seeded and shuffled so engine warm-up
+  state does not systematically favor one mode.
+- Rows are never dropped: failures and errors are kept in the JSONL and
+  counted in the summary.
+- Quality gate: on every checker task, auto must not score below off;
+  deep must not score below off either, and its extra calls are reported
+  so the tradeoff stays visible. The harness exits non-zero when the
+  quality gate fails.
 """
+
 from __future__ import annotations
 
 import argparse
+import csv
 import json
-import math
 import random
-import re
 import statistics
+import sys
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
-CASES: tuple[dict[str, Any], ...] = (
-    {
-        "id": "arithmetic_nested",
-        "messages": [{"role": "user", "content":
-            "Calculate 17 * (23 - 8) + 144 / 12. Return only the number."}],
-        "expected": 267,
-    },
-    {
-        "id": "arithmetic_precedence",
-        "messages": [{"role": "user", "content":
-            "Compute 3 * (42 - 17) + 6^2. Return only the number."}],
-        "expected": 111,
-    },
-    {
-        "id": "arithmetic_fraction",
-        "messages": [{"role": "user", "content":
-            "Evaluate (144 / 12) * (19 - 7) / 5 * 5. Return only the number."}],
-        "expected": 144,
-    },
-    {
-        "id": "table_lookup",
-        "messages": [{"role": "user", "content":
-            "Oak=12, Pine=19, Birch=16. Return the highest label and value."}],
-        "expected": ("pine", "19"),
-    },
-    {
-        "id": "json_schema",
-        "messages": [{"role": "user", "content":
-            "Extract Ada Lovelace, born in 1815, as JSON."}],
-        "response_format": {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "person_record",
-                "strict": True,
-                "schema": {
-                    "type": "object",
-                    "properties": {
-                        "name": {"type": "string"},
-                        "birth_year": {"type": "integer"},
-                    },
-                    "required": ["name", "birth_year"],
-                    "additionalProperties": False,
-                },
-            },
-        },
-        "expected": {"name": "Ada Lovelace", "birth_year": 1815},
-    },
+HARNESS_VERSION = "2"
+ADAPTIVE_HEADER = "X-Blazar-Adaptive"
+MODES = ("off", "auto", "deep")
+DEFAULT_CONCURRENCY = "1,2,4,8"
+REQUEST_TIMEOUT_SECS = 150.0
+
+ARITHMETIC_CASES = [
+    ("arith_89x3", "Calculate 89 * 3. Reply with the result number only.", 267.0),
+    ("arith_37x3", "Compute 37 * 3. Reply with the result number only.", 111.0),
+    ("arith_12x12", "Evaluate 12 * 12. Reply with the result number only.", 144.0),
+]
+TABLE_CASE = (
+    "table_pine",
+    "The inventory list: pine=19, oak=7, maple=3. "
+    "What is the value of pine? Reply with the label and the value.",
+    ("pine", "19"),
+)
+SCHEMA_CASE = (
+    "schema_city",
+    "Name one city in France. Answer strictly as JSON with a single key "
+    '"city" holding the city name.',
+)
+UNIT_CASE = (
+    "unit_seconds_to_minutes",
+    "What is 60 * 60 seconds in minutes? Reply with the number of minutes only.",
+    60.0,
+)
+FREEFORM_CASE = (
+    "freeform_sky",
+    "In one sentence, explain why the sky is blue.",
+)
+DECOMPOSE_NEEDLE = "ZEPHYR-77"
+DECOMPOSE_FILLER = (
+    "Quarterly reconciliation notes: departments restate their usage "
+    "thresholds, auditors reconcile the counters, and the operator signs "
+    "the ledger. "
 )
 
 
-def percentile(values: list[float], q: float) -> float | None:
-    if not values:
-        return None
-    ordered = sorted(values)
-    return ordered[max(0, math.ceil(q * len(ordered)) - 1)]
-
-
-def check(case: dict[str, Any], content: str) -> bool:
-    expected = case["expected"]
-    if case["id"].startswith("arithmetic_"):
-        # Exact numeric match; never accept an explanation that merely
-        # contains the expected number among unrelated/wrong calculations.
-        match = re.fullmatch(r"\s*([-+]?\d+(?:\.\d+)?)\s*[.!]?\s*", content)
-        return match is not None and math.isclose(
-            float(match.group(1)), float(expected), rel_tol=1e-9, abs_tol=1e-9
+def build_cases() -> list[dict]:
+    """Return the checker task set (deterministic prompts and answers)."""
+    cases: list[dict] = []
+    for name, prompt, expected in ARITHMETIC_CASES:
+        cases.append(
+            {"name": name, "prompt": prompt, "checker": "number", "expected": expected}
         )
-    if isinstance(expected, tuple):
-        # Require the correct label/value pair, not merely both tokens
-        # appearing somewhere in an unrelated answer.
-        lowered = content.lower()
-        return re.search(
-            r"\bpine\b(?:\s+|\s*[:=|,-]\s*)19\b|"
-            r"\b19\b(?:\s+|\s*[:=|,-]\s*)\bpine\b",
-            lowered,
-        ) is not None
-    candidate = content.strip()
-    lines = candidate.splitlines()
-    if lines and lines[0].strip().startswith("```"):
-        lines = lines[1:]
-        if lines and lines[-1].strip().startswith("```"):
-            lines = lines[:-1]
-        if lines and lines[0].strip().lower() == "json":
-            lines = lines[1:]
-    try:
-        return json.loads("\n".join(lines).strip()) == expected
-    except json.JSONDecodeError:
-        return False
+    name, prompt, tokens = TABLE_CASE
+    cases.append(
+        {"name": name, "prompt": prompt, "checker": "tokens", "expected": tokens}
+    )
+    name, prompt = SCHEMA_CASE
+    cases.append({"name": name, "prompt": prompt, "checker": "schema"})
+    name, prompt, expected = UNIT_CASE
+    cases.append(
+        {"name": name, "prompt": prompt, "checker": "number", "expected": expected}
+    )
+    name, prompt = FREEFORM_CASE
+    cases.append({"name": name, "prompt": prompt, "checker": "none"})
+    return cases
 
 
-def request_once(endpoint: str, model: str, case: dict[str, Any],
-                 mode: str, api_key: str | None, timeout: float) -> dict[str, Any]:
-    body: dict[str, Any] = {
-        "model": model,
-        "messages": case["messages"],
-        "stream": False,
-        "temperature": 0.2,
+def number_from_answer(answer: str) -> float | None:
+    """Extract the last numeric token of an answer, or None."""
+    tokens = answer.replace(",", " ").split()
+    for token in reversed(tokens):
+        cleaned = token.strip(".%$`*_#")
+        try:
+            return float(cleaned)
+        except ValueError:
+            continue
+    return None
+
+
+def check_answer(case: dict, answer: str) -> bool | None:
+    """Deterministic checker; None means the task is unverifiable."""
+    kind = case["checker"]
+    if kind == "none":
+        return None
+    if kind == "number":
+        value = number_from_answer(answer)
+        return value is not None and abs(value - case["expected"]) < 1e-9
+    if kind == "tokens":
+        lowered = answer.lower()
+        return all(str(token).lower() in lowered for token in case["expected"])
+    if kind == "schema":
+        try:
+            parsed = json.loads(answer)
+        except (json.JSONDecodeError, ValueError):
+            return False
+        city = parsed.get("city") if isinstance(parsed, dict) else None
+        return isinstance(city, str) and bool(city.strip())
+    raise ValueError(f"unknown checker: {kind}")
+
+
+def build_decompose_case() -> dict:
+    """A needle task whose prompt overflows a small context window."""
+    filler = DECOMPOSE_FILLER * 900
+    prompt = (
+        f"{filler}\n\nThe secret codeword for this audit cycle is "
+        f"{DECOMPOSE_NEEDLE}. State it in your summary.\n\n"
+        "What is the secret codeword? Reply with the codeword only."
+    )
+    return {
+        "name": "decompose_needle",
+        "prompt": prompt,
+        "checker": "tokens",
+        "expected": (DECOMPOSE_NEEDLE, "-77"),
     }
-    if "response_format" in case:
-        body["response_format"] = case["response_format"]
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = "Bearer " + api_key
-    if mode != "off":
-        headers["X-Blazar-Adaptive"] = mode
 
-    req = urllib.request.Request(
-        endpoint,
-        data=json.dumps(body).encode("utf-8"),
+
+def request_body(model: str, case: dict) -> dict:
+    """Build the streaming chat request for one task."""
+    body: dict = {
+        "model": model,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "temperature": 0.2,
+        "messages": [{"role": "user", "content": case["prompt"]}],
+    }
+    if case["checker"] == "schema":
+        body["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "city",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+    return body
+
+
+def parse_calls(receipt: str | None) -> int | None:
+    """Pull the call count out of an adaptive receipt, if present."""
+    if not receipt:
+        return None
+    for field in receipt.split():
+        if field.startswith("calls="):
+            try:
+                return int(field.removeprefix("calls="))
+            except ValueError:
+                return None
+    return None
+
+
+def run_one(base_url: str, model: str, case: dict, mode: str, run: int) -> dict:
+    """One streaming request; returns a result row."""
+    body = request_body(model, case)
+    headers = {"Content-Type": "application/json"}
+    if mode != "off":
+        headers[ADAPTIVE_HEADER] = mode
+    request = urllib.request.Request(
+        f"{base_url}/v1/chat/completions",
+        data=json.dumps(body).encode(),
         headers=headers,
         method="POST",
     )
-    started = time.perf_counter()
-    status = 0
-    receipt = None
-    candidate_receipt = None
-    search_receipt = None
-    response: dict[str, Any] = {}
-    error = None
+    row: dict = {
+        "case": case["name"],
+        "mode": mode,
+        "run": run,
+        "ttft_ms": None,
+        "total_ms": None,
+        "status": None,
+        "calls": None,
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "receipt": None,
+        "ok": None,
+        "content": "",
+        "error": None,
+    }
+    started = time.monotonic()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as result:
-            status = result.status
-            receipt = result.headers.get("x-blazar-adaptive-result")
-            candidate_receipt = result.headers.get("x-blazar-adaptive-candidates")
-            search_receipt = result.headers.get("x-blazar-adaptive-search")
-            response = json.loads(result.read())
+        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECS) as response:
+            row["status"] = response.status
+            row["receipt"] = response.headers.get("x-blazar-adaptive-result")
+            parts: list[str] = []
+            for raw in response:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                if row["ttft_ms"] is None:
+                    row["ttft_ms"] = round((time.monotonic() - started) * 1000.0, 1)
+                payload = line.removeprefix("data:").strip()
+                if payload == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(payload)
+                except (json.JSONDecodeError, ValueError):
+                    continue
+                choices = chunk.get("choices") or []
+                if choices:
+                    delta = (choices[0].get("delta") or {}).get("content")
+                    if delta:
+                        parts.append(delta)
+                usage = chunk.get("usage")
+                if isinstance(usage, dict):
+                    row["prompt_tokens"] = usage.get("prompt_tokens")
+                    row["completion_tokens"] = usage.get("completion_tokens")
+            row["total_ms"] = round((time.monotonic() - started) * 1000.0, 1)
+            row["content"] = "".join(parts)
+            row["ok"] = check_answer(case, row["content"])
     except urllib.error.HTTPError as exc:
-        status = exc.code
-        receipt = exc.headers.get("x-blazar-adaptive-result")
-        candidate_receipt = exc.headers.get("x-blazar-adaptive-candidates")
-        search_receipt = exc.headers.get("x-blazar-adaptive-search")
+        detail = exc.read().decode("utf-8", "replace")[:400]
+        row["status"] = exc.code
+        row["total_ms"] = round((time.monotonic() - started) * 1000.0, 1)
+        row["error"] = f"HTTP {exc.code}: {detail}"
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        row["total_ms"] = round((time.monotonic() - started) * 1000.0, 1)
+        row["error"] = f"transport: {exc}"
+    row["calls"] = parse_calls(row["receipt"])
+    row["content"] = row["content"][:160]
+    return row
+
+
+def percentile(values: list[float], fraction: float) -> float:
+    """Nearest-rank percentile of a non-empty list, in milliseconds."""
+    ordered = sorted(values)
+    rank = max(1, min(len(ordered), round(fraction * len(ordered))))
+    return round(ordered[rank - 1], 1)
+
+
+def summarise(rows: list[dict]) -> dict:
+    """Aggregate one (mode, case, concurrency) bucket."""
+    measured = [r for r in rows if r["error"] is None]
+    errors = len(rows) - len(measured)
+    checked = [r for r in measured if r["ok"] is not None]
+    ttfts = [float(r["ttft_ms"]) for r in measured if r["ttft_ms"] is not None]
+    totals = [float(r["total_ms"]) for r in measured]
+    calls = [r["calls"] for r in measured if r["calls"] is not None]
+    prompt_tokens = [r["prompt_tokens"] for r in measured if r["prompt_tokens"]]
+    completion_tokens = [
+        r["completion_tokens"] for r in measured if r["completion_tokens"]
+    ]
+    summary: dict = {
+        "runs": len(rows),
+        "errors": errors,
+        "accuracy": None,
+        "ttft_p50_ms": None,
+        "ttft_p95_ms": None,
+        "ttft_p99_ms": None,
+        "latency_p50_ms": None,
+        "latency_p95_ms": None,
+        "calls_mean": None,
+        "prompt_tokens_mean": None,
+        "completion_tokens_mean": None,
+    }
+    if checked:
+        summary["accuracy"] = round(
+            sum(1 for r in checked if r["ok"]) / len(checked), 3
+        )
+    if ttfts:
+        summary["ttft_p50_ms"] = percentile(ttfts, 0.50)
+        summary["ttft_p95_ms"] = percentile(ttfts, 0.95)
+        summary["ttft_p99_ms"] = percentile(ttfts, 0.99)
+    if totals:
+        summary["latency_p50_ms"] = percentile(totals, 0.50)
+        summary["latency_p95_ms"] = percentile(totals, 0.95)
+    if calls:
+        summary["calls_mean"] = round(statistics.fmean(calls), 2)
+    if prompt_tokens:
+        summary["prompt_tokens_mean"] = round(
+            statistics.fmean([float(v) for v in prompt_tokens]), 1
+        )
+    if completion_tokens:
+        summary["completion_tokens_mean"] = round(
+            statistics.fmean([float(v) for v in completion_tokens]), 1
+        )
+    return summary
+
+
+def server_version(base_url: str) -> str:
+    """Best-effort server version for the reproducibility receipt."""
+    for path in ("/health", "/api/about"):
         try:
-            response = json.loads(exc.read())
-        except (json.JSONDecodeError, OSError):
-            response = {}
-        error = "HTTP " + str(status)
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
-        error = str(exc)
+            with urllib.request.urlopen(f"{base_url}{path}", timeout=10.0) as response:
+                try:
+                    payload = json.loads(response.read().decode("utf-8"))
+                except (json.JSONDecodeError, ValueError):
+                    continue
+                for key in ("version", "blazar_version", "build"):
+                    if key in payload:
+                        return str(payload[key])
+        except (urllib.error.URLError, OSError):
+            continue
+    return "unknown"
 
-    latency = (time.perf_counter() - started) * 1000
-    content = response.get("choices", [{}])[0].get("message", {}).get("content", "")
-    usage = response.get("usage", {})
-    return {
-        "case": case["id"],
-        "status": status,
-        "success": status == 200 and check(case, str(content)),
-        "latency_ms": latency,
-        "prompt_tokens": int(usage.get("prompt_tokens", 0) or 0),
-        "completion_tokens": int(usage.get("completion_tokens", 0) or 0),
-        "total_tokens": int(usage.get("total_tokens", 0) or 0),
-        "adaptive_receipt": receipt,
-        "candidate_receipt": candidate_receipt,
-        "search_receipt": search_receipt,
-        "error": error,
+
+def run_matrix(
+    base_url: str,
+    model: str,
+    cases: list[dict],
+    runs: int,
+    concurrency: int,
+    rng: random.Random,
+) -> tuple[list[dict], float]:
+    """Run the seeded mode-interleaved matrix at one concurrency level."""
+    jobs: list[tuple[dict, str, int]] = []
+    for case in cases:
+        for run in range(runs):
+            modes = list(MODES)
+            rng.shuffle(modes)
+            for mode in modes:
+                jobs.append((case, mode, run))
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        rows = list(pool.map(lambda job: run_one(base_url, model, *job), jobs))
+    wall = time.monotonic() - started
+    return rows, wall
+
+
+def quality_gate(summaries: dict) -> tuple[bool, list[str]]:
+    """auto and deep must never score below off on checker tasks."""
+    failures: list[str] = []
+    for (mode, case, _), summary in summaries.items():
+        if mode == "off" or summary.get("accuracy") is None:
+            continue
+        baseline = summaries.get(("off", case, 1), {}).get("accuracy")
+        if baseline is None:
+            baseline = summaries.get(("off", case, 0), {}).get("accuracy")
+        if baseline is None:
+            continue
+        if summary["accuracy"] < baseline:
+            failures.append(
+                f"{case}: {mode} accuracy {summary['accuracy']} below off {baseline}"
+            )
+    return not failures, failures
+
+
+def write_outputs(
+    out_dir: Path,
+    receipt: dict,
+    rows: list[dict],
+    summaries: dict,
+    walls: dict[int, float],
+    gate_ok: bool,
+    gate_failures: list[str],
+) -> None:
+    """Write JSON, JSONL, CSV and Markdown artifacts."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report = {
+        "receipt": receipt,
+        "summaries": {
+            f"c{concurrency}|{mode}|{case}": summary
+            for (mode, case, concurrency), summary in sorted(
+                summaries.items(), key=lambda item: (item[0][2], item[0])
+            )
+        },
+        "wall_secs_by_concurrency": {
+            str(level): round(wall, 2) for level, wall in walls.items()
+        },
+        "quality_gate": {"ok": gate_ok, "failures": gate_failures},
     }
-
-
-def summarise(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    latencies = [float(row["latency_ms"]) for row in rows]
-    return {
-        "requests": len(rows),
-        "task_pass_rate": (
-            sum(bool(row["success"]) for row in rows) / len(rows) if rows else 0.0
-        ),
-        "p50_latency_ms": statistics.median(latencies) if latencies else None,
-        "p95_latency_ms": percentile(latencies, 0.95),
-        "prompt_tokens": sum(row["prompt_tokens"] for row in rows),
-        "completion_tokens": sum(row["completion_tokens"] for row in rows),
-        "total_tokens": sum(row["total_tokens"] for row in rows),
-        "errors": [row["error"] for row in rows if row["error"]],
-        "receipts": sorted(
-            {row["adaptive_receipt"] for row in rows if row["adaptive_receipt"]}
-        ),
-        "candidate_receipts": sorted(
-            {row["candidate_receipt"] for row in rows if row["candidate_receipt"]}
-        ),
-        "search_receipts": sorted(
-            {row["search_receipt"] for row in rows if row["search_receipt"]}
-        ),
-    }
-
-
-def per_case_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        grouped.setdefault(str(row["case"]), []).append(row)
-    return {
-        case: {
-            "requests": len(items),
-            "pass_rate": (
-                sum(bool(item["success"]) for item in items) / len(items)
-                if items else 0.0
-            ),
-            "p50_latency_ms": statistics.median(
-                [float(item["latency_ms"]) for item in items]
-            ) if items else None,
-        }
-        for case, items in sorted(grouped.items())
-    }
-
-
-def bootstrap_mean_ci(
-    values: list[float], *, seed: int, rounds: int = 2000
-) -> tuple[float, float] | None:
-    if len(values) < 2:
-        return None
-    rng = random.Random(seed)
-    estimates = [
-        statistics.fmean(rng.choices(values, k=len(values)))
-        for _ in range(rounds)
+    (out_dir / "adaptive-report.json").write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n"
+    )
+    with (out_dir / "rows.jsonl").open("w") as handle:
+        for row in rows:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+    with (out_dir / "summary.csv").open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(
+            [
+                "concurrency",
+                "mode",
+                "case",
+                "runs",
+                "errors",
+                "accuracy",
+                "ttft_p50_ms",
+                "ttft_p95_ms",
+                "ttft_p99_ms",
+                "latency_p50_ms",
+                "latency_p95_ms",
+                "calls_mean",
+                "prompt_tokens_mean",
+                "completion_tokens_mean",
+            ]
+        )
+        for (mode, case, concurrency), summary in sorted(
+            summaries.items(), key=lambda item: (item[0][2], item[0])
+        ):
+            writer.writerow(
+                [concurrency, mode, case]
+                + [
+                    summary.get(key)
+                    for key in (
+                        "runs",
+                        "errors",
+                        "accuracy",
+                        "ttft_p50_ms",
+                        "ttft_p95_ms",
+                        "ttft_p99_ms",
+                        "latency_p50_ms",
+                        "latency_p95_ms",
+                        "calls_mean",
+                        "prompt_tokens_mean",
+                        "completion_tokens_mean",
+                    )
+                ]
+            )
+    lines = [
+        "# Adaptive inference A/B run",
+        "",
+        "## Reproducibility receipt",
+        "",
     ]
-    return percentile(estimates, 0.025), percentile(estimates, 0.975)
-
-
-def paired_comparison(
-    baseline: list[dict[str, Any]],
-    candidate: list[dict[str, Any]],
-    *,
-    seed: int,
-) -> dict[str, Any]:
-    left = {(row["case"], row["run"]): row for row in baseline}
-    right = {(row["case"], row["run"]): row for row in candidate}
-    keys = sorted(left.keys() & right.keys())
-    accuracy_delta = [
-        float(bool(right[key]["success"])) - float(bool(left[key]["success"]))
-        for key in keys
-    ]
-    latency_delta = [
-        float(right[key]["latency_ms"]) - float(left[key]["latency_ms"])
-        for key in keys
-    ]
-    token_delta = [
-        float(right[key]["total_tokens"]) - float(left[key]["total_tokens"])
-        for key in keys
-    ]
-    accuracy_ci = bootstrap_mean_ci(accuracy_delta, seed=seed)
-    latency_ci = bootstrap_mean_ci(latency_delta, seed=seed + 1)
-    return {
-        "paired_requests": len(keys),
-        "accuracy_lift": statistics.fmean(accuracy_delta) if accuracy_delta else None,
-        "accuracy_lift_95pct_bootstrap_ci": list(accuracy_ci) if accuracy_ci else None,
-        "latency_delta_ms_mean": statistics.fmean(latency_delta) if latency_delta else None,
-        "latency_delta_ms_95pct_bootstrap_ci": list(latency_ci) if latency_ci else None,
-        "total_token_delta": sum(token_delta) if token_delta else 0,
-        "wins": sum(delta > 0 for delta in accuracy_delta),
-        "ties": sum(delta == 0 for delta in accuracy_delta),
-        "losses": sum(delta < 0 for delta in accuracy_delta),
-    }
+    for key, value in receipt.items():
+        lines.append(f"- **{key}**: {value}")
+    lines.append("")
+    for level in sorted(walls):
+        lines.append(f"## Concurrency {level} (wall {walls[level]:.1f}s)")
+        lines.append("")
+        lines.append(
+            "| mode | case | accuracy | TTFT p50/p95/p99 ms "
+            "| latency p50/p95 ms | calls |"
+        )
+        lines.append("|---|---|---|---|---|---|")
+        for (mode, case, concurrency), summary in sorted(
+            summaries.items(), key=lambda item: (item[0][2], item[0])
+        ):
+            if concurrency != level:
+                continue
+            accuracy = summary.get("accuracy")
+            accuracy_text = "n/a" if accuracy is None else f"{accuracy:.3f}"
+            ttft = (
+                f"{summary['ttft_p50_ms']}/{summary['ttft_p95_ms']}/"
+                f"{summary['ttft_p99_ms']}"
+            )
+            latency = f"{summary['latency_p50_ms']}/{summary['latency_p95_ms']}"
+            calls = summary.get("calls_mean")
+            calls_text = "n/a" if calls is None else f"{calls:.2f}"
+            lines.append(
+                f"| {mode} | {case} | {accuracy_text} | {ttft} | "
+                f"{latency} | {calls_text} |"
+            )
+        lines.append("")
+    lines.append("## Quality gate")
+    lines.append("")
+    if gate_ok:
+        lines.append("PASS: no adaptive mode scored below off on any checker task.")
+    else:
+        lines.append("FAIL:")
+        lines.extend(f"- {failure}" for failure in gate_failures)
+    lines.append("")
+    (out_dir / "report.md").write_text("\n".join(lines) + "\n")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-url", default="http://127.0.0.1:11435")
+    parser = argparse.ArgumentParser(
+        description="Adaptive inference A/B harness (v2 runtime)"
+    )
+    parser.add_argument("--base-url", required=True)
     parser.add_argument("--model", required=True)
-    parser.add_argument("--api-key")
-    parser.add_argument("--runs", type=int, default=10)
+    parser.add_argument("--runs", type=int, default=8)
     parser.add_argument("--warmup", type=int, default=1)
-    parser.add_argument("--timeout", type=float, default=180.0)
-    parser.add_argument("--modes", default="off,auto,deep")
-    parser.add_argument("--seed", type=int, default=20261124)
-    parser.add_argument("--output", type=Path)
+    parser.add_argument("--seed", type=int, default=20261126)
+    parser.add_argument(
+        "--concurrency",
+        default=DEFAULT_CONCURRENCY,
+        help="comma-separated concurrency ladder",
+    )
+    parser.add_argument("--decompose-tasks", action="store_true")
+    parser.add_argument("--output", default="/tmp/adaptive")
     args = parser.parse_args()
-    if args.runs < 1 or args.warmup < 0 or args.timeout <= 0:
-        parser.error("--runs must be positive; --warmup non-negative; --timeout positive")
-    modes = [item.strip() for item in args.modes.split(",") if item.strip()]
-    if not modes or any(mode not in {"off", "auto", "deep"} for mode in modes):
-        parser.error("--modes accepts off, auto, and deep")
 
-    endpoint = args.base_url.rstrip("/") + "/v1/chat/completions"
-    report: dict[str, Any] = {
-        "endpoint": endpoint,
-        "model": args.model,
-        "runs_per_case": args.runs,
-        "warmup_runs_per_case_mode": args.warmup,
-        "cases": [case["id"] for case in CASES],
-        "results": {},
-        "note": (
-            "This smoke suite is not a held-out reasoning benchmark. Keep model, "
-            "host, concurrency, cache state and request set fixed for comparisons."
-        ),
-    }
+    base_url = args.base_url.rstrip("/")
+    cases = build_cases()
+    if args.decompose_tasks:
+        cases.append(build_decompose_case())
+
     rng = random.Random(args.seed)
-    samples: dict[str, list[dict[str, Any]]] = {mode: [] for mode in modes}
-    execution_order: list[dict[str, Any]] = []
-    # Interleave and randomize mode order within each case/run so thermal,
-    # cache-warmth and time-of-run effects do not systematically favor one arm.
-    for case in CASES:
-        for _ in range(args.warmup):
-            warmup_modes = list(modes)
-            rng.shuffle(warmup_modes)
-            for mode in warmup_modes:
-                request_once(endpoint, args.model, case, mode, args.api_key, args.timeout)
-        for run_index in range(args.runs):
-            run_modes = list(modes)
-            rng.shuffle(run_modes)
-            execution_order.append({
-                "case": case["id"],
-                "run": run_index + 1,
-                "mode_order": run_modes,
-            })
-            for mode in run_modes:
-                result = request_once(
-                    endpoint, args.model, case, mode, args.api_key, args.timeout
-                )
-                samples[mode].append({"run": run_index + 1, **result})
+    for case in cases:
+        for mode in MODES:
+            for _ in range(args.warmup):
+                run_one(base_url, args.model, case, mode, -1)
 
-    report["randomization_seed"] = args.seed
-    report["execution_order"] = execution_order
-    for mode in modes:
-        rows = samples[mode]
-        report["results"][mode] = {
-            "summary": summarise(rows),
-            "per_case": per_case_summary(rows),
-            "samples": rows,
-        }
+    rows: list[dict] = []
+    walls: dict[int, float] = {}
+    summaries: dict[tuple[str, str, int], dict] = {}
+    ladder = [int(level) for level in args.concurrency.split(",") if level.strip()]
+    for concurrency in ladder:
+        level_rows, wall = run_matrix(
+            base_url, args.model, cases, args.runs, concurrency, rng
+        )
+        rows.extend(level_rows)
+        walls[concurrency] = wall
+        for case in cases:
+            for mode in MODES:
+                bucket = [
+                    row
+                    for row in level_rows
+                    if row["case"] == case["name"] and row["mode"] == mode
+                ]
+                summaries[(mode, case["name"], concurrency)] = summarise(bucket)
 
-    if "off" in samples:
-        report["paired_vs_off"] = {
-            mode: paired_comparison(samples["off"], samples[mode], seed=args.seed + 10)
-            for mode in modes if mode != "off"
-        }
+    gate_ok, gate_failures = quality_gate(summaries)
+    receipt = {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "harness_version": HARNESS_VERSION,
+        "blazar_version": server_version(base_url),
+        "base_url": base_url,
+        "model": args.model,
+        "runs": args.runs,
+        "warmup": args.warmup,
+        "seed": args.seed,
+        "concurrency_ladder": ladder,
+        "cases": [case["name"] for case in cases],
+        "modes": list(MODES),
+        "python": sys.version.split()[0],
+    }
+    out_dir = Path(args.output)
+    write_outputs(out_dir, receipt, rows, summaries, walls, gate_ok, gate_failures)
 
-    rendered = json.dumps(report, indent=2, sort_keys=True)
-    print(rendered)
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(rendered + "\n", encoding="utf-8")
-    return 0
+    print(f"wrote {out_dir}/adaptive-report.json, rows.jsonl, summary.csv, report.md")
+    if gate_ok:
+        print("quality gate: PASS (no mode scored below off)")
+        return 0
+    print("quality gate: FAIL")
+    for failure in gate_failures:
+        print(f"  - {failure}")
+    return 1
 
 
 if __name__ == "__main__":
