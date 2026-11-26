@@ -40,7 +40,7 @@ use learned::LearnedGate;
 /// drawn from, echoed verbatim in the receipt's `route_reason=`.
 pub mod reason {
     /// Every reason, for receipts and for tests that check membership.
-    pub const ALL: [&str; 20] = [
+    pub const ALL: [&str; 21] = [
         MODE_OFF,
         CALLER_TOOLS,
         MULTI_COMPLETION,
@@ -54,6 +54,7 @@ pub mod reason {
         REPAIR_DISABLED,
         PARALLEL_DISABLED,
         CONTRACT_FAILURE_THINK,
+        CONTRACT_FAILURE_REPAIR,
         REASONING_LIKE,
         THINK_DISABLED,
         MODEL_CANNOT_THINK,
@@ -81,7 +82,8 @@ pub mod reason {
     pub const AGENT_NEEDS_TOOL_CALLING: &str = "agent_needs_tool_calling";
     /// A requested schema or a configured verifier can judge the answer.
     pub const TRUSTED_CHECK: &str = "trusted_check";
-    /// Nothing can judge the answer, so no stage may replace it on a failure.
+    /// Nothing can judge the answer, so no stage may replace an answer
+    /// that passes the contract check.
     pub const NO_TRUSTED_CHECK: &str = "no_trusted_check";
     /// The repair stage is switched off.
     pub const REPAIR_DISABLED: &str = "repair_disabled";
@@ -89,6 +91,9 @@ pub mod reason {
     pub const PARALLEL_DISABLED: &str = "parallel_disabled";
     /// The first attempt failed the contract check, so thinking may answer it.
     pub const CONTRACT_FAILURE_THINK: &str = "think_after_contract_failure";
+    /// The first attempt failed the contract check, so one repair round
+    /// runs even without a trusted check.
+    pub const CONTRACT_FAILURE_REPAIR: &str = "repair_after_contract_failure";
     /// The turn reads as reasoning-like, so `deep` may think about it.
     pub const REASONING_LIKE: &str = "reasoning_like";
     /// The thinking re-ask is switched off.
@@ -320,6 +325,21 @@ fn escalation(ctx: &RouteContext, reasons: &mut Vec<&'static str>) -> Vec<Stage>
         return ladder;
     }
     reasons.push(reason::NO_TRUSTED_CHECK);
+    // An objective non-answer is not the same as an answer nothing can
+    // verify: the contract check failed, so the first attempt delivered
+    // nothing at all (empty, cut off by the token limit, or reasoning
+    // that never reached an answer). One bounded repair round can only
+    // help: the worst case is another empty answer - equal to what this
+    // branch delivers today - and the best case is the request getting
+    // its answer back.
+    if ctx.first_attempt == FirstAttempt::ContractFailed {
+        reasons.push(reason::CONTRACT_FAILURE_REPAIR);
+        if ctx.server.repair {
+            ladder.push(Stage::Repair);
+        } else {
+            reasons.push(reason::REPAIR_DISABLED);
+        }
+    }
     if ctx.mode != AdaptiveMode::Deep {
         return ladder;
     }
@@ -787,6 +807,61 @@ mod tests {
         assert!(plan.is_direct_only());
         assert_eq!(plan.ladder, [Stage::Direct]);
         assert_eq!(plan.reasons, [reason::NO_TRUSTED_CHECK]);
+    }
+
+    #[test]
+    fn unit__plan__rule4_repairs_an_objective_non_answer_without_a_trusted_check() {
+        // The contract check failed: the first attempt produced no answer
+        // at all, so one bounded repair round runs even though nothing
+        // can judge a *replacement* answer. A clean first attempt keeps
+        // the direct-only ladder above.
+        let f = ask("What is 2 + 2?");
+        let failed = RouteContext {
+            first_attempt: FirstAttempt::ContractFailed,
+            ..context(&f)
+        };
+        assert_eq!(plan(&failed).ladder, [Stage::Direct, Stage::Repair]);
+        assert_eq!(
+            reasons_of(&failed),
+            [reason::NO_TRUSTED_CHECK, reason::CONTRACT_FAILURE_REPAIR]
+        );
+        // The repair switch off is said, and the answer is delivered as
+        // it came.
+        let repair_off = RouteContext {
+            server: AdaptiveConfig {
+                repair: false,
+                ..AdaptiveConfig::default()
+            },
+            ..failed
+        };
+        assert_eq!(plan(&repair_off).ladder, [Stage::Direct]);
+        assert_eq!(
+            reasons_of(&repair_off),
+            [
+                reason::NO_TRUSTED_CHECK,
+                reason::CONTRACT_FAILURE_REPAIR,
+                reason::REPAIR_DISABLED
+            ]
+        );
+        // `deep` gets the repair round ahead of its consensus vote.
+        let deep = RouteContext {
+            mode: AdaptiveMode::Deep,
+            ..failed
+        };
+        assert_eq!(
+            plan(&deep).ladder,
+            [Stage::Direct, Stage::Repair, Stage::Parallel, Stage::Think]
+        );
+        // The learned gate strips the vote and the thinking re-ask, but
+        // never the repair of an objective non-answer.
+        let gated = RouteContext {
+            learned: Some(LearnedGate {
+                gain: 0.0,
+                samples: learned::MIN_SAMPLES,
+            }),
+            ..deep
+        };
+        assert_eq!(plan(&gated).ladder, [Stage::Direct, Stage::Repair]);
     }
 
     #[test]

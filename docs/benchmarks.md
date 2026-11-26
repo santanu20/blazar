@@ -144,7 +144,9 @@ measures what the ladder actually buys:
 
 - **Auto:** one targeted repair when a trusted check fails with actionable
   detail, then headroom-gated parallel resampling. Without a trusted check the
-  first attempt is returned unchanged.
+  first attempt is returned unchanged unless it is an objective non-answer
+  (empty, cut off by the token limit, or reasoning that never answered), which
+  gets exactly one bounded repair round.
 - **Deep:** adds parallel consensus, a think re-ask on thinking-capable local
   models, and experimental tree search behind `adaptive.experimental_search`
   (a calibrated `[reasoning_prm]` pin or a trusted verifier is required for

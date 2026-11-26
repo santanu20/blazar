@@ -43,7 +43,14 @@ Three principles drive the v2 design:
   lever (arXiv 2203.11171), but plain sampling plateaus without a verifier
   (arXiv 2407.21787) — which is exactly why v2 labels a consensus answer
   `consensus`, never `verified`, and why the first sample stays the baseline
-  unless a trusted check passes.
+  unless a trusted check passes. One exception: an objective non-answer (the
+  contract check failed — empty, cut off by the token limit, or reasoning that
+  never reached an answer) is not a baseline worth protecting, so one bounded
+  repair round runs even without a trusted check. Worst case the retry is
+  empty too and the outcome matches the legacy path; best case the request
+  gets its answer back. A rambling thinking model burned whole token budgets
+  this way in the first live campaign — every gate failure was an empty
+  `auto` answer that a single repair round would have settled.
 - **Budget discipline:** sample count can be cut with early stopping at equal
   accuracy (arXiv 2401.10480); vote accuracy is not monotonic in the number of
   calls (arXiv 2403.02419); compute-optimal strategy choice depends on request
