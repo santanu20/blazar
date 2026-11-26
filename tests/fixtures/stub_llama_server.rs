@@ -14,6 +14,8 @@
 //!   `STUB_DEVICES`     device lines to print for --list-devices (default: 1 GPU)
 //!   `STUB_BUILD`       build number for --version (default 9999)
 //!   `STUB_DELAY_MS`    extra latency before answering each request (default 0)
+//!   `STUB_FAIL_ON`     answer chat/completions whose text contains this marker
+//!                      with a 500 error body (upstream-failure exit for lane pins)
 //!   `STUB_HANG_ON`     park chat/completions whose text contains this marker (header-stall pin)
 //!   `STUB_HANG_BUSY_ON` like `STUB_HANG_ON`, but the parked request models a
 //!                       buffered long generation: the slot reports
@@ -741,6 +743,27 @@ async fn chat_completions(
         return (
             axum::http::StatusCode::BAD_REQUEST,
             format!("model '{model}' not found"),
+        )
+            .into_response();
+    }
+    // Failure marker (lifecycle pins): a request whose text carries the
+    // marker answers with the child's 500 error shape, so a lane can be
+    // driven into its upstream-failure exit deterministically - every
+    // round of an adaptive ladder sees the same child, so unlike the
+    // hang markers this shapes ALL marked rounds, which is exactly the
+    // "upstream is down" posture the failure paths need.
+    if let Ok(marker) = std::env::var("STUB_FAIL_ON")
+        && !marker.is_empty()
+        && req_text.contains(&marker)
+    {
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({
+                "error": {
+                    "message": format!("stub failure marker matched: {marker}"),
+                    "type": "server_error",
+                }
+            })),
         )
             .into_response();
     }

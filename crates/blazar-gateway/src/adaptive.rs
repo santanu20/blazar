@@ -23,6 +23,7 @@ pub mod budget;
 pub mod checks;
 pub mod controller;
 pub mod eval;
+pub mod ndjson;
 pub mod router;
 pub mod runtime;
 pub mod search;
@@ -102,6 +103,18 @@ pub(crate) fn stamp(response: &mut axum::response::Response, receipt: Option<&st
         response
             .headers_mut()
             .insert("x-blazar-adaptive-result", value);
+    }
+}
+
+/// Re-stamp the search receipt after a lane rebuilds the child's
+/// response around its own dialect: the controller's child carried
+/// `x-blazar-adaptive-search`, the rebuild drops it, and the lane's
+/// capture path feeds this. Present only when the search stage ran.
+pub(crate) fn stamp_search(response: &mut axum::response::Response, receipt: Option<&str>) {
+    if let Some(value) = receipt.and_then(|v| axum::http::HeaderValue::from_str(v).ok()) {
+        response
+            .headers_mut()
+            .insert("x-blazar-adaptive-search", value);
     }
 }
 

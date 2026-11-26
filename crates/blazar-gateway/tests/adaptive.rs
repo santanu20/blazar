@@ -351,6 +351,74 @@ async fn chat_stream(base: &str, request: &Value, extra_headers: &[(&str, &str)]
     }
 }
 
+/// One ollama `/api/chat` reply: status, content type, the receipt
+/// headers, and the raw body text - JSON for buffered answers, NDJSON
+/// lines for streams, whichever the lane answered with.
+struct OllamaOutcome {
+    status: reqwest::StatusCode,
+    content_type: String,
+    receipt: String,
+    search: String,
+    raw: String,
+}
+
+impl OllamaOutcome {
+    /// The parsed NDJSON frames of a streamed answer.
+    fn frames(&self) -> Vec<Value> {
+        self.raw
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_str(line).expect("every stream line is JSON"))
+            .collect()
+    }
+
+    /// The assistant text: the NDJSON content frames joined, or the
+    /// buffered JSON body's `message.content`.
+    fn content(&self) -> String {
+        if self.content_type.contains("ndjson") {
+            self.frames()
+                .iter()
+                .filter(|frame| frame["done"] == json!(false))
+                .filter_map(|frame| frame["message"]["content"].as_str().map(str::to_string))
+                .collect()
+        } else {
+            serde_json::from_str::<Value>(&self.raw).expect("the buffered body is JSON")["message"]
+                ["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        }
+    }
+}
+
+async fn ollama_chat(base: &str, request: &Value, extra_headers: &[(&str, &str)]) -> OllamaOutcome {
+    let mut call = client()
+        .post(format!("{base}/api/chat"))
+        .bearer_auth("plm_admin")
+        .json(request);
+    for (name, value) in extra_headers {
+        call = call.header(*name, *value);
+    }
+    let response = call.send().await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let raw = response.text().await.unwrap();
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    OllamaOutcome {
+        status,
+        content_type: header("content-type"),
+        receipt: header("x-blazar-adaptive-result"),
+        search: header("x-blazar-adaptive-search"),
+        raw,
+    }
+}
+
 fn plain_request(prompt: &str) -> Value {
     json!({
         "model": "far:m1",
@@ -1811,3 +1879,343 @@ async fn e2e__mcp_schema_repair_runs_exactly_once_even_in_deep_mode() {
     assert!((snapshot[0].stats.repairs - 1.0).abs() < 1e-12);
     assert!((snapshot[0].stats.first_pass - 0.0).abs() < 1e-12);
 }
+
+/// 26. The ollama lane under `deep` (the config switch, no header):
+/// streaming is accepted - ollama's own default - and the finished
+/// consensus answer comes back as one well-formed NDJSON stream with
+/// the receipt as a real response header, never inside the lines. The
+/// ollama stream default (field omitted = stream) enters the same
+/// re-render.
+#[tokio::test]
+async fn e2e__ollama_deep_streaming_delivers_ndjson_with_the_receipt_as_a_header() {
+    let ts = start(deep_config()).await;
+    let request = json!({
+        "model": "m1",
+        "stream": true,
+        "messages": [{"role": "user", "content": "hello stream"}],
+    });
+    let explicit = ollama_chat(&ts.base, &request, &[]).await;
+    let mut omitted = request.clone();
+    omitted
+        .as_object_mut()
+        .expect("an object request")
+        .remove("stream");
+    let defaulted = ollama_chat(&ts.base, &omitted, &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    for outcome in [&explicit, &defaulted] {
+        assert_eq!(outcome.status, reqwest::StatusCode::OK);
+        assert!(
+            outcome.content_type.starts_with("application/x-ndjson"),
+            "content type: {}",
+            outcome.content_type
+        );
+        let frames = outcome.frames();
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert_eq!(frames[0]["message"]["role"], json!("assistant"));
+        assert_eq!(
+            frames[0]["message"]["content"],
+            json!("stub:m1:hello stream"),
+            "the consensus answer streams as message frames"
+        );
+        assert_eq!(frames[0]["done"], json!(false));
+        let done = &frames[1];
+        assert_eq!(done["done"], json!(true));
+        assert_eq!(done["done_reason"], json!("stop"));
+        assert_eq!(done["model"], json!("m1"));
+        assert!(
+            done["eval_count"].as_i64().unwrap_or(0) > 0,
+            "the controller's summed usage rides the final line: {done}"
+        );
+        assert!(
+            done["prompt_eval_count"].as_i64().unwrap_or(0) > 0,
+            "the summed prompt count rides too: {done}"
+        );
+        for expected in ["mode=deep", "stop=consensus", "agreement=2/2", "calls=2"] {
+            assert!(
+                outcome.receipt.contains(expected),
+                "receipt must contain {expected}: {}",
+                outcome.receipt
+            );
+        }
+        assert!(
+            !outcome.raw.contains("mode=deep"),
+            "receipts never ride in the lines: {}",
+            outcome.raw
+        );
+        assert!(
+            outcome.raw.ends_with("}\n"),
+            "every line is newline-terminated: {}",
+            outcome.raw
+        );
+    }
+    // Outcome recording (v3 §5): the ollama lane files its consensus
+    // pair - streaming included.
+    let snapshot = ts
+        .state
+        .adaptive_runtime
+        .snapshot()
+        .expect("statistics are readable");
+    assert!(
+        snapshot.iter().any(|pair| pair.model == "m1"
+            && pair.task_family == "consensus"
+            && pair.stats.requests >= 2),
+        "both streaming requests were recorded: {snapshot:?}"
+    );
+}
+
+/// 27. The ollama lane's legacy pin: streaming under `auto` (a
+/// Direct-only plan) is the legacy stream - the same NDJSON frames,
+/// the same framing, no receipt, nothing recorded. The legacy final
+/// line carries gateway-measured durations (pre-existing ollama
+/// parity), so the pin compares frames with those two fields lifted;
+/// everything else must match exactly.
+#[tokio::test]
+async fn e2e__ollama_streaming_auto_direct_only_is_byte_identical_legacy() {
+    let strip_durations = |frames: &mut Vec<Value>| {
+        for frame in frames {
+            if let Some(object) = frame.as_object_mut() {
+                object.remove("eval_duration");
+                object.remove("total_duration");
+            }
+        }
+    };
+    let ts = start(auto_config()).await;
+    let request = json!({
+        "model": "m1",
+        "stream": true,
+        "messages": [{"role": "user", "content": "legacy stream baseline"}],
+    });
+    let baseline = ollama_chat(&ts.base, &request, &[]).await;
+    let adaptive = ollama_chat(&ts.base, &request, &[("x-blazar-adaptive", "auto")]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(baseline.status, reqwest::StatusCode::OK);
+    assert!(
+        baseline.content_type.starts_with("application/x-ndjson"),
+        "content type: {}",
+        baseline.content_type
+    );
+    let mut baseline_frames = baseline.frames();
+    let mut adaptive_frames = adaptive.frames();
+    strip_durations(&mut baseline_frames);
+    strip_durations(&mut adaptive_frames);
+    assert_eq!(
+        baseline_frames, adaptive_frames,
+        "a Direct-only plan must not change one frame of the legacy stream"
+    );
+    assert!(
+        adaptive_frames.len() == 3,
+        "the legacy shape: content frames then the done frame: {adaptive_frames:?}"
+    );
+    assert_eq!(
+        baseline.content_type, adaptive.content_type,
+        "the legacy content type stands"
+    );
+    assert!(baseline.receipt.is_empty());
+    assert!(adaptive.receipt.is_empty());
+    let snapshot = ts
+        .state
+        .adaptive_runtime
+        .snapshot()
+        .expect("statistics are readable");
+    assert!(
+        snapshot.is_empty(),
+        "the controller never ran, nothing was recorded: {snapshot:?}"
+    );
+}
+
+/// 28. The ollama lane, buffered: a deep schema request with the
+/// experimental search switch and a verifier (the value signal) runs
+/// the ladder and the search stage, and the translated ollama JSON
+/// answer carries BOTH receipts - the search header survived the
+/// dialect rebuild through the lane's capture-and-restamp path.
+#[tokio::test]
+async fn e2e__ollama_buffered_adaptive_stamps_the_receipt_and_search_header() {
+    let verifier = spawn_scripted(vec![Reply::json(
+        "200 OK",
+        json!({"verdict": "pass"}).to_string(),
+    )]);
+    let mut cfg = deep_config();
+    cfg.adaptive.experimental_search = true;
+    cfg.reasoning_verifier = Some(blazar_core::ReasoningVerifierConfig {
+        url: format!("{}/score", verifier.base),
+        ..blazar_core::ReasoningVerifierConfig::default()
+    });
+    let ts = start(cfg).await;
+    // The ollama dialect asks for structure through `format`: the
+    // translator maps it to the OpenAI response_format the checks read.
+    let request = json!({
+        "model": "m1",
+        "stream": false,
+        "format": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        },
+        "messages": [{"role": "user", "content": "Name one city."}],
+    });
+    let outcome = ollama_chat(&ts.base, &request, &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert!(
+        outcome.content_type.starts_with("application/json"),
+        "a buffered answer stays JSON: {}",
+        outcome.content_type
+    );
+    // The stub never satisfies the schema, so the ladder's answer
+    // stands and the search stage ran without a verified terminal.
+    assert_eq!(outcome.content(), "stub:m1:Name one city.");
+    for expected in ["mode=deep", "route=direct>repair>parallel>search"] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+    assert!(
+        outcome.search.contains("algorithm=prefix_puct"),
+        "the search receipt rides onto the ollama answer: {}",
+        outcome.search
+    );
+    // The ollama body carries the summed usage as eval counts.
+    let body: Value = serde_json::from_str(&outcome.raw).expect("the buffered body is JSON");
+    assert!(
+        body["eval_count"].as_i64().unwrap_or(0) > 0,
+        "summed usage on the ollama body: {body}"
+    );
+}
+
+/// 29. The ollama lane's budget header: a valid header tightens the
+/// plan and the receipt names its source; a malformed one is a 400 in
+/// the lane's error shape before any admission is spent.
+#[tokio::test]
+async fn e2e__ollama_budget_header_tightens_the_plan_and_invalid_is_a_400() {
+    let ts = start(deep_config()).await;
+    let request = json!({
+        "model": "m1",
+        "stream": false,
+        "messages": [{"role": "user", "content": "budget me"}],
+    });
+    let budgeted = ollama_chat(
+        &ts.base,
+        &request,
+        &[(
+            "x-blazar-adaptive-budget",
+            "max_calls=2;max_parallel=2;deadline_ms=60000",
+        )],
+    )
+    .await;
+    let invalid = ollama_chat(
+        &ts.base,
+        &request,
+        &[("x-blazar-adaptive-budget", "max_calls=99")],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(budgeted.status, reqwest::StatusCode::OK);
+    assert!(
+        budgeted.receipt.contains("budget_source=header"),
+        "the receipt names the header as the budget source: {}",
+        budgeted.receipt
+    );
+    assert!(
+        budgeted.receipt.contains("mode=deep"),
+        "the config switch drove the mode: {}",
+        budgeted.receipt
+    );
+    assert_eq!(invalid.status, reqwest::StatusCode::BAD_REQUEST);
+    assert!(
+        invalid.raw.contains("max_calls"),
+        "the 400 names the offending key in the lane's error shape: {}",
+        invalid.raw
+    );
+}
+
+/// 30. The ollama remote lane keeps its refusal for adaptive requests
+/// - header or config switch - pointing at the `OpenAI` lane, exactly as
+/// the PR framed it.
+#[tokio::test]
+async fn e2e__ollama_remote_lane_plus_adaptive_stays_refused() {
+    let remote = spawn_scripted(vec![Reply::completion("unused")]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let request = json!({
+        "model": "far:m1",
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let header = ollama_chat(&ts.base, &request, &[("x-blazar-adaptive", "auto")]).await;
+    let switched = ollama_chat(&ts.base, &request, &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    for outcome in [&header, &switched] {
+        assert_eq!(outcome.status, reqwest::StatusCode::BAD_REQUEST);
+        assert!(
+            outcome
+                .raw
+                .contains("X-Blazar-Adaptive for remote models is currently supported through OpenAI-compatible /v1/chat/completions"),
+            "the refusal tells the caller where adaptive is served: {}",
+            outcome.raw
+        );
+    }
+    assert_eq!(
+        remote.calls(),
+        0,
+        "the refusal fires before any upstream call"
+    );
+}
+
+/// 31. The ollama lane's upstream-failure exit: a child that answers
+/// 500 on every round makes the controller stop terminal, and the
+/// lane's engine-error path carries the receipt out with the error -
+/// then releases the lane (a second request succeeds on the same
+/// child).
+#[tokio::test]
+async fn e2e__ollama_upstream_500_error_path_carries_the_receipt_and_releases_the_lane() {
+    let cfg = blazar_core::Config {
+        adaptive: blazar_core::AdaptiveConfig {
+            mode: blazar_core::AdaptiveMode::Auto,
+            deadline_secs: 30,
+            ..blazar_core::AdaptiveConfig::default()
+        },
+        ..config_with_keys()
+    };
+    let ts = start_env(cfg, &[("STUB_FAIL_ON", "fail-token-7")]).await;
+    let request = json!({
+        "model": "m1",
+        "stream": false,
+        "messages": [{"role": "user", "content": "fail-token-7 boom"}],
+    });
+    let outcome = ollama_chat(&ts.base, &request, &[]).await;
+    assert_eq!(
+        outcome.status,
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        "the child's 500 is the lane's answer"
+    );
+    assert!(
+        outcome.raw.contains("stub failure marker matched"),
+        "the engine error text is honest: {}",
+        outcome.raw
+    );
+    assert!(
+        outcome.receipt.contains("stop=upstream_error"),
+        "the receipt rides the error path: {}",
+        outcome.receipt
+    );
+    // Idempotent close: the guard was released, the lane still serves.
+    let second = ollama_chat(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "stream": false,
+            "messages": [{"role": "user", "content": "plain follow-up"}],
+        }),
+        &[],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(
+        second.status,
+        reqwest::StatusCode::OK,
+        "the second request must succeed after the failure"
+    );
+    assert_eq!(second.content(), "stub:m1:plain follow-up");
+}
+

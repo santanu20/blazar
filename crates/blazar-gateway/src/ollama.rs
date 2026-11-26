@@ -1347,16 +1347,35 @@ pub async fn chat(
         Ok(v) => v,
         Err(e) => return api_error(400, &format!("invalid JSON: {e}")),
     };
-    let adaptive_mode = match crate::adaptive::lane_mode(&headers) {
+    // Gateway-wide adaptive inference (v3 §1): the request header wins
+    // over the `[adaptive]` switch, and `off` from either source keeps
+    // the legacy path byte-for-byte - one header lookup and one config
+    // read, nothing else. Streaming is accepted on this lane (v3 §3):
+    // a plan that may leave the first answer buffers internally and
+    // the finished answer is re-rendered as the ollama NDJSON stream.
+    let header_mode = match crate::adaptive::mode_from_headers(&headers) {
         Ok(mode) => mode,
         Err(msg) => return api_error(400, &msg),
     };
-    if adaptive_mode.is_some() && req.get("stream").and_then(Value::as_bool).unwrap_or(true) {
-        return api_error(
-            400,
-            "X-Blazar-Adaptive requires stream:false; the adaptive runtime uses buffered execution",
-        );
-    }
+    let effective_mode =
+        crate::adaptive::router::effective_mode(header_mode, state.cfg().adaptive.mode);
+    let adaptive_mode = crate::adaptive::lane_mode_of(effective_mode);
+    // The caller's budget ceilings may only tighten the server's; a
+    // malformed header is a 400 before any admission is spent.
+    let budget_ceilings = if adaptive_mode.is_some() {
+        match headers
+            .get(crate::adaptive::BUDGET_HEADER)
+            .and_then(|value| value.to_str().ok())
+        {
+            None => None,
+            Some(raw) => match crate::adaptive::budget::parse_budget_header(raw) {
+                Ok(ceilings) => Some(ceilings),
+                Err(msg) => return api_error(400, &msg),
+            },
+        }
+    } else {
+        None
+    };
     let model_field = req["model"].as_str().unwrap_or_default().to_string();
     // A3 cascade routing: a chain ask re-enters this handler per
     // candidate (each pays its own admission against its resolved row)
@@ -1960,14 +1979,17 @@ pub async fn chat(
     let stream = req["stream"].as_bool().unwrap_or(true);
     // MCP tool catalog (opt-in): resolve the selector while the ollama
     // body is still in hand - the core chat path takes it from here.
+    // The mediated MCP loop stays buffered by design, so a streaming
+    // request that selects it is taught instead of degraded; adaptive
+    // streaming is accepted above.
     let mcp_sel = match state.mcp.resolve(crate::mcp::selector_read(&headers, &req)) {
         Ok(sel) => sel,
         Err(msg) => return api_error(400, &msg),
     };
-    if stream && (mcp_sel.is_some() || adaptive_mode.is_some()) {
+    if stream && mcp_sel.is_some() {
         return api_error(
             400,
-            "MCP/adaptive execution requires stream:false - the gateway mediates buffered execution rounds",
+            "MCP execution requires stream:false - the gateway mediates buffered execution rounds",
         );
     }
     let model_name = row.name.clone();
@@ -2009,6 +2031,7 @@ pub async fn chat(
                 key_ext.as_ref().map(|Extension(k)| k.clone()),
                 key_ext.as_ref().map(|Extension(k)| k.clone()),
                 adaptive_mode,
+                budget_ceilings,
                 headers.clone(),
             )
             .await;
@@ -2581,6 +2604,9 @@ async fn proxy_core_chat(
     // authorization-checked.
     mcp_key: Option<crate::keys::KeyCtx>,
     adaptive_mode: Option<crate::adaptive::Mode>,
+    // Caller-stated budget ceilings from `X-Blazar-Adaptive-Budget`,
+    // parsed and validated by the lane.
+    budget_ceilings: Option<crate::adaptive::budget::BudgetCeilings>,
     adaptive_headers: axum::http::HeaderMap,
 ) -> Response {
     let base = child_base(&engine.endpoint);
@@ -2639,6 +2665,28 @@ async fn proxy_core_chat(
                 .map(|k| k == "json_schema" || k == "json_object")
         })
         .unwrap_or(false);
+    // v3 §3 (the ollama lane): a streaming request enters the buffered
+    // controller only when its plan may leave the first attempt; the
+    // finished answer is then re-rendered as the ollama NDJSON stream
+    // (the early return below the adaptive dispatch). A Direct-only
+    // plan keeps the legacy streaming path untouched - same lines,
+    // same timing, no receipt, byte-identical. Drawn before the compat
+    // re-render bakes tool descriptors into prompt text, so the router
+    // still sees the chat-shaped request.
+    let adaptive_stream_buffers = stream
+        && adaptive_mode.is_some_and(|mode| {
+            // Gateway-serialized JSON cannot fail to parse; if it ever
+            // did, not entering only falls back to the legacy stream,
+            // which fails loudly at the child on its own terms.
+            let request =
+                serde_json::from_slice::<serde_json::Value>(&openai_body).unwrap_or_default();
+            crate::adaptive::controller::streaming_enters_controller(
+                state,
+                mode,
+                &request,
+                budget_ceilings,
+            )
+        });
     let openai_body: Vec<u8> = if ollama_compat {
         let parsed = serde_json::from_slice::<serde_json::Value>(&openai_body)
             .unwrap_or(serde_json::Value::Null);
@@ -2664,8 +2712,11 @@ async fn proxy_core_chat(
             .header("content-type", "application/json"),
         engine,
     );
-    if !stream {
-        // We translate the non-stream response into ollama shape.
+    if !stream || adaptive_stream_buffers {
+        // We translate the non-stream response into ollama shape. A
+        // streaming adaptive request that entered here is answered
+        // buffered by the controller and returned as the NDJSON render
+        // before this translation ever runs.
         let t0 = std::time::Instant::now();
         // D5 class-routing anchor: the guard is held from here through
         // the note, so both live counts include this request.
@@ -2691,6 +2742,10 @@ async fn proxy_core_chat(
             let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&openai_body) else {
                 return api_error(400, "adaptive loop could not parse the translated body");
             };
+            // v3 §3: the controller mediates buffered rounds, so the
+            // child never sees stream:true - a streaming caller gets
+            // the finished answer re-rendered as NDJSON below instead.
+            v["stream"] = serde_json::Value::Bool(false);
             match crate::adaptive::execute_chat(
                 state,
                 engine,
@@ -2701,7 +2756,7 @@ async fn proxy_core_chat(
                     key: mcp_key.as_ref(),
                     headers: &adaptive_headers,
                     acquire_slo_guard: false,
-                    budget_ceilings: None,
+                    budget_ceilings,
                 },
             )
             .await
@@ -2728,6 +2783,31 @@ async fn proxy_core_chat(
         } else {
             None
         };
+        // v3 §3 (the ollama lane): a streaming request whose plan may
+        // leave the first attempt was answered buffered above; hand
+        // the finished answer back as the ollama NDJSON stream the
+        // caller asked for. The receipts ride as real headers on the
+        // child already, stamped before the first byte; a non-2xx
+        // status or an unparseable body passes through unchanged (an
+        // error is an error before any stream byte exists). TTFT is
+        // the child-completion wall: the answer, and the first stream
+        // byte, exist the moment the buffered round lands.
+        if adaptive_stream_buffers {
+            let Some(child) = mcp_child else {
+                // Gate math: the flag requires an adaptive mode, and
+                // the adaptive branch above either produced the
+                // controller's child or failed the request. Reaching
+                // here without one means a refactor broke that
+                // invariant - fail loud instead of streaming garbage.
+                return api_error(
+                    500,
+                    "streaming adaptive dispatch reached without a buffered answer",
+                );
+            };
+            let s = t0.elapsed().as_secs_f64();
+            state.ttft.observe_secs(s);
+            return crate::adaptive::ndjson::as_ndjson(child, model, t0).await;
+        }
         // Best-of-N: judge N candidates, return the winner as a normal
         // child response (usage summed across candidates). Degrades to
         // the single-send path below on saturation, oversize bodies, or
@@ -2739,6 +2819,10 @@ async fn proxy_core_chat(
         // `mcp::stamp`).
         let mut mcp_hdr: Option<String> = None;
         let mut adaptive_hdr: Option<String> = None;
+        // The search receipt rides the same capture: the translation
+        // below rebuilds the response from the ollama-shaped JSON, so
+        // the controller's headers must be re-stamped at each return.
+        let mut adaptive_search_hdr: Option<String> = None;
         let fan = match best_of.filter(|n| *n >= 2) {
             Some(want) => crate::bestof::fan_out(state, engine, &url, &openai_body, want).await,
             None => crate::bestof::FanOut::Skip,
@@ -2759,6 +2843,11 @@ async fn proxy_core_chat(
                 adaptive_hdr = child
                     .headers()
                     .get("x-blazar-adaptive-result")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                adaptive_search_hdr = child
+                    .headers()
+                    .get("x-blazar-adaptive-search")
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string);
                 child
@@ -2870,11 +2959,23 @@ async fn proxy_core_chat(
             crate::bestof::stamp(&mut r, bestof_hdr.as_deref());
             crate::mcp::stamp(&mut r, mcp_hdr.as_deref());
             crate::adaptive::stamp(&mut r, adaptive_hdr.as_deref());
+            crate::adaptive::stamp_search(&mut r, adaptive_search_hdr.as_deref());
             return r;
         }
         let openai: Value = match resp.json().await {
             Ok(v) => v,
-            Err(e) => return api_error(502, &format!("bad engine response: {e}")),
+            Err(e) => {
+                // The receipts still ride out: an adaptive child that
+                // answered unparseable bytes was already judged by the
+                // controller, and a receipt vanishing on the last hop
+                // would hide the stop reason from the client.
+                let mut r = api_error(502, &format!("bad engine response: {e}"));
+                crate::bestof::stamp(&mut r, bestof_hdr.as_deref());
+                crate::mcp::stamp(&mut r, mcp_hdr.as_deref());
+                crate::adaptive::stamp(&mut r, adaptive_hdr.as_deref());
+                crate::adaptive::stamp_search(&mut r, adaptive_search_hdr.as_deref());
+                return r;
+            }
         };
         // Raw-completion lane: adapt the text completion into the chat
         // shape before every downstream concern (cache observability,
@@ -2953,6 +3054,7 @@ async fn proxy_core_chat(
             crate::bestof::stamp(&mut r, bestof_hdr.as_deref());
             crate::mcp::stamp(&mut r, mcp_hdr.as_deref());
             crate::adaptive::stamp(&mut r, adaptive_hdr.as_deref());
+            crate::adaptive::stamp_search(&mut r, adaptive_search_hdr.as_deref());
             return r;
         }
         let mut ollama = match shape {
@@ -3018,6 +3120,7 @@ async fn proxy_core_chat(
             crate::bestof::stamp(&mut resp, bestof_hdr.as_deref());
             crate::mcp::stamp(&mut resp, mcp_hdr.as_deref());
             crate::adaptive::stamp(&mut resp, adaptive_hdr.as_deref());
+            crate::adaptive::stamp_search(&mut resp, adaptive_search_hdr.as_deref());
             stamp_so_receipt(&mut resp, &openai_body);
             return resp;
         }
@@ -3025,6 +3128,7 @@ async fn proxy_core_chat(
         crate::bestof::stamp(&mut resp, bestof_hdr.as_deref());
         crate::mcp::stamp(&mut resp, mcp_hdr.as_deref());
         crate::adaptive::stamp(&mut resp, adaptive_hdr.as_deref());
+        crate::adaptive::stamp_search(&mut resp, adaptive_search_hdr.as_deref());
         stamp_so_receipt(&mut resp, &openai_body);
         return resp;
     }
@@ -4306,7 +4410,8 @@ pub async fn generate(
                 None, // voice tee is chat-lane only (generate has no reply object)
                 None,
                 key_ext.as_ref().map(|Extension(k)| k.clone()),
-                None,
+                None, // the generate lane offers no adaptive mode
+                None, // ...and therefore no caller budget ceilings
                 headers.clone(),
             )
             .await;
