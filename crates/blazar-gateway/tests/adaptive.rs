@@ -703,12 +703,13 @@ async fn e2e__failed_repair_resamples_until_a_sample_passes() {
     assert!(outcome.receipt.contains("calls=6"), "{}", outcome.receipt);
 }
 
-/// 5. Deep, no check, three samples, two agree: the consensus answer,
-/// agreement=2/3, never verified.
+/// 5. Deep, no check: the first two attempts are non-answers, the vote
+/// rescues them with a plurality, agreement=2/4, never verified.
 #[tokio::test]
 async fn e2e__deep_consensus_plurality_replaces_the_first_answer() {
     let remote = spawn_scripted(vec![
-        Reply::completion("3600"),
+        Reply::completion(""),
+        Reply::completion(""),
         Reply::completion("60 minutes"),
         Reply::completion("60 minutes"),
     ]);
@@ -719,19 +720,19 @@ async fn e2e__deep_consensus_plurality_replaces_the_first_answer() {
         &plain_request(UNIT_PROMPT),
         &[(
             "x-blazar-adaptive-budget",
-            "max_calls=3;max_parallel=3;deadline_ms=5000",
+            "max_calls=4;max_parallel=3;deadline_ms=5000",
         )],
     )
     .await;
     ts.state.sup.shutdown_all().await.unwrap();
     assert_eq!(outcome.status, reqwest::StatusCode::OK);
     assert_eq!(outcome.content(), "60 minutes", "the plurality answer wins");
-    assert_eq!(remote.calls(), 3, "three samples, budget capped");
+    assert_eq!(remote.calls(), 4, "direct, repair, and the vote's samples");
     for expected in [
         "mode=deep",
-        "route=direct>parallel",
+        "route=direct>repair>parallel",
         "selection=consensus",
-        "agreement=2/3",
+        "agreement=2/4",
         "stop=consensus",
     ] {
         assert!(
@@ -747,12 +748,13 @@ async fn e2e__deep_consensus_plurality_replaces_the_first_answer() {
     );
 }
 
-/// 6. Deep, no check, all samples disagree: the first sample is kept
-/// with `stop=no_consensus`.
+/// 6. Deep, no check: the rescue finds no plurality either, so the
+/// first attempt is kept with `stop=no_consensus`.
 #[tokio::test]
 async fn e2e__deep_consensus_split_keeps_the_first_sample() {
     let remote = spawn_scripted(vec![
-        Reply::completion("first answer"),
+        Reply::completion(""),
+        Reply::completion(""),
         Reply::completion("second answer"),
         Reply::completion("third answer"),
     ]);
@@ -763,17 +765,21 @@ async fn e2e__deep_consensus_split_keeps_the_first_sample() {
         &plain_request("Pick a number."),
         &[(
             "x-blazar-adaptive-budget",
-            "max_calls=3;max_parallel=3;deadline_ms=5000",
+            "max_calls=4;max_parallel=3;deadline_ms=5000",
         )],
     )
     .await;
     ts.state.sup.shutdown_all().await.unwrap();
     assert_eq!(outcome.status, reqwest::StatusCode::OK);
-    assert_eq!(outcome.content(), "first answer");
-    assert_eq!(remote.calls(), 3);
+    assert_eq!(
+        outcome.content(),
+        "",
+        "the split vote keeps the empty first attempt"
+    );
+    assert_eq!(remote.calls(), 4);
     for expected in [
         "selection=first_attempt",
-        "agreement=1/3",
+        "agreement=1/4",
         "stop=no_consensus",
     ] {
         assert!(
@@ -1140,8 +1146,11 @@ async fn e2e__deadline_504s_a_hanging_upstream_and_the_next_request_succeeds() {
 /// never inside the chunks.
 #[tokio::test]
 async fn e2e__streaming_deep_delivers_a_well_formed_sse_stream_with_the_receipt_as_a_header() {
+    // The first attempt and the repair come back empty, so the rescue-only
+    // consensus vote runs and its plurality answer wins.
     let remote = spawn_scripted(vec![
-        Reply::completion("3600"),
+        Reply::completion(""),
+        Reply::completion(""),
         Reply::completion("60 minutes"),
         Reply::completion("60 minutes"),
     ]);
@@ -1155,7 +1164,7 @@ async fn e2e__streaming_deep_delivers_a_well_formed_sse_stream_with_the_receipt_
         &request,
         &[(
             "x-blazar-adaptive-budget",
-            "max_calls=3;max_parallel=3;deadline_ms=5000",
+            "max_calls=4;max_parallel=3;deadline_ms=5000",
         )],
     )
     .await;
@@ -1183,19 +1192,19 @@ async fn e2e__streaming_deep_delivers_a_well_formed_sse_stream_with_the_receipt_
     assert_eq!(finish["choices"][0]["finish_reason"], json!("stop"));
     let usage: Value = serde_json::from_str(&outcome.events[3]).expect("usage frame is JSON");
     assert_eq!(usage["choices"], json!([]));
-    // Three rounds of prompt 10 / completion 5, summed by the controller.
-    assert_eq!(usage["usage"]["prompt_tokens"], json!(30));
-    assert_eq!(usage["usage"]["completion_tokens"], json!(15));
-    assert_eq!(usage["usage"]["total_tokens"], json!(45));
+    // Four rounds of prompt 10 / completion 5, summed by the controller.
+    assert_eq!(usage["usage"]["prompt_tokens"], json!(40));
+    assert_eq!(usage["usage"]["completion_tokens"], json!(20));
+    assert_eq!(usage["usage"]["total_tokens"], json!(60));
     assert_eq!(outcome.events[4], "[DONE]");
     assert_eq!(outcome.content(), "60 minutes", "the plurality answer wins");
     for expected in [
         "mode=deep",
-        "route=direct>parallel",
+        "route=direct>repair>parallel",
         "selection=consensus",
-        "agreement=2/3",
+        "agreement=2/4",
         "stop=consensus",
-        "calls=3",
+        "calls=4",
     ] {
         assert!(
             outcome.receipt.contains(expected),
@@ -1402,9 +1411,9 @@ async fn e2e__streaming_budget_exhaustion_streams_the_best_answer() {
     );
 }
 
-/// 18. The local lane: streaming under `deep` enters the controller
-/// (the consensus vote runs on the deterministic stub answer), and the
-/// synthesized stream carries the receipt as a header.
+/// 18. The local lane: streaming under `deep` enters the controller (the
+/// plan is not Direct-only), and a passing stub answer needs no rescue -
+/// the vote never runs and the receipt says the first attempt stands.
 #[tokio::test]
 async fn e2e__streaming_local_deep_enters_the_controller_and_streams_sse() {
     let ts = start(deep_config()).await;
@@ -1429,8 +1438,8 @@ async fn e2e__streaming_local_deep_enters_the_controller_and_streams_sse() {
         "the stream terminates: {:?}",
         outcome.events
     );
-    // The stub's two identical samples agree at 2/2.
-    for expected in ["mode=deep", "stop=consensus", "agreement=2/2", "calls=2"] {
+    // The passing stub answer needs no rescue: one call, first attempt kept.
+    for expected in ["mode=deep", "route=direct", "calls=1", "stop=first_pass"] {
         assert!(
             outcome.receipt.contains(expected),
             "receipt must contain {expected}: {}",
@@ -1615,16 +1624,17 @@ async fn e2e__learned_gating_strips_the_vote_once_the_gain_measures_zero() {
         "stream": false,
         "messages": [{"role": "user", "content": "settled answer"}],
     });
-    // The stub is deterministic: every vote agrees at 2/2 and the first
-    // answer always stands - a rescue never happens. MIN_SAMPLES is 30,
-    // so the 31st request is the first one the gate may judge.
+    // The stub's answer passes the contract check, so the rescue-only vote
+    // never runs - a rescue never happens, yet every finished request still
+    // records a sample for the pair. MIN_SAMPLES is 30, so the 31st request
+    // is the first one the gate may judge.
     let floor = blazar_gateway::adaptive::router::learned::MIN_SAMPLES;
     for _ in 0..floor {
         let outcome = chat(&ts.base, &request, &[]).await;
         assert_eq!(outcome.status, reqwest::StatusCode::OK);
         assert!(
-            outcome.receipt.contains("agreement=2/2"),
-            "the vote ran: {}",
+            outcome.receipt.contains("stop=first_pass") && outcome.receipt.contains("calls=1"),
+            "a passing first answer needs no vote: {}",
             outcome.receipt
         );
     }
@@ -1926,10 +1936,9 @@ async fn e2e__mcp_schema_repair_runs_exactly_once_even_in_deep_mode() {
 
 /// 26. The ollama lane under `deep` (the config switch, no header):
 /// streaming is accepted - ollama's own default - and the finished
-/// consensus answer comes back as one well-formed NDJSON stream with
-/// the receipt as a real response header, never inside the lines. The
-/// ollama stream default (field omitted = stream) enters the same
-/// re-render.
+/// answer comes back as one well-formed NDJSON stream with the receipt
+/// as a real response header, never inside the lines. The ollama stream
+/// default (field omitted = stream) enters the same re-render.
 #[tokio::test]
 async fn e2e__ollama_deep_streaming_delivers_ndjson_with_the_receipt_as_a_header() {
     let ts = start(deep_config()).await;
@@ -1959,7 +1968,7 @@ async fn e2e__ollama_deep_streaming_delivers_ndjson_with_the_receipt_as_a_header
         assert_eq!(
             frames[0]["message"]["content"],
             json!("stub:m1:hello stream"),
-            "the consensus answer streams as message frames"
+            "the passing first answer streams as message frames"
         );
         assert_eq!(frames[0]["done"], json!(false));
         let done = &frames[1];
@@ -1974,7 +1983,8 @@ async fn e2e__ollama_deep_streaming_delivers_ndjson_with_the_receipt_as_a_header
             done["prompt_eval_count"].as_i64().unwrap_or(0) > 0,
             "the summed prompt count rides too: {done}"
         );
-        for expected in ["mode=deep", "stop=consensus", "agreement=2/2", "calls=2"] {
+        // A passing first answer needs no vote: one call, first attempt kept.
+        for expected in ["mode=deep", "route=direct", "calls=1", "stop=first_pass"] {
             assert!(
                 outcome.receipt.contains(expected),
                 "receipt must contain {expected}: {}",

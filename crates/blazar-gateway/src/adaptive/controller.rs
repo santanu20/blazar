@@ -258,7 +258,11 @@ pub(crate) fn next_move(plan: &RoutePlan, state: &TurnState) -> Move {
                 return Move::Repair;
             }
             Stage::Parallel => {
-                if state.trusted_check && (!state.failing || state.resampled) {
+                // The vote is a rescue, not a referee: a passing first
+                // answer is never replaced by a plurality. The same
+                // failing gate holds without a trusted check, where the
+                // burst is a consensus vote instead of a resample.
+                if !state.failing || state.resampled {
                     continue;
                 }
                 if no_calls_left {
@@ -281,9 +285,9 @@ pub(crate) fn next_move(plan: &RoutePlan, state: &TurnState) -> Move {
     }
     // The ladder ran out: a clean answer finished first_pass. An
     // unsettled one under a trusted check is the resample that found
-    // nothing; without one it is `auto` with nothing that could judge
-    // or fix the answer (a `deep` consensus vote is terminal inside
-    // its own stage, so this path is unreachable there).
+    // nothing; without one the bounded repair already ran and could
+    // not settle it either (a `deep` consensus vote is terminal
+    // inside its own stage, so this path is unreachable there).
     Move::Finish(if !state.failing {
         Stop::FirstPass
     } else if state.trusted_check {
@@ -2122,14 +2126,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn unit__next_move__the_consensus_vote_runs_even_after_a_clean_answer() {
+    fn unit__next_move__the_consensus_vote_only_rescues_a_failing_answer() {
         let plan = consensus_plan(7, 4);
-        // `deep` without a trusted check always votes.
-        let state = turn(false, false, 1, false);
+        // A passing first answer is never replaced by a plurality.
+        let clean = turn(false, false, 1, false);
         assert_eq!(
-            next_move(&plan, &state),
+            next_move(&plan, &clean),
+            Move::Finish(Stop::FirstPass),
+            "the consensus stage never runs on a passing first answer"
+        );
+        // A non-answer is what the vote is for.
+        let failing = turn(false, true, 1, false);
+        assert_eq!(
+            next_move(&plan, &failing),
             Move::Samples { count: 4 },
-            "the consensus stage runs regardless of the contract verdict"
+            "the vote rescues a failing first answer"
+        );
+        // Once the vote ran its burst, the ladder is spent.
+        let spent = turn_resampled(false, true, 6);
+        assert_eq!(
+            next_move(&plan, &spent),
+            Move::Finish(Stop::NoTrustedCheck),
+            "the vote does not repeat"
         );
     }
 
