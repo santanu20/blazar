@@ -419,6 +419,46 @@ async fn ollama_chat(base: &str, request: &Value, extra_headers: &[(&str, &str)]
     }
 }
 
+/// One anthropic `/v1/messages` reply: status, the receipt headers, and
+/// the parsed anthropic-dialect body.
+struct AnthropicOutcome {
+    status: reqwest::StatusCode,
+    receipt: String,
+    search: String,
+    body: Value,
+}
+
+async fn anthropic_messages(
+    base: &str,
+    request: &Value,
+    extra_headers: &[(&str, &str)],
+) -> AnthropicOutcome {
+    let mut call = client()
+        .post(format!("{base}/v1/messages"))
+        .bearer_auth("plm_admin")
+        .json(request);
+    for (name, value) in extra_headers {
+        call = call.header(*name, *value);
+    }
+    let response = call.send().await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response.json().await.unwrap();
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    AnthropicOutcome {
+        status,
+        receipt: header("x-blazar-adaptive-result"),
+        search: header("x-blazar-adaptive-search"),
+        body,
+    }
+}
+
 fn plain_request(prompt: &str) -> Value {
     json!({
         "model": "far:m1",
@@ -2217,5 +2257,113 @@ async fn e2e__ollama_upstream_500_error_path_carries_the_receipt_and_releases_th
         "the second request must succeed after the failure"
     );
     assert_eq!(second.content(), "stub:m1:plain follow-up");
+}
+
+/// 32. The anthropic lane: the config switch drives adaptive with no
+/// header (v3 §1), the receipt lands on the translated anthropic body,
+/// the budget header is wired into the plan, and a malformed one is a
+/// 400 in the anthropic error envelope. The outcome is recorded.
+#[tokio::test]
+async fn e2e__anthropic_config_switch_drives_adaptive_budget_and_receipts() {
+    let ts = start(auto_config()).await;
+    let request = json!({
+        "model": "m1",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hi there"}],
+    });
+    let outcome = anthropic_messages(&ts.base, &request, &[]).await;
+    let budgeted = anthropic_messages(
+        &ts.base,
+        &request,
+        &[(
+            "x-blazar-adaptive-budget",
+            "max_calls=2;max_parallel=2;deadline_ms=60000",
+        )],
+    )
+    .await;
+    let invalid = anthropic_messages(
+        &ts.base,
+        &request,
+        &[("x-blazar-adaptive-budget", "max_calls=0")],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(
+        outcome.body["content"][0]["text"],
+        json!("stub:m1:hi there"),
+        "the translated answer is unchanged: {}",
+        outcome.body
+    );
+    for expected in ["mode=auto", "stop=first_pass", "selection=first_attempt"] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+    assert!(
+        budgeted.receipt.contains("budget_source=header"),
+        "the caller's ceilings reached the plan: {}",
+        budgeted.receipt
+    );
+    assert_eq!(invalid.status, reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        invalid.body["error"]["type"],
+        json!("invalid_request_error"),
+        "the anthropic error envelope: {}",
+        invalid.body
+    );
+    // Outcome recording (v3 §5): the anthropic lane files its pair.
+    let snapshot = ts
+        .state
+        .adaptive_runtime
+        .snapshot()
+        .expect("statistics are readable");
+    assert!(
+        snapshot
+            .iter()
+            .any(|pair| pair.model == "m1" && pair.task_family == "plain"),
+        "the anthropic request was recorded: {snapshot:?}"
+    );
+}
+
+/// 33. The anthropic lane carries the search receipt too: a verifier
+/// that fails every answer drives the ladder through repair and burst
+/// into the (switched-on) search stage, and the translated response
+/// keeps both controller headers.
+#[tokio::test]
+async fn e2e__anthropic_search_receipt_is_carried_onto_the_translated_response() {
+    let verifier = spawn_scripted(vec![Reply::json(
+        "200 OK",
+        json!({"verdict": "fail", "feedback": "the answer is not a city"}).to_string(),
+    )]);
+    let mut cfg = deep_config();
+    cfg.adaptive.experimental_search = true;
+    cfg.reasoning_verifier = Some(blazar_core::ReasoningVerifierConfig {
+        url: format!("{}/score", verifier.base),
+        ..blazar_core::ReasoningVerifierConfig::default()
+    });
+    let ts = start(cfg).await;
+    let request = json!({
+        "model": "m1",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "Name one city."}],
+    });
+    let outcome = anthropic_messages(&ts.base, &request, &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    for expected in ["mode=deep", "route=direct>repair>parallel>search"] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+    assert!(
+        outcome.search.contains("algorithm=prefix_puct"),
+        "the search receipt survived the anthropic rebuild: {}",
+        outcome.search
+    );
 }
 

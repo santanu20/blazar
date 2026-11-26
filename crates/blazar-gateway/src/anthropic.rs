@@ -186,9 +186,33 @@ pub async fn messages(
             "best_of requires stream=false - a winner cannot be judged before completion",
         );
     }
-    let adaptive_mode = match crate::adaptive::lane_mode(&headers) {
+    // Gateway-wide adaptive inference (v3 §1): the request header wins
+    // over the `[adaptive]` switch, and `off` from either source keeps
+    // the legacy path byte-for-byte - one header lookup and one config
+    // read, nothing else.
+    let header_mode = match crate::adaptive::mode_from_headers(&headers) {
         Ok(mode) => mode,
         Err(msg) => return anthropic_error(400, "invalid_request_error", &msg),
+    };
+    let effective_mode =
+        crate::adaptive::router::effective_mode(header_mode, state.cfg().adaptive.mode);
+    let adaptive_mode = crate::adaptive::lane_mode_of(effective_mode);
+    // The caller's budget ceilings may only tighten the server's; a
+    // malformed header is a 400 before any admission is spent (the
+    // admission below deliberately runs after validation).
+    let budget_ceilings = if adaptive_mode.is_some() {
+        match headers
+            .get(crate::adaptive::BUDGET_HEADER)
+            .and_then(|value| value.to_str().ok())
+        {
+            None => None,
+            Some(raw) => match crate::adaptive::budget::parse_budget_header(raw) {
+                Ok(ceilings) => Some(ceilings),
+                Err(msg) => return anthropic_error(400, "invalid_request_error", &msg),
+            },
+        }
+    } else {
+        None
     };
     if adaptive_mode.is_some() && best_of.is_some() {
         return anthropic_error(
@@ -334,11 +358,11 @@ pub async fn messages(
         Err(msg) => return anthropic_error(400, "invalid_request_error", &msg),
         Ok(sel) => sel,
     };
-    if stream && (mcp_sel.is_some() || adaptive_mode.is_some()) {
+    if stream && mcp_sel.is_some() {
         return anthropic_error(
             400,
             "invalid_request_error",
-            "MCP/adaptive execution requires stream:false - the gateway mediates buffered execution rounds",
+            "MCP execution requires stream:false - the gateway mediates buffered execution rounds",
         );
     }
     // F44: pooled client (10-min total timeout) instead of a per-request
@@ -435,6 +459,11 @@ pub async fn messages(
     // `mcp::stamp`).
     let mut mcp_hdr: Option<String> = None;
     let mut adaptive_hdr: Option<String> = None;
+    // The search receipt rides the same capture as the result receipt:
+    // the translation below rebuilds the response in the anthropic
+    // dialect, so the controller's headers must be re-stamped at each
+    // return (see `adaptive::stamp_search`).
+    let mut adaptive_search_hdr: Option<String> = None;
     // A2: wall anchor for the decode-throughput observation below -
     // predates both the fan and the single send. Also the D5
     // class-routing anchor: the guard is held from here through the
@@ -470,7 +499,7 @@ pub async fn messages(
                 key: key_ext.as_deref(),
                 headers: &headers,
                 acquire_slo_guard: false,
-                budget_ceilings: None,
+                budget_ceilings,
             },
         )
         .await
@@ -507,6 +536,11 @@ pub async fn messages(
                 .get("x-blazar-adaptive-result")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
+            adaptive_search_hdr = child
+                .headers()
+                .get("x-blazar-adaptive-search")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
             child
         }
         None => match fan {
@@ -525,17 +559,21 @@ pub async fn messages(
         Ok(b) => b,
         Err(e) => return anthropic_error(502, "api_error", &format!("engine: {e}")),
     };
-    let openai: Value = match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(_) => {
-            // Unparseable child body: the strict-lane lease drops here
-            // -> full release (nothing sniffable was generated).
-            return anthropic_error(
-                status.as_u16(),
-                "api_error",
-                &String::from_utf8_lossy(&bytes[..bytes.len().min(400)]),
-            );
-        }
+    // Unparseable child body: the strict-lane lease drops here
+    // -> full release (nothing sniffable was generated). The
+    // receipts still ride out: an adaptive child reached here
+    // with a body the controller already judged unparseable,
+    // and a receipt that vanishes on the last hop would hide
+    // the stop reason from the client.
+    let Ok(openai) = serde_json::from_slice::<Value>(&bytes) else {
+        let mut r = anthropic_error(
+            status.as_u16(),
+            "api_error",
+            &String::from_utf8_lossy(&bytes[..bytes.len().min(400)]),
+        );
+        crate::adaptive::stamp(&mut r, adaptive_hdr.as_deref());
+        crate::adaptive::stamp_search(&mut r, adaptive_search_hdr.as_deref());
+        return r;
     };
     // Token accounting for the buffered lane (gap fix): charge the
     // child's reported usage - error bodies carry none and settle to
@@ -572,12 +610,8 @@ pub async fn messages(
         let mut r = anthropic_error(status.as_u16(), "api_error", &msg);
         crate::bestof::stamp(&mut r, bestof_hdr.as_deref());
         crate::mcp::stamp(&mut r, mcp_hdr.as_deref());
-        if let Some(value) = adaptive_hdr
-            .as_deref()
-            .and_then(|v| axum::http::HeaderValue::from_str(v).ok())
-        {
-            r.headers_mut().insert("x-blazar-adaptive-result", value);
-        }
+        crate::adaptive::stamp(&mut r, adaptive_hdr.as_deref());
+        crate::adaptive::stamp_search(&mut r, adaptive_search_hdr.as_deref());
         return r;
     }
     let translated = translate_response(&openai, &model);
@@ -604,12 +638,8 @@ pub async fn messages(
     let mut resp = (StatusCode::OK, axum::Json(translated)).into_response();
     crate::bestof::stamp(&mut resp, bestof_hdr.as_deref());
     crate::mcp::stamp(&mut resp, mcp_hdr.as_deref());
-    if let Some(value) = adaptive_hdr
-        .as_deref()
-        .and_then(|v| axum::http::HeaderValue::from_str(v).ok())
-    {
-        resp.headers_mut().insert("x-blazar-adaptive-result", value);
-    }
+    crate::adaptive::stamp(&mut resp, adaptive_hdr.as_deref());
+    crate::adaptive::stamp_search(&mut resp, adaptive_search_hdr.as_deref());
     if let Some(member) = &pool_member
         && let Ok(v) = axum::http::HeaderValue::from_str(member)
     {
