@@ -666,48 +666,148 @@ pub(crate) async fn run(
         elapsed_ms: 0,
     };
 
-    // ---- first attempt: the adapter's existing buffered round ----
-    let first = match round_within(transport, request, deadline).await {
-        Round::Response(response) => response,
-        Round::Lane(response) => {
-            record_terminal(
-                state,
-                model,
-                mode,
-                check_family,
-                Stop::RoundError,
-                0,
-                false,
-                false,
-                1,
-                0,
-            );
-            return Err(response);
+    // ---- first attempt: the adapter's existing buffered round, or the ----
+    // ---- decomposition lead in its place ----
+    // A prompt the router flagged for decomposition would waste a plain
+    // first attempt (and, past the fit boundary, would never get one at
+    // all), so the stage runs instead and its final answer becomes
+    // sample 0. The ladder then escalates on it like any first attempt.
+    // Sub-call usage beyond the returned answer is not merged into the
+    // usage object; the receipt's `calls`/`parallel` carry the true cost.
+    let mut calls: u32 = 1;
+    let first = if let Some(Stage::Decompose(decompose_mode)) = plan.ladder.first().copied() {
+        match super::decompose::run(
+            transport,
+            request,
+            // Realistic context sizes are far below u32::MAX tokens; a
+            // pathological value saturates instead of panicking.
+            u32::try_from(capabilities.usable_context_tokens.unwrap_or_default())
+                .unwrap_or(u32::MAX),
+            decompose_mode,
+            plan.budget.max_parallel,
+            plan.budget.max_calls,
+            deadline,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                calls = outcome.calls;
+                receipt.route = vec!["decompose"];
+                receipt.stage = "decompose";
+                receipt.selection = outcome.selection.to_string();
+                receipt.calls = outcome.calls;
+                receipt.parallel = outcome.parallel;
+                // The receipt carries the budget truth; the stage shape
+                // (rounds of tool use, chunk count) goes to the request log
+                // so operators can see how the input was split.
+                tracing::info!(
+                    model,
+                    selection = outcome.selection,
+                    calls = outcome.calls,
+                    parallel = outcome.parallel,
+                    tool_rounds = outcome.tool_rounds,
+                    chunk_count = outcome.chunk_count,
+                    "adaptive decomposition stage completed"
+                );
+                if let Some(response) = outcome.response {
+                    response
+                } else {
+                    record_terminal(
+                        state,
+                        model,
+                        mode,
+                        check_family,
+                        Stop::RoundError,
+                        0,
+                        false,
+                        false,
+                        calls,
+                        0,
+                    );
+                    return Err(super::error(
+                        axum::http::StatusCode::BAD_GATEWAY,
+                        "the decomposition stage produced no answer",
+                        "stage=decompose",
+                    ));
+                }
+            }
+            Err(super::decompose::DecomposeFailure::Lane(response)) => {
+                record_terminal(
+                    state,
+                    model,
+                    mode,
+                    check_family,
+                    Stop::RoundError,
+                    0,
+                    false,
+                    false,
+                    calls,
+                    0,
+                );
+                return Err(response);
+            }
+            Err(super::decompose::DecomposeFailure::Deadline) => {
+                record_terminal(
+                    state,
+                    model,
+                    mode,
+                    check_family,
+                    Stop::Deadline,
+                    0,
+                    false,
+                    false,
+                    calls,
+                    0,
+                );
+                return Err(super::error(
+                    axum::http::StatusCode::GATEWAY_TIMEOUT,
+                    "adaptive inference hit its wall-clock deadline during decomposition",
+                    &format!("stage=decompose deadline_ms={}", plan.budget.deadline_ms),
+                ));
+            }
         }
-        Round::Deadline => {
-            record_terminal(
-                state,
-                model,
-                mode,
-                check_family,
-                Stop::Deadline,
-                0,
-                false,
-                false,
-                1,
-                0,
-            );
-            return Err(super::error(
-                axum::http::StatusCode::GATEWAY_TIMEOUT,
-                "adaptive inference hit its wall-clock deadline before the first answer arrived",
-                &format!(
-                    "stage=first_attempt deadline_ms={}",
-                    plan.budget.deadline_ms
-                ),
-            ));
+    } else {
+        match round_within(transport, request, deadline).await {
+            Round::Response(response) => response,
+            Round::Lane(response) => {
+                record_terminal(
+                    state,
+                    model,
+                    mode,
+                    check_family,
+                    Stop::RoundError,
+                    0,
+                    false,
+                    false,
+                    1,
+                    0,
+                );
+                return Err(response);
+            }
+            Round::Deadline => {
+                record_terminal(
+                    state,
+                    model,
+                    mode,
+                    check_family,
+                    Stop::Deadline,
+                    0,
+                    false,
+                    false,
+                    1,
+                    0,
+                );
+                return Err(super::error(
+                    axum::http::StatusCode::GATEWAY_TIMEOUT,
+                    "adaptive inference hit its wall-clock deadline before the first answer arrived",
+                    &format!(
+                        "stage=first_attempt deadline_ms={}",
+                        plan.budget.deadline_ms
+                    ),
+                ));
+            }
         }
     };
-    let mut calls: u32 = 1;
     let mut usage_total = None;
     if serde_json::from_slice::<Value>(&first.body).is_err() {
         // Nothing to judge or patch: the raw bytes go back with the

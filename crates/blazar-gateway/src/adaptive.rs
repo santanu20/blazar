@@ -23,6 +23,7 @@ pub mod budget;
 pub mod capabilities;
 pub mod checks;
 pub mod controller;
+pub mod decompose;
 pub mod eval;
 pub mod ndjson;
 pub mod router;
