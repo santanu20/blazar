@@ -3002,6 +3002,58 @@ async fn e2e__think_stage_reasks_with_thinking_enabled_after_a_contract_failure(
 
 /// With adaptive off, an overflowing prompt keeps its exact refusal; with auto
 /// and decomposition on, the same prompt is decomposed instead of refused.
+// Quality non-compromise pin for the local lane: auto mode without a trusted
+// check must spend exactly one upstream call and return the model's own first
+// answer unmodified. The remote lane is pinned by
+// e2e__auto_without_a_trusted_check_returns_the_first_answer_unchanged.
+// The gateway probes the child with its own warm-up completions at boot, so
+// the call count is asserted as the delta around this request, not as an
+// absolute.
+#[tokio::test]
+async fn e2e__local_auto_without_a_trusted_check_makes_one_call_and_keeps_the_answer() {
+    fn chat_lines(path: &std::path::Path) -> usize {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains("chat "))
+            .count()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let diag = dir.path().join("diag.log");
+    let ts = start_env(auto_config(), &[("STUB_DIAG_FILE", diag.to_str().unwrap())]).await;
+    let request = json!({
+        "model": "m1",
+        "stream": false,
+        "messages": [{"role": "user", "content": "What is the capital of France?"}]
+    });
+    let control = chat(&ts.base, &request, &[]).await;
+    let before = chat_lines(&diag);
+    let outcome = chat(&ts.base, &request, &[("x-blazar-adaptive", "auto")]).await;
+    let after = chat_lines(&diag);
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(control.status, reqwest::StatusCode::OK);
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    // The stub echoes the prompt deterministically, so a byte-identical reply
+    // proves the first attempt came back untouched.
+    assert_eq!(
+        outcome.content(),
+        control.content(),
+        "auto without a trusted check must return the legacy answer unchanged"
+    );
+    assert_eq!(
+        after - before,
+        1,
+        "the child must serve exactly one completion"
+    );
+    assert!(
+        outcome.receipt.contains("calls=1"),
+        "the receipt must report exactly one call: {}",
+        outcome.receipt
+    );
+}
+
 #[tokio::test]
 async fn e2e__fit_refusal_stays_exact_when_off_and_is_absorbed_when_auto() {
     let big = format!("{}\n\nWhat is this about?", "context ".repeat(3000));
