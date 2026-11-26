@@ -58,6 +58,8 @@ pub(crate) enum Stop {
     Resampled,
     /// The consensus vote settled (immediate agreement or plurality).
     Consensus,
+    /// The thinking re-ask settled the answer.
+    Think,
     /// The vote split without a strict plurality.
     NoConsensus,
     /// The resample ran and nothing passed; the consensus fallback
@@ -91,6 +93,7 @@ impl Stop {
             Self::Repaired => "repaired",
             Self::Resampled => "resampled",
             Self::Consensus => "consensus",
+            Self::Think => "think",
             Self::NoConsensus => "no_consensus",
             Self::NoCandidate => "no_candidate_passed",
             Self::NoTrustedCheck => "no_trusted_check",
@@ -115,6 +118,8 @@ enum Selection {
     /// The i-th extra sample of the request, counted from 1.
     Sample(u32),
     Consensus,
+    /// The answer that came back from the thinking re-ask.
+    Think,
     Search,
 }
 
@@ -125,6 +130,7 @@ impl Selection {
             Self::Repair => "repair".into(),
             Self::Sample(index) => format!("sample_{index}"),
             Self::Consensus => "consensus".into(),
+            Self::Think => "think".into(),
             Self::Search => "search".into(),
         }
     }
@@ -135,6 +141,8 @@ impl Selection {
 pub(crate) enum Move {
     /// One targeted repair round.
     Repair,
+    /// One thinking re-ask: the same request with thinking enabled.
+    Think,
     /// One burst of at most `count` varied samples.
     Samples { count: u32 },
     /// The search stage.
@@ -162,6 +170,8 @@ pub(crate) struct TurnState {
     /// The resample stage already ran (a consensus vote is terminal;
     /// the resample may still be followed by the search stage).
     pub(crate) resampled: bool,
+    /// The one thinking re-ask already ran.
+    pub(crate) think_used: bool,
     /// Wall clock left, in milliseconds. Zero means the deadline hit.
     pub(crate) remaining_ms: u64,
 }
@@ -175,9 +185,36 @@ impl TurnState {
             calls: 1,
             repaired: false,
             resampled: false,
+            think_used: false,
             remaining_ms: u64::MAX,
         }
     }
+}
+
+/// The thinking re-ask: the same request with thinking explicitly
+/// enabled and the generation cap raised by the configured allowance,
+/// so a lane that defaults thinking off (small GPUs) can still be
+/// asked to reason once. Only caps that already exist are raised - an
+/// absent cap stays absent (the engine default applies).
+pub(crate) fn think_request(request: &Value, allowance: u32) -> Value {
+    let mut out = request.clone();
+    // Overwrite rather than merge: the lane may have injected
+    // `enable_thinking: false` as this model's default lane.
+    let mut kwargs = out
+        .get("chat_template_kwargs")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    kwargs.insert("enable_thinking".into(), Value::Bool(true));
+    out["chat_template_kwargs"] = Value::Object(kwargs);
+    let raise = |out: &mut Value, key: &str| {
+        if let Some(cap) = out.get(key).and_then(Value::as_u64) {
+            out[key] = Value::from(cap.saturating_add(u64::from(allowance)));
+        }
+    };
+    raise(&mut out, "max_tokens");
+    raise(&mut out, "max_completion_tokens");
+    out
 }
 
 /// The decision table: given the plan and where the run stands, what
@@ -191,11 +228,23 @@ pub(crate) fn next_move(plan: &RoutePlan, state: &TurnState) -> Move {
     for stage in plan.ladder.iter().skip(1) {
         match stage {
             // Neither is actionable here: `Direct` already happened
-            // before the loop consults the ladder, and Think and
-            // Decompose arrive with pass D2 - the C1 route context
-            // never draws them (the lane reports the model cannot
-            // think and resolves no usable context yet).
-            Stage::Direct | Stage::Think | Stage::Decompose(_) => {}
+            // before the loop consults the ladder, and `Decompose` is
+            // a lead stage handled before the first attempt.
+            Stage::Direct | Stage::Decompose(_) => {}
+            Stage::Think => {
+                // The thinking re-ask mirrors the repair round: it is
+                // worth one round, only while the answer is failing
+                // (the router draws it after a contract failure under
+                // a trusted check, or for reasoning-like `deep` work
+                // without one; a settled consensus is terminal).
+                if state.think_used || !state.failing {
+                    continue;
+                }
+                if no_calls_left {
+                    return Move::Finish(Stop::Budget);
+                }
+                return Move::Think;
+            }
             Stage::Repair => {
                 if !state.failing || state.repaired {
                     continue;
@@ -675,6 +724,8 @@ pub(crate) async fn run(
     // Sub-call usage beyond the returned answer is not merged into the
     // usage object; the receipt's `calls`/`parallel` carry the true cost.
     let mut calls: u32 = 1;
+    let mut think_used = false;
+    let mut decompose_used = false;
     let first = if let Some(Stage::Decompose(decompose_mode)) = plan.ladder.first().copied() {
         match super::decompose::run(
             transport,
@@ -692,6 +743,7 @@ pub(crate) async fn run(
         {
             Ok(outcome) => {
                 calls = outcome.calls;
+                decompose_used = true;
                 receipt.route = vec!["decompose"];
                 receipt.stage = "decompose";
                 receipt.selection = outcome.selection.to_string();
@@ -721,6 +773,8 @@ pub(crate) async fn run(
                         0,
                         false,
                         false,
+                        false,
+                        true,
                         calls,
                         0,
                     );
@@ -741,6 +795,8 @@ pub(crate) async fn run(
                     0,
                     false,
                     false,
+                    false,
+                    true,
                     calls,
                     0,
                 );
@@ -756,6 +812,8 @@ pub(crate) async fn run(
                     0,
                     false,
                     false,
+                    false,
+                    true,
                     calls,
                     0,
                 );
@@ -779,6 +837,8 @@ pub(crate) async fn run(
                     0,
                     false,
                     false,
+                    false,
+                    false,
                     1,
                     0,
                 );
@@ -792,6 +852,8 @@ pub(crate) async fn run(
                     check_family,
                     Stop::Deadline,
                     0,
+                    false,
+                    false,
                     false,
                     false,
                     1,
@@ -823,6 +885,8 @@ pub(crate) async fn run(
             0,
             false,
             false,
+            think_used,
+            decompose_used,
             calls,
             0,
         );
@@ -869,6 +933,8 @@ pub(crate) async fn run(
             None,
             0,
             false,
+            think_used,
+            decompose_used,
             calls,
             0,
         ));
@@ -893,6 +959,8 @@ pub(crate) async fn run(
             None,
             0,
             false,
+            think_used,
+            decompose_used,
             calls,
             0,
         ));
@@ -934,6 +1002,8 @@ pub(crate) async fn run(
             None,
             0,
             false,
+            think_used,
+            decompose_used,
             calls,
             0,
         ));
@@ -954,6 +1024,7 @@ pub(crate) async fn run(
         turn.calls = calls;
         turn.repaired = repairs > 0;
         turn.resampled = resampled;
+        turn.think_used = think_used;
         turn.remaining_ms = remaining_ms(deadline);
         match next_move(&plan, &turn) {
             Move::Repair => {
@@ -1026,6 +1097,57 @@ pub(crate) async fn run(
                 }
                 // Still failing: the first response stays the baseline
                 // (v2 §6); the repair answer joins the vote pool.
+            }
+            Move::Think => {
+                let stage_request = think_request(request, state.cfg().adaptive.think_max_tokens);
+                let rethinked = match round_within(transport, &stage_request, deadline).await {
+                    Round::Response(response) => response,
+                    Round::Lane(_) => {
+                        tracing::warn!(
+                            model,
+                            "adaptive thinking re-ask failed at the transport level; retaining the first response"
+                        );
+                        stop = Stop::RoundError;
+                        break;
+                    }
+                    Round::Deadline => {
+                        stop = Stop::Deadline;
+                        selection = Selection::FirstAttempt;
+                        break;
+                    }
+                };
+                calls = calls.saturating_add(1);
+                receipt.calls = calls;
+                think_used = true;
+                receipt.route.push("think");
+                receipt.stage = "think";
+                let index = samples.len();
+                push_sample(
+                    state,
+                    &request_ctx,
+                    schema_request,
+                    verifier.as_ref(),
+                    &task,
+                    rethinked,
+                    &mut usage_total,
+                    &mut samples,
+                    0,
+                )
+                .await;
+                if message_has_tool_calls(&samples[index].body) {
+                    winner = index;
+                    stop = Stop::ToolHandoff;
+                    break;
+                }
+                if samples[index].checks_passed {
+                    winner = index;
+                    repair_gained = true;
+                    stop = Stop::Think;
+                    selection = Selection::Think;
+                    break;
+                }
+                // Still failing: the re-asked answer joins the vote
+                // pool; the first response stays the baseline (v2 §6).
             }
             Move::Samples { count } => {
                 receipt.route.push("parallel");
@@ -1218,6 +1340,8 @@ pub(crate) async fn run(
                         repairs,
                         repair_gained,
                         rescued_by(stop, repair_gained, selection),
+                        think_used,
+                        decompose_used,
                         outcome.calls,
                         extra_samples,
                     );
@@ -1262,6 +1386,8 @@ pub(crate) async fn run(
         search_receipt,
         repairs,
         repair_gained,
+        think_used,
+        decompose_used,
         calls,
         extra_samples,
     ))
@@ -1295,7 +1421,7 @@ fn top_key_of(keys: &[Option<u64>]) -> Option<u64> {
 /// recorded requests, so requests the controller could not save must
 /// count in the denominator. The family is derived from the request's
 /// shape, not its outcome, so one pair's numbers stay comparable.
-#[allow(clippy::too_many_arguments)] // one terminal recording; a struct would only relocate it
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)] // one terminal recording; a struct would only relocate it, and the four flags are the run's own outcome shape
 fn record_terminal(
     state: &Arc<AppState>,
     model: &str,
@@ -1305,6 +1431,8 @@ fn record_terminal(
     repairs: u32,
     repair_gained: bool,
     rescued: bool,
+    think_used: bool,
+    decompose_used: bool,
     calls: u32,
     samples_issued: u32,
 ) {
@@ -1327,8 +1455,8 @@ fn record_terminal(
             samples: samples_issued,
             agreement,
             rescued,
-            think_used: false,
-            decompose_used: false,
+            think_used,
+            decompose_used,
             extra_calls: calls.saturating_sub(1),
         },
     );
@@ -1363,6 +1491,8 @@ fn settle_and_record(
     search_receipt: Option<String>,
     repairs: u32,
     repair_gained: bool,
+    think_used: bool,
+    decompose_used: bool,
     calls: u32,
     extra_samples: u32,
 ) -> RunOutcome {
@@ -1375,6 +1505,8 @@ fn settle_and_record(
         repairs,
         repair_gained,
         rescued_by(stop, repair_gained, selection),
+        think_used,
+        decompose_used,
         calls,
         extra_samples,
     );
@@ -1842,6 +1974,7 @@ pub(crate) mod tests {
             calls,
             repaired,
             resampled: false,
+            think_used: false,
             remaining_ms: 60_000,
         }
     }
@@ -1854,8 +1987,86 @@ pub(crate) mod tests {
             calls,
             repaired: true,
             resampled: true,
+            think_used: false,
             remaining_ms: 60_000,
         }
+    }
+
+    /// A plan whose ladder carries the thinking re-ask.
+    fn think_plan(max_calls: u32) -> RoutePlan {
+        RoutePlan {
+            ladder: vec![Stage::Direct, Stage::Think, Stage::Parallel],
+            budget: super::super::budget::Budget {
+                max_calls,
+                max_parallel: 4,
+                deadline_ms: 120_000,
+            },
+            budget_source: super::super::budget::source::STATIC,
+            reasons: vec![router::reason::TRUSTED_CHECK],
+        }
+    }
+
+    #[test]
+    fn unit__next_move__think_runs_once_while_failing() {
+        let plan = think_plan(4);
+        let state = turn(true, true, 1, false);
+        assert_eq!(next_move(&plan, &state), Move::Think);
+
+        let mut spent = turn(true, true, 2, false);
+        spent.think_used = true;
+        // The re-ask already ran; the ladder falls through to Parallel
+        // with the remaining call budget (4 - 2 = 2 samples at most).
+        assert_eq!(next_move(&plan, &spent), Move::Samples { count: 2 });
+    }
+
+    #[test]
+    fn unit__next_move__think_skips_when_the_answer_is_not_failing() {
+        let plan = think_plan(4);
+        let state = turn(true, false, 1, false);
+        assert_eq!(next_move(&plan, &state), Move::Finish(Stop::FirstPass));
+    }
+
+    #[test]
+    fn unit__next_move__think_respects_the_call_budget() {
+        let plan = think_plan(2);
+        let state = turn(true, true, 2, false);
+        assert_eq!(next_move(&plan, &state), Move::Finish(Stop::Budget));
+    }
+
+    #[test]
+    fn unit__think_request__enables_thinking_over_a_lane_default() {
+        let request = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"enable_thinking": false, "other": "keep"},
+            "max_tokens": 100
+        });
+        let out = think_request(&request, 2048);
+        assert_eq!(out["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(out["chat_template_kwargs"]["other"], "keep");
+        assert_eq!(out["max_tokens"], 2148);
+        // The input stays untouched.
+        assert_eq!(request["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(request["max_tokens"], 100);
+    }
+
+    #[test]
+    fn unit__think_request__raises_the_completion_token_cap_too() {
+        let request = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_completion_tokens": 64
+        });
+        let out = think_request(&request, 32);
+        assert_eq!(out["max_completion_tokens"], 96);
+        assert!(out.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn unit__think_request__without_a_cap_only_flips_thinking() {
+        let request = json!({"messages": [{"role": "user", "content": "hi"}]});
+        let out = think_request(&request, 2048);
+        assert_eq!(out["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(out.get("max_tokens").is_none());
+        assert!(out.get("max_completion_tokens").is_none());
     }
 
     #[test]
@@ -2022,10 +2233,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn unit__next_move__thinks_and_decompose_never_block_the_ladder() {
-        // A D2-shaped ladder (think and decompose present) must walk
-        // past them without consulting them: C1 draws them never, but
-        // the decision table must not stall if one appears.
+    fn unit__next_move__think_is_actionable_and_decompose_never_blocks() {
+        // A D2-shaped ladder: the decompose lead is never consulted
+        // here (it runs before the first attempt), while Think is now
+        // a real stage - one re-ask while failing, then the ladder
+        // walks on to Repair.
         let plan = RoutePlan {
             ladder: vec![
                 Stage::Decompose(DecomposeMode::MapReduce),
@@ -2041,7 +2253,10 @@ pub(crate) mod tests {
             budget_source: super::super::budget::source::STATIC,
             reasons: Vec::new(),
         };
-        assert_eq!(next_move(&plan, &turn(true, true, 1, false)), Move::Repair);
+        assert_eq!(next_move(&plan, &turn(true, true, 1, false)), Move::Think);
+        let mut spent = turn(true, true, 2, false);
+        spent.think_used = true;
+        assert_eq!(next_move(&plan, &spent), Move::Repair);
     }
 
     #[test]
