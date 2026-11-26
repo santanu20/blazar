@@ -120,6 +120,8 @@ enum Selection {
     Consensus,
     /// The answer that came back from the thinking re-ask.
     Think,
+    /// The answer a decomposition stage produced (`map_reduce` or `agent`).
+    Decompose(&'static str),
     Search,
 }
 
@@ -131,6 +133,7 @@ impl Selection {
             Self::Sample(index) => format!("sample_{index}"),
             Self::Consensus => "consensus".into(),
             Self::Think => "think".into(),
+            Self::Decompose(mode) => (*mode).into(),
             Self::Search => "search".into(),
         }
     }
@@ -726,6 +729,9 @@ pub(crate) async fn run(
     let mut calls: u32 = 1;
     let mut think_used = false;
     let mut decompose_used = false;
+    // Set when the decompose lead produced the answer; every settle path
+    // must carry it instead of resetting the receipt to first_attempt.
+    let mut decompose_selection: Option<&'static str> = None;
     let first = if let Some(Stage::Decompose(decompose_mode)) = plan.ladder.first().copied() {
         match super::decompose::run(
             transport,
@@ -744,6 +750,7 @@ pub(crate) async fn run(
             Ok(outcome) => {
                 calls = outcome.calls;
                 decompose_used = true;
+                decompose_selection = Some(outcome.selection);
                 receipt.route = vec!["decompose"];
                 receipt.stage = "decompose";
                 receipt.selection = outcome.selection.to_string();
@@ -913,6 +920,11 @@ pub(crate) async fn run(
     )
     .await;
 
+    // The decompose lead names its own selection; the settle paths below
+    // must honor it instead of resetting the receipt to first_attempt.
+    let initial_selection =
+        decompose_selection.map_or(Selection::FirstAttempt, Selection::Decompose);
+
     if message_has_tool_calls(&samples[0].body) {
         // Caller-owned function calls remain handoffs; the controller
         // does not execute them or mistake them for an answer.
@@ -928,7 +940,7 @@ pub(crate) async fn run(
             receipt,
             started,
             Stop::ToolHandoff,
-            Selection::FirstAttempt,
+            initial_selection,
             None,
             None,
             0,
@@ -954,7 +966,7 @@ pub(crate) async fn run(
             receipt,
             started,
             Stop::UpstreamError,
-            Selection::FirstAttempt,
+            initial_selection,
             None,
             None,
             0,
@@ -997,7 +1009,7 @@ pub(crate) async fn run(
             receipt,
             started,
             Stop::FirstPass,
-            Selection::FirstAttempt,
+            initial_selection,
             None,
             None,
             0,
@@ -1014,7 +1026,7 @@ pub(crate) async fn run(
     let mut repair_gained = false;
     let mut extra_samples: u32 = 0;
     let mut stop = Stop::FirstPass;
-    let mut selection = Selection::FirstAttempt;
+    let mut selection = initial_selection;
     let mut search_receipt: Option<String> = None;
     let mut agreement: Option<(u32, u32)> = None;
     let mut turn = TurnState::after_first(trusted_check, failing);

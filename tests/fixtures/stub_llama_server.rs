@@ -26,10 +26,15 @@
 //!                       which models a wedged child (parked, slot idle).
 //!   `STUB_HANG_ONCE_FILE` when set, only the FIRST child to claim this path hangs;
 //!                       respawned children serve the retry (evict-and-retry pins)
-//!   `STUB_SCRIPT_FILE`  JSON array of reply-content strings consumed in order,
-//!                       one per chat completion, last entry repeats. A static
-//!                       knob cannot vary per round, and the adaptive ladder
-//!                       needs reply N to fail and reply N+1 to pass.
+//!   `STUB_THINK_PASS_FILE` when set, a request that asks the child to think
+//!                       (top-level `enable_thinking` or
+//!                       `chat_template_kwargs.enable_thinking`) is answered
+//!                       with the file's content; every other request falls
+//!                       through to the remaining knobs. Round-indexed reply
+//!                       scripting proved nondeterministic (hidden warmup
+//!                       rounds and concurrent bursts consume indexes out of
+//!                       order), so the deterministic trigger is the control
+//!                       the stage under test flips.
 //!   `STUB_DIAG_FILE`    append-only evidence file: marker-hit lines (see the
 //!                       hang knobs) plus one line per chat completion with the
 //!                       think controls the child received, so a test can
@@ -602,41 +607,43 @@ fn stall_body_response() -> axum::response::Response {
         .unwrap()
 }
 
-/// Response text after the sentinel test knobs (`STUB_EMPTY` /
-/// `STUB_SCHEMA_VIOLATION`) get their say.
-fn stub_knob_text(state: &AppState, messages: &[ChatMessage]) -> String {
-    if env_flag("STUB_EMPTY") {
+/// Response text after the sentinel test knobs (`STUB_THINK_PASS_FILE` /
+/// `STUB_EMPTY` / `STUB_SCHEMA_VIOLATION`) get their say.
+fn stub_knob_text(state: &AppState, req: &ChatRequest) -> String {
+    if let Some(pass) = think_pass_reply(req) {
+        pass
+    } else if env_flag("STUB_EMPTY") {
         String::new()
     } else if env_flag("STUB_SCHEMA_VIOLATION") {
         "not json at all".to_string()
-    } else if let Some(scripted) = scripted_reply() {
-        scripted
     } else {
-        reply_text(state, messages)
+        reply_text(state, &req.messages)
     }
 }
 
-/// `STUB_SCRIPT_FILE` reply: the array entry for this completion, last
-/// entry repeating. Older knobs keep precedence (they model failure
-/// postures, this models a per-round reply sequence).
-fn scripted_reply() -> Option<String> {
-    static SCRIPT: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    static INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let script = SCRIPT.get_or_init(|| {
-        std::env::var("STUB_SCRIPT_FILE")
-            .ok()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
-    });
-    if script.is_empty() {
+/// `STUB_THINK_PASS_FILE` reply: the file's content, served only when the
+/// request actually asks the child to think. Keyed on the request's controls,
+/// never on a round index, so warmup rounds and concurrent bursts cannot
+/// shift which reply lands where.
+fn think_pass_reply(req: &ChatRequest) -> Option<String> {
+    static PASS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let asked_to_think = req.enable_thinking == Some(true)
+        || req
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|kwargs| kwargs.get("enable_thinking"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+    if !asked_to_think {
         return None;
     }
-    let index = INDEX.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    script
-        .get(index as usize)
-        .or_else(|| script.last())
-        .cloned()
+    PASS.get_or_init(|| {
+        std::env::var("STUB_THINK_PASS_FILE")
+            .ok()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| text.trim_end_matches('\n').to_string())
+    })
+    .clone()
 }
 
 /// `STUB_THINK_WRAP` shapes the reply as a thinking-capable model would:
@@ -818,7 +825,7 @@ async fn chat_completions(
             think_reflect(&req)
         );
     }
-    let text = stub_think_shape(stub_knob_text(&state, &req.messages), &req);
+    let text = stub_think_shape(stub_knob_text(&state, &req), &req);
     // Variant-ride reflection rides AFTER think shaping so the tag stays
     // outside any <think> wrap.
     let text = match lora_reflect(&req) {

@@ -2710,3 +2710,332 @@ async fn e2e__anthropic_upstream_500_error_path_carries_the_receipt_and_releases
         second.body
     );
 }
+
+fn tool_call_reply() -> Reply {
+    Reply::json(
+        "200 OK",
+        json!({
+            "id": "chatcmpl-scripted",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "m1",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "blazar__context_search",
+                            "arguments": "{\"query\":\"quota\",\"max_results\":2}"
+                        }
+                    }]
+                },
+                "logprobs": null,
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        })
+        .to_string(),
+    )
+}
+
+fn huge_prompt() -> String {
+    format!(
+        "{}\n\nWhat is the quota?",
+        "quota report context line. ".repeat(800)
+    )
+}
+
+/// An oversized remote prompt is decomposed into bounded per-chunk extract
+/// calls and one reduce call instead of being refused outright.
+#[tokio::test]
+async fn e2e__oversized_remote_prompt_decomposes_into_extracts_and_a_reduce_call() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("note one"),
+        Reply::completion("reduce answer"),
+    ]);
+    let mut cfg = with_remote(auto_config(), "far", &remote.base);
+    cfg.model_overrides.insert(
+        "far:m1".to_string(),
+        blazar_core::ModelOverride {
+            ctx: Some(128),
+            ..Default::default()
+        },
+    );
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request(&huge_prompt()),
+        &[
+            ("x-blazar-adaptive", "auto"),
+            (
+                "x-blazar-adaptive-budget",
+                "max_calls=7;max_parallel=2;deadline_ms=60000",
+            ),
+        ],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(
+        remote.calls(),
+        7,
+        "six bounded extracts plus one reduce call"
+    );
+    let extract = last_user_message(&remote.request(0));
+    assert!(
+        extract.contains("Passage:") && extract.contains("What is the quota?"),
+        "extract prompt: {extract}"
+    );
+    let reduce = last_user_message(&remote.request(6));
+    assert!(reduce.contains("Notes:"), "reduce prompt: {reduce}");
+    assert_eq!(outcome.content(), "reduce answer");
+    for expected in [
+        "route=decompose",
+        "stage=decompose",
+        "selection=map_reduce",
+        "calls=7",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+}
+
+/// The agent decomposition mode offers the built-in context tools, executes a
+/// tool round, and answers on the tool-free turn that follows.
+#[tokio::test]
+async fn e2e__agent_decompose_runs_tool_rounds_then_answers() {
+    let remote = spawn_scripted(vec![tool_call_reply(), Reply::completion("final answer")]);
+    let mut cfg = with_remote(auto_config(), "far", &remote.base);
+    cfg.model_overrides.insert(
+        "far:m1".to_string(),
+        blazar_core::ModelOverride {
+            ctx: Some(128),
+            ..Default::default()
+        },
+    );
+    cfg.adaptive.decompose_mode = blazar_core::DecomposeMode::Agent;
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request(&huge_prompt()),
+        &[("x-blazar-adaptive", "auto")],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(remote.calls(), 2);
+    assert_eq!(outcome.content(), "final answer");
+    let names: Vec<String> = remote.request(0)["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    for expected in [
+        "blazar__context_probe",
+        "blazar__context_search",
+        "blazar__context_read",
+        "blazar__llm_query",
+    ] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "tool offer must include {expected}: {names:?}"
+        );
+    }
+    let carries_tool_result = remote.request(1)["messages"]
+        .as_array()
+        .map(|messages| {
+            messages.iter().any(|message| {
+                message["role"] == "tool"
+                    && message["tool_call_id"] == "call_1"
+                    && !message["content"].as_str().unwrap_or("").is_empty()
+            })
+        })
+        .unwrap_or(false);
+    assert!(
+        carries_tool_result,
+        "the second round must carry the executed tool result"
+    );
+    for expected in ["selection=agent", "stage=decompose", "calls=2"] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+}
+
+/// A model that never stops calling tools is bounded: eight tool rounds,
+/// then exactly one tool-free final call.
+#[tokio::test]
+async fn e2e__agent_decompose_exhausts_rounds_and_makes_one_final_plain_call() {
+    let mut script = Vec::new();
+    for _ in 0..8 {
+        script.push(tool_call_reply());
+    }
+    script.push(Reply::completion("final answer"));
+    let remote = spawn_scripted(script);
+    let mut cfg = with_remote(auto_config(), "far", &remote.base);
+    cfg.model_overrides.insert(
+        "far:m1".to_string(),
+        blazar_core::ModelOverride {
+            ctx: Some(128),
+            ..Default::default()
+        },
+    );
+    cfg.adaptive.decompose_mode = blazar_core::DecomposeMode::Agent;
+    // The rounds cap must bind before the call budget does.
+    cfg.adaptive.max_extra_calls = 12;
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request(&huge_prompt()),
+        &[("x-blazar-adaptive", "auto")],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(
+        remote.calls(),
+        9,
+        "eight bounded tool rounds plus one final plain call"
+    );
+    assert!(
+        remote.request(8).get("tools").is_none(),
+        "the final round must not offer tools"
+    );
+    let final_turn = last_user_message(&remote.request(8));
+    assert!(
+        final_turn.contains("final answer"),
+        "final prompt: {final_turn}"
+    );
+    assert_eq!(outcome.content(), "final answer");
+    for expected in ["calls=9", "selection=agent"] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+}
+
+/// After a contract failure the think stage re-asks the same request with
+/// thinking enabled; the child's diag log proves the flipped control arrived
+/// while the reply it certifies stays schema-valid.
+#[tokio::test]
+async fn e2e__think_stage_reasks_with_thinking_enabled_after_a_contract_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let pass = dir.path().join("pass.txt");
+    let diag = dir.path().join("diag.log");
+    std::fs::write(&pass, "{\"city\":\"Paris\"}").unwrap();
+    let ts = start_env(
+        auto_config(),
+        &[
+            ("STUB_EMPTY", "1"),
+            ("STUB_THINK_PASS_FILE", pass.to_str().unwrap()),
+            ("STUB_DIAG_FILE", diag.to_str().unwrap()),
+        ],
+    )
+    .await;
+    let request = json!({
+        "model": "m1",
+        "stream": false,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "city",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string", "enum": ["Paris"]}},
+                    "required": ["city"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "messages": [{"role": "user", "content": "What is the capital of France?"}]
+    });
+    let outcome = chat(&ts.base, &request, &[("x-blazar-adaptive", "auto")]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(outcome.content(), "{\"city\":\"Paris\"}");
+    for expected in ["calls=3", "stage=think", "selection=think", "stop=think"] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+    // The diag log certifies what the child received: exactly one round
+    // carried the flipped thinking control; the direct and repair rounds
+    // did not (warmup rounds, if any, cannot flip it either).
+    let diag_text = std::fs::read_to_string(&diag).unwrap();
+    let chat_lines: Vec<&str> = diag_text
+        .lines()
+        .filter(|line| line.contains("chat "))
+        .collect();
+    let think_lines: Vec<&str> = chat_lines
+        .iter()
+        .copied()
+        .filter(|line| line.contains("kwargs=on"))
+        .collect();
+    assert!(
+        chat_lines.len() >= 3,
+        "direct, repair and think rounds: {diag_text}"
+    );
+    assert_eq!(think_lines.len(), 1, "exactly one think round: {diag_text}");
+}
+
+/// With adaptive off, an overflowing prompt keeps its exact refusal; with auto
+/// and decomposition on, the same prompt is decomposed instead of refused.
+#[tokio::test]
+async fn e2e__fit_refusal_stays_exact_when_off_and_is_absorbed_when_auto() {
+    let big = format!("{}\n\nWhat is this about?", "context ".repeat(3000));
+    let request = json!({
+        "model": "m1",
+        "stream": false,
+        "messages": [{"role": "user", "content": big}]
+    });
+
+    let mut cfg_off = config_with_keys();
+    cfg_off.default_ctx = 64;
+    let off = start(cfg_off).await;
+    let refused = chat(&off.base, &request, &[]).await;
+    off.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(refused.status, reqwest::StatusCode::BAD_REQUEST);
+    let message = refused.body["error"]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        message.contains("exceeds the") && message.contains("64-token context"),
+        "refusal body: {message}"
+    );
+
+    let mut cfg_auto = auto_config();
+    cfg_auto.default_ctx = 64;
+    let on = start(cfg_auto).await;
+    let absorbed = chat(&on.base, &request, &[("x-blazar-adaptive", "auto")]).await;
+    on.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(absorbed.status, reqwest::StatusCode::OK);
+    for expected in ["stage=decompose", "selection=map_reduce"] {
+        assert!(
+            absorbed.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            absorbed.receipt
+        );
+    }
+}
