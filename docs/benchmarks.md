@@ -136,41 +136,73 @@ KV-cache quality receipts:
 - TTFT: `chunked_prefill_size 2048` = -24.7% uncached-prefill TTFT on a 10K-token prompt (35.1s -> 26.4s), zero quality loss (scheduling knob); warm radix-cache hits ~0.04s regardless; includes an arXiv-verified survey of modern TTFT algorithms. [bench-artifacts/20261112-ttft-chunked-prefill/](https://github.com/santanu20/blazar/blob/main/bench-artifacts/20261112-ttft-chunked-prefill/README.md)
 - PD disaggregation overhead on a single GPU: direct lane vs `disagg_pair` + sgl-router = +27-44% steady-state e2e (router hop + mooncake transfer; ~2.5x cold from the 3-process spawn) - PD here is the topology/wiring tier, not a single-box perf win. [bench-artifacts/20261112-pd-overhead/](https://github.com/santanu20/blazar/blob/main/bench-artifacts/20261112-pd-overhead/README.md)
 
-## Adaptive reasoning A/B harness
+## Adaptive inference A/B harness
 
-Blazar's adaptive inference controller has two policies:
+Blazar's adaptive inference router is a per-request ladder over trusted checks
+(`[adaptive]` mode, header `X-Blazar-Adaptive`, see the API spec). The harness
+measures what the ladder actually buys:
 
-- **Auto:** conservative request-shape planning, deterministic task/JSON-Schema checks, bounded repair and incumbent-preserving selection.
-- **Deep:** budgeted PUCT search over partial reasoning states on local engines and OpenAI-compatible remote Chat Completions. The generator proposes compact next-state summaries, the tree selects which branch to expand, and independent hard verifiers can accept or reject terminal answers.
+- **Auto:** one targeted repair when a trusted check fails with actionable
+  detail, then headroom-gated parallel resampling. Without a trusted check the
+  first attempt is returned unchanged.
+- **Deep:** adds parallel consensus, a think re-ask on thinking-capable local
+  models, and experimental tree search behind `adaptive.experimental_search`
+  (a calibrated `[reasoning_prm]` pin or a trusted verifier is required for
+  search to run).
+- **Decompose:** prompts that overflow the context window are chunked and
+  answered map-reduce style (or agent style) instead of being refused.
 
-Run the same fixed task set against the same model in each mode:
+Run the fixed task set against the same model in each mode:
 
-    python3 scripts/bench_adaptive.py --base-url http://127.0.0.1:11435 --model MODEL --runs 20 --warmup 2 --seed 20261124 --output /tmp/adaptive.json
+    python3 scripts/bench_adaptive.py --base-url http://127.0.0.1:11435 --model MODEL \
+        --runs 8 --warmup 1 --seed 20261126 --output /tmp/adaptive
 
-The harness compares off, auto and deep. It includes three exact arithmetic expressions, a keyed numeric table lookup and a strict JSON-Schema extraction task. Mode order is randomized/interleaved within each case/run. Reports contain per-case pass rates, p50/p95 latency, measured prompt/completion/total provider tokens, errors, adaptive/candidate/search receipts, and paired accuracy/latency deltas with bootstrap intervals versus off.
+The harness compares `off`, `auto` and `deep` under a concurrency ladder
+(1/2/4/8 in-flight requests). Task families:
 
-**Deep search contract:**
+- three exact arithmetic expressions (deterministic checker),
+- a keyed numeric table lookup (deterministic checker),
+- a strict JSON-Schema extraction (schema-validity checker),
+- an adversarial unit-conversion question whose checker rejects the bare
+  product and accepts the converted answer — this guards against the removed
+  prompt-derived oracle class of bugs,
+- an unverifiable free-form task scored by cross-mode agreement only.
 
-- **Partial-state representation:** each branch stores its parent, cumulative state, depth, prior, value estimate, uncertainty, optional terminal answer and verifier state. The tree suppresses byte-identical states, rejects hard-verifier failures, tracks visits and backpropagates values. This is exact-state duplicate detection, not a shared-node transposition DAG.
-- **Selection:** PUCT balances calibrated process values and generator-provided proposal priors, with an uncertainty bonus. Uncalibrated evaluator outputs are neutralized before pruning, backup or final ranking; when no calibrated value is available, the prior remains only a proposal heuristic, not a reward label. Branch width and exploration coefficient narrow as the estimated state-token budget is consumed.
-- **Expansion:** each expansion asks for up to three concise, checkable next-state summaries. The generated expansion is constrained to JSON and capped at 512 output tokens. It is not a request to expose private chain-of-thought.
-- **Adaptive hard stopping budgets:** request-shape planning allocates 3 expansions for simple hard-verifier tasks, 4 for simple unconstrained tasks, 5 for medium requests and 6 for high-complexity request shapes, plus one reserved conventional-answer fallback. Seven model calls remains the absolute ceiling. The current allocation yields 10–19 nodes, depth 4–8, branch factor 3 and 2,304–4,608 estimated state tokens. These are observable scheduling heuristics, not a learned estimate of semantic difficulty. Each expansion is capped at 512 output tokens; the request deadline is 120 seconds. Existing admission/queue/key-budget constraints remain authoritative. Search-state token estimates are **not** substituted for provider-reported usage.
-- **Hard verification:** requested JSON Schema and narrowly recognized deterministic arithmetic/table tasks can independently pass/fail terminal answers. If more than one deterministic verifier applies, all applicable hard checks must pass.
-- **Unverified generation:** when no independent verifier applies, a terminal answer remains marked Unknown; the search receipt does not claim it is verified. The PUCT policy is a search controller, not a correctness oracle.
+Mode order is seeded and interleaved within each case/run. Reports contain
+per-case accuracy, TTFT p50/p95/p99, end-to-end latency, throughput,
+provider-reported prompt/completion/total tokens, errors, and the
+`x-blazar-adaptive-result` receipt of every request. Every run emits a
+reproducibility receipt (timestamp, Blazar version, model id, base URL, seed,
+run counts, configuration knobs) plus JSON, JSONL, CSV and Markdown outputs;
+failed runs are preserved, never cherry-picked.
 
-**Process-reward status:** the tree consumes an async ProcessRewardModel interface. The default UncalibratedValueModel returns neutral value with maximal uncertainty. An optional HTTP adapter is implemented for an independently operated PRM service. Add a `[reasoning_prm]` section to `config.toml` with `url`, optional `api_key_env`, optional `calibration_id`, and `timeout_ms` (100–5,000 ms). The service receives `{protocol: "blazar-process-reward-v1", task, partial_state}` and returns `{score, uncertainty, calibration_id}`. Its calibration bit is true only when the returned ID matches the configured pin. URL policy permits HTTPS or loopback HTTP; bearer keys are read from the named environment variable and never persisted in the config. Failed calls, malformed scores and unmatched/missing calibration IDs are retained as unavailable or uncalibrated observations and are neutralized before they can affect search quality decisions. Calls for one expansion are concurrent and bounded by branch width. No PRM endpoint is enabled by default: adapter support is not evidence that a calibrated evaluator has been deployed. Validate calibration and out-of-distribution behavior on search-generated partial states before using PRM scores as trusted signals.
+**Quality gate:** `auto` must not score below `off` on any checker task
+(first-attempt identity is the design guarantee — a candidate replaces the
+baseline only on a trusted-check pass or strict consensus). `deep` must
+justify its extra calls with a measurable accuracy or agreement gain; a
+latency win with flat quality is not a quality claim. Use
+`--decompose-tasks` to add oversized-prompt cases once a model with a pinned
+context is configured.
 
-**Benchmark interpretation:** this five-task suite is a diagnostic smoke test, not a held-out reasoning leaderboard. It validates the task verifiers, branch search, request receipts and cost accounting; it cannot establish general reasoning ability or SOTA. Quality claims require frozen model revisions, held-out domain suites with independent checkers, matched token/FLOP/latency budgets, per-domain ablations, calibration/error analysis and confidence intervals. Compare at least greedy, self-consistency, Best-of-N, beam search, PUCT without value model and calibrated PRM-guided PUCT.
+**Interpretation:** the task set is a diagnostic smoke test, not a held-out
+reasoning leaderboard. It validates the checkers, the router receipts, cost
+accounting and the concurrency behaviour; it cannot establish general
+reasoning ability. Quality claims require frozen model revisions, held-out
+domain suites with independent checkers, matched token/latency budgets,
+per-domain ablations and confidence intervals. The design record
+(`docs/research/2026-11-26-adaptive-inference-v2.md`) documents the evidence
+base and citations for each stage of the ladder.
 
-**Latent recurrent Transformer boundary:** PUCT search still operates over request/response-visible partial states. It does not loop hidden representations through internal Transformer blocks. The generic Blazar Engine interface exposes process lifecycle/health, not the model forward pass or per-layer KV-cache state. True latent recurrence needs a model-specific engine capability, recurrent layer-window execution, loop-aware cache semantics, stable damping/halting and architecture-aware MoE behavior. Recent work on variable-depth Looped Transformers and loop-aware KV caches is a separate runtime/model project; repeated API calls are not a substitute.
+**Process-reward status:** experimental search consumes a
+`ProcessRewardModel` HTTP adapter (`[reasoning_prm]`: `url`, optional
+`api_key_env`, optional `calibration_id`, `timeout_ms` 100–5,000; protocol
+`blazar-process-reward-v1`). Scores count as calibrated only when the returned
+ID matches the configured pin; everything else is neutralized before it can
+affect selection. No PRM endpoint is enabled by default, and adapter support
+is not evidence that a calibrated evaluator exists. Validate calibration and
+out-of-distribution behaviour on generated search states before trusting PRM
+scores.
 
-Research directions informing the next phase:
-
-- [PRM-guided adaptive trajectory search (ICML 2026)](https://proceedings.mlr.press/v306/bilal26a.html)
-- [Budget-guided MCTS for test-time scaling (2026)](https://proceedings.mlr.press/v306/miyamoto26a.html)
-- [MCTS over partial reasoning states (2026)](https://arxiv.org/abs/2608.30395)
-- [Uncertainty-Aware Tree Search (ICLR 2026)](https://openreview.net/forum?id=tOSQtPmfGE). Its reported negative/neutral downstream results under search-induced distribution shift are a reason to validate PRM/PUM reliability on generated search states, not to assume uncertainty bonuses improve accuracy.
-- [T-LoopFormer variable-depth recurrence (2026)](https://arxiv.org/abs/2609.15160)
-- [LoopCache for recurrent KV state (2026)](https://arxiv.org/abs/2611.24301)
-
-Do not describe Blazar as state-of-the-art until broad, reproducible held-out benchmarks demonstrate a statistically defensible improvement over appropriate baselines at comparable compute.
+Do not describe Blazar as state-of-the-art until broad, reproducible held-out
+benchmarks demonstrate a statistically defensible improvement over appropriate
+baselines at comparable compute.

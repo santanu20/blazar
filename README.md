@@ -2,7 +2,7 @@
 
 **The control plane for local AI inference.**
 
-Unified OpenAI, Ollama and Anthropic gateway · Multi-engine serving · Resource-aware orchestration · Multimodal inference
+Unified OpenAI, Ollama and Anthropic gateway · Multi-engine serving · Resource-aware orchestration · Multimodal inference · Adaptive inference with honest receipts
 
 [![CI](https://github.com/santanu20/blazar/actions/workflows/ci.yml/badge.svg)](https://github.com/santanu20/blazar/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/blazar.svg)](https://crates.io/crates/blazar)
