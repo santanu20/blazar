@@ -1167,7 +1167,19 @@ pub async fn openai_proxy(
             );
         }
         let eff = crate::preflight::admission_ctx(&state, &model);
-        if let Err(resp) = crate::preflight::enforce_prompt_fits(&state, &model, &v, eff).await {
+        // An absorbed overflow falls through into the adaptive
+        // controller, which decomposes before any model call. Only
+        // the chat-completions path can absorb: the adaptive lane
+        // never enters on completions or responses, so their
+        // refusals stay byte-identical.
+        if let Err(resp) = crate::preflight::enforce_prompt_fits(&state, &model, &v, eff).await
+            && !(uri.path().ends_with("/chat/completions")
+                && crate::adaptive::decompose_absorbs_refusal(
+                    adaptive_mode,
+                    state.cfg().adaptive.decompose,
+                    &v,
+                ))
+        {
             return *resp;
         }
     }

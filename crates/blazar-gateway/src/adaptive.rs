@@ -100,6 +100,30 @@ pub(crate) fn lane_mode(headers: &HeaderMap) -> Result<Option<Mode>, String> {
     Ok(mode_from_headers(headers)?.and_then(lane_mode_of))
 }
 
+/// Whether a prompt-fit refusal should fall through into the adaptive
+/// controller instead of returning to the caller. The overflow the
+/// preflight gate refuses is exactly the input the decomposition stage
+/// exists for: with routing on and decomposition enabled the request
+/// flows on and the router draws the decomposition lead before any
+/// model call, so no truncation reaches the engine. Caller tools and
+/// multi-choice requests keep the refusal - they run the single legacy
+/// path (router rule 1), which cannot absorb an overflow.
+pub(crate) fn decompose_absorbs_refusal(
+    adaptive_mode: Option<Mode>,
+    decompose_enabled: bool,
+    body: &serde_json::Value,
+) -> bool {
+    let caller_tools = body
+        .get("tools")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|tools| !tools.is_empty());
+    let choices = body
+        .get("n")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(1);
+    adaptive_mode.is_some() && decompose_enabled && !caller_tools && choices <= 1
+}
+
 pub(crate) fn stamp(response: &mut axum::response::Response, receipt: Option<&str>) {
     if let Some(value) = receipt.and_then(|v| axum::http::HeaderValue::from_str(v).ok()) {
         response
@@ -508,5 +532,41 @@ mod tests {
             })),
         );
         assert_eq!(response["usage"]["total_tokens"], 42);
+    }
+
+    #[test]
+    fn unit__decompose_absorbs_refusal__needs_mode_and_the_switch() {
+        let plain = json!({"messages": [{"role": "user", "content": "hi"}]});
+        // Off (or no header) keeps the refusal byte-identical.
+        assert!(!decompose_absorbs_refusal(None, true, &plain));
+        // The switch off keeps the refusal even in deep mode.
+        assert!(!decompose_absorbs_refusal(Some(Mode::Deep), false, &plain));
+        // Auto and deep both absorb once routing and decomposition are on.
+        assert!(decompose_absorbs_refusal(Some(Mode::Auto), true, &plain));
+        assert!(decompose_absorbs_refusal(Some(Mode::Deep), true, &plain));
+    }
+
+    #[test]
+    fn unit__decompose_absorbs_refusal__tools_and_choices_keep_the_refusal() {
+        // Caller tools pin the single legacy path (router rule 1).
+        let with_tools = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "lookup"}}]
+        });
+        assert!(!decompose_absorbs_refusal(
+            Some(Mode::Deep),
+            true,
+            &with_tools
+        ));
+        // An empty tools array is not a caller tool set.
+        let empty_tools = json!({"messages": [{"role": "user", "content": "hi"}], "tools": []});
+        assert!(decompose_absorbs_refusal(
+            Some(Mode::Deep),
+            true,
+            &empty_tools
+        ));
+        // Multi-choice requests also keep the legacy path.
+        let multi = json!({"messages": [{"role": "user", "content": "hi"}], "n": 3});
+        assert!(!decompose_absorbs_refusal(Some(Mode::Deep), true, &multi));
     }
 }

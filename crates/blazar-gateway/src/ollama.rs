@@ -1706,6 +1706,17 @@ pub async fn chat(
             u32::try_from(eff).unwrap_or(u32::MAX),
         )
         .await
+            // A pinned options.num_ctx is the caller's own context
+            // choice: the refusal is honest feedback about that choice,
+            // not an input to route around. Only the admission-ctx
+            // bound (the one the router reads) may be absorbed by the
+            // decomposition lead.
+            && !(req.pointer("/options/num_ctx").is_none()
+                && crate::adaptive::decompose_absorbs_refusal(
+                    adaptive_mode,
+                    state.cfg().adaptive.decompose,
+                    &req,
+                ))
         {
             return *resp;
         }

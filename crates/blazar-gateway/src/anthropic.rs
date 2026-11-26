@@ -264,8 +264,18 @@ pub async fn messages(
         );
     }
     let eff = crate::preflight::admission_ctx(&state, &model);
+    // With routing and decomposition on, an overflow the gate refuses
+    // falls through into the adaptive controller (its decomposition
+    // lead runs before any model call). Stream and best-of-N requests
+    // were already refused above, so only buffered adaptive traffic
+    // reaches this absorption.
     if let Err(resp) =
         crate::preflight::enforce_prompt_fits(&state, &model, &openai_body, eff).await
+        && !crate::adaptive::decompose_absorbs_refusal(
+            adaptive_mode,
+            state.cfg().adaptive.decompose,
+            &openai_body,
+        )
     {
         return *resp;
     }
