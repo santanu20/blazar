@@ -2028,6 +2028,8 @@ mod tests {
             draft: None,
             pid: 1,
             bytes: 1024,
+            projector_bytes: 0,
+            draft_bytes: 0,
             heat: 0,
             keep_alive_secs: None,
             host_rss_mib: 0,

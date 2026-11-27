@@ -682,6 +682,7 @@ fn base_input<'a>(
         loras: &[],
         draft_path: None,
         draft_gguf: None,
+        draft_hold_note: None,
         mmproj_path: None,
         components: &[],
         mmproj_force: false,

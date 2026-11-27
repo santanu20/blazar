@@ -14226,18 +14226,43 @@ fn plan_decision_lines(v: &serde_json::Value) -> Vec<String> {
             evidence_class("kv", v),
         ),
         format!(
-            "spec        {} ({}) - {}",
+            "spec        {} ({}) - {}{}",
             or_unknown(&sp["mode"]),
             or_unknown(&sp["source"]),
             evidence_class("spec", v),
+            spec_verdict_suffix(&sp["verdict"]),
         ),
         format!("warm        {warm} - {}", evidence_class("warm", v)),
     ]
 }
 
+/// The spec line's draft-posture suffix: the verdict the admission
+/// preview computed for the pair this mode seeks. Postures that need no
+/// user action stay silent; the rest (card-too-small, not-pulled, ...)
+/// ride the line so DECISION never advertises a draft that cannot run.
+fn spec_verdict_suffix(verdict: &serde_json::Value) -> String {
+    match verdict.as_str() {
+        None | Some("fits" | "live" | "none" | "embedded-mtp") => String::new(),
+        Some(other) => format!(" | draft {other}"),
+    }
+}
+
 /// The `blazar plan` NEXT block: only the actions that fill a real gap.
-fn plan_next_hints(name: &str, has_bench: bool, has_cert: bool, daemon_up: bool) -> Vec<String> {
-    let mut hints = vec![format!("blazar run {name}           serve + chat now")];
+/// A refused admission preview replaces the run hint with the fit fix -
+/// "serve + chat now" would be a lie the first turn refutes.
+fn plan_next_hints(
+    name: &str,
+    has_bench: bool,
+    has_cert: bool,
+    daemon_up: bool,
+    refusal: Option<&str>,
+) -> Vec<String> {
+    let mut hints = match refusal {
+        Some(_) => vec![format!(
+            "blazar fit {name}      fix the fit - run stays refused until it moves"
+        )],
+        None => vec![format!("blazar run {name}           serve + chat now")],
+    };
     if !daemon_up {
         hints.push(
             "blazar serve               start the daemon (decision preview needs it)".to_string(),
@@ -14267,6 +14292,38 @@ async fn fetch_explain_card(base: &str, model: &str) -> Option<serde_json::Value
     }
 }
 
+/// The ready-card's held-draft note: when the admission preview held the
+/// draft back (pair can never fit this card), say what the spawn
+/// actually runs instead of implying the pair is live.
+fn spec_held_note(sp: &serde_json::Value) -> String {
+    if sp["verdict"].as_str() == Some("card-too-small") {
+        " | draft held back (card too small)".to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Daemon error bodies arrive as the JSON envelope
+/// `{"error": {message, type, code, blazar_code}}` - printing that raw
+/// makes the user parse JSON to learn why. Render `message [CODE]` when
+/// the envelope is there; anything else (proxy HTML, plain text) passes
+/// through byte-identical so the original failure stays diagnosable.
+fn daemon_error_text(text: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return text.to_string();
+    };
+    let Some(err) = v.get("error").and_then(serde_json::Value::as_object) else {
+        return text.to_string();
+    };
+    let message = err.get("message").and_then(serde_json::Value::as_str);
+    let code = err.get("blazar_code").and_then(serde_json::Value::as_str);
+    match (message, code) {
+        (Some(m), Some(c)) => format!("{m} [{c}]"),
+        (Some(m), None) => m.to_string(),
+        _ => text.to_string(),
+    }
+}
+
 /// The run ready-card: ONE line of the daemon's real decision (same
 /// `/api/explain` card `plan` shows in full) so the first token already
 /// knows what engine/ctx/kv/spec is serving it. `None` when the card is
@@ -14288,11 +14345,12 @@ fn ready_card_line(v: &serde_json::Value) -> Option<String> {
         .as_u64()
         .map_or_else(|| "cold".to_string(), |n| format!("resident, {n} slot(s)"));
     Some(format!(
-        "profile: engine {engine} | ctx {ctx} ({}) | kv {}/{} | spec {} | {warm}",
+        "profile: engine {engine} | ctx {ctx} ({}) | kv {}/{} | spec {}{} | {warm}",
         or_unknown(&v["context"]["effective_source"]),
         or_unknown(&v["cache"]["kv_k"]),
         or_unknown(&v["cache"]["kv_v"]),
         or_unknown(&v["speculation"]["mode"]),
+        spec_held_note(&v["speculation"]),
     ))
 }
 
@@ -14642,6 +14700,17 @@ async fn plan_cmd(model: &str, json: bool) -> Result<()> {
     }
 
     println!();
+    println!("ADMISSION");
+    if let Some(card) = decision.as_ref() {
+        match admission_refusal_line(card) {
+            Some(teach) => println!("  refused at admission: {teach}"),
+            None => println!("  ok - a spawn of this model would be admitted now"),
+        }
+    } else {
+        println!("  no live card - the daemon judges the spawn as it happens");
+    }
+
+    println!();
     println!("HOST (unified RAM ledger)");
     {
         let verdict = host.get("verdict").and_then(serde_json::Value::as_str);
@@ -14848,11 +14917,15 @@ async fn plan_cmd(model: &str, json: bool) -> Result<()> {
 
     println!();
     println!("NEXT");
+    // A refused preview swaps the run hint for the fit fix - the banner
+    // above carries the full teaching; NEXT carries the lever.
+    let refusal = decision.as_ref().and_then(admission_refusal_line);
     for hint in plan_next_hints(
         &row.name,
         !matches!(measured, Measured::Absent),
         cert.is_some(),
         base.is_some(),
+        refusal.as_deref(),
     ) {
         println!("  {hint}");
     }
@@ -16751,7 +16824,7 @@ async fn why(
     let resp = req.send().await?;
     if !resp.status().is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("daemon: {text}"));
+        return Err(anyhow!("daemon: {}", daemon_error_text(&text)));
     }
     let v: serde_json::Value = resp.json().await?;
     if !v["sentinel"].as_bool().unwrap_or(false) {
@@ -16893,7 +16966,7 @@ async fn explain(model: &str, json: bool) -> Result<()> {
         .await?;
     if !resp.status().is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("daemon: {text}"));
+        return Err(anyhow!("daemon: {}", daemon_error_text(&text)));
     }
     let v: serde_json::Value = resp.json().await?;
     if json {
@@ -16915,8 +16988,8 @@ async fn warm_cmd(model: &str) -> Result<()> {
         .send()
         .await?;
     let text = resp.text().await?;
-    let v: serde_json::Value =
-        serde_json::from_str(&text).with_context(|| format!("daemon: {text}"))?;
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("daemon: {}", daemon_error_text(&text)))?;
     let r = &v["resident"];
     println!(
         "model     {}\nlane      {}\nengine    {}\nstate     {}\nctx       {}\nslots     {}\nload      {} ms",
@@ -16966,10 +17039,10 @@ async fn replicate_cmd(
     let ok = resp.status().is_success();
     let text = resp.text().await?;
     if !ok {
-        anyhow::bail!("daemon: {text}");
+        anyhow::bail!("daemon: {}", daemon_error_text(&text));
     }
-    let v: serde_json::Value =
-        serde_json::from_str(&text).with_context(|| format!("daemon: {text}"))?;
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("daemon: {}", daemon_error_text(&text)))?;
     println!(
         "replicated {} of {} peer(s) for {}",
         v["warmed"].as_u64().unwrap_or(0),
@@ -17679,9 +17752,9 @@ async fn pools_fetch(base: &str) -> Result<serde_json::Value> {
     let ok = resp.status().is_success();
     let text = resp.text().await?;
     if !ok {
-        anyhow::bail!("daemon: {text}");
+        anyhow::bail!("daemon: {}", daemon_error_text(&text));
     }
-    serde_json::from_str(&text).with_context(|| format!("daemon: {text}"))
+    serde_json::from_str(&text).with_context(|| format!("daemon: {}", daemon_error_text(&text)))
 }
 
 /// `blazar pool watch`: clear-screen refresh of the pool cards until
@@ -17772,10 +17845,10 @@ async fn pool_member_op(
     let ok = resp.status().is_success();
     let text = resp.text().await?;
     if !ok {
-        anyhow::bail!("daemon: {text}");
+        anyhow::bail!("daemon: {}", daemon_error_text(&text));
     }
-    let v: serde_json::Value =
-        serde_json::from_str(&text).with_context(|| format!("daemon: {text}"))?;
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("daemon: {}", daemon_error_text(&text)))?;
     if let Some(note) = v["note"].as_str() {
         println!("{note}");
     }
@@ -17897,10 +17970,10 @@ async fn route_cmd(model: &str, json: bool) -> Result<()> {
     let ok = resp.status().is_success();
     let text = resp.text().await?;
     if !ok {
-        anyhow::bail!("daemon: {text}");
+        anyhow::bail!("daemon: {}", daemon_error_text(&text));
     }
-    let v: serde_json::Value =
-        serde_json::from_str(&text).with_context(|| format!("daemon: {text}"))?;
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("daemon: {}", daemon_error_text(&text)))?;
     if json {
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
@@ -17997,7 +18070,7 @@ async fn model_doctor_cmd(model: &str, json: bool) -> Result<()> {
         .await?;
     if !resp.status().is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("daemon: {text}"));
+        return Err(anyhow!("daemon: {}", daemon_error_text(&text)));
     }
     let started: serde_json::Value = resp.json().await?;
     let Some(id) = started["id"].as_str().map(str::to_string) else {
@@ -18014,7 +18087,7 @@ async fn model_doctor_cmd(model: &str, json: bool) -> Result<()> {
             .await?;
         if !resp.status().is_success() {
             let text = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("daemon: {text}"));
+            return Err(anyhow!("daemon: {}", daemon_error_text(&text)));
         }
         let job: serde_json::Value = resp.json().await?;
         match job["status"].as_str().unwrap_or("") {
@@ -18242,6 +18315,21 @@ fn render_explain_card(v: &serde_json::Value) -> String {
             .map_or_else(|| "none".into(), str::to_string),
     );
     line(&mut s, "source", or_unknown(&sp["source"]));
+    // The pair's verdict on this card: draft size, pair floor, card
+    // budget, and the lever when the draft cannot engage here.
+    line(&mut s, "verdict", or_unknown(&sp["verdict"]));
+    if let Some(mib) = sp["draft_mib"].as_u64() {
+        line(&mut s, "draft size", format!("{mib} MiB"));
+    }
+    if let Some(mib) = sp["pair_floor_mib"].as_u64() {
+        line(&mut s, "pair floor", format!("{mib} MiB"));
+    }
+    if let Some(mib) = sp["card_budget_mib"].as_u64() {
+        line(&mut s, "card budget", format!("{mib} MiB"));
+    }
+    if let Some(remedy) = sp["remedy"].as_str() {
+        line(&mut s, "remedy", remedy.to_string());
+    }
 
     let ca = &v["cache"];
     let sem = &ca["semantic_cache"];
@@ -18267,6 +18355,65 @@ fn render_explain_card(v: &serde_json::Value) -> String {
                 .unwrap_or_default(),
         ),
     );
+
+    // Admission: the spawn gate's own preview. A refusal here is the
+    // text the spawn returns - the card states it before a turn pays
+    // for it. Long teachings print one sentence per line instead of a
+    // terminal-wide blob.
+    let teach = |s: &mut String, label: &str, text: &str| {
+        let sentences: Vec<String> = text
+            .split(". ")
+            .map(|part| {
+                if part.ends_with('.') || part.is_empty() {
+                    part.to_string()
+                } else {
+                    format!("{part}.")
+                }
+            })
+            .collect();
+        let mut iter = sentences.iter();
+        if let Some(first) = iter.next() {
+            line(s, label, first.clone());
+        }
+        for rest in iter {
+            let _ = writeln!(s, "               {rest}");
+        }
+    };
+    let ad = &v["admission"]["load"];
+    let _ = writeln!(s, "\nADMISSION");
+    if ad.is_object() {
+        line(&mut s, "load", or_unknown(&ad["verdict"]));
+        if let Some(reason) = ad["reason"].as_str() {
+            teach(&mut s, "reason", reason);
+        }
+        let vram = &ad["vram"];
+        if vram.is_object() {
+            let floor = vram["floor_mib"]
+                .as_u64()
+                .map_or_else(|| "unknown".into(), |n| n.to_string());
+            let budget = vram["budget_mib"]
+                .as_u64()
+                .map_or_else(|| "unknown".into(), |n| n.to_string());
+            let held = if vram["draft_held"].as_bool().unwrap_or(false) {
+                "  (draft held back - spawns dense)"
+            } else {
+                ""
+            };
+            line(
+                &mut s,
+                "vram floor",
+                format!("{floor} MiB vs {budget} MiB budget{held}"),
+            );
+        }
+    } else {
+        line(&mut s, "load", "no preview - judged at spawn".to_string());
+    }
+    if let Some(host) = v["host"].as_object() {
+        line(&mut s, "host", or_unknown(&v["host"]["verdict"]));
+        if let Some(reason) = host.get("reason").and_then(serde_json::Value::as_str) {
+            teach(&mut s, "host why", reason);
+        }
+    }
 
     if let Some(res) = v["residents"].as_array().filter(|r| !r.is_empty()) {
         let _ = writeln!(s, "\nRESIDENTS");
@@ -18347,7 +18494,7 @@ async fn watch() -> Result<()> {
         .await?;
     if !resp.status().is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("daemon: {text}"));
+        return Err(anyhow!("daemon: {}", daemon_error_text(&text)));
     }
     println!("watching sentinel - Ctrl-C to stop");
     let mut buf = String::new();
@@ -21379,7 +21526,7 @@ async fn stream_chat_opts(
     let resp = req.send().await?;
     if !resp.status().is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("daemon: {text}"));
+        return Err(anyhow!("daemon: {}", daemon_error_text(&text)));
     }
     let mut resp = resp;
     let mut buf = String::new();
@@ -31007,6 +31154,70 @@ mod tests {
     }
 
     #[test]
+    fn unit__render_explain_card__admission_teaches_the_floor_and_the_lever() {
+        let out = render_explain_card(&serde_json::json!({
+            "model": {"name": "qwen3.5-9b"},
+            "speculation": {"mode": "auto", "draft_model": "qwen3.5-9b-mtp",
+                            "verdict": "card-too-small", "draft_mib": 5596,
+                            "pair_floor_mib": 11262, "card_budget_mib": 8188,
+                            "remedy": "auto holds the draft back - the spawn runs dense"},
+            "admission": {"load": {
+                "verdict": "refused",
+                "reason": "qwen3.5-9b: admission floor 11.0 GiB exceeds every GPU budget (largest card 8.0 GiB) even with the box empty - waiting for a slot can never change this. Floor = weights 5.2 GiB + speculative draft 5.5 GiB + KV floor 512 MiB + spawn overhead 700 MiB. Levers that move this floor: blazar fit qwen3.5-9b.",
+                "vram": {"floor_mib": 11262, "budget_mib": 8188, "draft_held": true}
+            }},
+            "host": {"verdict": "fit"}
+        }));
+        assert!(out.contains("\nADMISSION\n"), "{out}");
+        // Same padding the renderer uses, so the assertions cannot
+        // drift from the layout they pin.
+        let key = |k: &str| format!("  {k:<14}");
+        assert!(out.contains(&format!("{}refused", key("load"))), "{out}");
+        // The teaching is sentence-wrapped: first sentence under the
+        // label, the rest on hanging-indent lines.
+        assert!(
+            out.contains(&format!(
+                "{}qwen3.5-9b: admission floor 11.0 GiB exceeds",
+                key("reason")
+            )),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "\n{}Floor = weights 5.2 GiB + speculative draft 5.5 GiB",
+                " ".repeat(15)
+            )),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "{}11262 MiB vs 8188 MiB budget  (draft held back - spawns dense)",
+                key("vram floor")
+            )),
+            "{out}"
+        );
+        assert!(out.contains(&format!("{}fit", key("host"))), "{out}");
+        // The speculation section carries the pair's own numbers.
+        assert!(
+            out.contains(&format!("{}card-too-small", key("verdict"))),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("{}5596 MiB", key("draft size"))),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("{}11262 MiB", key("pair floor"))),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("{}8188 MiB", key("card budget"))),
+            "{out}"
+        );
+        assert!(out.contains("remedy"), "{out}");
+    }
+
+    #[test]
     fn unit__render_doctor_cert__table_statuses_and_receipt_truncation() {
         let long_receipt = "x".repeat(80);
         let out = render_doctor_cert(&serde_json::json!({
@@ -32847,11 +33058,25 @@ mod tests {
         let empty = plan_decision_lines(&serde_json::json!({}));
         assert!(empty[1].ends_with("- unknown"), "{empty:?}");
         assert!(empty[4].ends_with("cold - live"), "{empty:?}");
+        // A held draft rides the spec line - DECISION never advertises
+        // a pair the card says cannot run here.
+        let mut held = card.clone();
+        held["speculation"]["verdict"] = serde_json::json!("card-too-small");
+        let held_lines = plan_decision_lines(&held);
+        assert!(
+            held_lines[3].ends_with("- config | draft card-too-small"),
+            "{held_lines:?}"
+        );
+        // Postures that need no user action stay off the line.
+        let mut fits = card;
+        fits["speculation"]["verdict"] = serde_json::json!("fits");
+        let fits_lines = plan_decision_lines(&fits);
+        assert!(fits_lines[3].ends_with("- config"), "{fits_lines:?}");
     }
 
     #[test]
     fn unit__plan_next_hints__only_fill_real_gaps() {
-        let all_gaps = plan_next_hints("m1", false, false, false);
+        let all_gaps = plan_next_hints("m1", false, false, false, None);
         assert_eq!(
             all_gaps.len(),
             4,
@@ -32865,9 +33090,24 @@ mod tests {
                 .any(|h| h.contains("blazar model-doctor m1"))
         );
 
-        let no_gaps = plan_next_hints("m1", true, true, true);
+        let no_gaps = plan_next_hints("m1", true, true, true, None);
         assert_eq!(no_gaps.len(), 1, "only the run hint remains: {no_gaps:?}");
         assert!(no_gaps[0].starts_with("blazar run m1"));
+
+        // A refused admission preview must not promise "serve + chat
+        // now" - the NEXT block swaps to the fit lever instead.
+        let refused = plan_next_hints(
+            "m1",
+            true,
+            true,
+            true,
+            Some("m1: admission floor 12.7 GiB exceeds every GPU budget"),
+        );
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0].contains("blazar fit m1") && !refused[0].contains("blazar run"),
+            "{refused:?}"
+        );
     }
 
     #[test]
@@ -33194,6 +33434,16 @@ mod tests {
         assert!(line.contains("engine t (llamacpp)"), "{line}");
         assert!(line.contains("resident, 2 slot(s)"), "{line}");
 
+        // A held draft rides the profile line - the banner says what the
+        // spawn actually runs instead of implying the pair is live.
+        let mut held = card;
+        held["speculation"]["verdict"] = serde_json::json!("card-too-small");
+        let line = ready_card_line(&held).expect("held card renders");
+        assert!(
+            line.contains("spec auto | draft held back (card too small)"),
+            "{line}"
+        );
+
         assert!(
             ready_card_line(&serde_json::json!({})).is_none(),
             "a card with no engine tag is not worth a line"
@@ -33226,6 +33476,30 @@ mod tests {
         assert!(admission_refusal_line(&ok).is_none());
         // older daemon / missing block: nothing to say, never a panic
         assert!(admission_refusal_line(&serde_json::json!({})).is_none());
+    }
+
+    #[test]
+    fn unit__daemon_error_text__envelope_renders_message_and_code() {
+        // The real envelope: message + blazar_code, rendered readable.
+        let envelope = serde_json::json!({
+            "error": {
+                "message": "qwen3.5-9b: admission floor 12.7 GiB exceeds every GPU budget",
+                "type": "blazar_error",
+                "code": 503,
+                "blazar_code": "MODEL_TOO_LARGE"
+            }
+        })
+        .to_string();
+        let text = daemon_error_text(&envelope);
+        assert!(text.starts_with("qwen3.5-9b: admission floor"), "{text}");
+        assert!(text.ends_with("[MODEL_TOO_LARGE]"), "{text}");
+        // Non-JSON bodies pass through byte-identical.
+        assert_eq!(daemon_error_text("Bad Gateway"), "Bad Gateway");
+        // JSON without the envelope is not ours to rewrite.
+        assert_eq!(daemon_error_text("{\"x\": 1}"), "{\"x\": 1}");
+        // Envelope without a code renders the message alone.
+        let no_code = serde_json::json!({"error": {"message": "boom"}}).to_string();
+        assert_eq!(daemon_error_text(&no_code), "boom");
     }
 
     #[test]

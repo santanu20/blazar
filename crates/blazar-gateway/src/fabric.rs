@@ -348,6 +348,8 @@ mod tests {
             host_charge_bytes: 0,
             pid,
             bytes: 1024,
+            projector_bytes: 0,
+            draft_bytes: 0,
         }
     }
 

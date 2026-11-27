@@ -1455,6 +1455,7 @@ pub fn build_input<'a>(
         draft_path,
         // bench scores one argv in isolation; no co-residency planning
         draft_gguf: None,
+        draft_hold_note: None,
         mmproj_path: None,
         components: &[],
         mmproj_force: false,

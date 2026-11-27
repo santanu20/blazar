@@ -95,6 +95,19 @@ fn payload_str(s: &str) -> Vec<u8> {
 }
 
 fn supervisor(dirs: &BlazarDirs, config: Config, gpu: bool) -> Arc<Supervisor> {
+    supervisor_on_card(dirs, config, gpu, 24_000)
+}
+
+/// Harness variant with an explicit card size. The boot census the
+/// admission gate judges (`Hardware.gpus`) and the stub child's own
+/// `--list-devices` row carry the SAME card, so the gate and the
+/// spawn-time planner never disagree about the box.
+fn supervisor_on_card(
+    dirs: &BlazarDirs,
+    config: Config,
+    gpu: bool,
+    card_mib: u64,
+) -> Arc<Supervisor> {
     let mut engine = LlamaCppEngine::new(stub_manifest());
     engine.child_env = vec![
         (
@@ -104,7 +117,7 @@ fn supervisor(dirs: &BlazarDirs, config: Config, gpu: bool) -> Arc<Supervisor> {
         // Match the harness GpuInfo name so device mapping keeps it.
         (
             "STUB_DEVICES".into(),
-            "stub-gpu: STUB GPU (24000 MiB, 24000 MiB free)".into(),
+            format!("stub-gpu: STUB GPU ({card_mib} MiB, {card_mib} MiB free)"),
         ),
     ];
     let hw = if gpu {
@@ -115,8 +128,8 @@ fn supervisor(dirs: &BlazarDirs, config: Config, gpu: bool) -> Arc<Supervisor> {
             gpus: vec![GpuInfo {
                 name: "stub-gpu".into(),
                 description: "STUB GPU".into(),
-                total_mib: 24_000,
-                free_mib: 24_000,
+                total_mib: card_mib,
+                free_mib: card_mib,
             }],
         }
     } else {
@@ -227,6 +240,96 @@ async fn integration__ensure_unknown_model__named_error() {
     let sup = supervisor(&dirs, base_config(), false);
     let err = sup.ensure("nope").await.unwrap_err();
     assert!(err.to_string().contains("no such model"), "{err}");
+}
+
+/// qwen3.5-9b (5366 MiB) plus its catalog draft
+/// `unsloth/Qwen3.5-9B-MTP-GGUF`, stored at the real on-disk size of the
+/// `Q4_K_M` quant (5596 MiB): that repo ships FULL 9B models with the MTP
+/// head baked in, not a small drafter.
+fn spec_pair_setup() -> (tempfile::TempDir, BlazarDirs) {
+    const MIB: u64 = 1024 * 1024;
+    let draft = blazar_runtime::hf::draft_aware_name("unsloth/Qwen3.5-9B-MTP-GGUF", None);
+    let pair = setup(&[
+        ("m1", 500),
+        ("qwen3.5-9b", 5366 * MIB),
+        (draft.as_str(), 5596 * MIB),
+    ]);
+    let store = Store::open(&pair.1).unwrap();
+    let row = store.get_model(&draft).unwrap().expect("draft row");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&row.path)
+        .unwrap();
+    file.set_len(5596 * MIB).unwrap();
+    pair
+}
+
+fn spec_pair_config() -> Config {
+    let mut cfg = base_config();
+    cfg.spec = "auto".into();
+    // VRAM admission is the subject: the host-RAM ledger reads the live
+    // MemAvailable and would tie the verdict to the test box.
+    cfg.spawn_mem_guard = false;
+    cfg
+}
+
+async fn spawn_argv(dirs: &BlazarDirs) -> Vec<String> {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    serde_json::from_str(&std::fs::read_to_string(dirs.run_dir().join("argv.json")).unwrap())
+        .unwrap()
+}
+
+/// Regression pin, live receipt 2026-11-27: with `spec = "auto"` the
+/// admission gate charged qwen3.5-9b + its 5596 MiB draft (12.7 GiB
+/// floor) against an 8 GiB card and refused `MODEL_TOO_LARGE`, while the
+/// planner's own capacity gate would have declined the draft and run
+/// dense (6.4 GiB floor, fits). auto never refuses a spawn: the gate
+/// judges the posture the spawn actually runs.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn regression__admission__auto_draft_pair_beyond_the_card_runs_dense() {
+    let (_t, dirs) = spec_pair_setup();
+    let sup = supervisor_on_card(&dirs, spec_pair_config(), true, 8188);
+    // A resident keeps the box off the cold-box exemption, so the gate
+    // judges the floor instead of waving the first model through.
+    sup.ensure("m1").await.expect("bystander resident");
+    sup.ensure("qwen3.5-9b")
+        .await
+        .expect("auto must drop a pair no card can hold, never refuse the spawn");
+    let argv = spawn_argv(&dirs).await;
+    assert!(
+        !argv.contains(&"--spec-draft-model".to_string()),
+        "the held draft must not reach argv: {argv:?}"
+    );
+    let ps = sup.ps();
+    let row = ps
+        .iter()
+        .find(|r| r.name == "qwen3.5-9b")
+        .expect("resident row");
+    assert_eq!(row.state, "ready");
+    sup.shutdown_all().await.unwrap();
+}
+
+/// Behavior-preservation twin: a card that holds the pair keeps the
+/// drafter - the gate only holds a draft back when no card can host it.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__admission__auto_draft_pair_that_fits_the_card_still_rides() {
+    let (_t, dirs) = spec_pair_setup();
+    let sup = supervisor_on_card(&dirs, spec_pair_config(), true, 24_000);
+    sup.ensure("qwen3.5-9b")
+        .await
+        .expect("the pair fits a 24 GiB card");
+    let argv = spawn_argv(&dirs).await;
+    let flag = argv
+        .iter()
+        .position(|a| a == "--spec-draft-model")
+        .expect("a fitting draft rides the spawn");
+    assert!(
+        argv[flag + 1].ends_with(".gguf"),
+        "draft path follows the flag: {argv:?}"
+    );
+    sup.shutdown_all().await.unwrap();
 }
 
 /// Workload-derived routing policy: 20 interactive requests (floor met,
@@ -1914,6 +2017,62 @@ async fn integration__sglang_paged_experts__dense_model_keeps_the_classic_plan()
     assert!(
         argv.iter().any(|a| a == "--cpu-offload-gb"),
         "dense deficit keeps the classic host-offload tier, got argv {argv:?}"
+    );
+    sup.shutdown_all().await.unwrap();
+}
+
+/// Admission wiring pin, live receipt 2026-11-27: the sglang lane's
+/// admission charged a pulled projector unconditionally while its
+/// emission never passes one. The charge rule itself (a flagless lane
+/// cannot attach) is pinned profile-side; this pins the branch wiring -
+/// a spawn of a projector-pulling model succeeds with the projector on
+/// disk but out of the floor and out of the argv.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__sglang_admission__pulled_projector_stays_off_a_flagless_lane() {
+    let (_tmp, dirs) = setup(&[]);
+    let cfg = sglang_paged_setup(&dirs, 900, false);
+    // A pulled projector big enough to matter if it were charged:
+    // sparse, so the fixture costs no disk.
+    let mmproj = dirs.models_dir().join("m1-dense").join("mmproj.gguf");
+    std::fs::File::create(&mmproj)
+        .unwrap()
+        .set_len(2 * 1_073_741_824)
+        .unwrap();
+    let store = Store::open(&dirs).unwrap();
+    let mut row = store.get_model("m1").unwrap().unwrap();
+    row.mmproj_path = Some(mmproj.display().to_string());
+    store.upsert_model(&row).unwrap();
+    let hw = Hardware {
+        physical_cores: 4,
+        total_ram_mib: 16_000,
+        mem_available_mib: None,
+        gpus: vec![GpuInfo {
+            name: "stub-gpu".into(),
+            description: "STUB GPU".into(),
+            total_mib: 2_560,
+            free_mib: 2_560,
+        }],
+    };
+    let mut sup = Supervisor::new(
+        dirs.clone(),
+        cfg,
+        EventBus::default(),
+        hw,
+        Arc::new(LlamaCppEngine::new(stub_manifest())),
+    );
+    sup.load_timeout_secs = Some(4);
+    sup.shutdown_grace = Duration::from_secs(2);
+    sup.ensure("m1")
+        .await
+        .expect("a flagless lane must not charge a projector it never passes");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let argv: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(dirs.run_dir().join("argv.json")).unwrap())
+            .unwrap();
+    assert!(
+        !argv.iter().any(|a| a == "-mm" || a == "--mmproj"),
+        "the sglang emission carries no projector, got argv {argv:?}"
     );
     sup.shutdown_all().await.unwrap();
 }

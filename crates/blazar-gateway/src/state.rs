@@ -468,18 +468,21 @@ const MIB: u64 = 1024 * 1024;
 pub fn join_accuracy_rows(
     ps: &[blazar_runtime::supervisor::PsRow],
     tenants: Option<&[blazar_runtime::probe::GpuTenant]>,
-    mmproj_of: impl Fn(&str) -> u64,
     now_unix: i64,
 ) -> Vec<AccuracyRow> {
     ps.iter()
         .filter(|p| p.gpu != "cpu" && p.pid > 0 && p.bytes > 0)
         .map(|p| {
-            // Store keys drop the `+lora` display suffix; the predictor
-            // charges the mmproj of the base row either way.
-            let (base, _lora) = blazar_core::catalog::split_lora_suffix(&p.name);
-            let mmproj = mmproj_of(base);
+            // The prediction charges what the child's argv actually
+            // carries - projector and draft from the row itself (a
+            // held-back file is not resident, so it charges 0). Same
+            // rule as the admission gate: charge what loads.
             let bytes = u64::try_from(p.bytes).unwrap_or(0);
-            let predicted_mib = blazar_core::profile::admission_floor_bytes(bytes, mmproj) / MIB;
+            let predicted_mib = blazar_core::profile::spec_pair_floor_bytes(
+                bytes,
+                p.projector_bytes,
+                p.draft_bytes,
+            ) / MIB;
             AccuracyRow {
                 model: p.name.clone(),
                 pid: p.pid,
@@ -1091,6 +1094,8 @@ mod tests {
             draft: None,
             pid,
             bytes,
+            projector_bytes: 0,
+            draft_bytes: 0,
             heat: 0,
             keep_alive_secs: None,
             host_rss_mib: 0,
@@ -1124,7 +1129,7 @@ mod tests {
     fn unit__join_accuracy_rows__pid_match_joins_actual() {
         let rows = vec![gpu_row("qwen", 42, 100), cpu_row("cpu-model"), router_row()];
         let tenants = vec![tenant(7, 10), tenant(42, 1234)];
-        let out = join_accuracy_rows(&rows, Some(&tenants), |_| 0, 1_700_000_000);
+        let out = join_accuracy_rows(&rows, Some(&tenants), 1_700_000_000);
         assert_eq!(out.len(), 1, "cpu/router rows must be filtered");
         let r = &out[0];
         assert_eq!(r.model, "qwen");
@@ -1138,28 +1143,33 @@ mod tests {
     #[test]
     fn unit__join_accuracy_rows__no_census_keeps_prediction_honest_none() {
         let rows = vec![gpu_row("qwen", 42, 100)];
-        let out = join_accuracy_rows(&rows, None, |_| 0, 0);
+        let out = join_accuracy_rows(&rows, None, 0);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].actual_mib, None);
         // An empty census list is still a census: unmatched pid = no
         // tenant visible (not "uses 0 MiB").
-        let out = join_accuracy_rows(&rows, Some(&[]), |_| 0, 0);
+        let out = join_accuracy_rows(&rows, Some(&[]), 0);
         assert_eq!(out[0].actual_mib, None);
     }
 
     #[test]
-    fn unit__join_accuracy_rows__lora_display_looks_up_base_and_folds_mmproj() {
-        let rows = vec![gpu_row("qwen+my-adapter", 42, 100)];
-        let out = join_accuracy_rows(
-            &rows,
-            None,
-            |base| {
-                assert_eq!(base, "qwen", "store lookup must use the base name");
-                3 * super::MIB // vision projector bytes
-            },
-            0,
-        );
+    fn unit__join_accuracy_rows__charges_only_what_the_argv_carries() {
+        // A held-back projector and a dense (draft-less) spawn predict
+        // the dense floor even though a projector file exists on disk
+        // for the model - the row says what actually rides.
+        let dense = gpu_row("qwen+my-adapter", 42, 100);
+        assert_eq!(dense.projector_bytes, 0);
+        assert_eq!(dense.draft_bytes, 0);
+        let out = join_accuracy_rows(&[dense], None, 0);
         assert_eq!(out[0].model, "qwen+my-adapter", "display name kept");
-        assert_eq!(out[0].predicted_mib, 100 + 3 + 512 + 700);
+        assert_eq!(out[0].predicted_mib, 100 + 512 + 700);
+
+        // What the argv carries is what joins: projector and draft
+        // bytes ride the row, not a store lookup.
+        let mut riding = gpu_row("qwen", 43, 100);
+        riding.projector_bytes = 3 * super::MIB;
+        riding.draft_bytes = 2 * super::MIB;
+        let out = join_accuracy_rows(&[riding], None, 0);
+        assert_eq!(out[0].predicted_mib, 100 + 3 + 2 + 512 + 700);
     }
 }

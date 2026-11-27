@@ -1901,18 +1901,7 @@ pub async fn serve(
                 let now_unix = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
-                let rows = crate::state::join_accuracy_rows(
-                    &ps,
-                    tenants.as_deref(),
-                    |base| {
-                        state
-                            .read_store_or_absent("models.get", |s| s.get_model(base))
-                            .and_then(|m| m.mmproj_path)
-                            .and_then(|p| std::fs::metadata(p).ok())
-                            .map_or(0, |meta| meta.len())
-                    },
-                    now_unix,
-                );
+                let rows = crate::state::join_accuracy_rows(&ps, tenants.as_deref(), now_unix);
                 state.admission.replace(rows);
             }
         })
@@ -2388,8 +2377,9 @@ mod tests {
         use blazar_runtime::SupervisionError;
         let resp = supervision_error(&SupervisionError::ModelTooLarge(
             "qwen: admission floor 17.2 GiB exceeds every GPU budget (largest card 7.6 GiB) \
-             even with the box empty - waiting for a slot can never change this. Use a smaller \
-             quant (`blazar fit`), lower the ctx/slots, or serve on a larger card"
+             even with the box empty - waiting for a slot can never change this. Floor = \
+             weights 16.0 GiB + KV floor 512 MiB + spawn overhead 700 MiB. Levers that move \
+             this floor: use a smaller quant (`blazar fit`); serve on a larger card."
                 .to_string(),
         ));
         assert_eq!(resp.status(), 503);

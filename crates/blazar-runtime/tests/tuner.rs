@@ -95,6 +95,7 @@ fn test_input<'a>(
         loras: &[],
         draft_path: None,
         draft_gguf: None,
+        draft_hold_note: None,
         engine_tag: "b-stub",
         supported_flags: flags,
         spec_types: &[],
