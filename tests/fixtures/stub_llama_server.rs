@@ -33,6 +33,11 @@
 //!                      teardown outlives its socket (crash-window pins)
 //!   `STUB_DIE_ONCE_FILE` when set, only the FIRST child to claim the die
 //!                      marker dies; respawned children serve it
+//!   `STUB_RAMBLE_ON`    a STREAMING chat request whose text carries this
+//!                      marker answers with a long `reasoning_content`
+//!                      and no answer (`finish_reason: length`); a
+//!                      buffered request with the marker answers normally
+//!                      (streamed tail-recovery pins)
 //!   `STUB_THINK_PASS_FILE` when set, a request that asks the child to think
 //!                       (top-level `enable_thinking` or
 //!                       `chat_template_kwargs.enable_thinking`) is answered
@@ -1002,7 +1007,8 @@ async fn chat_completions(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    let events = sse_events(&text, &model, include_usage, prompt_tokens, &finish);
+    let events = ramble_events(&req_text, &model, include_usage, prompt_tokens)
+        .unwrap_or_else(|| sse_events(&text, &model, include_usage, prompt_tokens, &finish));
     let base_iter = futures::stream::iter(
         events
             .into_iter()
@@ -1029,6 +1035,67 @@ async fn chat_completions(
 
 fn env_flag(name: &str) -> bool {
     std::env::var(name).as_deref() == Ok("1")
+}
+
+/// `STUB_RAMBLE_ON`: a STREAMING chat request whose text carries the
+/// marker answers the way a thinking model runs off the rails - a long
+/// `reasoning_content` and no answer, cut off by the token limit. A
+/// buffered request with the same marker answers normally, because the
+/// repair round the gateway issues for a rambling stream is buffered:
+/// the shape flips exactly where the recovery under test flips.
+fn ramble_events(
+    req_text: &str,
+    model: &str,
+    include_usage: bool,
+    prompt_tokens: i64,
+) -> Option<Vec<axum::body::Bytes>> {
+    let marker = std::env::var("STUB_RAMBLE_ON")
+        .ok()
+        .filter(|marker| !marker.is_empty())?;
+    if !req_text.contains(&marker) {
+        return None;
+    }
+    let id = format!("chatcmpl-stub-{}", std::process::id());
+    let chunk = |delta: serde_json::Value, finish: Option<&str>| {
+        let payload = serde_json::json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": 0_u64,
+            "model": model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        });
+        format!("data: {payload}\n\n")
+    };
+    // 6000 characters across six deltas: past the floor of any learned
+    // reasoning budget, and spread over frames so a per-frame watcher
+    // sees the ramble grow.
+    let mut events = vec![chunk(serde_json::json!({"role": "assistant"}), None)];
+    for _ in 0..6 {
+        events.push(chunk(
+            serde_json::json!({"reasoning_content": "thinking ".repeat(112)}),
+            None,
+        ));
+    }
+    events.push(chunk(serde_json::json!({}), Some("length")));
+    if include_usage {
+        events.push(format!(
+            "data: {}\n\n",
+            serde_json::json!({
+                "id": id,
+                "object": "chat.completion.chunk",
+                "created": 0_u64,
+                "model": model,
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": 1500,
+                    "total_tokens": prompt_tokens + 1500,
+                },
+            })
+        ));
+    }
+    events.push("data: [DONE]\n\n".to_string());
+    Some(events.into_iter().map(axum::body::Bytes::from).collect())
 }
 
 fn sse_events(

@@ -3222,6 +3222,38 @@ async fn proxy_core_chat(
     let mut body_with_usage: Value = serde_json::from_slice(&openai_body).unwrap_or_default();
     body_with_usage["stream"] = json!(true);
     body_with_usage["stream_options"] = json!({"include_usage": true});
+    // v3 §3, this lane: a streaming Direct-only plan keeps the legacy
+    // path above, and the same tail recovery as the OpenAI lane now
+    // sits on the engine stream ahead of the translator below. The arm
+    // is built before the body is serialized because an engine with
+    // live reasoning control is armed in the request itself, and after
+    // the usage chunk is forced so a repaired tail carries it too.
+    // Recipe lanes are a pinned legacy dialect and stay out of scope.
+    let mut stream_recover_arm = match adaptive_mode {
+        Some(mode) if !ollama_compat && mcp_sel.is_none() && best_of.is_none() => {
+            let (mut arm, _) = crate::adaptive::stream_recover::RecoverArm::local_stream(
+                state,
+                engine,
+                &mut body_with_usage,
+                mode,
+                model,
+                &adaptive_headers,
+                // The caller's identity: the same one the buffered
+                // adaptive path hands its rounds with.
+                mcp_key.as_ref(),
+                budget_ceilings,
+            );
+            // The repair round is buffered: it must not carry the
+            // stream-only option this lane added for itself.
+            if let Some(arm) = &mut arm
+                && let Some(request) = arm.request.as_object_mut()
+            {
+                request.remove("stream_options");
+            }
+            arm
+        }
+        _ => None,
+    };
     let openai_body = serde_json::to_vec(&body_with_usage).unwrap_or_default();
     let resp = match crate::proxy::child_send(
         state,
@@ -3257,6 +3289,12 @@ async fn proxy_core_chat(
             );
             match crate::proxy::respawn_lane(state, &engine.key, &engine.endpoint).await {
                 Ok(fresh) => {
+                    // A repair round must travel the lane that serves
+                    // this stream: after a crash-window retry that is
+                    // the respawned child.
+                    if let Some(arm) = stream_recover_arm.as_mut() {
+                        arm.lane = crate::adaptive::stream_recover::Lane::Local(fresh.clone());
+                    }
                     let fresh_url = if ollama_compat {
                         format!("{}/v1/completions", child_base(&fresh.endpoint))
                     } else {
@@ -3299,9 +3337,25 @@ async fn proxy_core_chat(
         let text = resp.text().await.unwrap_or_default();
         return api_error(status, &text);
     }
+    // Tail recovery rides the engine's own SSE, ahead of the
+    // translator, whenever the lane armed one and the child answers
+    // SSE; any other framing is handed over as before.
+    let child_is_sse = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"));
     let upstream: std::pin::Pin<
         Box<dyn futures::Stream<Item = std::io::Result<axum::body::Bytes>> + Send>,
-    > = if ollama_compat {
+    > = if let (Some(arm), true) = (stream_recover_arm, child_is_sse) {
+        Box::pin(crate::adaptive::stream_recover::recover(
+            *arm,
+            Box::pin(
+                resp.bytes_stream()
+                    .map(|chunk| chunk.map_err(|e| std::io::Error::other(e.to_string()))),
+            ),
+        ))
+    } else if ollama_compat {
         Box::pin(crate::prompt_recipe::raw_sse_to_chat_sse(
             resp.bytes_stream()
                 .map(|chunk| chunk.map_err(|e| std::io::Error::other(e.to_string()))),

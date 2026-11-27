@@ -28,6 +28,11 @@
 //! realtime reasoning control is told to end the reasoning and answer
 //! in the same stream; any other lane is dropped and repaired without
 //! thinking.
+//!
+//! One state machine serves every lane that streams a first attempt:
+//! [`wrap`] seats it on a whole response, [`recover`] on a bare stream
+//! of engine bytes. A stream that fails in transport fails the caller's
+//! body too, unless a repair round settled the request.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -146,6 +151,53 @@ impl RecoverArm {
         let family = controller::family_for(mode, controller::CheckFamily::None);
         learned::reasoning_budget(state.adaptive_runtime.gate(model, family))
     }
+
+    /// The tail-recovery arm for a streaming Direct-only plan on a
+    /// local lane, boxed because it rides inside a request future that
+    /// is already large. Also returns whether the child request gained
+    /// a field the caller never wrote: a lane whose engine takes
+    /// realtime reasoning control arms the completion, so a ramble can
+    /// be ended where it runs instead of after the token limit.
+    #[allow(clippy::too_many_arguments)] // one request's routing inputs handed over unchanged; a struct would only relocate them
+    pub(crate) fn local_stream(
+        state: &Arc<AppState>,
+        engine: &EngineRef,
+        request: &mut Value,
+        mode: Mode,
+        model: &str,
+        headers: &axum::http::HeaderMap,
+        key: Option<&KeyCtx>,
+        budget_ceilings: Option<super::budget::BudgetCeilings>,
+    ) -> (Option<Box<Self>>, bool) {
+        let mut recover_request = request.clone();
+        recover_request["stream"] = Value::Bool(false);
+        let plan = controller::direct_only_plan(state, mode, request, budget_ceilings);
+        let capabilities = super::capabilities::resolve(state, model);
+        let control = super::reasoning_control::handle(state, engine, capabilities.can_think);
+        if control.is_some() {
+            request["reasoning_control"] = Value::Bool(true);
+        }
+        let can_repair = state.cfg().adaptive.repair && plan.budget.max_calls >= 2;
+        let arm = RecoverArm {
+            state: Arc::clone(state),
+            lane: Lane::Local(engine.clone()),
+            key: key.cloned(),
+            headers: headers.clone(),
+            mode,
+            model: model.to_string(),
+            request: recover_request,
+            include_usage: request
+                .pointer("/stream_options/include_usage")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            plan,
+            toggles: capabilities.thinking_toggles,
+            reasoning: Self::reasoning_budget(state, mode, model, can_repair, control.is_some()),
+            control,
+        };
+        let armed = arm.control.is_some();
+        (Some(Box::new(arm)), armed)
+    }
 }
 
 /// Wrap a streaming response with tail recovery. Responses that are not
@@ -164,20 +216,50 @@ pub(crate) fn wrap(arm: RecoverArm, response: Response) -> Response {
     // The tail may grow past the engine's stated length, and SSE is
     // chunked anyway; a stale length would only confuse clients.
     parts.headers.remove(axum::http::header::CONTENT_LENGTH);
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
-    let task = recover_task(arm, body.into_data_stream(), tx);
-    tokio::spawn(task);
-    let stream = ReceiverStream::new(rx);
+    let stream = recover(arm, body.into_data_stream());
     Response::from_parts(parts, Body::from_stream(stream))
 }
 
+/// Run the recovery over a stream of engine SSE bytes and hand back the
+/// recovered stream: the one state machine for every lane that streams
+/// a first attempt. The ollama lane seats it on the engine stream
+/// ahead of its NDJSON translator, so a repaired tail reaches the
+/// translator as ordinary content frames.
+pub(crate) fn recover<S, E>(
+    arm: RecoverArm,
+    stream: S,
+) -> ReceiverStream<Result<Bytes, std::io::Error>>
+where
+    S: tokio_stream::Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    tokio::spawn(recover_task(arm, stream, tx));
+    ReceiverStream::new(rx)
+}
+
+/// How the first attempt's stream ended for the recovery.
+#[derive(Default)]
+enum StreamEnd {
+    /// The stream ran to its end, or the recovery stood down and
+    /// released it: the tail is judged as received.
+    #[default]
+    Released,
+    /// The transport failed before the stream ended; the string is the
+    /// error the engine's stream yielded.
+    Failed(String),
+    /// The recovery dropped the stream for a repair round.
+    Dropped,
+}
+
 /// The recovery state machine: forward, hold, judge, repair.
-async fn recover_task<S>(
+async fn recover_task<S, E>(
     arm: RecoverArm,
     stream: S,
     tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
 ) where
-    S: tokio_stream::Stream<Item = Result<Bytes, axum::Error>> + Unpin,
+    S: tokio_stream::Stream<Item = Result<Bytes, E>> + Unpin,
+    E: std::fmt::Display,
 {
     let started = Instant::now();
     let mut forwarder = Forwarder {
@@ -191,7 +273,8 @@ async fn recover_task<S>(
     // Every error path releases what was held and ends the stream:
     // the caller never receives less than the legacy lane would have
     // delivered, and a WARN says where the recovery stood down.
-    let dropped = forward(&arm, &mut forwarder, stream, started).await;
+    let end = forward(&arm, &mut forwarder, stream, started).await;
+    let dropped = matches!(end, StreamEnd::Dropped);
     if dropped {
         // A dropped stream's half-read frame belongs to the attempt
         // that was cut away, not to the caller.
@@ -219,11 +302,33 @@ async fn recover_task<S>(
             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         );
         let comment = receipt.render();
+        // The same record in the log: a lane whose framing has no room
+        // for the comment (ollama NDJSON) still leaves the trace.
+        tracing::info!(
+            model = %arm.model,
+            "stream tail recovery: {comment}"
+        );
         let _ = tx
             .send(Ok(Bytes::from(format!(
                 ": x-blazar-adaptive-result {comment}\n\n"
             ))))
             .await;
+    }
+    // A transport failure is never masked: unless the repair settled
+    // the request, the caller's body fails exactly as the lane's own
+    // stream would have failed it.
+    if let Some(error) = body_failure(&end, outcome) {
+        let _ = tx.send(Err(error)).await;
+    }
+}
+
+/// The error that must end the caller's body, if any.
+fn body_failure(end: &StreamEnd, outcome: TailOutcome) -> Option<std::io::Error> {
+    match end {
+        StreamEnd::Failed(error) if !matches!(outcome, TailOutcome::Repaired) => {
+            Some(std::io::Error::other(error.clone()))
+        }
+        StreamEnd::Failed(_) | StreamEnd::Released | StreamEnd::Dropped => None,
     }
 }
 
@@ -231,16 +336,16 @@ async fn recover_task<S>(
 /// stands down, or the reasoning outruns its budget. The stream lives
 /// inside this function so that a cut drops it before any repair round
 /// is issued: an engine cancels a completion whose client went away,
-/// and the repair must not queue behind a ramble still running. Returns
-/// whether the stream was dropped.
-async fn forward<S>(
+/// and the repair must not queue behind a ramble still running.
+async fn forward<S, E>(
     arm: &RecoverArm,
     forwarder: &mut Forwarder<'_>,
     mut stream: S,
     started: Instant,
-) -> bool
+) -> StreamEnd
 where
-    S: tokio_stream::Stream<Item = Result<Bytes, axum::Error>> + Unpin,
+    S: tokio_stream::Stream<Item = Result<Bytes, E>> + Unpin,
+    E: std::fmt::Display,
 {
     loop {
         let mut tripped = false;
@@ -252,13 +357,13 @@ where
                         model = %arm.model,
                         "stream tail recovery stood down: the first attempt's stream failed: {error}"
                     );
-                    return false;
+                    return StreamEnd::Failed(error.to_string());
                 }
             };
             match forwarder.absorb(chunk).await {
                 Step::Continue => {}
                 // The held bytes outran the size guard.
-                Step::StoodDown => return false,
+                Step::StoodDown => return StreamEnd::Released,
                 Step::Tripped => {
                     tripped = true;
                     break;
@@ -266,10 +371,10 @@ where
             }
         }
         if !tripped {
-            return false; // the stream ended on its own
+            return StreamEnd::Released; // the stream ended on its own
         }
         if end_reasoning(arm, forwarder, started).await == Resolution::Dropped {
-            return true;
+            return StreamEnd::Dropped;
         }
         // The engine answers in the same stream, or nothing could be
         // done and the stream runs on.
@@ -1047,5 +1152,23 @@ mod tests {
             receipt_reasons(&plan, TailOutcome::Repaired, Some(Cut::Abort)).as_slice(),
             [reason::CONTRACT_FAILURE_REPAIR, reason::REASONING_CUT_ABORT]
         );
+    }
+
+    #[test]
+    fn unit__body_failure__a_failed_stream_fails_the_body_unless_the_repair_settled_it() {
+        let failed = StreamEnd::Failed("connection reset".to_string());
+        let error =
+            body_failure(&failed, TailOutcome::Unrepaired).expect("an unrepaired failure surfaces");
+        assert_eq!(error.to_string(), "connection reset");
+        assert!(
+            body_failure(&failed, TailOutcome::Repaired).is_none(),
+            "a repair that answered settles the request"
+        );
+        assert!(
+            body_failure(&failed, TailOutcome::Passed).is_some(),
+            "a partial answer already shown does not hide a truncated stream"
+        );
+        assert!(body_failure(&StreamEnd::Released, TailOutcome::Unrepaired).is_none());
+        assert!(body_failure(&StreamEnd::Dropped, TailOutcome::Unrepaired).is_none());
     }
 }

@@ -2204,6 +2204,108 @@ async fn e2e__streaming_auto_never_cuts_on_a_cold_pair_or_without_a_repair() {
     );
 }
 
+/// A marked `/api/chat` stream the stub answers with a rambling
+/// reasoning (the `STUB_RAMBLE_ON` knob).
+fn rambling_ollama_request() -> Value {
+    json!({
+        "model": "m1",
+        "stream": true,
+        "messages": [{"role": "user", "content": "please stub-ramble for me"}],
+    })
+}
+
+/// Whether any NDJSON frame carries a thinking text: the reasoning the
+/// engine streamed.
+fn carries_thinking(outcome: &OllamaOutcome) -> bool {
+    outcome
+        .frames()
+        .iter()
+        .any(|frame| frame["message"]["thinking"].is_string())
+}
+
+/// 20e. The ollama lane streams through the same recovery: a first
+/// attempt that is all reasoning is cut and re-asked, and the repaired
+/// answer arrives as ordinary content lines of the same NDJSON stream
+/// ahead of a well-formed final line - never as an error line.
+#[tokio::test]
+async fn e2e__ollama_streaming_auto_cuts_a_rambling_first_attempt_and_finishes_the_stream_cleanly()
+{
+    let ts = start_env(auto_config(), &[("STUB_RAMBLE_ON", "stub-ramble")]).await;
+    let healthy = json!({
+        "model": "m1",
+        "stream": true,
+        "messages": [{"role": "user", "content": "hello stream"}],
+    });
+    for _ in 0..30 {
+        let seeded = ollama_chat(&ts.base, &healthy, &[]).await;
+        assert_eq!(seeded.status, reqwest::StatusCode::OK, "{}", seeded.raw);
+        assert!(
+            seeded.content().starts_with("stub:"),
+            "a healthy stream answers: {}",
+            seeded.raw
+        );
+    }
+    let outcome = ollama_chat(&ts.base, &rambling_ollama_request(), &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert!(
+        outcome.content_type.starts_with("application/x-ndjson"),
+        "content type: {}",
+        outcome.content_type
+    );
+    assert!(
+        carries_thinking(&outcome),
+        "the reasoning the caller already saw stays delivered: {}",
+        outcome.raw
+    );
+    assert!(
+        outcome.content().starts_with("stub:"),
+        "the repaired answer is the stream's content: {}",
+        outcome.raw
+    );
+    let frames = outcome.frames();
+    let last = frames.last().expect("the stream closes with a final line");
+    assert_eq!(last["done"], json!(true), "final line: {last}");
+    assert_ne!(last["done_reason"], json!("error"), "final line: {last}");
+    assert!(
+        last["eval_count"].as_i64().is_some_and(|count| count > 0),
+        "the final line carries the repair's measured counts: {last}"
+    );
+    assert!(
+        frames.iter().all(|frame| frame.get("error").is_none()),
+        "no error line: {}",
+        outcome.raw
+    );
+
+    let pairs = stats_pairs(&ts.base).await;
+    assert_eq!(pairs.len(), 1, "one pair: {pairs:?}");
+    assert_eq!(pairs[0]["reasoning_cuts"], json!(1));
+    assert_eq!(pairs[0]["reasoning_cut_gain"], json!(1.0));
+}
+
+/// 20f. Without an adaptive mode nothing is armed: the rambling stream
+/// reaches the caller exactly as the engine produced it.
+#[tokio::test]
+async fn e2e__ollama_streaming_without_adaptive_delivers_the_ramble_untouched() {
+    let ts = start_env(config_with_keys(), &[("STUB_RAMBLE_ON", "stub-ramble")]).await;
+    let outcome = ollama_chat(&ts.base, &rambling_ollama_request(), &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert!(carries_thinking(&outcome), "{}", outcome.raw);
+    assert_eq!(
+        outcome.content(),
+        "",
+        "no answer is invented: {}",
+        outcome.raw
+    );
+    let frames = outcome.frames();
+    let last = frames.last().expect("a final line");
+    assert_eq!(last["done"], json!(true), "{last}");
+    assert_eq!(last["done_reason"], json!("length"), "{last}");
+}
+
 /// 21. The pass-B skip: `headroom::snapshot` reads live state off a
 /// real `AppState` - an idle gateway has no resident instance, no queue
 /// and no TTFT sample; a warmed lane reports its free slots and a fresh
@@ -2663,10 +2765,11 @@ async fn e2e__ollama_deep_streaming_delivers_ndjson_with_the_receipt_as_a_header
 
 /// 27. The ollama lane's legacy pin: streaming under `auto` (a
 /// Direct-only plan) is the legacy stream - the same NDJSON frames,
-/// the same framing, no receipt, nothing recorded. The legacy final
-/// line carries gateway-measured durations (pre-existing ollama
-/// parity), so the pin compares frames with those two fields lifted;
-/// everything else must match exactly.
+/// the same framing, no receipt, and no controller round behind it
+/// (the stream is only measured, as every passing first attempt is).
+/// The legacy final line carries gateway-measured durations
+/// (pre-existing ollama parity), so the pin compares frames with those
+/// two fields lifted; everything else must match exactly.
 #[tokio::test]
 async fn e2e__ollama_streaming_auto_direct_only_is_byte_identical_legacy() {
     let strip_durations = |frames: &mut Vec<Value>| {
@@ -2685,6 +2788,7 @@ async fn e2e__ollama_streaming_auto_direct_only_is_byte_identical_legacy() {
     });
     let baseline = ollama_chat(&ts.base, &request, &[]).await;
     let adaptive = ollama_chat(&ts.base, &request, &[("x-blazar-adaptive", "auto")]).await;
+    let pairs = stats_pairs(&ts.base).await;
     ts.state.sup.shutdown_all().await.unwrap();
     assert_eq!(baseline.status, reqwest::StatusCode::OK);
     assert!(
@@ -2710,15 +2814,20 @@ async fn e2e__ollama_streaming_auto_direct_only_is_byte_identical_legacy() {
     );
     assert!(baseline.receipt.is_empty());
     assert!(adaptive.receipt.is_empty());
-    let snapshot = ts
-        .state
-        .adaptive_runtime
-        .snapshot()
-        .expect("statistics are readable");
-    assert!(
-        snapshot.is_empty(),
-        "the controller never ran, nothing was recorded: {snapshot:?}"
+    assert_eq!(pairs.len(), 1, "one measured pair: {pairs:?}");
+    assert_eq!(pairs[0]["requests"], json!(2), "both streams are measured");
+    assert_eq!(
+        pairs[0]["first_pass"],
+        json!(1.0),
+        "both passed on their own"
     );
+    for counter in ["repairs", "samples", "extra_calls", "reasoning_cuts"] {
+        assert_eq!(
+            pairs[0][counter].as_f64(),
+            Some(0.0),
+            "the controller never ran: {counter}"
+        );
+    }
 }
 
 /// 28. The ollama lane, buffered: a deep schema request with the
