@@ -3129,11 +3129,15 @@ async fn e2e__ollama_deep_streaming_delivers_ndjson_with_the_receipt_as_a_header
 /// two fields lifted; everything else must match exactly.
 #[tokio::test]
 async fn e2e__ollama_streaming_auto_direct_only_is_byte_identical_legacy() {
-    let strip_durations = |frames: &mut Vec<Value>| {
+    // Durations and the generation timestamp are per-request wall-clock
+    // artifacts (the stub's clock can cross a second boundary between the
+    // two calls); everything else must match byte for byte.
+    let strip_volatile = |frames: &mut Vec<Value>| {
         for frame in frames {
             if let Some(object) = frame.as_object_mut() {
                 object.remove("eval_duration");
                 object.remove("total_duration");
+                object.remove("created_at");
             }
         }
     };
@@ -3155,8 +3159,8 @@ async fn e2e__ollama_streaming_auto_direct_only_is_byte_identical_legacy() {
     );
     let mut baseline_frames = baseline.frames();
     let mut adaptive_frames = adaptive.frames();
-    strip_durations(&mut baseline_frames);
-    strip_durations(&mut adaptive_frames);
+    strip_volatile(&mut baseline_frames);
+    strip_volatile(&mut adaptive_frames);
     assert_eq!(
         baseline_frames, adaptive_frames,
         "a Direct-only plan must not change one frame of the legacy stream"
@@ -4181,6 +4185,69 @@ async fn e2e__agent_decompose_exhausts_rounds_and_makes_one_final_plain_call() {
     );
     assert_eq!(outcome.content(), "final answer");
     for expected in ["calls=9", "selection=agent"] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+}
+
+/// A round-one reply that answers without any tool call has seen none of
+/// the stored context, so the loop never returns it: the gateway runs the
+/// context search itself, hands the excerpt to the reserved final call,
+/// and only that grounded answer reaches the caller.
+#[tokio::test]
+async fn e2e__agent_decompose_grounds_a_round_one_answer_that_skipped_the_tools() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("I cannot determine the quota from the given information."),
+        Reply::completion("the quota is 40 percent"),
+    ]);
+    let mut cfg = with_remote(auto_config(), "far", &remote.base);
+    cfg.model_overrides.insert(
+        "far:m1".to_string(),
+        blazar_core::ModelOverride {
+            ctx: Some(128),
+            ..Default::default()
+        },
+    );
+    cfg.adaptive.decompose_mode = blazar_core::DecomposeMode::Agent;
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request(&huge_prompt()),
+        &[("x-blazar-adaptive", "auto")],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(
+        remote.calls(),
+        2,
+        "the declined round plus the grounded final call: {}",
+        outcome.receipt
+    );
+    assert_eq!(
+        outcome.content(),
+        "the quota is 40 percent",
+        "the ungrounded round-one text must never become the answer"
+    );
+    assert!(
+        remote.request(1).get("tools").is_none(),
+        "the grounded final call must not offer tools"
+    );
+    let final_turn = last_user_message(&remote.request(1));
+    assert!(
+        final_turn.contains("quota"),
+        "the final call carries the excerpt the gateway retrieved: {final_turn}"
+    );
+    for expected in [
+        "selection=agent",
+        "stage=decompose",
+        "calls=2",
+        "tool_rounds=0",
+    ] {
         assert!(
             outcome.receipt.contains(expected),
             "receipt must contain {expected}: {}",

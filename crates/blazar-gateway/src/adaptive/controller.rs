@@ -430,6 +430,10 @@ pub(crate) struct AdaptiveReceipt {
     parallel: u32,
     stage: &'static str,
     selection: String,
+    /// Tool rounds the decomposition's agent loop ran, when the run
+    /// decomposed: zero means the model was grounded by the gateway's
+    /// own retrieval instead.
+    tool_rounds: Option<u32>,
     agreement: Option<(u32, u32)>,
     /// `yes` when the learned gate scaled this request's burst, `no`
     /// when the pair was measured and kept its full size, `n/a` on a
@@ -486,6 +490,7 @@ impl AdaptiveReceipt {
             parallel: 0,
             stage,
             selection: selection.to_string(),
+            tool_rounds: None,
             agreement: None,
             gain: "n/a",
             stop,
@@ -518,6 +523,9 @@ impl AdaptiveReceipt {
         );
         if let Some((votes, samples)) = self.agreement {
             let _ = write!(out, " agreement={votes}/{samples}");
+        }
+        if let Some(rounds) = self.tool_rounds {
+            let _ = write!(out, " tool_rounds={rounds}");
         }
         let _ = write!(
             out,
@@ -834,6 +842,7 @@ pub(crate) async fn run(
         parallel: 0,
         stage: "direct",
         selection: Selection::FirstAttempt.as_str(),
+        tool_rounds: None,
         agreement: None,
         gain,
         stop: Stop::FirstPass.as_str(),
@@ -876,6 +885,7 @@ pub(crate) async fn run(
                 receipt.route = vec!["decompose"];
                 receipt.stage = "decompose";
                 receipt.selection = outcome.selection.to_string();
+                receipt.tool_rounds = Some(outcome.tool_rounds);
                 receipt.calls = outcome.calls;
                 receipt.parallel = outcome.parallel;
                 // The receipt carries the budget truth; the stage shape
@@ -2843,6 +2853,7 @@ pub(crate) mod tests {
             parallel: 2,
             stage: "parallel",
             selection: "sample_1".into(),
+            tool_rounds: Some(2),
             agreement: Some((2, 3)),
             gain: "yes",
             stop: "resampled",
@@ -2859,6 +2870,7 @@ pub(crate) mod tests {
             "parallel=2",
             "stage=parallel",
             "selection=sample_1",
+            "tool_rounds=2",
             "agreement=2/3",
             "gain=yes",
             "stop=resampled",
@@ -2877,6 +2889,12 @@ pub(crate) mod tests {
             ..receipt
         };
         assert!(!without.render().contains("agreement="));
+        // Tool rounds are omitted when the run never decomposed.
+        let plain = AdaptiveReceipt {
+            tool_rounds: None,
+            ..without
+        };
+        assert!(!plain.render().contains("tool_rounds="));
     }
 
     #[test]

@@ -595,8 +595,9 @@ fn strip_alt_token_keys(target: &mut Value) {
 }
 
 /// Extract calls keep the original generation parameters (temperature, stop,
-/// and so on) so the notes taste like the model's normal output; only the
-/// messages and the short output cap are stage-specific.
+/// the template kwargs that state the thinking preference, and so on) so the
+/// notes taste like the model's normal output; only the messages and the
+/// short output cap are stage-specific.
 fn merge_system_and_params(request: &Value, target: &mut Value) {
     let mut messages = system_messages(request);
     if let Some(Value::Array(base)) = target.get_mut("messages") {
@@ -650,7 +651,7 @@ fn stub_user_message(question: &str) -> String {
 Available tools: {TOOL_PROBE}() outlines the store; {TOOL_SEARCH}(query, max_results) searches it by keyword; \
 {TOOL_READ}(chunk_id) returns one chunk in full; {TOOL_QUERY}(prompt) asks yourself a sub-question without tools. \
 Work as an orchestrator, not a solver: probe first, plan, take one step per turn, and verify a candidate answer \
-before finishing. When you have the answer, reply with it directly - a reply with no tool call ends the run.\n\n\
+before finishing. When you have gathered enough, reply with the answer directly - a reply with no tool call ends the run.\n\n\
 Original request (tail): {question}"
     )
 }
@@ -714,6 +715,35 @@ fn context_tools() -> Value {
     ])
 }
 
+/// The engine rejects an orphan tool result, so the assistant turn is
+/// replayed verbatim before any message built from it.
+fn replay_assistant(body: &Value, messages: &mut Vec<Value>) {
+    if let Some(assistant) = body
+        .pointer("/choices/0/message")
+        .cloned()
+        .filter(|m| m.get("role").and_then(Value::as_str).is_some())
+    {
+        messages.push(assistant);
+    }
+}
+
+/// The last user message before the reserved final answer call. After
+/// tool rounds it simply asks for the answer; when the model never looked
+/// (or no round was funded), the gateway retrieves on its behalf so the
+/// answer is grounded in the stored context either way.
+fn final_instruction(store: &ContextStore, question: &str, tool_rounds: u32) -> String {
+    if tool_rounds > 0 {
+        return "Provide the final answer now based on what you have gathered; do not call tools."
+            .to_string();
+    }
+    let excerpt = store.tool_result(TOOL_SEARCH, &json!({"query": question}));
+    format!(
+        "The system searched the stored task material for the original request and found:\n\n\
+{excerpt}\n\n\
+Answer the original request using this material; do not call tools."
+    )
+}
+
 #[allow(clippy::result_large_err)] // the lane error is the response the caller must return verbatim
 async fn agent(
     transport: &dyn ChatRound,
@@ -749,26 +779,30 @@ async fn agent(
         let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
 
         if !message_has_tool_calls(&body) {
-            return Ok(DecomposeOutcome {
-                response: Some(response),
-                calls,
-                parallel: 1,
-                selection: Decomposition::Agent.as_str(),
-                tool_rounds,
-                chunk_count,
-            });
+            if tool_rounds > 0 {
+                // The model has gathered context through the tools; its
+                // direct reply is grounded, so it ends the run.
+                return Ok(DecomposeOutcome {
+                    response: Some(response),
+                    calls,
+                    parallel: 1,
+                    selection: Decomposition::Agent.as_str(),
+                    tool_rounds,
+                    chunk_count,
+                });
+            }
+            // Round one answered without looking: the reply has seen none
+            // of the stored context, so it can never become the answer.
+            // Replay it, then let the reserved final call answer from the
+            // excerpt the gateway retrieves below.
+            replay_assistant(&body, &mut messages);
+            break;
         }
 
         tool_rounds += 1;
         // The assistant turn must be replayed verbatim before its tool
         // results or the child engine rejects the history.
-        if let Some(assistant) = body
-            .pointer("/choices/0/message")
-            .cloned()
-            .filter(|m| m.get("role").and_then(Value::as_str).is_some())
-        {
-            messages.push(assistant);
-        }
+        replay_assistant(&body, &mut messages);
         for tool_call in response_tool_calls(&body) {
             let id = tool_call
                 .get("id")
@@ -796,10 +830,11 @@ async fn agent(
         }
     }
 
-    // Rounds or budget exhausted: ask for the final answer plainly.
+    // Rounds or budget exhausted: ask for the final answer plainly,
+    // grounded in the stored context either way.
     messages.push(json!({
         "role": "user",
-        "content": "Provide the final answer now based on what you have gathered; do not call tools."
+        "content": final_instruction(store, &question, tool_rounds),
     }));
     let mut final_request = request.clone();
     if let Some(map) = final_request.as_object_mut() {
