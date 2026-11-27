@@ -567,7 +567,7 @@ mod tests {
     fn unit__snapshot__lists_pairs_in_key_order_with_flat_counters() {
         let mut stats = AdaptiveStats::default();
         assert!(stats.is_empty());
-        assert!(stats.snapshot().is_empty());
+        assert_eq!(stats.snapshot().len(), 0, "a fresh recorder holds no pairs");
         stats.record(pair("b", "schema"), passed());
         stats.record(pair("a", "verifier"), passed());
         stats.record(pair("a", "consensus"), passed());

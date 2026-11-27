@@ -268,17 +268,22 @@ pub async fn messages(
     // falls through into the adaptive controller (its decomposition
     // lead runs before any model call). Stream and best-of-N requests
     // were already refused above, so only buffered adaptive traffic
-    // reaches this absorption.
-    if let Err(resp) =
-        crate::preflight::enforce_prompt_fits(&state, &model, &openai_body, eff).await
-        && !crate::adaptive::decompose_absorbs_refusal(
-            adaptive_mode,
-            state.cfg().adaptive.decompose,
-            &openai_body,
-        )
-    {
-        return *resp;
-    }
+    // reaches this absorption; an absorbed overflow is not rechecked
+    // either, because the recheck would refuse it again.
+    // A cold model with a straddling estimate is counted exactly once
+    // loaded (right after the admission below).
+    let recheck_prompt = if crate::adaptive::decompose_absorbs_refusal(
+        adaptive_mode,
+        state.cfg().adaptive.decompose,
+        &openai_body,
+    ) {
+        false
+    } else {
+        match crate::preflight::enforce_prompt_fits(&state, &model, &openai_body, eff).await {
+            Ok(needed) => needed,
+            Err(resp) => return *resp,
+        }
+    };
     let priority = Priority::from_header(
         headers
             .get("x-blazar-priority")
@@ -314,6 +319,12 @@ pub async fn messages(
         Ok(ok) => ok,
         Err(resp) => return *resp,
     };
+    if recheck_prompt
+        && let Err(resp) =
+            crate::preflight::recheck_prompt_fits(&state, &model, &openai_body, &engine).await
+    {
+        return *resp;
+    }
     // llama.cpp LoRA-variant ride (see proxy.rs::llamacpp_variant_lora):
     // `base+adapter` on the resident base child carries the per-request
     // `lora` field and the engine's own model name in the translated

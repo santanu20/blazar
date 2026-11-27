@@ -74,7 +74,12 @@ pub(crate) fn child_dial(endpoint: &blazar_core::Endpoint) -> (reqwest::Client, 
     }
 }
 
-pub fn resolve_draft_path(store: &Store, model: &str, spec_mode: &str) -> Option<String> {
+/// The store row of a model's catalog draft, when that draft is pulled.
+pub fn resolve_draft_row(
+    store: &Store,
+    model: &str,
+    spec_mode: &str,
+) -> Option<blazar_core::ModelRow> {
     let pair = blazar_core::catalog::pair_for_spec_mode(model, spec_mode)?;
     let (repo_part, file_part) = pair
         .draft_repo
@@ -87,7 +92,11 @@ pub fn resolve_draft_path(store: &Store, model: &str, spec_mode: &str) -> Option
             file => Some(file),
         },
     );
-    store.get_model(&draft_name).ok().flatten().map(|r| r.path)
+    blazar_core::store::row_or_warn("models.draft_path", store.get_model(&draft_name)).flatten()
+}
+
+pub fn resolve_draft_path(store: &Store, model: &str, spec_mode: &str) -> Option<String> {
+    resolve_draft_row(store, model, spec_mode).map(|r| r.path)
 }
 
 /// Which on-disk shape an engine lane can actually load as a speculative
@@ -125,6 +134,45 @@ pub enum DraftPick {
     /// Draft resolved to the main model's own file - a model cannot
     /// draft itself.
     SelfPaired(String),
+}
+
+/// Which setting put the projector on the GPU for a refused spawn - the
+/// lever the refusal names for taking it back off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectorLever {
+    /// The mmproj policy attached it; `skip` holds it back.
+    Policy,
+    /// An explicit `-mm` / `--mmproj` token in the model's extra args.
+    Explicit,
+}
+
+/// What a `MODEL_TOO_LARGE` refusal itemizes: the bytes the floor is made
+/// of, the budget it exceeded, and which levers apply to it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RefusedFloor<'a> {
+    pub name: &'a str,
+    /// The floor the gate charged - the number the verdict quotes.
+    pub floor: u64,
+    /// Model weights inside the floor.
+    pub weights: u64,
+    /// Projector bytes inside the floor (0 when it was held back).
+    pub projector: u64,
+    pub projector_lever: Option<ProjectorLever>,
+    /// Draft weights inside the floor (0 when none rode).
+    pub draft: u64,
+    /// sglang spec verify reserve inside the floor.
+    pub reserve: u64,
+    /// Host offload the floor was already reduced by.
+    pub host_offload: u64,
+    /// The floor covers both PD-disagg roles.
+    pub pair_charged: bool,
+    /// The spawn shards across this many cards.
+    pub spanning_ranks: Option<u32>,
+    /// RPC workers extend the budget the floor was judged against.
+    pub rpc_fleet: bool,
+    /// The budget the verdict compared against: the largest card, or the
+    /// summed pool for a sharded / fleet spawn.
+    pub budget: u64,
 }
 
 pub fn pick_draft(
@@ -1468,15 +1516,10 @@ fn pick_gpu(gpus: &[blazar_core::GpuInfo]) -> Option<(usize, bool)> {
     }
 }
 
-/// sdcpp twin of [`pick_gpu`]: choose the card from the ENGINE's own
-/// device census (registration-time `--list-devices`) and return its
-/// `--backend` token plus the display description. The CPU entry the
-/// census lists is not a placement candidate; `None` (empty census,
-/// CPU-only) leaves the profile on the blanket offload posture.
-fn pick_sd_backend_device(
-    devices: &[crate::engine::manifest::DeviceDesc],
-) -> Option<(String, String)> {
-    let gpus: Vec<blazar_core::GpuInfo> = devices
+/// The accelerator rows of an engine's own `--list-devices` census. The
+/// CPU entry the census lists is not a placement candidate.
+fn accelerator_rows(devices: &[crate::engine::manifest::DeviceDesc]) -> Vec<blazar_core::GpuInfo> {
+    devices
         .iter()
         .filter(|d| !d.name.eq_ignore_ascii_case("cpu"))
         .map(|d| blazar_core::GpuInfo {
@@ -1485,7 +1528,26 @@ fn pick_sd_backend_device(
             total_mib: d.total_mib,
             free_mib: d.free_mib,
         })
-        .collect();
+        .collect()
+}
+
+/// Whether an engine's device census is the llama.cpp `OpenVINO` build's.
+/// That build lists EVERY `OpenVINO` device as `OPENVINO<n>` - the CPU
+/// included, with the host RAM as its memory - and takes its device only
+/// from `GGML_OPENVINO_DEVICE`. Its rows name that variable's values: a
+/// `--device` token for any row but the selected one aborts the spawn.
+fn takes_device_from_env(devices: &[crate::engine::manifest::DeviceDesc]) -> bool {
+    !devices.is_empty() && devices.iter().all(|d| d.name.starts_with("OPENVINO"))
+}
+
+/// sdcpp twin of [`pick_gpu`]: choose the card from the ENGINE's own
+/// device census (registration-time `--list-devices`) and return its
+/// `--backend` token plus the display description. `None` (empty census,
+/// CPU-only) leaves the profile on the blanket offload posture.
+fn pick_sd_backend_device(
+    devices: &[crate::engine::manifest::DeviceDesc],
+) -> Option<(String, String)> {
+    let gpus = accelerator_rows(devices);
     let (idx, _) = pick_gpu(&gpus)?;
     Some((gpus[idx].name.clone(), gpus[idx].description.clone()))
 }
@@ -1735,24 +1797,31 @@ fn settle_report(
     post: &blazar_core::Hardware,
     device: Option<&str>,
 ) -> Option<(String, u64, u64)> {
-    let pre_free_of = |name: &str| {
+    // Only a card present in BOTH snapshots carries a delta. One the
+    // baseline never named has no "before" reading, and a zero delta
+    // would read as a child that holds no VRAM.
+    let baseline_free_of = |card: &blazar_core::GpuInfo| {
         pre.gpus
             .iter()
-            .find(|g| g.name == name)
-            .map_or(0, |g| g.free_mib)
+            .find(|g| g.name == card.name)
+            .map(|g| g.free_mib)
     };
-    // A named pick must exist in the AFTER snapshot (a card that vanished
-    // from the census reports garbage, not zero). Without a pick, report
-    // the card whose free VRAM dropped the most - the card the spawn
-    // plausibly landed on.
+    let matched: Vec<&blazar_core::GpuInfo> = post
+        .gpus
+        .iter()
+        .filter(|g| baseline_free_of(g).is_some())
+        .collect();
+    // A named pick must be among them (a card that vanished from the
+    // census reports garbage, not zero). Without a pick, report the card
+    // whose free VRAM dropped the most - the card the spawn plausibly
+    // landed on.
     let card = match device {
-        Some(name) => post.gpus.iter().find(|g| g.name == name)?,
-        None => post
-            .gpus
-            .iter()
-            .max_by_key(|g| pre_free_of(&g.name).saturating_sub(g.free_mib))?,
+        Some(name) => matched.into_iter().find(|g| g.name == name)?,
+        None => matched
+            .into_iter()
+            .max_by_key(|g| baseline_free_of(g).unwrap_or(0).saturating_sub(g.free_mib))?,
     };
-    let pre_free = pre_free_of(&card.name);
+    let pre_free = baseline_free_of(card)?;
     let taken = pre_free.saturating_sub(card.free_mib);
     let used_pct = ((card.total_mib.saturating_sub(card.free_mib)) * 100)
         .checked_div(card.total_mib)
@@ -2377,6 +2446,92 @@ fn argv_np(argv: &[String]) -> Option<u32> {
         .and_then(|w| w[1].parse::<u32>().ok())
 }
 
+/// (projector, draft) file bytes a child's argv actually carries - the
+/// charges the accuracy join mirrors. Projector: `-mm`/`--mmproj`
+/// (llama lanes). Draft: `--spec-draft-model` (llama) or
+/// `--speculative-draft-model-path` (sglang). A held-back file is not
+/// in the argv, so it charges 0 - exactly the gate's rule: charge what
+/// loads, not what exists on disk. Size comes from the file system at
+/// ps time; a vanished or unreadable file charges 0 and the row still
+/// reports the argv fact (the file DID ride).
+fn argv_riding_bytes(argv: &[String]) -> (u64, u64) {
+    let file_after = |flag: &str| {
+        argv.windows(2)
+            .find(|w| w[0] == flag)
+            .and_then(|w| std::fs::metadata(&w[1]).ok())
+            .map_or(0, |m| m.len())
+    };
+    let projector = ["-mm", "--mmproj"].into_iter().map(file_after).sum();
+    let draft = ["--spec-draft-model", "--speculative-draft-model-path"]
+        .into_iter()
+        .map(file_after)
+        .sum();
+    (projector, draft)
+}
+
+/// The speculation posture a live child's argv actually engages - the
+/// answer to "what is this child doing RIGHT NOW" when the configured
+/// mode says `auto` and only the spawn knows what auto chose. llama
+/// lanes carry `--spec-type` (`ngram-*` self-drafts, `draft-mtp*`
+/// embedded heads, everything else rides an external draft file via
+/// `--spec-draft-model`); sglang carries `--speculative-algorithm`
+/// with `--speculative-draft-model-path` for external drafts. No spec
+/// flag at all means the child decodes dense - that is a posture, not
+/// an absence of information.
+fn argv_spec_posture(argv: &[String]) -> String {
+    let flag_value = |flag: &str| argv.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
+    if let Some(kind) = flag_value("--spec-type") {
+        if kind.starts_with("ngram") {
+            return "n-gram".into();
+        }
+        if kind.starts_with("draft-mtp") {
+            return "mtp".into();
+        }
+        if argv.windows(2).any(|w| w[0] == "--spec-draft-model") {
+            return "draft".into();
+        }
+        return kind;
+    }
+    if argv
+        .windows(2)
+        .any(|w| w[0] == "--speculative-draft-model-path")
+    {
+        return "draft".into();
+    }
+    if let Some(alg) = flag_value("--speculative-algorithm") {
+        if alg.eq_ignore_ascii_case("ngram") {
+            return "n-gram".into();
+        }
+        return alg.to_lowercase();
+    }
+    "dense".into()
+}
+
+/// Value of a two-element flag (`--flag N`) in a child argv.
+fn argv_flag_u32(argv: &[String], flag: &str) -> Option<u32> {
+    argv.windows(2)
+        .find(|w| w[0] == flag)
+        .and_then(|w| w[1].parse::<u32>().ok())
+}
+
+/// Largest prompt, in tokens, one request may hand a child compiled with
+/// `argv`. A child with per-slot KV buffers bounds every request by
+/// `per_slot_ctx` (its ctx split over `-np`). A `--kv-unified` child
+/// keeps ONE buffer for all sequences, so a single prompt may use the
+/// whole pool (`--ctx-size`) unless `--kv-unified-per-slot` caps it
+/// (measured live on llama.cpp b12606: one 40k-token prompt is refused
+/// against a 32768 pool, two concurrent 20k prompts are both served).
+fn prompt_ctx_for(argv: &[String], per_slot_ctx: u32) -> u32 {
+    if !argv.iter().any(|a| a == "--kv-unified") {
+        return per_slot_ctx;
+    }
+    let pool = argv_flag_u32(argv, "--ctx-size").or_else(|| argv_flag_u32(argv, "-c"));
+    argv_flag_u32(argv, "--kv-unified-per-slot")
+        .or(pool)
+        .filter(|n| *n > 0)
+        .unwrap_or(per_slot_ctx)
+}
+
 /// Row for `blazar ps` / `/api/ps`.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PsRow {
@@ -2442,6 +2597,20 @@ pub struct PsRow {
     /// Model bytes on disk (0 in router mode - the front child serves
     /// many models and owns no single size).
     pub bytes: i64,
+    /// Projector bytes the child's argv actually carries (0 = held back
+    /// or none). The accuracy join charges what rides, not what exists
+    /// on disk - same rule as the admission gate.
+    pub projector_bytes: u64,
+    /// Draft weights the child's argv actually carries (0 = spawned
+    /// dense). Kept separate from `draft`, which is a display label;
+    /// this is the byte charge for the join.
+    pub draft_bytes: u64,
+    /// Speculation posture the child's argv engages right now
+    /// ("n-gram" | "mtp" | "draft" | "dense" | the raw spec type) -
+    /// what `auto` resolved to on this box, as spawned. Distinct from
+    /// `spec_mode`, which is the configured request. Router rows carry
+    /// "dense" (the front child owns no speculation of its own).
+    pub spec_effective: String,
     /// Prefix heat (computed under the INSTANCE key so replica rows
     /// carry their own warmth).
     pub heat: u64,
@@ -3297,6 +3466,34 @@ impl Supervisor {
         )
     }
 
+    /// J3 refusal text for a paged-experts spawn: the pinned store is
+    /// the memory that actually has to exist (upstream page-locks ALL
+    /// routed experts in host RAM), so the floor is named for it. K
+    /// does not shrink this number - only the quant, the rollback, or
+    /// freed RAM do - and the text says so instead of pointing at the
+    /// resident-K knob.
+    fn paged_host_refusal_teaching(
+        name: &str,
+        model_mib: u64,
+        avail_mib: u64,
+        committed_mib: u64,
+        need_mib: u64,
+        expert_mib: u64,
+    ) -> String {
+        format!(
+            "insufficient memory to load {name:?}: MemAvailable {avail_mib} MiB - {committed} \
+             MiB held by resident/in-flight loads = {effective} MiB effective, below the \
+             {need_mib} MiB floor (model {model_mib} MiB + a {expert_mib} MiB page-locked \
+             expert store - upstream pins ALL routed experts in host RAM regardless of the \
+             resident K). Use a smaller quant, free RAM (blazar ps / ollama stop), or roll the \
+             model back to the dense plan with paged_experts = false; disable this guard with \
+             spawn_mem_guard = false. This per-spawn host check precedes VRAM admission, so a \
+             starved box refuses here before any pair-fit verdict",
+            effective = avail_mib.saturating_sub(committed_mib),
+            committed = committed_mib,
+        )
+    }
+
     /// Capacity-eviction victim: the coldest evictable instance - zero
     /// in-flight, not the incoming key, and not pinned (overlay
     /// `pin = true`, A13). Ordering: session-pinned models LAST (R3 -
@@ -3457,6 +3654,172 @@ impl Supervisor {
             .map(|local| local.saturating_add(rpc_budget_bytes))
             .filter(|sum| *sum > 0);
         combined.filter(|sum| incoming_bytes > *sum)
+    }
+
+    /// The device budgets the admission gate judges a spawn of `name`
+    /// against on an empty box: the largest admissible card (a
+    /// single-card spawn) and the summed admissible pool (a sharded
+    /// spawn). Read-only; the explaining surfaces feed them to
+    /// [`blazar_core::profile::preview_device_admission`] so a predicted
+    /// refusal names the denominator the spawn returns.
+    #[must_use]
+    pub fn admission_budgets(&self, name: &str) -> blazar_core::profile::DeviceBudgets {
+        let mut budgets = blazar_core::profile::DeviceBudgets::default();
+        for card in self.admission_candidates(name) {
+            // A candidate the boot census does not know: fail open
+            // exactly like `largest_card_budget` and `impossible_floor`.
+            let Some(budget) = self.device_budget_bytes(&card) else {
+                return blazar_core::profile::DeviceBudgets::default();
+            };
+            budgets.largest = Some(budgets.largest.map_or(budget, |b| b.max(budget)));
+            budgets.pool = Some(budgets.pool.map_or(budget, |p| p.saturating_add(budget)));
+            budgets.cards += 1;
+        }
+        budgets.largest = budgets.largest.filter(|b| *b > 0);
+        budgets.pool = budgets.pool.filter(|p| *p > 0);
+        budgets
+    }
+
+    /// Human-readable `MODEL_TOO_LARGE` text. The first sentence stays the
+    /// stable prefix surfaces pin on (floor, denominator, "can never
+    /// change this"); what follows is the floor's itemization and only
+    /// the levers that move it. Live receipt 2026-11-27: "admission floor
+    /// 12.7 GiB ... lower the ctx/slots" refused a 5.2 GiB model - more
+    /// than half the floor was a 5.5 GiB draft the text never named, and
+    /// ctx/slots are not part of the floor at all. The gateway's
+    /// admission preview quotes the same text, so a predicted refusal
+    /// reads exactly like the one the spawn returns.
+    // One cohesive teaching, assembled start to finish: hence the
+    // length allowance.
+    #[allow(clippy::too_many_lines)]
+    #[must_use]
+    pub fn model_too_large_teaching(refused: &RefusedFloor<'_>) -> String {
+        #[allow(clippy::cast_precision_loss)] // display-only GiB rounding
+        let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+        let RefusedFloor {
+            name,
+            floor,
+            weights,
+            projector,
+            projector_lever,
+            draft,
+            reserve,
+            host_offload,
+            pair_charged,
+            spanning_ranks,
+            rpc_fleet,
+            budget,
+        } = *refused;
+        #[allow(clippy::cast_precision_loss)] // display-only GB rounding
+        let offload_note = if host_offload > 0 {
+            format!(" after {:.1} GB host offload", host_offload as f64 / 1e9)
+        } else {
+            String::new()
+        };
+        let pair_note = if pair_charged {
+            " (prefill+decode pair - both roles resident)"
+        } else {
+            ""
+        };
+        let denominator = if spanning_ranks.is_some() || rpc_fleet {
+            format!(
+                "every GPU budget combined ({:.1} GiB{})",
+                gib(budget),
+                if rpc_fleet {
+                    " incl. the rpc fleet"
+                } else {
+                    ""
+                }
+            )
+        } else {
+            format!("every GPU budget (largest card {:.1} GiB)", gib(budget))
+        };
+        let per_rank_note = spanning_ranks
+            .map(|n| {
+                #[allow(clippy::cast_precision_loss)]
+                let per_rank = gib(floor / u64::from(n));
+                format!(" even sharded across {n} cards ({per_rank:.1} GiB per rank)")
+            })
+            .unwrap_or_default();
+        // Adaptive units per term: a sub-GiB count reads exactly in MiB
+        // (the unit `blazar list` and the census print), so no term is
+        // rounded into a number other than the one it names. The
+        // standing charges come from the floor's own constants.
+        let mib = |b: u64| b / (1024 * 1024);
+        let size = |b: u64| {
+            if b >= 1024 * 1024 * 1024 {
+                format!("{:.1} GiB", gib(b))
+            } else {
+                format!("{} MiB", mib(b))
+            }
+        };
+        let mut terms = vec![format!("weights {}", size(weights))];
+        if projector > 0 {
+            terms.push(format!("projector {}", size(projector)));
+        }
+        if draft > 0 {
+            terms.push(format!("speculative draft {}", size(draft)));
+        }
+        terms.push(format!(
+            "KV floor {} MiB",
+            mib(blazar_core::profile::KV_UNIFIED_VRAM_FLOOR_BYTES)
+        ));
+        terms.push(format!(
+            "spawn overhead {} MiB",
+            mib(blazar_core::profile::spawn_overhead_bytes())
+        ));
+        let mut breakdown = format!("Floor = {}", terms.join(" + "));
+        if reserve > 0 {
+            let _ = write!(breakdown, " + {} spec verify reserve", size(reserve));
+        }
+        if host_offload > 0 {
+            #[allow(clippy::cast_precision_loss)]
+            let _ = write!(
+                breakdown,
+                " - {:.1} GB host offload",
+                host_offload as f64 / 1e9
+            );
+        }
+        if pair_charged {
+            breakdown.push_str(", x2 (prefill + decode roles)");
+        }
+        breakdown.push('.');
+        let mut levers = Vec::new();
+        if draft > 0 {
+            levers.push(format!(
+                "drop the {} speculative draft with spec = \"off\" (or \"auto\", which holds it \
+                 back on a card this small)",
+                size(draft)
+            ));
+        }
+        match projector_lever {
+            Some(ProjectorLever::Policy) => levers.push(format!(
+                "hold the {} projector back with model_overrides.\"{name}\".mmproj = \"skip\" \
+                 (text-only spawn; vision requests respawn with it)",
+                size(projector)
+            )),
+            Some(ProjectorLever::Explicit) => levers.push(format!(
+                "drop the explicit -mm projector arg ({})",
+                size(projector)
+            )),
+            None => {}
+        }
+        levers.push("use a smaller quant (`blazar fit`)".to_string());
+        levers.push(if rpc_fleet {
+            "serve on a larger card or add rpc workers".to_string()
+        } else {
+            "serve on a larger card".to_string()
+        });
+        if pair_charged {
+            levers.push("drop sglang.disagg_pair for a single instance".to_string());
+        }
+        format!(
+            "{name}: admission floor {:.1} GiB{offload_note}{pair_note} exceeds \
+             {denominator}{per_rank_note} even with the box empty - waiting for a slot can \
+             never change this. {breakdown} Levers that move this floor: {}.",
+            gib(floor),
+            levers.join("; ")
+        )
     }
 
     /// `spanning` = the spawn will SHARD across cards (sglang manual
@@ -3844,6 +4207,8 @@ impl Supervisor {
             ctx_train: None,
             pulled_at: 0,
             last_used_at: 0,
+
+            license: None,
         }
     }
 
@@ -4099,8 +4464,24 @@ impl Supervisor {
             _ => name,
         };
 
-        let key = self.replica_key(name, prefix);
-        let result = self.ensure_key_opts(&key, captive).await;
+        let mut key = self.replica_key(name, prefix);
+        let mut result = self.ensure_key_opts(&key, captive).await;
+        // A spilled request can land on a replica that cannot start (card
+        // full, crash loop). That must not fail a request the live first
+        // child can serve, so a later copy's failure retries on the base.
+        if let Err(error) = &result
+            && let Some(base) = Self::base_replica_key(&key)
+            && Self::replica_may_fall_back(error)
+            && self.instances.contains_key(&base)
+        {
+            tracing::warn!(
+                replica = %key,
+                error = %error,
+                "replica could not serve - falling back to the base replica"
+            );
+            key = base;
+            result = self.ensure_key_opts(&key, captive).await;
+        }
         // Best-effort affinity record: pin this prefix to the replica
         // that served it, so the next turn hits its warm cache.
         if let Some(pk) = prefix
@@ -4901,7 +5282,12 @@ impl Supervisor {
         }
         // (a2) Cache-aware coalesce: same system-prompt class, new
         // conversation -> the replica holding that prefix absorbs it
-        // instead of growing a cold child.
+        // instead of growing a cold child - also when its slots are busy:
+        // queueing on the warm holder beat spilling to a cold sibling in
+        // both regimes measured live on 2026-11-24 (an 8-deep burst: 0.84 s
+        // vs 1.9 s wall; a 24-deep burst: 1.51 s vs 2.58 s) because the
+        // sibling pays the model load plus an uncached prefill and then
+        // shares the same GPU.
         if let Some((key, _)) = scored {
             return key;
         }
@@ -4950,6 +5336,26 @@ impl Supervisor {
             }
         }
         least.map_or_else(|| format!("{name}#1"), |(key, _)| key)
+    }
+
+    /// The first copy of a replicated model (`m#2` and later -> `m#1`);
+    /// `None` for the base copy itself and for unreplicated keys, which
+    /// have nothing to fall back to.
+    fn base_replica_key(key: &str) -> Option<String> {
+        let (model, idx) = split_replica(key)?;
+        (idx >= 2).then(|| format!("{model}#1"))
+    }
+
+    /// Errors a spilled request can retry on the base replica. Identity
+    /// errors (model unknown, unsupported, fleet unreachable) would fail
+    /// there too, so they surface unchanged.
+    fn replica_may_fall_back(error: &SupervisionError) -> bool {
+        !matches!(
+            error,
+            SupervisionError::ModelNotFound(_)
+                | SupervisionError::UnsupportedModel(_)
+                | SupervisionError::RpcEndpointsUnreachable(_)
+        )
     }
 
     /// Load/wait core, keyed by INSTANCE key (model or model#N).
@@ -5477,6 +5883,8 @@ impl Supervisor {
         let path = self.dirs.run_dir().join(format!("{key}.apikey"));
         std::fs::write(&path, &secret)
             .map_err(|e| SupervisionError::Internal(anyhow!("write {}: {e}", path.display())))?;
+        // Owner-only bits are a unix concept; elsewhere the file keeps the
+        // ACL it inherited from the run directory.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -5622,6 +6030,7 @@ impl Supervisor {
                 loras: &loras,
                 draft_path: draft_path.as_deref(),
                 draft_gguf: None, // router preset: one child, no co-residency planning
+                draft_hold_note: None,
                 mmproj_path: m.mmproj_path.as_deref(),
                 components: &component_args(&m.components),
                 // router preset: every pulled model rides one child incl
@@ -5698,6 +6107,8 @@ impl Supervisor {
             ctx_train: None,
             pulled_at: 0,
             last_used_at: 0,
+
+            license: None,
         };
 
         let mut auth_keyfile: Option<std::path::PathBuf> = None;
@@ -5970,6 +6381,8 @@ impl Supervisor {
             ctx_train: None,
             pulled_at: 0,
             last_used_at: 0,
+
+            license: None,
         };
         let profile = blazar_core::Profile {
             argv: Vec::new(),
@@ -6768,7 +7181,10 @@ impl Supervisor {
         // immune, and without receipts the planner chain is unchanged.
         // Lane-aware draft classification needs the main model's own
         // path (self-pair detection) - one cheap store read.
-        let main_path: Option<String> = store.get_model(name).ok().flatten().map(|r| r.path);
+        let main_path: Option<String> =
+            blazar_core::store::row_or_warn("models.get", store.get_model(name))
+                .flatten()
+                .map(|r| r.path);
         if spec_mode == "auto" {
             let caps = engine.capabilities();
             if let Ok(receipts) = store.list_spec_receipts(name, &caps.tag) {
@@ -6826,7 +7242,9 @@ impl Supervisor {
         // unreadable header degrades to dense-only with a warn - it
         // must never block the spawn itself. sglang drafts are
         // safetensors dirs (eagle3 class): no GGUF header to read.
-        let draft_gguf = if engine.kind() == blazar_core::engine_kind::EngineKind::Sglang {
+        // `mut`: the capacity gate below may hold a resolved draft back
+        // (pair too heavy for every card) and clears it with the path.
+        let mut draft_gguf = if engine.kind() == blazar_core::engine_kind::EngineKind::Sglang {
             None
         } else {
             draft_path.as_deref().and_then(|p| {
@@ -6884,15 +7302,45 @@ impl Supervisor {
         // floor" while its real posture needed ~6 GiB), and the draft
         // pair loaded UNCOUNTED (oversubscribe risk). Other lanes keep
         // the dense floor. `j3`-prefixed facts feed the spawn-time
-        // guards below so they judge the same posture.
-        let mmproj_bytes = model
-            .mmproj_path
-            .as_deref()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map_or(0, |m| m.len());
+        // gates below so they judge the same posture.
         let row_weights = u64::try_from(model.bytes.max(0)).unwrap_or(u64::MAX);
-        let (incoming_bytes, sglang_offload_bytes, j3_draft_bytes) = if sglang_lane {
+        let vision_forced = key.ends_with("@vision");
+        let (
+            incoming_bytes,
+            sglang_offload_bytes,
+            j3_draft_bytes,
+            paged_host_pinned_bytes,
+            draft_rides,
+            charged_projector_bytes,
+            projector_lever,
+            reserve_bytes,
+        ) = if sglang_lane {
             let manifest = engine.capabilities();
+            // Projector: charge only what this lane's argv actually
+            // passes. The sglang emission never carries a projector
+            // flag, so a pulled mmproj charges 0 here - an
+            // unconditional charge refused runnable spawns for a file
+            // that was never going to load (same family as the
+            // non-sglang fix below). An explicit extra-args token or
+            // the @vision respawn still carries it.
+            let projector_bytes = blazar_core::profile::riding_projector(
+                &self.cfg(),
+                name,
+                &overlay,
+                model.mmproj_path.as_deref(),
+                vision_forced,
+                &manifest.flags,
+            )
+            .and_then(|p| std::fs::metadata(&p).ok())
+            .map_or(0, |m| m.len());
+            let projector_lever = match (
+                projector_bytes > 0,
+                blazar_core::profile::explicit_projector_arg(&self.cfg(), name, &overlay).is_some(),
+            ) {
+                (false, _) => None,
+                (true, true) => Some(ProjectorLever::Explicit),
+                (true, false) => Some(ProjectorLever::Policy),
+            };
             let (draft_dir, spec_engaged) = sglang_engaged_draft(
                 &tun_probe,
                 draft_path.as_deref(),
@@ -6917,9 +7365,10 @@ impl Supervisor {
             let reserve_bytes = u64::from(spec_engaged).saturating_mul(
                 blazar_core::profile::SGLANG_SPEC_DYNAMIC_RESERVE_MIB * 1024 * 1024,
             );
-            let standing = blazar_core::profile::admission_floor_bytes(row_weights, mmproj_bytes)
-                .saturating_add(draft_bytes)
-                .saturating_add(reserve_bytes);
+            let standing =
+                blazar_core::profile::admission_floor_bytes(row_weights, projector_bytes)
+                    .saturating_add(draft_bytes)
+                    .saturating_add(reserve_bytes);
             let largest_budget = self
                 .admission_candidates(name)
                 .iter()
@@ -6953,11 +7402,113 @@ impl Supervisor {
                 largest_budget,
                 cpu_offload_gb,
             );
-            (standing.saturating_sub(offload), offload, draft_bytes)
-        } else {
+            // E1 paged-experts mirror, geometry-level only. Admission
+            // itself stays EXACTLY classic: the offload derive above
+            // never refuses these spawns and the fit ladder owns K, so
+            // duplicating the split math here would only diverge. What
+            // the J3 host guard needs is the one number the classic
+            // posture never charges - the page-locked expert store a
+            // paged spawn pins (ALL routed experts, resident K or not).
+            // Engagement: manual `paged_experts = true` (the config
+            // layer already refused the invalid pairings) or the coarse
+            // auto mirror - standing over the full admission budget
+            // implies the tighter ceiling pool the ladder pages on.
+            // False negatives undercharge exactly as pre-feature;
+            // false positives overcharge conservatively.
+            let paged_host_pinned_bytes = {
+                let geom = blazar_core::hfmeta::moe_geometry(std::path::Path::new(&model.path));
+                let eligible = geom.is_some()
+                    && manifest.flags.contains("--enable-paged-experts")
+                    && manifest.flags.contains("--paged-experts-num-resident")
+                    && tun_probe.paged_experts != Some(false)
+                    && cpu_offload_gb.is_none_or(|gb| gb == 0.0)
+                    && !spec_engaged
+                    && tun_probe.tp_size.as_ref().is_none_or(|n| *n <= 1)
+                    && geom.as_ref().is_none_or(|g| {
+                        g.quant_method.as_deref().is_none_or(|m| {
+                            blazar_core::profile::SGLANG_PAGED_QUANT_METHODS.contains(&m)
+                        })
+                    });
+                if eligible && (tun_probe.paged_experts == Some(true) || standing > largest_budget)
+                {
+                    geom.map_or(0, |g| g.expert_weights_bytes)
+                } else {
+                    0
+                }
+            };
             (
-                blazar_core::profile::admission_floor_bytes(row_weights, mmproj_bytes),
+                standing.saturating_sub(offload),
+                offload,
+                draft_bytes,
+                paged_host_pinned_bytes,
+                spec_engaged,
+                projector_bytes,
+                projector_lever,
+                reserve_bytes,
+            )
+        } else {
+            // The gate charges only what this spawn loads: one
+            // derivation (`device_charge`) decides whether the resolved
+            // draft file rides and whether the projector is attached,
+            // from the same predicates the planner emits argv with. A
+            // draft file rides when compile will hand it to the engine
+            // as a separate draft model (catalog pair for the mode, not
+            // the main file, engine advertises the type) and the auto
+            // branch is not drafting from the GGUF's own MTP head
+            // instead. Charging a declined draft refused a runnable
+            // model: live receipt 2026-11-27, a 5.2 GiB model plus its
+            // 5.5 GiB catalog draft read as a 12.7 GiB floor on an 8 GiB
+            // card (MODEL_TOO_LARGE) while the planner would have run it
+            // dense.
+            let manifest = engine.capabilities();
+            let charge = blazar_core::profile::device_charge(&blazar_core::profile::SpawnLoad {
+                model_name: name,
+                spec_mode: &spec_mode,
+                model_path: &model.path,
+                draft_path: draft_path.as_deref(),
+                gguf: match meta_box.borrow_meta() {
+                    blazar_core::hfmeta::ModelMeta::Gguf(g) => Some(g),
+                    blazar_core::hfmeta::ModelMeta::Hf(_) => None,
+                },
+                config: &self.cfg(),
+                overlay: &overlay,
+                mmproj_path: model.mmproj_path.as_deref(),
+                mmproj_force: vision_forced,
+                supported_flags: &manifest.flags,
+                spec_types: &manifest.spec_types,
+            });
+            // Without this a spec pair is admitted as if it were dense:
+            // live receipt 2026-11-24, a 4B model with a 0.6B draft
+            // settled at 5970 MiB against a 3593 MiB floor.
+            let draft_bytes = charge.draft_bytes;
+            if draft_bytes > 0 {
+                tracing::info!(
+                    model = name,
+                    draft = draft_path.as_deref().unwrap_or_default(),
+                    draft_mib = draft_bytes / (1024 * 1024),
+                    "admission floor includes the speculative draft weights"
+                );
+            }
+            // The projector joins the floor only when this spawn passes
+            // `-mm`: `skip` / `lazy` hold a pulled projector back (the
+            // @vision respawn loads it later).
+            let projector_lever = match (charge.projector_bytes > 0, charge.projector_explicit) {
+                (false, _) => None,
+                (true, true) => Some(ProjectorLever::Explicit),
+                (true, false) => Some(ProjectorLever::Policy),
+            };
+            (
+                blazar_core::profile::spec_pair_floor_bytes(
+                    row_weights,
+                    charge.projector_bytes,
+                    draft_bytes,
+                ),
                 0,
+                draft_bytes,
+                0,
+                charge.draft_rides,
+                charge.projector_bytes,
+                projector_lever,
                 0,
             )
         };
@@ -6966,7 +7517,7 @@ impl Supervisor {
         // charging let each role pass its solo floor check and the
         // blocked second spawn then evicted its own sibling in a
         // ~26-30s loop on an 8 GiB card).
-        let (incoming_bytes, pair_charged) =
+        let (mut incoming_bytes, pair_charged) =
             self.pd_pair_admission_charge(key, name, incoming_bytes);
         let manual_tp = if sglang_lane {
             tun_probe.tp_size.filter(|n| *n > 1)
@@ -6994,55 +7545,9 @@ impl Supervisor {
             .filter(|g| !g.is_integrated())
             .map(|g| g.name.clone())
             .collect();
-        let spanning_ranks: Option<u32> = manual_tp
-            .or_else(|| {
-                (parallel_pins_unset
-                    && ((sglang_lane && census_budgets.len() >= 2)
-                        || (!sglang_lane
-                            && engine.kind() == blazar_core::engine_kind::EngineKind::LlamaCpp
-                            && census_budgets.len() >= 2)))
-                    .then(|| {
-                        // Empty-box verdict: census budgets, not measured
-                        // free - matches largest_card_budget's discipline.
-                        plan_auto_tp(&census_budgets, incoming_bytes)
-                    })
-                    .flatten()
-            })
-            .or_else(|| {
-                manual_split_spanning
-                    .then(|| u32::try_from(census_budgets.len().max(2)).unwrap_or(2))
-            })
-            .or_else(|| {
-                // mistral.rs spans by LAYER mapping, not equal shards:
-                // with --device-layers omitted the engine distributes
-                // layers itself (verified: `mistralrs serve --help`,
-                // "Omit for automatic device mapping"), and an uneven
-                // split is legal - so the summed pool is the criterion.
-                (!sglang_lane
-                    && engine.kind() == blazar_core::engine_kind::EngineKind::MistralRs
-                    && census_budgets.len() >= 2)
-                    .then(|| plan_mistralrs_sum_span(&census_budgets, incoming_bytes))
-                    .flatten()
-            });
-        let spanning = spanning_ranks.is_some();
-        // Per-spawn child env for SHARDING spawns only. Every
-        // non-spanning spawn gets an empty env - child env
-        // byte-identical to before this existed. Computed once per
-        // spawn call (fresh probe), not per retry attempt. The Vulkan
-        // path is llamacpp-only (its census names come from the
-        // llamacpp child's own enumeration) and requires a
-        // device-id-free argv: `--tensor-split` ratios and `--tp-size`
-        // carry no ids, but explicit device pins / main-gpu indices
-        // would be invalidated by the env's renumbering.
         let lane_allows_vk = engine.kind() == blazar_core::engine_kind::EngineKind::LlamaCpp;
         let argv_device_free = self.cfg().effective_devices(name).is_empty()
             && self.cfg().main_gpu == blazar_core::Config::default().main_gpu;
-        let spawn_env = spanning_spawn_env(
-            spanning_ranks,
-            &census_names,
-            lane_allows_vk,
-            argv_device_free,
-        );
         // RPC fleet pool (llamacpp lane, `rpc_servers` configured): the
         // child's placement pool extends beyond the local census, so the
         // fit verdicts below must judge the whole pool. Upstream
@@ -7097,7 +7602,84 @@ impl Supervisor {
                 "rpc worker unreachable at spawn planning - its VRAM is not counted"
             );
         }
-        loop {
+        // One verdict per posture. A resolved auto draft that NO card or
+        // pool can host next to the model is held back here - before the
+        // loop can evict a resident or refuse on its behalf - and the
+        // loop then judges the dense floor the spawn really runs (live
+        // receipt 2026-11-27: the pair floor refused a runnable 5.2 GiB
+        // model on an 8 GiB card while the planner would have run it
+        // dense; `spec = "auto"` never refuses a spawn). The check sits
+        // AHEAD of the cold-box break: an empty box skips the blocked
+        // probe, so a hold placed after it would only fire with a
+        // resident present. Typed modes keep their hard error instead.
+        let mut draft_rides = draft_rides;
+        let mut j3_draft_bytes = j3_draft_bytes;
+        let mut held_note: Option<String> = None;
+        let spanning_ranks = loop {
+            let spanning_ranks = manual_tp
+                .or_else(|| {
+                    (parallel_pins_unset
+                        && ((sglang_lane && census_budgets.len() >= 2)
+                            || (!sglang_lane
+                                && engine.kind()
+                                    == blazar_core::engine_kind::EngineKind::LlamaCpp
+                                && census_budgets.len() >= 2)))
+                        .then(|| {
+                            // Empty-box verdict: census budgets, not measured
+                            // free - matches largest_card_budget's discipline.
+                            plan_auto_tp(&census_budgets, incoming_bytes)
+                        })
+                        .flatten()
+                })
+                .or_else(|| {
+                    manual_split_spanning
+                        .then(|| u32::try_from(census_budgets.len().max(2)).unwrap_or(2))
+                })
+                .or_else(|| {
+                    // mistral.rs spans by LAYER mapping, not equal shards:
+                    // with --device-layers omitted the engine distributes
+                    // layers itself (verified: `mistralrs serve --help`,
+                    // "Omit for automatic device mapping"), and an uneven
+                    // split is legal - so the summed pool is the criterion.
+                    (!sglang_lane
+                        && engine.kind() == blazar_core::engine_kind::EngineKind::MistralRs
+                        && census_budgets.len() >= 2)
+                        .then(|| plan_mistralrs_sum_span(&census_budgets, incoming_bytes))
+                        .flatten()
+                });
+            let spanning = spanning_ranks.is_some();
+            if draft_rides
+                && !pair_charged
+                && spec_mode == "auto"
+                && j3_draft_bytes > 0
+                && let Some(cap) =
+                    self.impossible_floor(name, incoming_bytes, spanning, rpc_pool.budget_bytes)
+            {
+                let spec_type = blazar_core::catalog::pair_for_spec_mode(name, &spec_mode)
+                    .map_or("draft", |p| p.spec_type.as_str());
+                held_note = Some(blazar_core::profile::draft_hold_teaching(
+                    name,
+                    spec_type,
+                    row_weights / (1024 * 1024),
+                    j3_draft_bytes / (1024 * 1024),
+                    incoming_bytes / (1024 * 1024),
+                    cap / (1024 * 1024),
+                ));
+                tracing::warn!(
+                    model = name,
+                    draft = draft_path.as_deref().unwrap_or_default(),
+                    draft_mib = j3_draft_bytes / (1024 * 1024),
+                    floor_mib = incoming_bytes / (1024 * 1024),
+                    budget_mib = cap / (1024 * 1024),
+                    "spec=auto: draft held back - the pair can never fit this box; spawning dense"
+                );
+                incoming_bytes = incoming_bytes.saturating_sub(j3_draft_bytes);
+                j3_draft_bytes = 0;
+                draft_rides = false;
+                draft_path = None;
+                draft_gguf = None;
+                continue;
+            }
             let blocked =
                 self.admission_blocked(name, incoming_bytes, spanning, rpc_pool.budget_bytes);
             // A first-of-pair role is charged for BOTH roles (the pair
@@ -7108,7 +7690,7 @@ impl Supervisor {
             // half-loaded, and turn the refusal into a role-2
             // AllSlotsBusy instead of the pair teaching.
             if !Self::admission_probe_required(blocked, pair_charged) {
-                break;
+                break spanning_ranks;
             }
             // Impossible BEFORE eviction: a floor no card can ever hold
             // gets the same refusal verdict with or without bystanders,
@@ -7119,64 +7701,30 @@ impl Supervisor {
             // refuse fast only when even the combined cards cannot hold
             // it empty. Genuinely-evictable pressure keeps the
             // queueable AllSlotsBusy and the victim ladder below.
-            #[allow(clippy::cast_precision_loss)] // display-only GiB rounding
-            let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
-            let fleet_spanning = spanning || rpc_pool.budget_bytes > 0;
             if let Some(cap) =
                 self.impossible_floor(name, incoming_bytes, spanning, rpc_pool.budget_bytes)
             {
-                let per_rank_note = spanning_ranks.map(|n| {
-                    #[allow(clippy::cast_precision_loss)]
-                    let per_rank = gib(incoming_bytes / u64::from(n));
-                    format!(" even sharded across {n} cards ({per_rank:.1} GiB per rank)")
-                });
-                #[allow(clippy::cast_precision_loss)] // display-only GB rounding
-                let offload_note = if sglang_offload_bytes > 0 {
-                    format!(
-                        " after {:.1} GB host offload",
-                        sglang_offload_bytes as f64 / 1e9
-                    )
-                } else {
-                    String::new()
-                };
-                let pair_note = if pair_charged {
-                    " (prefill+decode pair - both roles resident)"
-                } else {
-                    ""
-                };
-                return Err(SupervisionError::ModelTooLarge(format!(
-                    "{name}: admission floor {:.1} GiB{}{} exceeds {}{} \
-                     even with the box empty - waiting for a slot can never change \
-                     this. Use a smaller quant (`blazar fit`), lower the ctx/slots, \
-                     or serve on a larger card{}",
-                    gib(incoming_bytes),
-                    offload_note,
-                    pair_note,
-                    if fleet_spanning {
-                        format!(
-                            "every GPU budget combined ({:.1} GiB{})",
-                            gib(cap),
-                            if rpc_pool.budget_bytes > 0 {
-                                " incl. the rpc fleet"
-                            } else {
-                                ""
-                            }
-                        )
-                    } else {
-                        format!("every GPU budget (largest card {:.1} GiB)", gib(cap))
-                    },
-                    per_rank_note.unwrap_or_default(),
-                    if pair_charged {
-                        ", or drop sglang.disagg_pair for a single instance"
-                    } else {
-                        ""
-                    },
-                )));
+                return Err(SupervisionError::ModelTooLarge(
+                    Self::model_too_large_teaching(&RefusedFloor {
+                        name,
+                        floor: incoming_bytes,
+                        weights: row_weights,
+                        projector: charged_projector_bytes,
+                        projector_lever,
+                        draft: j3_draft_bytes,
+                        reserve: reserve_bytes,
+                        host_offload: sglang_offload_bytes,
+                        pair_charged,
+                        spanning_ranks,
+                        rpc_fleet: rpc_pool.budget_bytes > 0,
+                        budget: cap,
+                    }),
+                ));
             }
             // Pair role 1 that fits an empty card: admit like the
             // empty-box exemption always did.
             if !blocked {
-                break;
+                break spanning_ranks;
             }
             match self.blocked_action(key, captive) {
                 BlockedAction::Evict(v) => {
@@ -7193,7 +7741,23 @@ impl Supervisor {
                     return Err(SupervisionError::AllSlotsBusy);
                 }
             }
-        }
+        };
+        let spanning = spanning_ranks.is_some();
+        // Per-spawn child env for SHARDING spawns only. Every
+        // non-spanning spawn gets an empty env - child env
+        // byte-identical to before this existed. Computed once per
+        // spawn call (fresh probe), not per retry attempt. The Vulkan
+        // path is llamacpp-only (its census names come from the
+        // llamacpp child's own enumeration) and requires a
+        // device-id-free argv: `--tensor-split` ratios and `--tp-size`
+        // carry no ids, but explicit device pins / main-gpu indices
+        // would be invalidated by the env's renumbering.
+        let spawn_env = spanning_spawn_env(
+            spanning_ranks,
+            &census_names,
+            lane_allows_vk,
+            argv_device_free,
+        );
 
         // Spawn-time memory guard (J3 + unified host ledger): below a
         // hard floor the mmap engine will thrash swap for minutes
@@ -7223,11 +7787,32 @@ impl Supervisor {
             });
             let model_mib = u64::try_from(model.bytes.max(0)).unwrap_or(u64::MAX) / (1024 * 1024);
             let offload_mib = sglang_offload_bytes / (1024 * 1024);
-            let need = blazar_core::profile::host_floor_mib(model_mib, offload_mib);
+            let expert_mib = paged_host_pinned_bytes / (1024 * 1024);
+            // Paged spawns charge the HIGHER of the classic and paged
+            // floors: never below the pre-feature floor (the classic
+            // posture may still be what the ladder picks), never blind
+            // to the page-locked store (the pinned bytes persist for
+            // the child's whole life; the dense slice streams).
+            let need = if expert_mib > 0 {
+                blazar_core::profile::host_floor_mib(model_mib, offload_mib).max(
+                    blazar_core::profile::paged_host_floor_mib(model_mib, expert_mib),
+                )
+            } else {
+                blazar_core::profile::host_floor_mib(model_mib, offload_mib)
+            };
             let committed_mib = self.host_committed_bytes() / (1024 * 1024);
             let effective = avail.saturating_sub(committed_mib);
             if effective < need {
-                return Err(SupervisionError::InsufficientMemory(
+                return Err(SupervisionError::InsufficientMemory(if expert_mib > 0 {
+                    Self::paged_host_refusal_teaching(
+                        name,
+                        model_mib,
+                        avail,
+                        committed_mib,
+                        need,
+                        expert_mib,
+                    )
+                } else {
                     Self::host_refusal_teaching(
                         name,
                         model_mib,
@@ -7235,8 +7820,8 @@ impl Supervisor {
                         committed_mib,
                         need,
                         offload_mib,
-                    ),
-                ));
+                    )
+                }));
             }
             // Pressure teach (P1 controller): once the reaper's pressure
             // state machine has armed, new spawns stop adding load while
@@ -7273,13 +7858,52 @@ impl Supervisor {
         // One fresh hardware probe serves both spawn-time decisions: the
         // J3 VRAM preflight and the LC2 auto GPU pick. The boot-time
         // snapshot can be stale (other engines came and went).
-        let wants_pick = self.cfg().effective_devices(name).is_empty()
+        let pick_candidates = self.cfg().effective_devices(name).is_empty()
             && self.hardware.gpus.len() > 1
             && manifest.flags.contains("--device");
+        let env_driven = takes_device_from_env(&manifest.devices);
+        let wants_pick = pick_candidates && !env_driven;
+        if pick_candidates && env_driven {
+            tracing::info!(
+                model = name,
+                "auto GPU pick skipped: this engine takes its device from GGML_OPENVINO_DEVICE, so its census rows are not --device targets"
+            );
+        }
+        // A `--device` token must be a name the ROUTED engine answers to.
+        // The planner census below is the global engine's view: a
+        // census-less lane falls back to system rows carrying vendor
+        // product strings, which llama.cpp aborts with "invalid device".
+        // So ask the routed engine itself, in its serving environment,
+        // and never guess a token for a lane that lists nothing.
+        let routed_devices: Option<Vec<crate::engine::manifest::DeviceDesc>> =
+            if wants_pick && routed_tag.is_some() {
+                match engine.enumerate_devices().await {
+                    Ok(listed) => Some(listed.unwrap_or_default()),
+                    Err(err) => {
+                        tracing::info!(
+                            model = name,
+                            error = %err,
+                            "auto GPU pick skipped: the routed engine device listing failed"
+                        );
+                        Some(Vec::new())
+                    }
+                }
+            } else {
+                None
+            };
         let fresh = if self.cfg().spawn_mem_guard && self.hardware.has_gpu() || wants_pick {
             Some(self.live_hardware())
         } else {
             None
+        };
+        // The settle report is a free-VRAM delta, so its baseline must
+        // come from the same census as the after-snapshot: the routed
+        // engine's. The planner snapshot above is taken with the daemon's
+        // global engine, which can name the cards differently.
+        let settle_base = match &fresh {
+            Some(pre) if self.engine.kind() == engine.kind() => Some(pre.clone()),
+            Some(_) => Some(Self::live_hardware_with(&engine)),
+            None => None,
         };
         // Spawn-time VRAM preflight (J3): warn when even the weights
         // the spawn keeps ON the GPU exceed free VRAM - for the sglang
@@ -7388,6 +8012,7 @@ impl Supervisor {
                 loras: &loras,
                 draft_path: draft_path.as_deref(),
                 draft_gguf: draft_gguf.as_ref(),
+                draft_hold_note: None,
                 mmproj_path: model.mmproj_path.as_deref(),
                 components: &component_args(&model.components),
                 // KV-estimate probe: policy-neutral (mirror the spawn's
@@ -7463,7 +8088,16 @@ impl Supervisor {
         // Spanning spawns cover every card by construction - a single
         // -card pick would scope every downstream estimate wrongly.
         if wants_pick && !spanning {
-            let hw = fresh.as_ref().unwrap_or(&self.hardware);
+            let system_hw = fresh.as_ref().unwrap_or(&self.hardware);
+            let routed_pool = routed_devices.as_ref().map(|listed| {
+                let mut pool = system_hw.clone();
+                pool.gpus = accelerator_rows(listed)
+                    .into_iter()
+                    .filter(|g| g.total_mib > 0)
+                    .collect();
+                pool
+            });
+            let hw = routed_pool.as_ref().unwrap_or(system_hw);
             if let Some((idx, skipped_integrated)) = pick_gpu(&hw.gpus) {
                 let best = &hw.gpus[idx];
                 let mut scoped = hw.clone();
@@ -7498,6 +8132,11 @@ impl Supervisor {
                         "integrated GPU {igpu} reported more free memory but was skipped (shared-RAM bandwidth); pin it explicitly with `devices` if intended"
                     );
                 }
+            } else if routed_devices.is_some() {
+                tracing::info!(
+                    model = name,
+                    "auto GPU pick skipped: the routed engine lists no accelerator of its own"
+                );
             }
         }
         // sdcpp placement vocabulary: sd-server has no --device flag -
@@ -7663,6 +8302,7 @@ impl Supervisor {
                 loras: &loras,
                 draft_path: draft_path.as_deref(),
                 draft_gguf: draft_gguf.as_ref(),
+                draft_hold_note: held_note.as_deref(),
                 mmproj_path: model.mmproj_path.as_deref(),
                 components: &component_args(&model.components),
                 // @vision respawn = caller demanded a projector-carrying
@@ -8161,7 +8801,7 @@ impl Supervisor {
                     // number, the bytes admission charges the
                     // weights-sum floor (the same pre-settle state that
                     // exists today).
-                    if let Some(pre) = fresh {
+                    if let Some(pre) = settle_base {
                         // Census with the spawn's (routed) engine: the
                         // settle report must probe the lane that actually
                         // serves, not the daemon's global one.
@@ -8197,6 +8837,11 @@ impl Supervisor {
                                         "card is over 95% committed after this load - expect KV pressure; consider kv quantization, a smaller quant (blazar fit), or freeing co-resident engines (blazar ps)"
                                     );
                                 }
+                            } else {
+                                tracing::warn!(
+                                    model = %model_name,
+                                    "spawn settle skipped: no card of the pre-spawn census matches the post-load one - admission keeps charging this child its weights floor"
+                                );
                             }
                         });
                     }
@@ -10516,6 +11161,25 @@ drop them from rpc_servers in config.toml",
         }
     }
 
+    /// Projector bytes the preload planner charges for a candidate:
+    /// policy-level derivation only - an explicit extra-args token or a
+    /// forced-vision respawn. The Attach arm needs the lane's flag
+    /// support, which only the spawn-side charge resolves, so it is
+    /// conservatively not charged here; the spawn's own admission
+    /// re-check under the instances lock owns the exact verdict.
+    fn policy_projector_bytes(&self, name: &str, row: &blazar_core::store::ModelRow) -> u64 {
+        blazar_core::profile::riding_projector(
+            &self.cfg(),
+            name,
+            &self.cfg().overlay_for(name),
+            row.mmproj_path.as_deref(),
+            false,
+            &std::collections::BTreeSet::new(),
+        )
+        .and_then(|p| std::fs::metadata(&p).ok())
+        .map_or(0, |m| m.len())
+    }
+
     /// LC1 predictive pre-loading: when exactly one model is resident
     /// and idle, and history says B reliably follows A, spawn B NOW so
     /// the user's next switch is warm instead of a cold start. Every
@@ -10583,12 +11247,8 @@ drop them from rpc_servers in config.toml",
             return;
         };
         let b_bytes = u64::try_from(row.bytes.max(0)).unwrap_or(u64::MAX);
-        let b_mmproj = row
-            .mmproj_path
-            .as_deref()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map_or(0, |m| m.len());
-        let b_floor = blazar_core::profile::admission_floor_bytes(b_bytes, b_mmproj);
+        let b_projector = self.policy_projector_bytes(&next, &row);
+        let b_floor = blazar_core::profile::admission_floor_bytes(b_bytes, b_projector);
         // Early-exit gates only (the spawn admission re-checks under the
         // instances lock; the fresh free-VRAM preflight below still owns
         // the co-residency verdict on live numbers). Both sides charge
@@ -11570,6 +12230,23 @@ drop them from rpc_servers in config.toml",
             .unwrap_or(4)
     }
 
+    /// In-flight ceiling for the gateway's admission gate. The gate parks
+    /// a request before routing it, so a model configured with `replicas`
+    /// children must be admitted up to `replicas x slot_cap`: with a
+    /// per-child ceiling the requests that would have reached the second
+    /// child never leave the queue.
+    #[must_use]
+    pub fn admission_ceiling(&self, model: &str) -> i64 {
+        let model = model_of_key(model);
+        let replicas = self
+            .cfg()
+            .overlay_for(model)
+            .replicas
+            .unwrap_or(1)
+            .clamp(1, MAX_REPLICAS);
+        self.slot_cap(model).saturating_mul(i64::from(replicas))
+    }
+
     /// Effective `deterministic_isolate` for a model (per-model override
     /// wins, else the global knob). The gateway consults this before
     /// deciding whether a temp-0 + seeded request takes the child
@@ -11729,6 +12406,18 @@ drop them from rpc_servers in config.toml",
         self.effective_cfg.get(model).map(|s| s.clone())
     }
 
+    /// Prompt limit (tokens) of the instance serving `model`: its live
+    /// slot ctx adjusted for the child's KV layout (`prompt_ctx_for`).
+    /// `None` while no compiled instance serves the model.
+    #[must_use]
+    pub fn prompt_ctx(&self, model: &str) -> Option<u32> {
+        self.instances.iter().find_map(|entry| {
+            let instance = entry.value();
+            (display_name_of_key(&instance.name) == model && instance.profile_ctx > 0)
+                .then(|| prompt_ctx_for(&instance.argv, instance.profile_ctx))
+        })
+    }
+
     /// ps rows for CLI/API.
     #[must_use]
     pub fn ps(&self) -> Vec<PsRow> {
@@ -11737,6 +12426,12 @@ drop them from rpc_servers in config.toml",
             .map(|e| {
                 let i = e.value();
                 let heat = self.heat_of(&i.name);
+                // What the child's argv actually carries - the join's
+                // charge, kept honest by the same rule as the gate.
+                let (projector_bytes, draft_bytes) = argv_riding_bytes(&i.argv);
+                // What the child's argv engages - the posture `auto`
+                // actually resolved to, not the configured mode.
+                let spec_effective = argv_spec_posture(&i.argv);
                 PsRow {
                     // Display keeps the `+lora` variant marker (dense vs
                     // adapted children must be distinguishable); heat,
@@ -11785,6 +12480,12 @@ drop them from rpc_servers in config.toml",
                     draft: i.draft.clone(),
                     pid: i.pid,
                     bytes: i.model.bytes,
+                    // What the child's argv actually carries - the join's
+                    // charge, kept honest by the same rule as the gate.
+                    projector_bytes,
+                    draft_bytes,
+                    // Posture the argv engages (what `auto` resolved to).
+                    spec_effective,
                     heat,
                     keep_alive_secs: i
                         .keep_until
@@ -13194,6 +13895,8 @@ mod routing_tests {
             ctx_train: None,
             pulled_at: 0,
             last_used_at: 0,
+
+            license: None,
         };
         store
             .upsert_model(&row("tower-model", tower_dir.to_str().unwrap(), None))
@@ -13256,6 +13959,8 @@ mod routing_tests {
                 ctx_train: None,
                 pulled_at: 0,
                 last_used_at: 0,
+
+                license: None,
             })
             .unwrap();
         let cfg = Config {
@@ -13399,6 +14104,8 @@ mod routing_tests {
                 ctx_train: None,
                 pulled_at: 0,
                 last_used_at: 0,
+
+                license: None,
             },
             profile_ctx: 8,
             capacity: blazar_core::profile::CapacityStatus::Compiled,
@@ -13990,6 +14697,8 @@ mod routing_tests {
                 ctx_train: None,
                 pulled_at: 0,
                 last_used_at: 0,
+
+                license: None,
             })
             .unwrap();
         // No engines installed: routing stays global/indeterminate -
@@ -14106,6 +14815,8 @@ mod routing_tests {
                 ctx_train: None,
                 pulled_at: 0,
                 last_used_at: 0,
+
+                license: None,
             })
             .unwrap();
         // No engines installed: routing stays global/indeterminate -
@@ -14683,6 +15394,68 @@ mod routing_tests {
         assert!(pick_sd_backend_device(&[]).is_none());
     }
 
+    /// The rows a `--device` pick may draw from: every accelerator the
+    /// engine's census names, with its memory numbers untouched, and no
+    /// CPU entry (llama.cpp rejects `--device CPU` outright).
+    #[test]
+    fn unit__accelerator_rows__cpu_row_is_not_an_accelerator() {
+        let devs = vec![
+            crate::engine::manifest::DeviceDesc {
+                name: "cpu".into(),
+                description: "STUB CPU".into(),
+                total_mib: 64_000,
+                free_mib: 60_000,
+            },
+            crate::engine::manifest::DeviceDesc {
+                name: "CUDA1".into(),
+                description: "NVIDIA GeForce RTX 4070 Laptop GPU".into(),
+                total_mib: 7_807,
+                free_mib: 6_709,
+            },
+        ];
+        let rows = accelerator_rows(&devs);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "CUDA1");
+        assert_eq!(rows[0].description, "NVIDIA GeForce RTX 4070 Laptop GPU");
+        assert_eq!((rows[0].total_mib, rows[0].free_mib), (7_807, 6_709));
+        assert_eq!(accelerator_rows(&[]), [] as [blazar_core::GpuInfo; 0]);
+    }
+
+    /// The `OpenVINO` build is the one engine whose device comes from an
+    /// environment variable: its census rows are the menu for that
+    /// variable, not `--device` targets.
+    #[test]
+    fn unit__takes_device_from_env__only_an_all_openvino_census() {
+        let row = |name: &str, description: &str| crate::engine::manifest::DeviceDesc {
+            name: name.into(),
+            description: description.into(),
+            total_mib: 1,
+            free_mib: 1,
+        };
+        let openvino = vec![
+            row(
+                "OPENVINO0",
+                "GGML_OPENVINO_DEVICE=CPU (selected) - stub cpu",
+            ),
+            row("OPENVINO1", "GGML_OPENVINO_DEVICE=GPU - stub gpu"),
+        ];
+        assert!(takes_device_from_env(&openvino));
+        assert!(!takes_device_from_env(&[
+            row("CUDA0", "NVIDIA GeForce RTX 4070 Laptop GPU"),
+            row("CUDA1", "NVIDIA GeForce RTX 4090"),
+        ]));
+        assert!(!takes_device_from_env(&[
+            row("Vulkan0", "stub igpu"),
+            row("Vulkan1", "stub dgpu"),
+        ]));
+        // A mixed census is not that build: its tokens must still be placed.
+        assert!(!takes_device_from_env(&[
+            row("OPENVINO0", "stub"),
+            row("CUDA0", "stub"),
+        ]));
+        assert!(!takes_device_from_env(&[]));
+    }
+
     fn dual_gpu_sup() -> (Supervisor, tempfile::TempDir) {
         let bus = EventBus::default();
         let root = tempfile::TempDir::new().unwrap();
@@ -14803,6 +15576,171 @@ mod routing_tests {
         sup.instances.insert("big0".to_string(), big0);
         assert!(sup.admission_blocked("other", mib(9_000), false, 0));
         assert!(sup.largest_card_budget("other", mib(9_000)).is_some());
+    }
+
+    /// Live receipt 2026-11-27: a 5.2 GiB model was refused with "admission
+    /// floor 12.7 GiB ... lower the ctx/slots". More than half that floor
+    /// was a 5.5 GiB speculative draft the message never named, and ctx and
+    /// slots are not part of the floor at all. The refusal must show what
+    /// the floor is made of and suggest only levers that move it.
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__model_too_large_teaching__breakdown_and_levers_name_the_real_culprit() {
+        let mib = |m: u64| m * 1024 * 1024;
+        let msg = Supervisor::model_too_large_teaching(&RefusedFloor {
+            name: "qwen3.5-9b",
+            floor: mib(13_053),
+            weights: mib(5_366),
+            projector: mib(879),
+            draft: mib(5_596),
+            reserve: 0,
+            host_offload: 0,
+            projector_lever: Some(ProjectorLever::Policy),
+            pair_charged: false,
+            spanning_ranks: None,
+            rpc_fleet: false,
+            budget: mib(8_188),
+        });
+        assert!(
+            msg.starts_with(
+                "qwen3.5-9b: admission floor 12.7 GiB exceeds every GPU budget (largest card \
+                 8.0 GiB) even with the box empty - waiting for a slot can never change this."
+            ),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(
+                "weights 5.2 GiB + projector 879 MiB + speculative draft 5.5 GiB + KV floor \
+                 512 MiB + spawn overhead 700 MiB"
+            ),
+            "{msg}"
+        );
+        assert!(msg.contains("spec = \"off\""), "{msg}");
+        assert!(msg.contains("mmproj = \"skip\""), "{msg}");
+        assert!(
+            msg.contains("blazar fit") && msg.contains("larger card"),
+            "{msg}"
+        );
+        assert!(
+            !msg.contains("ctx/slots"),
+            "ctx and slots are not in the floor: {msg}"
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__model_too_large_teaching__dense_sharded_and_pair_variants() {
+        let mib = |m: u64| m * 1024 * 1024;
+        let dense = RefusedFloor {
+            name: "big",
+            floor: mib(9_000),
+            weights: mib(7_800),
+            projector: 0,
+            draft: 0,
+            reserve: 0,
+            host_offload: 0,
+            projector_lever: None,
+            pair_charged: false,
+            spanning_ranks: None,
+            rpc_fleet: false,
+            budget: mib(8_188),
+        };
+        let msg = Supervisor::model_too_large_teaching(&dense);
+        assert!(
+            msg.starts_with(
+                "big: admission floor 8.8 GiB exceeds every GPU budget (largest card 8.0 GiB)"
+            ),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("Floor = weights 7.6 GiB + KV floor 512 MiB + spawn overhead 700 MiB."),
+            "{msg}"
+        );
+        for absent in ["projector", "speculative draft", "spec =", "mmproj"] {
+            assert!(
+                !msg.contains(absent),
+                "no {absent} term or lever for a dense refusal: {msg}"
+            );
+        }
+
+        let sharded = RefusedFloor {
+            floor: mib(18_000),
+            spanning_ranks: Some(2),
+            budget: mib(16_376),
+            ..dense
+        };
+        let msg = Supervisor::model_too_large_teaching(&sharded);
+        assert!(
+            msg.contains("exceeds every GPU budget combined (16.0 GiB) even sharded across 2 cards (8.8 GiB per rank)"),
+            "{msg}"
+        );
+
+        let fleet = RefusedFloor {
+            rpc_fleet: true,
+            budget: mib(24_376),
+            ..sharded
+        };
+        let msg = Supervisor::model_too_large_teaching(&fleet);
+        assert!(
+            msg.contains(
+                "exceeds every GPU budget combined (23.8 GiB incl. the rpc fleet) even sharded \
+                 across 2 cards (8.8 GiB per rank)"
+            ),
+            "{msg}"
+        );
+
+        // PD pair: the first role carries both floors, each already
+        // reduced by its host offload.
+        let role_standing = mib(7_800 + 512 + 700 + 256);
+        let pair = RefusedFloor {
+            name: "prefill",
+            floor: 2 * (role_standing - 2_000_000_000),
+            pair_charged: true,
+            host_offload: 2_000_000_000,
+            reserve: mib(256),
+            ..dense
+        };
+        let msg = Supervisor::model_too_large_teaching(&pair);
+        assert!(
+            msg.contains("admission floor 14.4 GiB after 2.0 GB host offload (prefill+decode pair - both roles resident) exceeds"),
+            "{msg}"
+        );
+        assert!(msg.contains("x2"), "{msg}");
+        assert!(msg.contains("+ 256 MiB spec verify reserve"), "{msg}");
+        assert!(
+            msg.contains("drop sglang.disagg_pair for a single instance"),
+            "{msg}"
+        );
+    }
+
+    /// The auto-mode hold is a ledger decision, not a guess: the pair floor
+    /// is impossible on the same `impossible_floor` verdict the refusal
+    /// uses, and the dense floor that remains is judged by the ordinary
+    /// admission loop afterwards.
+    #[tokio::test]
+    #[allow(non_snake_case)]
+    async fn unit__auto_draft_hold__pair_impossible_dense_fits_on_the_real_ledger() {
+        let mib = |m: u64| m * 1024 * 1024;
+        let (sup, _root) = gpu_sup();
+        let model = mib(5_366);
+        let draft = mib(5_596);
+        let pair = blazar_core::profile::spec_pair_floor_bytes(model, 0, draft);
+        let dense = blazar_core::profile::spec_pair_floor_bytes(model, 0, 0);
+        assert_eq!(
+            sup.impossible_floor("qwen3.5-9b", pair, false, 0),
+            Some(mib(8_188)),
+            "the pair can never fit an 8 GiB card"
+        );
+        assert_eq!(
+            sup.impossible_floor("qwen3.5-9b", dense, false, 0),
+            None,
+            "dense fits an empty card"
+        );
+        assert!(!sup.admission_blocked("qwen3.5-9b", dense, false, 0));
+        // A roomy card keeps the pair: nothing to hold.
+        let gpus = vec![gpu("RTX 5090", "NVIDIA GeForce RTX 5090", 32_000, 32_000)];
+        let (roomy, _root) = gpu_sup_with(gpus, Config::default());
+        assert_eq!(roomy.impossible_floor("qwen3.5-9b", pair, false, 0), None);
     }
 
     #[test]
@@ -15279,6 +16217,30 @@ mod routing_tests {
 
     #[tokio::test]
     #[allow(non_snake_case)]
+    async fn unit__paged_host_refusal_teaching__names_the_pinned_expert_store() {
+        // A paged-experts refusal names the page-locked store (the
+        // memory the spawn actually pins) and the knobs that shrink it -
+        // lowering K helps VRAM, not the pinned store, so the honest
+        // levers are the quant, the rollback, and freeing RAM.
+        let t = Supervisor::paged_host_refusal_teaching(
+            "qwen3-30b-a3b",
+            15_500,
+            3_000,
+            500,
+            6_512,
+            7_800,
+        );
+        assert!(t.contains("MemAvailable 3000 MiB"));
+        assert!(t.contains("500 MiB held by resident/in-flight loads"));
+        assert!(t.contains("2500 MiB effective"));
+        assert!(t.contains("6512 MiB floor"));
+        assert!(t.contains("7800 MiB page-locked expert store"));
+        assert!(t.contains("paged_experts = false"));
+        assert!(t.contains("spawn_mem_guard = false"));
+    }
+
+    #[tokio::test]
+    #[allow(non_snake_case)]
     async fn unit__coresidency__counts_resident_by_backend_id_not_label() {
         let mib = |m: u64| m * 1024 * 1024;
         let (sup, _root) = dual_gpu_sup();
@@ -15412,6 +16374,8 @@ mod routing_tests {
                 ctx_train: None,
                 pulled_at: 0,
                 last_used_at: 0,
+
+                license: None,
             },
             profile_ctx: 8,
             capacity: blazar_core::profile::CapacityStatus::Compiled,
@@ -15720,6 +16684,8 @@ mod routing_tests {
             ctx_train: None,
             pulled_at: 0,
             last_used_at: 0,
+
+            license: None,
         };
         // Dir row with a stale frozen size: planning sees the disk truth.
         let dir_row = row("stale.d", root.display().to_string(), 1024);
@@ -15761,6 +16727,104 @@ mod routing_tests {
         );
     }
 
+    #[test]
+    fn unit__argv_riding_bytes__charges_only_files_the_argv_carries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mk = |name: &str, len: u64| {
+            let p = tmp.path().join(name);
+            std::fs::File::create(&p).unwrap().set_len(len).unwrap();
+            p.display().to_string()
+        };
+        let projector = mk("proj.gguf", 3 * 1024 * 1024);
+        let draft = mk("draft.gguf", 5 * 1024 * 1024);
+        let argv = |pairs: &[(&str, String)]| -> Vec<String> {
+            pairs
+                .iter()
+                .flat_map(|(flag, val)| vec![(*flag).to_string(), val.clone()])
+                .collect()
+        };
+        // Held back: neither file rides, nothing charges.
+        let (p, d) = argv_riding_bytes(&argv(&[]));
+        assert_eq!((p, d), (0, 0));
+        // Projector rides via -mm, draft via the llama flag.
+        let (p, d) = argv_riding_bytes(&argv(&[
+            ("-mm", projector.clone()),
+            ("--spec-draft-model", draft.clone()),
+        ]));
+        assert_eq!((p, d), (3 * 1024 * 1024, 5 * 1024 * 1024));
+        // sglang's draft flag charges too; a vanished file still reports
+        // the argv fact, at 0 bytes (the row says what rode, not what
+        // the size was supposed to be).
+        let (p, d) = argv_riding_bytes(&argv(&[
+            ("--speculative-draft-model-path", draft),
+            (
+                "--mmproj",
+                tmp.path().join("gone.gguf").display().to_string(),
+            ),
+        ]));
+        assert_eq!((p, d), (0, 5 * 1024 * 1024));
+    }
+
+    #[test]
+    fn unit__argv_spec_posture__reads_the_engaged_posture_off_the_argv() {
+        let argv = |pairs: &[(&str, &str)]| -> Vec<String> {
+            pairs
+                .iter()
+                .flat_map(|(flag, val)| vec![(*flag).to_string(), (*val).to_string()])
+                .collect()
+        };
+        // No spec flag at all: the child decodes dense - a posture, not
+        // an unknown.
+        assert_eq!(argv_spec_posture(&argv(&[])), "dense");
+        // llama n-gram self-draft (what `auto` falls back to when the
+        // pair can never fit) and its typed variants.
+        assert_eq!(
+            argv_spec_posture(&argv(&[("--spec-type", "ngram-simple")])),
+            "n-gram"
+        );
+        assert_eq!(
+            argv_spec_posture(&argv(&[("--spec-type", "ngram-map-k4v")])),
+            "n-gram"
+        );
+        // Embedded MTP head: rides inside the weights, no draft file.
+        assert_eq!(
+            argv_spec_posture(&argv(&[("--spec-type", "draft-mtp")])),
+            "mtp"
+        );
+        assert_eq!(
+            argv_spec_posture(&argv(&[("--spec-type", "draft-mtp-adaptive")])),
+            "mtp"
+        );
+        // External draft lanes: the posture is "draft"; the file name is
+        // already displayed by the row's `draft` field.
+        assert_eq!(
+            argv_spec_posture(&argv(&[
+                ("--spec-type", "draft-eagle3"),
+                ("--spec-draft-model", "/models/draft.gguf"),
+            ])),
+            "draft"
+        );
+        // sglang: NGRAM (either case) folds to the same posture; other
+        // algorithms pass through lowercased; the external draft flag
+        // dominates the algorithm label when both ride.
+        assert_eq!(
+            argv_spec_posture(&argv(&[("--speculative-algorithm", "NGRAM")])),
+            "n-gram"
+        );
+        assert_eq!(
+            argv_spec_posture(&argv(&[(
+                "--speculative-draft-model-path",
+                "/models/draft.safetensors"
+            )])),
+            "draft"
+        );
+        // An unknown future spec type reports itself, never a guess.
+        assert_eq!(
+            argv_spec_posture(&argv(&[("--spec-type", "medusa")])),
+            "medusa"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn unit__resolve_draft_path__untyped_typed_and_none() {
@@ -15796,6 +16860,8 @@ mod routing_tests {
             ctx_train: None,
             pulled_at: 0,
             last_used_at: 0,
+
+            license: None,
         };
         store
             .upsert_model(&row("qwen3-0.6b", "/models/qwen3-0.6b-q4_0.gguf"))
@@ -16242,6 +17308,8 @@ mod routing_tests {
             ctx_train: None,
             pulled_at: 0,
             last_used_at: 0,
+
+            license: None,
         };
         let overlay = blazar_core::config::ModelOverride::default();
 
@@ -16311,6 +17379,8 @@ mod routing_tests {
             ctx_train: None,
             pulled_at: 0,
             last_used_at: 0,
+
+            license: None,
         };
         sup.capability_pins
             .lock()
@@ -16783,6 +17853,8 @@ mod routing_tests {
                 ctx_train: None,
                 pulled_at: 0,
                 last_used_at: 0,
+
+                license: None,
             })
             .unwrap();
         let (mut inst, ph) = fake_instance("m", InstanceState::Ready, 2);
@@ -17337,6 +18409,8 @@ mod routing_tests {
                 ctx_train: None,
                 pulled_at: 0,
                 last_used_at: 0,
+
+                license: None,
             })
             .unwrap();
         let (mut inst, ph) = fake_instance("m", InstanceState::Ready, 0);
@@ -17417,6 +18491,8 @@ mod routing_tests {
                 ctx_train: None,
                 pulled_at: 0,
                 last_used_at: 0,
+
+                license: None,
             })
             .unwrap();
         let (mut inst, ph) = fake_instance("m", InstanceState::Ready, 0);
@@ -18082,6 +19158,143 @@ mod routing_tests {
         kill_all(&[pa, pb]);
     }
 
+    #[tokio::test]
+    async fn unit__replica_key__full_class_holder__still_takes_the_class() {
+        let sup = routing_sup(3);
+        let (a, pa) = fake_instance("m#1", InstanceState::Ready, 1);
+        let (b, pb) = fake_instance("m#2", InstanceState::Ready, 0);
+        sup.instances.insert("m#1".into(), a);
+        sup.instances.insert("m#2".into(), b);
+        sup.sys_rings
+            .entry("m#1".to_string())
+            .or_default()
+            .push_back(100);
+        // The class holder's one decode slot is taken and a sibling idles,
+        // yet the conversation stays with the warm holder: measured live
+        // on 2026-11-24, the cold sibling's load and uncached prefill cost
+        // more than queueing here.
+        assert_eq!(
+            sup.replica_key(
+                "m",
+                Some(PrefixKey {
+                    sys: 100,
+                    convo: 999
+                })
+            ),
+            "m#1"
+        );
+        kill_all(&[pa, pb]);
+    }
+
+    #[tokio::test]
+    async fn unit__replica_key__full_class_holder__does_not_grow_a_cold_sibling() {
+        let sup = routing_sup(3);
+        let (a, pa) = fake_instance("m#1", InstanceState::Ready, 1);
+        sup.instances.insert("m#1".into(), a);
+        sup.sys_rings
+            .entry("m#1".to_string())
+            .or_default()
+            .push_back(100);
+        assert_eq!(
+            sup.replica_key(
+                "m",
+                Some(PrefixKey {
+                    sys: 100,
+                    convo: 999
+                })
+            ),
+            "m#1"
+        );
+        kill_all(&[pa]);
+    }
+
+    #[tokio::test]
+    async fn unit__replica_key__every_replica_full__joins_the_class_holder() {
+        let sup = routing_sup(2);
+        let (a, pa) = fake_instance("m#1", InstanceState::Ready, 1);
+        let (b, pb) = fake_instance("m#2", InstanceState::Ready, 1);
+        sup.instances.insert("m#1".into(), a);
+        sup.instances.insert("m#2".into(), b);
+        sup.sys_rings
+            .entry("m#1".to_string())
+            .or_default()
+            .push_back(100);
+        assert_eq!(
+            sup.replica_key(
+                "m",
+                Some(PrefixKey {
+                    sys: 100,
+                    convo: 999
+                })
+            ),
+            "m#1"
+        );
+        kill_all(&[pa, pb]);
+    }
+
+    #[tokio::test]
+    async fn unit__replica_key__holder_room_follows_the_child_slot_count() {
+        let sup = routing_sup(2);
+        let (mut a, pa) = fake_instance("m#1", InstanceState::Ready, 1);
+        Arc::get_mut(&mut a).expect("unique instance handle").argv =
+            vec!["llama-server".into(), "-np".into(), "2".into()];
+        let (b, pb) = fake_instance("m#2", InstanceState::Ready, 0);
+        sup.instances.insert("m#1".into(), a);
+        sup.instances.insert("m#2".into(), b);
+        sup.sys_rings
+            .entry("m#1".to_string())
+            .or_default()
+            .push_back(100);
+        // One of two decode slots busy: the warm system prompt still wins.
+        assert_eq!(
+            sup.replica_key(
+                "m",
+                Some(PrefixKey {
+                    sys: 100,
+                    convo: 999
+                })
+            ),
+            "m#1"
+        );
+        kill_all(&[pa, pb]);
+    }
+
+    #[tokio::test]
+    async fn unit__admission_ceiling__single_child_keeps_slot_cap() {
+        let sup = routing_sup(1);
+        assert_eq!(sup.admission_ceiling("m"), sup.slot_cap("m"));
+        kill_all(&[]);
+    }
+
+    #[tokio::test]
+    async fn unit__admission_ceiling__replicas_multiply_the_ceiling() {
+        let sup = routing_sup(2);
+        assert_eq!(sup.admission_ceiling("m"), sup.slot_cap("m") * 2);
+        assert_eq!(sup.admission_ceiling("m#1"), sup.slot_cap("m") * 2);
+        kill_all(&[]);
+    }
+
+    #[test]
+    fn unit__replica_fallback__only_non_base_replicas_fall_back() {
+        assert_eq!(Supervisor::base_replica_key("m#2").as_deref(), Some("m#1"));
+        assert_eq!(Supervisor::base_replica_key("m#1"), None);
+        assert_eq!(Supervisor::base_replica_key("m"), None);
+        for retryable in [
+            SupervisionError::ModelTooLarge("card full".into()),
+            SupervisionError::AllSlotsBusy,
+            SupervisionError::ModelLoadTimeout("m#2".into()),
+        ] {
+            assert!(Supervisor::replica_may_fall_back(&retryable));
+        }
+        for identity in [
+            SupervisionError::ModelNotFound("m".into()),
+            SupervisionError::UnsupportedModel("m".into()),
+            SupervisionError::RpcEndpointsUnreachable("worker".into()),
+        ] {
+            assert!(!Supervisor::replica_may_fall_back(&identity));
+        }
+    }
+
     // ---- LC2 discrete-first auto pick + card-scoped pressure ----------
 
     const MIB: u64 = 1024 * 1024;
@@ -18278,6 +19491,29 @@ mod routing_tests {
         let pre = hw_of(vec![gpu("dg", "NVIDIA A", 8_000, 7_000)]);
         let post = hw_of(Vec::new());
         assert!(settle_report(&pre, &post, Some("dg")).is_none());
+    }
+
+    #[test]
+    fn unit__settle_report__card_missing_from_the_baseline_is_none() {
+        // The baseline comes from one census and the after-snapshot from
+        // another, and the two may name the same card differently (driver
+        // name vs index label). A card the baseline never saw has no
+        // free-VRAM delta: reporting zero would read as "this child holds
+        // no VRAM" and let the capacity gate over-admit.
+        let pre = hw_of(vec![gpu(
+            "NVIDIA GeForce RTX 4070 Laptop GPU",
+            "NVIDIA GeForce RTX 4070 Laptop GPU",
+            8_188,
+            6_000,
+        )]);
+        let post = hw_of(vec![gpu(
+            "CUDA0",
+            "NVIDIA GeForce RTX 4070 Laptop GPU",
+            8_188,
+            1_000,
+        )]);
+        assert!(settle_report(&pre, &post, Some("CUDA0")).is_none());
+        assert!(settle_report(&pre, &post, None).is_none());
     }
 
     #[test]
@@ -19057,7 +20293,7 @@ mod routing_tests {
         std::fs::write(sup.dirs.config_file(), "idle_timeout_secs = 600\n").unwrap();
         let emptied = sup.reload_config_now().expect("valid file must apply");
         assert!(emptied.keys_changed, "keys removed -> hot-swap required");
-        assert!(sup.cfg().keys.is_empty());
+        assert_eq!(sup.cfg().keys, [] as [blazar_core::ApiKey; 0]);
     }
 
     #[tokio::test]
@@ -19433,6 +20669,8 @@ mod routing_tests {
                 ctx_train: None,
                 pulled_at: 1,
                 last_used_at: 1,
+
+                license: None,
             })
             .expect("model row");
         drop(store);
@@ -19527,5 +20765,51 @@ mod spawn_failure_tests {
             .to_string();
         assert!(msg.contains("load cancelled"), "{msg}");
         assert!(msg.contains("(from m1)"), "{msg}");
+    }
+}
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod prompt_ctx_tests {
+    use super::{argv_flag_u32, prompt_ctx_for};
+
+    fn argv(flags: impl IntoIterator<Item = &'static str>) -> Vec<String> {
+        flags.into_iter().map(String::from).collect()
+    }
+
+    #[test]
+    fn unit__prompt_ctx_for__per_slot_children_keep_the_slot_ctx() {
+        let split = argv(["-m", "x.gguf", "-c", "32768", "-np", "2"]);
+        assert_eq!(prompt_ctx_for(&split, 16384), 16384);
+        // The explicit opt-out flag is not the unified layout.
+        let opted_out = argv(["-c", "32768", "--no-kv-unified"]);
+        assert_eq!(prompt_ctx_for(&opted_out, 16384), 16384);
+    }
+
+    #[test]
+    fn unit__prompt_ctx_for__unified_children_bound_a_prompt_by_the_pool() {
+        let unified = argv(["--ctx-size", "32768", "-np", "2", "--kv-unified"]);
+        assert_eq!(prompt_ctx_for(&unified, 16384), 32768);
+        let short_form = argv(["-c", "8192", "--kv-unified"]);
+        assert_eq!(prompt_ctx_for(&short_form, 4096), 8192);
+    }
+
+    #[test]
+    fn unit__prompt_ctx_for__per_slot_cap_and_unusable_pool_values() {
+        let capped = argv([
+            "--ctx-size",
+            "65536",
+            "--kv-unified",
+            "--kv-unified-per-slot",
+            "16384",
+        ]);
+        assert_eq!(prompt_ctx_for(&capped, 16384), 16384);
+        // A pool value that names nothing falls back to the compiled ctx.
+        let unusable = argv(["--ctx-size", "0", "--kv-unified"]);
+        assert_eq!(prompt_ctx_for(&unusable, 16384), 16384);
+        let unparsed = argv(["-c", "abc", "--kv-unified"]);
+        assert_eq!(prompt_ctx_for(&unparsed, 16384), 16384);
+        assert_eq!(argv_flag_u32(&argv(["-np", "4"]), "-np"), Some(4));
+        assert_eq!(argv_flag_u32(&argv(["--parallel", "2"]), "-np"), None);
     }
 }

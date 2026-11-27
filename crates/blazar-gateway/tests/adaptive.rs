@@ -745,7 +745,7 @@ async fn e2e__adaptive_off_config_without_header_is_byte_identical_legacy() {
         "no receipt header on the legacy path: {}",
         outcome.receipt
     );
-    assert!(outcome.search.is_empty());
+    assert_eq!(outcome.search, String::new());
 }
 
 /// Precedence (v3 §1): the header overrides the config switch in both
@@ -2038,8 +2038,8 @@ async fn e2e__streaming_local_auto_direct_only_is_byte_identical_legacy() {
         baseline.raw, adaptive.raw,
         "a Direct-only plan must not change one byte of the legacy stream"
     );
-    assert!(baseline.receipt.is_empty());
-    assert!(adaptive.receipt.is_empty());
+    assert_eq!(baseline.receipt, String::new());
+    assert_eq!(adaptive.receipt, String::new());
 }
 
 /// 20. The stats endpoint: pairs and evaluator breakers as JSON, under
@@ -3173,8 +3173,8 @@ async fn e2e__ollama_streaming_auto_direct_only_is_byte_identical_legacy() {
         baseline.content_type, adaptive.content_type,
         "the legacy content type stands"
     );
-    assert!(baseline.receipt.is_empty());
-    assert!(adaptive.receipt.is_empty());
+    assert_eq!(baseline.receipt, String::new());
+    assert_eq!(adaptive.receipt, String::new());
     assert_eq!(pairs.len(), 1, "one measured pair: {pairs:?}");
     assert_eq!(pairs[0]["requests"], json!(2), "both streams are measured");
     assert_eq!(

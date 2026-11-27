@@ -994,7 +994,10 @@ mod tests {
             ]
         );
         // Absent fields ride engine defaults: no argv at all.
-        assert!(option_argv(&SpeakOptions::default()).is_empty());
+        assert_eq!(
+            option_argv(&SpeakOptions::default()),
+            [] as [std::string::String; 0]
+        );
         // Every knob alone keeps its fixed slot.
         assert_eq!(
             option_argv(&SpeakOptions {

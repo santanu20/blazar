@@ -125,23 +125,36 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
     // Canonical gateway ladder (exact -> colon-swap -> colonless strip ->
     // prefix -> suggestion) so the `name:quant` display form /api/tags emits
     // resolves here exactly like it does on /api/chat.
-    let resolved = match state.with_store(|s| crate::proxy::resolve_model(s, &model)) {
-        Some(Ok(row)) => row.name,
-        Some(Err(teach)) => return crate::error_response(404, &teach),
-        None => {
+    let resolved = match crate::proxy::resolve_model_for_handler(&state, &model) {
+        Ok(Ok(row)) => row.name,
+        Ok(Err(teach)) => return crate::error_response(404, &teach),
+        Err(message) => {
             return crate::error_response(
-                404,
-                "store unavailable - start the daemon with a writable data dir",
+                503,
+                &format!(
+                    "store could not resolve model {model:?} ({message}) - retry once the store recovers"
+                ),
             );
         }
     };
-    let Some(Some(row)) = state.with_store(|s| s.get_model(&resolved).ok().flatten()) else {
-        return crate::error_response(
-            404,
-            &format!(
-                "unknown model: {model} - `blazar ls` lists the store, `blazar pull` adds one"
-            ),
-        );
+    let row = match state.read_store("models.get", |s| s.get_model(&resolved)) {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return crate::error_response(
+                404,
+                &format!(
+                    "unknown model: {model} - `blazar ls` lists the store, `blazar pull` adds one"
+                ),
+            );
+        }
+        Err(message) => {
+            return crate::error_response(
+                503,
+                &format!(
+                    "store could not read model {model} ({message}) - retry once the store recovers"
+                ),
+            );
+        }
     };
 
     let overlay = state.cfg().overlay_for(&resolved);
@@ -164,7 +177,16 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
     // serving_lane. The global tag rides along so the no-lane case can
     // still name the engine that WOULD serve (mirrors routed_engine_lane).
     let lane: Option<LaneLookup> = state.with_store(|s| {
-        let engine_rows = s.list_engines().unwrap_or_default();
+        let engine_rows = match s.list_engines() {
+            Ok(rows) => rows,
+            Err(message) => {
+                return (
+                    None,
+                    Err(format!("engine rows unreadable: {message}")),
+                    Vec::new(),
+                );
+            }
+        };
         let global = engine_rows
             .iter()
             .find(|r| r.active)
@@ -198,12 +220,33 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
         );
         (Some((g_tag, g_kind, g_manifest)), verdict, manifests)
     });
+    // The static spec tier (overlay > config) and the catalog draft it
+    // resolves to. The speculation card and the device-capacity preview
+    // below both read them, and the preview has to run before `lane` is
+    // consumed by the engine card.
+    let static_mode =
+        blazar_runtime::resolve_spec_mode(None, overlay.spec.clone(), &state.cfg().spec);
+    let static_draft_row = state
+        .with_store(|s| blazar_runtime::resolve_draft_row(s, &resolved, &static_mode))
+        .flatten();
+    let static_draft_path = static_draft_row.as_ref().map(|r| r.path.clone());
+    // The resolved lane's kind + manifest: the spawn gate reads its
+    // draft and projector predicates off them, so the preview does too.
+    let capacity_lane = match &lane {
+        Some((_, Ok(Some((tag, kind))), manifests)) => {
+            Some((*kind, manifest_json_for(manifests, tag)))
+        }
+        Some((Some((_, g_kind, g_manifest)), Ok(None), _)) => {
+            Some((*g_kind, Some(g_manifest.clone())))
+        }
+        _ => None,
+    };
     // Admission preview: would a spawn of this model on the resolved
     // lane be admitted RIGHT NOW? Same config-read + lane teaches the
     // supervisor runs, stated here so a refusal surfaces at the banner
     // (CLI) instead of as the first turn's 400. Computed before the
     // engine match below consumes `lane`.
-    let admission_load: Value = match &lane {
+    let mut admission_load: Value = match &lane {
         Some((_, Ok(Some((tag, kind))), manifests)) => admission_for_lane(
             *kind,
             manifest_json_for(manifests, tag).as_deref(),
@@ -226,6 +269,33 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
             json!({ "verdict": "no-lane", "reason": teach })
         }
     };
+    // Device-capacity half of the preview: the bytes the spawn gate
+    // would charge, judged the way the gate judges them. A refusal here
+    // carries the text the spawn returns, so the `run` banner and `plan`
+    // say it before a turn pays for it. Live receipt 2026-11-27: this
+    // card read "ok" for a 5.2 GiB model the gate refused as 12.7 GiB.
+    let device = match &capacity_lane {
+        Some((kind, manifest)) => Some(
+            device_admission_for_lane(
+                *kind,
+                manifest.as_deref(),
+                &state,
+                &row,
+                &static_mode,
+                static_draft_path.as_deref(),
+                &overlay,
+            )
+            .await,
+        ),
+        None => None,
+    };
+    if let Some(device) = &device {
+        admission_load["vram"] = device.vram.clone();
+        if device.refused && admission_load["verdict"] == "ok" {
+            admission_load["verdict"] = json!("refused");
+            admission_load["reason"] = device.vram["reason"].clone();
+        }
+    }
 
     // Host-RAM twin of the admission preview (same before-the-engine-
     // match discipline): the floor + committed arithmetic the spawn
@@ -346,6 +416,7 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
                 "device": p.device,
                 "pid": p.pid,
                 "spec_mode": p.spec_mode,
+                "spec_effective": p.spec_effective,
                 "draft": p.draft,
                 "warnings": p.warnings,
             })
@@ -370,34 +441,68 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
     let live_spec = residents
         .iter()
         .find(|r| !r["spec_mode"].as_str().unwrap_or("").is_empty())
-        .map(|r| (r["spec_mode"].clone(), r["draft"].clone()));
-    let static_mode =
-        blazar_runtime::resolve_spec_mode(None, overlay.spec.clone(), &state.cfg().spec);
-    let static_draft = state
-        .with_store(|s| blazar_runtime::resolve_draft_path(s, &resolved, &static_mode))
-        .flatten();
-    let (mode, draft, source) = match &live_spec {
-        Some((m, d)) => (m.clone(), d.clone(), "live child".to_string()),
+        .map(|r| {
+            (
+                r["spec_mode"].clone(),
+                r["draft"].clone(),
+                r["spec_effective"].clone(),
+            )
+        });
+    let (mode, draft, source, effective) = match &live_spec {
+        Some((m, d, e)) => (
+            m.clone(),
+            d.clone(),
+            "live child".to_string(),
+            e.as_str().unwrap_or_default().to_string(),
+        ),
         None => (
             static_mode.clone().into(),
-            static_draft.clone().map_or(Value::Null, Value::String),
+            static_draft_path.clone().map_or(Value::Null, Value::String),
             if overlay.spec.is_some() {
                 format!("model_overrides.{resolved}.spec")
             } else {
                 format!("config spec = {}", state.cfg().spec)
             },
+            // No live child: `auto` has not resolved to anything yet -
+            // the verdict below teaches what it WILL resolve to here.
+            String::new(),
         ),
     };
     let seeks_draft = matches!(static_mode.as_str(), "auto" | "eagle3" | "eagle");
+    // Whether the draft this mode resolves to engages on this box, and
+    // the lever when it does not - the gate's own numbers.
+    let spec_verdict = if live_spec.is_some() {
+        SpecVerdict::plain("live")
+    } else {
+        static_spec_verdict(
+            &resolved,
+            &static_mode,
+            blazar_core::catalog::pair_for_spec_mode(&resolved, &static_mode),
+            static_draft_row.as_ref(),
+            &row.path,
+            device.as_ref(),
+        )
+    };
+    let draft_mib = static_draft_row
+        .as_ref()
+        .map(|r| u64::try_from(r.bytes.max(0)).unwrap_or(0) / MIB);
     let speculation = json!({
         "mode": mode,
         "source": source,
         "draft_model": draft,
-        "note": if seeks_draft && static_draft.is_none() && live_spec.is_none() {
+        // Posture the LIVE child engages (what `auto` resolved to);
+        // null when no child is resident - the verdict covers that tier.
+        "effective": if effective.is_empty() { Value::Null } else { json!(effective) },
+        "note": if seeks_draft && static_draft_row.is_none() && live_spec.is_none() {
             "mode seeks an external draft model but none is pulled (catalog pair missing or not pulled)"
         } else {
             "per-request options.spec / X-Blazar-Spec and the spec governor can override this at spawn"
         },
+        "verdict": spec_verdict.verdict,
+        "draft_mib": draft_mib,
+        "pair_floor_mib": device.as_ref().and_then(|d| d.preview).map(|p| p.pair_floor / MIB),
+        "card_budget_mib": device.as_ref().and_then(|d| d.largest_mib),
+        "remedy": spec_verdict.remedy,
     });
 
     // Cache: KV quant grades (empty = the engine's auto ladder decides)
@@ -566,6 +671,380 @@ fn host_admission_for_lane(
             "host memory snapshot unavailable on this platform - the spawn guard still enforces its floor"
         );
         v
+    }
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// The device half of the admission preview for one engine lane: the
+/// `admission.load.vram` object plus the charge and the gate's verdict
+/// for the speculation card.
+struct DevicePreviewCard {
+    vram: Value,
+    /// The spawn gate would return `MODEL_TOO_LARGE`.
+    refused: bool,
+    /// Model weights, as the store records them.
+    weights: u64,
+    /// Largest admissible card, when one is judgeable.
+    largest_mib: Option<u64>,
+    charge: Option<blazar_core::profile::DeviceCharge>,
+    preview: Option<blazar_core::profile::DevicePreview>,
+}
+
+impl DevicePreviewCard {
+    /// A lane the preview cannot judge: budgets quoted, verdict
+    /// `unknown`, the reason naming what the spawn settles.
+    fn unjudgeable(
+        reason: &str,
+        weights: u64,
+        budgets: blazar_core::profile::DeviceBudgets,
+    ) -> Self {
+        let largest_mib = budgets.largest.map(|b| b / MIB);
+        let vram = json!({
+            "verdict": "unknown",
+            "reason": reason,
+            "weights_mib": weights / MIB,
+            "card_mib": largest_mib,
+            "pool_mib": budgets.pool.map(|p| p / MIB),
+        });
+        Self {
+            vram,
+            refused: false,
+            weights,
+            largest_mib,
+            charge: None,
+            preview: None,
+        }
+    }
+}
+
+/// The preview's verdict and its reason, in the spawn gate's words: a
+/// refusal carries exactly the text the gate returns.
+fn judged_fit(
+    row: &blazar_core::store::ModelRow,
+    weights: u64,
+    charge: &blazar_core::profile::DeviceCharge,
+    preview: blazar_core::profile::DevicePreview,
+    budgets: blazar_core::profile::DeviceBudgets,
+    rpc_extends_pool: bool,
+) -> (&'static str, Option<String>) {
+    use blazar_core::profile::{DeviceFit, DraftFate};
+    use blazar_runtime::supervisor::{ProjectorLever, RefusedFloor};
+    match preview.fit {
+        DeviceFit::Fits => ("fit", None),
+        DeviceFit::Refused => {
+            let Some(budget) = preview.budget else {
+                return (
+                    "unknown",
+                    Some(
+                        "no GPU budget could be read on this box - the spawn gate judges fit"
+                            .into(),
+                    ),
+                );
+            };
+            let draft = if preview.draft == DraftFate::Rides {
+                charge.draft_bytes
+            } else {
+                0
+            };
+            let projector_lever = match (charge.projector_bytes > 0, charge.projector_explicit) {
+                (false, _) => None,
+                (true, true) => Some(ProjectorLever::Explicit),
+                (true, false) => Some(ProjectorLever::Policy),
+            };
+            let teaching = blazar_runtime::Supervisor::model_too_large_teaching(&RefusedFloor {
+                name: &row.name,
+                floor: preview.floor,
+                weights,
+                projector: charge.projector_bytes,
+                projector_lever,
+                draft,
+                reserve: 0,
+                host_offload: 0,
+                pair_charged: false,
+                spanning_ranks: None,
+                rpc_fleet: false,
+                budget,
+            });
+            ("refuse", Some(teaching))
+        }
+        DeviceFit::SpawnDecides => {
+            let reason = match preview.budget {
+                Some(b) if budgets.pool.is_some_and(|pool| pool == b) => {
+                    if budgets.cards > 1 {
+                        format!(
+                            "fits only sharded across the {} cards - the spawn planner decides at spawn",
+                            budgets.cards
+                        )
+                    } else {
+                        "fits only the summed cards - a sharded spawn decides at spawn".to_string()
+                    }
+                }
+                Some(_) => {
+                    "fits only a sharded spawn - the spawn planner decides at spawn".to_string()
+                }
+                None if rpc_extends_pool => {
+                    "rpc workers extend the device pool - the spawn gate probes the fleet at spawn"
+                        .to_string()
+                }
+                None => "no GPU budget could be read on this box - the spawn gate judges fit"
+                    .to_string(),
+            };
+            ("unknown", Some(reason))
+        }
+    }
+}
+
+/// Replay the spawn gate's device admission for a spawn of one model on
+/// one engine lane that is NOT being made: the charge the gate computes
+/// (`device_charge`), the box budgets it refuses against
+/// (`Supervisor::admission_budgets`) and its hold rule
+/// (`preview_device_admission`). What only a spawn can settle - the
+/// sglang lane's offload-derived floor, an rpc fleet's remote VRAM,
+/// sharding - renders `unknown`: the preview must never refuse a spawn
+/// the gate admits. Live receipt 2026-11-27: the card read "ok" for a
+/// 5.2 GiB model the gate refused as 12.7 GiB.
+async fn device_admission_for_lane(
+    kind: blazar_core::engine_kind::EngineKind,
+    manifest_json: Option<&str>,
+    state: &Arc<AppState>,
+    row: &blazar_core::store::ModelRow,
+    spec_mode: &str,
+    draft_path: Option<&str>,
+    overlay: &blazar_core::config::ModelOverride,
+) -> DevicePreviewCard {
+    use blazar_core::profile::{
+        DeviceBudgets, DeviceFit, DraftFate, SpawnLoad, preview_device_admission,
+    };
+
+    let weights = u64::try_from(row.bytes.max(0)).unwrap_or(u64::MAX);
+    let budgets: DeviceBudgets = state.sup.admission_budgets(&row.name);
+    if kind == blazar_core::engine_kind::EngineKind::Sglang {
+        return DevicePreviewCard::unjudgeable(
+            "the sglang lane derives its floor at spawn (host offload, engaged draft) - the spawn gate judges it",
+            weights,
+            budgets,
+        );
+    }
+    let Some(manifest) =
+        manifest_json.and_then(|mj| serde_json::from_str::<blazar_runtime::Manifest>(mj).ok())
+    else {
+        return DevicePreviewCard::unjudgeable(
+            "engine manifest unreadable - the spawn gate judges fit",
+            weights,
+            budgets,
+        );
+    };
+    // The GGUF header and the draft / projector file sizes are disk
+    // reads: off the async executor. A failed read is an unknown
+    // verdict, never a guessed one.
+    let charge = {
+        let (path, name, mmproj_path) =
+            (row.path.clone(), row.name.clone(), row.mmproj_path.clone());
+        let (spec_mode, draft_path, config, overlay) = (
+            spec_mode.to_string(),
+            draft_path.map(str::to_string),
+            state.cfg(),
+            overlay.clone(),
+        );
+        let (flags, spec_types) = (manifest.flags, manifest.spec_types);
+        tokio::task::spawn_blocking(move || {
+            let meta = blazar_runtime::supervisor::read_model_meta(&path, kind).ok();
+            let gguf = meta.as_ref().and_then(|m| match m.borrow_meta() {
+                blazar_core::hfmeta::ModelMeta::Gguf(g) => Some(g),
+                blazar_core::hfmeta::ModelMeta::Hf(_) => None,
+            });
+            blazar_core::profile::device_charge(&SpawnLoad {
+                model_name: &name,
+                spec_mode: &spec_mode,
+                model_path: &path,
+                draft_path: draft_path.as_deref(),
+                gguf,
+                config: &config,
+                overlay: &overlay,
+                mmproj_path: mmproj_path.as_deref(),
+                mmproj_force: false,
+                supported_flags: &flags,
+                spec_types: &spec_types,
+            })
+        })
+        .await
+        .ok()
+    };
+    let Some(charge) = charge else {
+        return DevicePreviewCard::unjudgeable(
+            "the model header could not be read - the spawn gate judges fit",
+            weights,
+            budgets,
+        );
+    };
+    // An rpc fleet adds remote VRAM the gate probes only at spawn.
+    let rpc_extends_pool = kind == blazar_core::engine_kind::EngineKind::LlamaCpp
+        && (!state.cfg().effective_rpc_servers(&row.name).is_empty() || state.cfg().fleet_enabled);
+    let preview = preview_device_admission(weights, &charge, spec_mode, budgets, rpc_extends_pool);
+    let (verdict, reason) = judged_fit(row, weights, &charge, preview, budgets, rpc_extends_pool);
+    let mib = |b: u64| b / MIB;
+    let draft_charged = if preview.draft == DraftFate::Rides {
+        charge.draft_bytes
+    } else {
+        0
+    };
+    let refused = preview.fit == DeviceFit::Refused;
+    let vram = json!({
+        "verdict": verdict,
+        "reason": reason,
+        "floor_mib": mib(preview.floor),
+        "weights_mib": mib(weights),
+        "projector_mib": mib(charge.projector_bytes),
+        "draft_mib": mib(draft_charged),
+        "draft_held": preview.draft == DraftFate::Held,
+        "pair_floor_mib": mib(preview.pair_floor),
+        "budget_mib": preview.budget.map(mib),
+        "card_mib": budgets.largest.map(mib),
+        "pool_mib": budgets.pool.map(mib),
+    });
+    DevicePreviewCard {
+        vram,
+        refused,
+        weights,
+        largest_mib: budgets.largest.map(mib),
+        charge: Some(charge),
+        preview: Some(preview),
+    }
+}
+
+/// The speculation card's verdict for a model that is not resident:
+/// whether the draft this mode resolves to engages on this box, and the
+/// lever when it does not.
+struct SpecVerdict {
+    verdict: &'static str,
+    remedy: Option<String>,
+}
+
+impl SpecVerdict {
+    fn plain(verdict: &'static str) -> Self {
+        Self {
+            verdict,
+            remedy: None,
+        }
+    }
+
+    fn with_remedy(verdict: &'static str, remedy: String) -> Self {
+        Self {
+            verdict,
+            remedy: Some(remedy),
+        }
+    }
+}
+
+/// Whether the draft a static spec mode resolves to engages here, from
+/// the device preview's charge and verdict. `device` is `None` when no
+/// engine lane resolved.
+fn static_spec_verdict(
+    model: &str,
+    mode: &str,
+    pair: Option<&blazar_core::catalog::SpecPair>,
+    draft_row: Option<&blazar_core::store::ModelRow>,
+    main_path: &str,
+    device: Option<&DevicePreviewCard>,
+) -> SpecVerdict {
+    use blazar_core::profile::{
+        DeviceFit, DraftFate, EmbeddedMtp, spec_pair_floor_bytes, unpulled_draft_teaching,
+    };
+    let Some(pair) = pair else {
+        return SpecVerdict::plain("none");
+    };
+    let auto = mode == "auto";
+    let Some(device) = device else {
+        return SpecVerdict::with_remedy(
+            "unknown",
+            "no engine lane resolved - the spawn gate judges the pair".into(),
+        );
+    };
+    if auto
+        && device
+            .charge
+            .is_some_and(|c| c.embedded_mtp == EmbeddedMtp::Engages)
+    {
+        return SpecVerdict::plain("embedded-mtp");
+    }
+    let draft_mib =
+        |row: &blazar_core::store::ModelRow| u64::try_from(row.bytes.max(0)).unwrap_or(0) / MIB;
+    let Some(draft) = draft_row else {
+        let remedy = match (auto, device.charge, device.largest_mib) {
+            (true, Some(charge), Some(card_mib)) => unpulled_draft_teaching(
+                model,
+                &pair.spec_type,
+                &pair.draft_repo,
+                device.weights / MIB,
+                spec_pair_floor_bytes(device.weights, charge.projector_bytes, 0) / MIB,
+                card_mib,
+            ),
+            (true, _, _) => format!(
+                "spec=auto: draft pair {} for {model} is not pulled; running dense - `blazar pull {}` engages it only when model + draft + KV floor + spawn overhead fit one card (no card budget could be read)",
+                pair.spec_type, pair.draft_repo
+            ),
+            (false, _, _) => format!(
+                "spec = \"{mode}\" for {model} needs its draft - run: blazar pull {} (or set spec = \"auto\")",
+                pair.draft_repo
+            ),
+        };
+        return SpecVerdict::with_remedy("not-pulled", remedy);
+    };
+    let Some((charge, preview)) = device.charge.zip(device.preview) else {
+        return SpecVerdict::with_remedy(
+            "unknown",
+            "the device preview could not be read - the spawn gate judges the pair".into(),
+        );
+    };
+    if !charge.draft_rides {
+        return if draft.path == main_path {
+            SpecVerdict::with_remedy(
+                "self-draft",
+                format!(
+                    "the catalog's {} draft for {model} resolves to the main model file - running dense; pull the separate draft (`blazar pull {}`)",
+                    pair.spec_type, pair.draft_repo
+                ),
+            )
+        } else {
+            SpecVerdict::with_remedy(
+                "engine-lacks",
+                format!(
+                    "the resolved engine does not advertise {} - `blazar engine update`, or set spec = \"auto\"",
+                    pair.spec_type
+                ),
+            )
+        };
+    }
+    match preview.draft {
+        DraftFate::Held => SpecVerdict::with_remedy(
+            "card-too-small",
+            format!(
+                "auto holds the draft back on this box - the spawn runs dense; `blazar rm {}` frees {} MiB of disk (it can never engage here)",
+                draft.name,
+                draft_mib(draft)
+            ),
+        ),
+        DraftFate::ShardedOrHeld => SpecVerdict::with_remedy(
+            "sharded-or-dense",
+            "the pair fits only sharded across the cards - the spawn planner decides between sharding it and running dense".into(),
+        ),
+        DraftFate::Rides => match preview.fit {
+            DeviceFit::Fits => SpecVerdict::plain("fits"),
+            DeviceFit::Refused => SpecVerdict::with_remedy(
+                "card-too-small",
+                format!(
+                    "a spec = \"{mode}\" spawn is refused on this box: the pair needs {} MiB against a {} MiB card - set spec = \"auto\" (runs dense) or serve on a larger card",
+                    preview.pair_floor / MIB,
+                    preview.budget.map_or(0, |b| b / MIB)
+                ),
+            ),
+            DeviceFit::SpawnDecides => SpecVerdict::with_remedy(
+                "sharded-at-spawn",
+                "the pair fits only sharded across the cards - the spawn planner places it".into(),
+            ),
+        },
+        DraftFate::NotInPlay => SpecVerdict::plain("none"),
     }
 }
 
@@ -745,6 +1224,139 @@ mod tests {
     /// first, shard shape second.
     fn fs(diffusion: bool, shards: ShardFormat) -> blazar_core::engine_kind::FormatShape {
         blazar_core::engine_kind::FormatShape { diffusion, shards }
+    }
+
+    #[test]
+    fn unit__judged_fit__refusal_quotes_the_gates_own_teaching() {
+        use blazar_core::profile::{
+            DeviceBudgets, DeviceCharge, DeviceFit, DevicePreview, DraftFate, EmbeddedMtp,
+            spec_pair_floor_bytes,
+        };
+        let row = blazar_core::store::ModelRow {
+            name: "qwen3.5-9b".into(),
+            repo: "qwen/qwen3.5-9b".into(),
+            quant: "q4_k_m".into(),
+            path: "/models/qwen3.5-9b.gguf".into(),
+            bytes: (5_366 * MIB).cast_signed(),
+            sha256: None,
+            mmproj_path: None,
+            components: vec![],
+            shards: 1,
+            arch: None,
+            params: None,
+            ctx_train: None,
+            pulled_at: 0,
+            last_used_at: 0,
+            license: None,
+        };
+        let weights = 5_366 * MIB;
+        let charge = DeviceCharge {
+            embedded_mtp: EmbeddedMtp::Absent,
+            draft_rides: true,
+            draft_bytes: 5_596 * MIB,
+            projector_bytes: 0,
+            projector_explicit: false,
+        };
+        let pair_floor = spec_pair_floor_bytes(weights, charge.projector_bytes, charge.draft_bytes);
+        let budget = 8_188 * MIB;
+        let preview = DevicePreview {
+            fit: DeviceFit::Refused,
+            floor: pair_floor,
+            pair_floor,
+            draft: DraftFate::Rides,
+            budget: Some(budget),
+        };
+        let (verdict, reason) = judged_fit(
+            &row,
+            weights,
+            &charge,
+            preview,
+            DeviceBudgets {
+                largest: Some(budget),
+                pool: Some(budget),
+                cards: 1,
+            },
+            false,
+        );
+        assert_eq!(verdict, "refuse");
+        let teach = reason.expect("a refusal carries the gate's teaching");
+        // The refusal is the spawn gate's own text: floor, denominator,
+        // and the wait-will-not-help clause surfaces pin on.
+        assert!(teach.contains("admission floor 11.9 GiB"), "{teach}");
+        assert!(teach.contains("largest card 8.0 GiB"), "{teach}");
+        assert!(teach.contains("can never change this"), "{teach}");
+        // The draft the pair actually loads is named in the floor - the
+        // original bug quoted a floor of bytes the spawn never charged.
+        assert!(teach.contains("speculative draft 5.5 GiB"), "{teach}");
+        assert!(teach.contains("blazar fit"), "{teach}");
+    }
+
+    #[test]
+    fn unit__static_spec_verdict__held_draft_teaches_the_lever() {
+        use blazar_core::profile::{
+            DeviceCharge, DeviceFit, DevicePreview, DraftFate, EmbeddedMtp,
+        };
+        let model = "qwen3.5-9b";
+        let pair = blazar_core::catalog::pair_for_spec_mode(model, "auto")
+            .expect("the catalog resolves a pair for qwen3.5-9b auto");
+        let draft_row = blazar_core::store::ModelRow {
+            name: "qwen3.5-9b-mtp".into(),
+            repo: "qwen/qwen3.5-9b-mtp".into(),
+            quant: "q4_k_m".into(),
+            path: "/models/qwen3.5-9b-mtp.gguf".into(),
+            bytes: (5_596 * MIB).cast_signed(),
+            sha256: None,
+            mmproj_path: None,
+            components: vec![],
+            shards: 1,
+            arch: None,
+            params: None,
+            ctx_train: None,
+            pulled_at: 0,
+            last_used_at: 0,
+            license: None,
+        };
+        let weights = 5_366 * MIB;
+        let budget = 8_188 * MIB;
+        let charge = DeviceCharge {
+            embedded_mtp: EmbeddedMtp::Absent,
+            draft_rides: true,
+            draft_bytes: 5_596 * MIB,
+            projector_bytes: 0,
+            projector_explicit: false,
+        };
+        // The preview `preview_device_admission` produces for this box:
+        // the pair can never fit, so auto holds the draft and the dense
+        // floor fits the largest card.
+        let preview = DevicePreview {
+            fit: DeviceFit::Fits,
+            floor: weights + 512 * MIB + 700 * MIB,
+            pair_floor: weights + charge.draft_bytes + 512 * MIB + 700 * MIB,
+            draft: DraftFate::Held,
+            budget: Some(budget),
+        };
+        let device = DevicePreviewCard {
+            vram: serde_json::json!({}),
+            refused: false,
+            weights,
+            largest_mib: Some(budget / MIB),
+            charge: Some(charge),
+            preview: Some(preview),
+        };
+        let verdict = static_spec_verdict(
+            model,
+            "auto",
+            Some(pair),
+            Some(&draft_row),
+            "/models/qwen3.5-9b.gguf",
+            Some(&device),
+        );
+        assert_eq!(verdict.verdict, "card-too-small");
+        let remedy = verdict.remedy.expect("a held draft names its lever");
+        assert!(remedy.contains("auto holds the draft back"), "{remedy}");
+        assert!(remedy.contains("blazar rm qwen3.5-9b-mtp"), "{remedy}");
+        assert!(remedy.contains("5596 MiB"), "{remedy}");
+        assert!(remedy.contains("it can never engage here"), "{remedy}");
     }
 
     #[test]

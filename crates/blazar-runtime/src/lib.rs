@@ -26,6 +26,7 @@ pub mod engine;
 pub mod engine_impl;
 pub mod events;
 pub mod fleet;
+pub mod gpu_census;
 pub mod hf;
 pub mod hf_parallel;
 pub mod knob_registry;
@@ -62,9 +63,10 @@ pub use daemon::{
 };
 pub use engine::gh::GhClient;
 pub use engine::manifest::{
-    Manifest, Vendor, lane_only_capability_card, predicted_rescue_lane, probe as probe_manifest,
+    EngineView, Manifest, Vendor, lane_only_capability_card, predicted_rescue_lane,
+    probe as probe_manifest,
 };
-pub use engine::{EngineManager, LOCAL_TAG, system_vendor_hint};
+pub use engine::{EngineManager, EngineVerifyReport, LOCAL_TAG, system_vendor_hint};
 pub use engine_impl::{
     ChildHandle, Engine, LlamaCppEngine, MistralRsEngine, MlxEngine, OpenAiHostEngine, SdCppEngine,
     SglangEngine, VllmEngine,
@@ -78,6 +80,6 @@ pub use probe::parent_death_tie;
 pub use probe::probe_hardware;
 pub use supervisor::{
     DraftLane, DraftPick, EngineRef, PrefixKey, PsRow, ROUTER_KEY, SupervisionError, Supervisor,
-    lane_for, pick_draft, resolve_draft_path, resolve_spec_mode,
+    lane_for, pick_draft, resolve_draft_path, resolve_draft_row, resolve_spec_mode,
 };
 pub use verify::{VerifyReport, verify_model};

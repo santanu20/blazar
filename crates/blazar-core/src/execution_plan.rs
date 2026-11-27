@@ -453,6 +453,8 @@ mod tests {
             ctx_train: Some(32_768),
             pulled_at: 0,
             last_used_at: 0,
+
+            license: None,
         }
     }
 
@@ -600,7 +602,7 @@ mod tests {
             shards: ShardFormat::GgufFile,
         };
         let err = plan_execution(&inp).unwrap_err();
-        assert!(!err.is_empty());
+        assert_ne!(err, "");
     }
 
     #[test]

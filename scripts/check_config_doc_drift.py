@@ -80,6 +80,7 @@ def main() -> int:
         "AdaptiveConfig": "AdaptiveConfig",
         "MistralrsTuning": "MistralrsTuning",
         "SglangTuning": "SglangTuning",
+        "VllmTuning": "VllmTuning",
         "ModelOverride": "ModelOverride",
         "SamplerDefaults": "SamplerDefaults",
         "Remote": "Remote",

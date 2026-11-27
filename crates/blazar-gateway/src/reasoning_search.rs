@@ -1299,7 +1299,11 @@ mod tests {
                 vec![proposal("a", 0.6, 0.2, 0.5), proposal("b", 0.6, 0.2, 0.5)],
             )
             .unwrap();
-        assert!(created.is_empty());
+        assert_eq!(
+            created.len(),
+            0,
+            "no child is created when both proposals are rejected"
+        );
         assert_eq!(tree.remaining_tokens(), 1);
         assert_eq!(tree.nodes()[ids[0]].status, NodeStatus::Rejected);
         assert_eq!(tree.stop_reason(), Some(StopReason::TokenBudget));

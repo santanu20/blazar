@@ -1147,7 +1147,10 @@ mod tests {
             budget_source: "static",
             reasons: vec![],
         };
-        assert!(receipt_reasons(&plan, TailOutcome::Passed, None).is_empty());
+        assert_eq!(
+            receipt_reasons(&plan, TailOutcome::Passed, None),
+            Vec::<&str>::new()
+        );
         assert_eq!(
             receipt_reasons(&plan, TailOutcome::Passed, Some(Cut::Engine)).as_slice(),
             [reason::REASONING_CUT_ENGINE]

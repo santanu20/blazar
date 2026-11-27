@@ -44,7 +44,7 @@ mod tests {
             std::future::ready(0)
         })
         .await;
-        assert!(out.is_empty());
+        assert_eq!(out, Vec::<u32>::new());
         assert_eq!(built, 0, "no future is built when nothing is issued");
     }
 

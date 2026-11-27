@@ -48,9 +48,11 @@ pub struct RequestFeatures {
     pub seed: Option<i64>,
     /// The request's `temperature`, when it is a number.
     pub temperature: Option<f64>,
-    /// Prompt size estimate, from the same estimator the prompt-fit
-    /// preflight uses (tool definitions included), so "does it fit" has
-    /// one answer in the gateway.
+    /// Prompt size figure: the UPPER bound of the same token bracket the
+    /// prompt-fit preflight uses (tool definitions included), so "does it
+    /// fit" has one answer in the gateway - and the router's answer stays
+    /// safe when the real count lands at the top of the bracket. Never
+    /// below one: an empty body is still at least one token to an engine.
     pub prompt_tokens: u64,
     /// Characters of the last user turn.
     pub last_user_turn_chars: usize,
@@ -94,7 +96,7 @@ pub fn inspect(body: &Value) -> RequestFeatures {
         n: completion_count(body),
         seed: body.get("seed").and_then(Value::as_i64),
         temperature: body.get("temperature").and_then(Value::as_f64),
-        prompt_tokens: crate::preflight::prompt_tokens_est(body),
+        prompt_tokens: crate::preflight::prompt_token_bounds(body).1.max(1),
         last_user_turn_chars,
         reasoning_like,
     }
@@ -276,11 +278,13 @@ mod tests {
     #[test]
     fn unit__inspect__prompt_tokens_share_the_preflight_estimator() {
         let body = json!({"messages": [{"role": "user", "content": "abcd"}]});
-        // "user" + "abcd" = 8 bytes, 2 tokens: the preflight's figure.
-        assert_eq!(inspect(&body).prompt_tokens, 2);
+        // "user" + "abcd" = 8 letters: the preflight bracket is (2, 6)
+        // tokens by class priors, and the router carries the upper bound
+        // so its fit check holds even at the worst count.
+        assert_eq!(inspect(&body).prompt_tokens, 6);
         assert_eq!(
             inspect(&body).prompt_tokens,
-            crate::preflight::prompt_tokens_est(&body)
+            crate::preflight::prompt_token_bounds(&body).1
         );
         assert_eq!(inspect(&json!({})).prompt_tokens, 1, "never below one");
     }

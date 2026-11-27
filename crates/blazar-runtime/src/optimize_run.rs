@@ -1002,13 +1002,10 @@ fn experiment_provenance(
     store: &Store,
     input: &ProfileInput<'_>,
 ) -> (Option<String>, Option<String>) {
-    let hw =
-        store.active_engine().ok().flatten().and_then(|e| {
-            blazar_core::store::EvidenceAxes::hw_fingerprint_from_manifest(&e.manifest)
-        });
-    let quant = store
-        .get_model(input.model_name)
-        .ok()
+    let hw = blazar_core::store::row_or_warn("engines.active", store.active_engine())
+        .flatten()
+        .and_then(|e| blazar_core::store::EvidenceAxes::hw_fingerprint_from_manifest(&e.manifest));
+    let quant = blazar_core::store::row_or_warn("models.get", store.get_model(input.model_name))
         .flatten()
         .map(|m| m.quant);
     (hw, quant)
@@ -1440,7 +1437,7 @@ mod tests {
         let s = mk();
         let read = s.finish(Vec::new());
         assert_eq!(read.peak_mib, None);
-        assert!(read.per_rep_peak_mib.is_empty());
+        assert_eq!(read.per_rep_peak_mib, [] as [f64; 0]);
     }
 
     #[test]
@@ -1457,7 +1454,7 @@ mod tests {
         });
         let st: ArmStats = serde_json::from_value(old).expect("old ledger row deserializes");
         assert_eq!(st.peak_vram_mib, None);
-        assert!(st.per_rep_vram_peak.is_empty());
+        assert_eq!(st.per_rep_vram_peak, [] as [f64; 0]);
     }
 
     #[test]

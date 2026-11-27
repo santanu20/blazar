@@ -75,6 +75,12 @@ pub struct ProfileInput<'a> {
     /// model's. `None` = header unreadable (spawn still proceeds; the
     /// charge degrades to dense-only with a daemon-side warn).
     pub draft_gguf: Option<&'a GgufMeta>,
+    /// Set by the spawn gate when it held a resolved catalog draft back
+    /// because no card can host the pair (spec = "auto" only). `draft_path`
+    /// is `None` then, so the planner surfaces THIS note instead of its
+    /// own "not pulled - run blazar pull" advice, which would send the
+    /// user to re-download a draft that is already on disk.
+    pub draft_hold_note: Option<&'a str>,
     /// Multimodal projector pulled alongside the model (vision/audio-in).
     /// Emitted as `-mm` when the engine supports it; the store's
     /// `mmproj_path` feeds this (rule 19).
@@ -1272,10 +1278,15 @@ pub fn compile(input: &ProfileInput<'_>, tuning: &TuningOverrides) -> Result<Pro
         // the exact lane ollama auto-enables for MTP-bearing GGUFs. Still
         // opt-in: fires only because the user set spec = "auto"
         // (spec = "off" never reaches this branch).
-        let embedded_mtp = if let Some(n_layers) = gguf.mtp_layers {
-            let engine_has_mtp = input.supported_flags.contains("--spec-type")
-                && input.spec_types.iter().any(|t| t == "draft-mtp");
-            if engine_has_mtp && mtp_arch_proven(&gguf.architecture) {
+        let embedded_mtp = match embedded_mtp_verdict(
+            gguf.mtp_layers,
+            &gguf.architecture,
+            input.supported_flags,
+            input.spec_types,
+        ) {
+            EmbeddedMtp::Absent => false,
+            EmbeddedMtp::Engages => {
+                let n_layers = gguf.mtp_layers.unwrap_or_default();
                 argv.push("--spec-type".into());
                 argv.push("draft-mtp".into());
                 // Draft steps are bounded by the trained head count - more
@@ -1297,7 +1308,8 @@ pub fn compile(input: &ProfileInput<'_>, tuning: &TuningOverrides) -> Result<Pro
                      bench before adopting at scale"
                 ));
                 true
-            } else if !engine_has_mtp {
+            }
+            EmbeddedMtp::EngineLacks => {
                 warnings.push(format!(
                     "spec auto: GGUF carries an MTP head but engine {} lacks \
                      draft-mtp - falling back to the catalog draft-pair path (if \
@@ -1305,7 +1317,8 @@ pub fn compile(input: &ProfileInput<'_>, tuning: &TuningOverrides) -> Result<Pro
                     input.engine_tag
                 ));
                 false
-            } else {
+            }
+            EmbeddedMtp::UnprovenArch => {
                 warnings.push(format!(
                     "spec auto: GGUF carries an MTP head, but draft-mtp context \
                      init is unproven for arch '{}' on this engine - glm4/GLM-OCR \
@@ -1316,8 +1329,6 @@ pub fn compile(input: &ProfileInput<'_>, tuning: &TuningOverrides) -> Result<Pro
                 ));
                 false
             }
-        } else {
-            false
         };
         let mut spec_engaged = embedded_mtp;
         if !embedded_mtp {
@@ -3095,6 +3106,501 @@ pub fn admission_floor_bytes(model_bytes: u64, mmproj_bytes: u64) -> u64 {
         .saturating_add(UNIFIED_SPAWN_OVERHEAD_BYTES)
 }
 
+/// Non-KV, non-weights charge a spawn adds on the GPU (CUDA context,
+/// compute buffers). Public so every surface that quotes a spawn's
+/// standing charge reads one number: [`admission_floor_bytes`] adds it
+/// on top of its KV floor, and the gateway fit ladder adds it on top of a
+/// KV estimate it computes itself.
+#[must_use]
+pub fn spawn_overhead_bytes() -> u64 {
+    UNIFIED_SPAWN_OVERHEAD_BYTES
+}
+
+/// Admission floor of a spawn that carries a speculative draft next to
+/// the model: [`admission_floor_bytes`] plus the draft's device-side
+/// weights (a draft pinned off the GPU adds nothing - pass 0). One rule
+/// for the spawn gate, the planner's capacity check and the surfaces
+/// that predict a spawn: before 2026-11-27 the gate charged model +
+/// draft + an unconditionally-attached projector while the planner
+/// judged model + draft only, so the two disagreed on every VL model.
+#[must_use]
+pub fn spec_pair_floor_bytes(
+    model_bytes: u64,
+    projector_bytes: u64,
+    draft_device_bytes: u64,
+) -> u64 {
+    admission_floor_bytes(model_bytes, projector_bytes).saturating_add(draft_device_bytes)
+}
+
+/// Whether a card budget can host a spec pair's floor. Predicting
+/// surfaces (`blazar explain`, `blazar plan`) answer with the same
+/// verdict the spawn gate acts on, so a user never reads "run it now"
+/// next to a spawn the gate refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecPairFit {
+    /// The largest card budget holds the pair on an empty box.
+    Fits,
+    /// No card budget holds the pair: the gate holds the draft back and
+    /// the spawn runs dense.
+    NeverFits,
+    /// No judgeable card budget (integrated-only or remote box).
+    Unknown,
+}
+
+impl SpecPairFit {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fits => "fits",
+            Self::NeverFits => "card-too-small",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[must_use]
+pub fn spec_pair_fit(pair_floor_bytes: u64, largest_card_budget_bytes: Option<u64>) -> SpecPairFit {
+    match largest_card_budget_bytes {
+        Some(budget) if pair_floor_bytes > budget => SpecPairFit::NeverFits,
+        Some(_) => SpecPairFit::Fits,
+        None => SpecPairFit::Unknown,
+    }
+}
+
+/// Outcome of the auto branch's embedded-MTP check on the main GGUF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbeddedMtp {
+    /// The GGUF carries no MTP head.
+    Absent,
+    /// draft-mtp engages from the GGUF's own head - a catalog draft file
+    /// is never loaded, whatever the catalog resolves to.
+    Engages,
+    /// The head is there but the engine does not advertise draft-mtp.
+    EngineLacks,
+    /// The head is there but draft-mtp context init is unproven for the
+    /// architecture on this engine.
+    UnprovenArch,
+}
+
+/// The embedded-MTP precedence of `compile`'s auto branch, on its own:
+/// the spawn gate asks the same question to decide whether a resolved
+/// draft file is loaded at all.
+#[must_use]
+pub fn embedded_mtp_verdict(
+    mtp_layers: Option<u64>,
+    architecture: &str,
+    supported_flags: &BTreeSet<String>,
+    spec_types: &[String],
+) -> EmbeddedMtp {
+    if mtp_layers.is_none() {
+        return EmbeddedMtp::Absent;
+    }
+    let engine_has_mtp =
+        supported_flags.contains("--spec-type") && spec_types.iter().any(|t| t == "draft-mtp");
+    if !engine_has_mtp {
+        EmbeddedMtp::EngineLacks
+    } else if mtp_arch_proven(architecture) {
+        EmbeddedMtp::Engages
+    } else {
+        EmbeddedMtp::UnprovenArch
+    }
+}
+
+/// True when the resolved draft file is loaded as a separate draft model
+/// by this spawn: the mode has a catalog pair for the model, the path is
+/// not the main file (self-draft guard), and the engine advertises the
+/// pair's spec type - the same gates `compile` applies before it emits
+/// `--spec-draft-model`. An engine without the type runs dense, so the
+/// gate has nothing to charge (a typed mode then surfaces compile's
+/// honest error). Capacity and the embedded-MTP precedence are judged
+/// elsewhere: [`spec_pair_fit`] and [`embedded_mtp_verdict`].
+#[must_use]
+pub fn draft_pair_rides(
+    model_name: &str,
+    spec_mode: &str,
+    model_path: &str,
+    draft_path: Option<&str>,
+    supported_flags: &BTreeSet<String>,
+    spec_types: &[String],
+) -> bool {
+    let Some(draft) = draft_path else {
+        return false;
+    };
+    let Some(pair) = crate::catalog::pair_for_spec_mode(model_name, spec_mode) else {
+        return false;
+    };
+    draft != model_path
+        && supported_flags.contains("--spec-type")
+        && spec_types.iter().any(|t| t == pair.spec_type.as_str())
+}
+
+/// The projector this spawn loads, as a path: an explicit `-mm` /
+/// `--mmproj` value (model overlay first, then the config's overlay row
+/// for the model), else the caller-mandated attach, else the mmproj
+/// policy - `skip` and `lazy` hold a pulled projector back, `attach`
+/// loads it when the engine has the flag. Mirrors `compile`'s projector
+/// block argument for argument; the spawn gate charges its bytes only
+/// when this returns a path.
+#[must_use]
+pub fn explicit_projector_arg(
+    config: &Config,
+    model: &str,
+    overlay: &ModelOverride,
+) -> Option<String> {
+    overlay
+        .extra_args
+        .as_deref()
+        .and_then(find_mmproj_arg)
+        .map(str::to_string)
+        .or_else(|| {
+            config
+                .overlay_for(model)
+                .extra_args
+                .as_deref()
+                .and_then(find_mmproj_arg)
+                .map(str::to_string)
+        })
+}
+
+#[must_use]
+pub fn riding_projector(
+    config: &Config,
+    model: &str,
+    overlay: &ModelOverride,
+    mmproj_path: Option<&str>,
+    mmproj_force: bool,
+    supported_flags: &BTreeSet<String>,
+) -> Option<String> {
+    explicit_projector_arg(config, model, overlay).or_else(|| {
+        if mmproj_force {
+            return mmproj_path.map(str::to_string);
+        }
+        match mmproj_policy_effective(config, model, overlay) {
+            MmprojPolicy::Skip | MmprojPolicy::Lazy => None,
+            MmprojPolicy::Attach => mmproj_path
+                .filter(|_| supported_flags.contains("--mmproj") || supported_flags.contains("-mm"))
+                .map(str::to_string),
+        }
+    })
+}
+
+/// Teaching note for a draft the spawn gate held back: names the drafter,
+/// the model, the pair floor and the card budget it can never meet, and
+/// the posture the spawn takes instead.
+#[must_use]
+pub fn draft_hold_teaching(
+    model: &str,
+    spec_type: &str,
+    model_mib: u64,
+    draft_mib: u64,
+    pair_mib: u64,
+    budget_mib: u64,
+) -> String {
+    format!(
+        "spec=auto: draft {spec_type} ({draft_mib} MiB) can never fit alongside {model} \
+         ({model_mib} MiB) on this box - the pair needs {pair_mib} MiB against the \
+         {budget_mib} MiB card budget; running dense - speculation engages automatically \
+         on a card that fits both"
+    )
+}
+
+/// Teaching note for a catalog draft that is not pulled: states the
+/// condition under which pulling it pays off, and stops advertising the
+/// pull once even a model-only spawn leaves no draft room. Live receipt
+/// 2026-11-27: 35 spawns told the user to pull a 5.5 GiB draft that an
+/// 8 GiB card can never host next to the model.
+#[must_use]
+pub fn unpulled_draft_teaching(
+    model: &str,
+    pair_type: &str,
+    draft_repo: &str,
+    model_mib: u64,
+    standing_mib: u64,
+    card_mib: u64,
+) -> String {
+    if standing_mib >= card_mib {
+        format!(
+            "spec=auto: draft pair {pair_type} for {model} is not pulled; running dense - this \
+             card cannot host a draft alongside the model ({model_mib} MiB + KV floor + \
+             spawn overhead already reach {standing_mib} MiB of the {card_mib} MiB \
+             card), so pulling one would only cost disk"
+        )
+    } else {
+        format!(
+            "spec=auto: draft pair {pair_type} for {model} is not pulled; running dense - \
+             `blazar pull {draft_repo}` engages it only when model ({model_mib} MiB) + draft \
+             + KV floor + spawn overhead fit one card ({card_mib} MiB card)"
+        )
+    }
+}
+
+/// Device-side bytes of the speculative draft a spawn will arm: the draft
+/// is a second set of weights on the GPU, so admission charges it like
+/// the main model. Zero when there is no draft, when the draft is pinned
+/// off the GPU (`spec_draft_device = "cpu"` / `"none"`), or when its file
+/// cannot be read - a missing charge degrades to the dense-only floor,
+/// never to a refused spawn.
+#[must_use]
+pub fn draft_device_bytes(draft_path: Option<&str>, draft_device: &str) -> u64 {
+    let Some(path) = draft_path else {
+        return 0;
+    };
+    let off_gpu = draft_device.trim();
+    if off_gpu.eq_ignore_ascii_case("cpu") || off_gpu.eq_ignore_ascii_case("none") {
+        return 0;
+    }
+    std::fs::metadata(path).map_or_else(
+        |e| {
+            tracing::warn!(
+                draft = path,
+                "draft file unreadable at admission - charging dense-only: {e}"
+            );
+            0
+        },
+        |m| m.len(),
+    )
+}
+
+/// Everything besides the weights that one spawn may put on the device:
+/// a speculative draft model and the vision projector. The spawn gate
+/// and the surfaces that predict it (`blazar explain`, `blazar plan`)
+/// derive the charge from these same facts, so a preview can never
+/// disagree with the gate about what a spawn loads.
+pub struct SpawnLoad<'a> {
+    pub model_name: &'a str,
+    /// The supervisor-resolved spec mode (request > model overlay > config).
+    pub spec_mode: &'a str,
+    pub model_path: &'a str,
+    /// The resolved catalog draft file, when the store holds one.
+    pub draft_path: Option<&'a str>,
+    /// The main model's GGUF header; `None` on lanes whose model is not a GGUF.
+    pub gguf: Option<&'a GgufMeta>,
+    pub config: &'a Config,
+    pub overlay: &'a ModelOverride,
+    pub mmproj_path: Option<&'a str>,
+    /// A `@vision` key loads the projector whatever the policy says.
+    pub mmproj_force: bool,
+    pub supported_flags: &'a BTreeSet<String>,
+    pub spec_types: &'a [String],
+}
+
+/// What a spawn charges the device for speculation and vision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceCharge {
+    pub embedded_mtp: EmbeddedMtp,
+    /// The draft file is loaded as a separate draft model.
+    pub draft_rides: bool,
+    /// Draft weights on the device (0 when the draft is pinned off the GPU).
+    pub draft_bytes: u64,
+    /// Projector bytes (0 when `skip` / `lazy` or a flag-less engine holds it back).
+    pub projector_bytes: u64,
+    /// An explicit `-mm` token or a forced vision key put the projector
+    /// on the device - not the mmproj policy.
+    pub projector_explicit: bool,
+}
+
+/// The spawn gate's charge for one spawn, from the same predicates
+/// `compile` emits argv with: a draft file rides when compile will hand
+/// it to the engine as a separate draft model (catalog pair for the
+/// mode, not the main file, engine advertises the type) and the auto
+/// branch is not drafting from the GGUF's own MTP head instead. An
+/// engine without the spec type runs dense - nothing to charge - and a
+/// typed mode then surfaces compile's own error. Charging a declined
+/// draft refused a runnable model: live receipt 2026-11-27, a 5.2 GiB
+/// model plus its 5.5 GiB catalog draft read as a 12.7 GiB floor on an
+/// 8 GiB card (`MODEL_TOO_LARGE`) while the planner would have run it
+/// dense.
+#[must_use]
+pub fn device_charge(load: &SpawnLoad<'_>) -> DeviceCharge {
+    let embedded_mtp = load.gguf.map_or(EmbeddedMtp::Absent, |g| {
+        embedded_mtp_verdict(
+            g.mtp_layers,
+            &g.architecture,
+            load.supported_flags,
+            load.spec_types,
+        )
+    });
+    let draft_rides = draft_pair_rides(
+        load.model_name,
+        load.spec_mode,
+        load.model_path,
+        load.draft_path,
+        load.supported_flags,
+        load.spec_types,
+    ) && !(load.spec_mode == "auto" && embedded_mtp == EmbeddedMtp::Engages);
+    let draft_bytes = if draft_rides {
+        draft_device_bytes(load.draft_path, &load.config.spec_draft_device)
+    } else {
+        0
+    };
+    let projector = riding_projector(
+        load.config,
+        load.model_name,
+        load.overlay,
+        load.mmproj_path,
+        load.mmproj_force,
+        load.supported_flags,
+    );
+    let projector_explicit = projector.is_some()
+        && (load.mmproj_force
+            || explicit_projector_arg(load.config, load.model_name, load.overlay).is_some());
+    let projector_bytes = projector
+        .as_deref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map_or(0, |m| m.len());
+    DeviceCharge {
+        embedded_mtp,
+        draft_rides,
+        draft_bytes,
+        projector_bytes,
+        projector_explicit,
+    }
+}
+
+/// The device budgets the spawn gate refuses a floor against, on an
+/// empty box. A field is `None` when no card is judgeable - the gate
+/// fails open there and the spawn-time probe owns the refusal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeviceBudgets {
+    /// Budget of the largest admissible card: what a single-card spawn
+    /// must fit.
+    pub largest: Option<u64>,
+    /// Summed budget of every admissible card: what a sharded spawn
+    /// must fit.
+    pub pool: Option<u64>,
+    /// Admissible cards (manual `devices` pins, else the census).
+    pub cards: usize,
+}
+
+/// How the spawn gate stands against a floor that is not being spawned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceFit {
+    /// A single card holds the floor the gate charges.
+    Fits,
+    /// No arrangement of the box can hold it: the gate returns
+    /// `MODEL_TOO_LARGE`.
+    Refused,
+    /// Admission depends on spawn-time facts - sharding, an rpc fleet,
+    /// a card budget the gate cannot judge.
+    SpawnDecides,
+}
+
+/// Where the speculative draft of a previewed spawn ends up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftFate {
+    /// No draft file rides this spawn.
+    NotInPlay,
+    /// The draft rides on a single card next to the model.
+    Rides,
+    /// No arrangement of the box hosts the pair: `auto` holds the draft
+    /// back and the spawn runs dense.
+    Held,
+    /// The pair fits only sharded: it rides when the planner shards,
+    /// otherwise `auto` holds it back.
+    ShardedOrHeld,
+}
+
+/// The device half of an admission preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DevicePreview {
+    pub fit: DeviceFit,
+    /// The floor the gate charges - the pair floor, or the dense floor
+    /// once `auto` holds the draft back.
+    pub floor: u64,
+    /// The floor with the draft charged: what a typed mode asks for.
+    pub pair_floor: u64,
+    pub draft: DraftFate,
+    /// The budget `fit` was judged against: the largest card for
+    /// [`DeviceFit::Fits`] and [`DeviceFit::Refused`] (the gate's own
+    /// denominator for an unpinned spawn), the summed pool when only a
+    /// sharded spawn could hold the floor.
+    pub budget: Option<u64>,
+}
+
+/// How the spawn gate would judge a spawn that is not being made, from
+/// the charge it would compute ([`device_charge`]) and the box's two
+/// budgets - the same hold rule and the same denominators, so a
+/// predicted refusal carries the verdict the spawn returns.
+///
+/// `auto` never refuses a spawn for its draft: a pair no card and no
+/// pool can host is held back and the dense floor is judged instead.
+/// Typed modes carry the pair floor and keep the hard error. An rpc
+/// fleet adds remote VRAM the gate only probes at spawn, so with one
+/// configured the local pool stops being a bound to refuse against.
+#[must_use]
+pub fn preview_device_admission(
+    weights: u64,
+    charge: &DeviceCharge,
+    spec_mode: &str,
+    budgets: DeviceBudgets,
+    rpc_extends_pool: bool,
+) -> DevicePreview {
+    let pair_floor = spec_pair_floor_bytes(weights, charge.projector_bytes, charge.draft_bytes);
+    let unheld = |fit, budget| DevicePreview {
+        fit,
+        floor: pair_floor,
+        pair_floor,
+        draft: if charge.draft_rides && charge.draft_bytes > 0 {
+            DraftFate::Rides
+        } else {
+            DraftFate::NotInPlay
+        },
+        budget,
+    };
+    let Some(largest) = budgets.largest else {
+        return unheld(DeviceFit::SpawnDecides, None);
+    };
+    if pair_floor <= largest {
+        return unheld(DeviceFit::Fits, Some(largest));
+    }
+    let pool = budgets.pool.filter(|_| !rpc_extends_pool);
+    let auto_holds = charge.draft_rides && charge.draft_bytes > 0 && spec_mode == "auto";
+    if !auto_holds {
+        return match pool {
+            Some(pool) if pair_floor > pool => unheld(DeviceFit::Refused, Some(largest)),
+            Some(pool) => unheld(DeviceFit::SpawnDecides, Some(pool)),
+            None => unheld(DeviceFit::SpawnDecides, None),
+        };
+    }
+    let dense_floor = spec_pair_floor_bytes(weights, charge.projector_bytes, 0);
+    let after_hold = |fit, budget, draft| DevicePreview {
+        fit,
+        floor: dense_floor,
+        pair_floor,
+        draft,
+        budget,
+    };
+    match pool {
+        Some(pool) if pair_floor > pool => {
+            if dense_floor <= largest {
+                after_hold(DeviceFit::Fits, Some(largest), DraftFate::Held)
+            } else if dense_floor > pool {
+                after_hold(DeviceFit::Refused, Some(largest), DraftFate::Held)
+            } else {
+                after_hold(DeviceFit::SpawnDecides, Some(pool), DraftFate::Held)
+            }
+        }
+        Some(pool) => {
+            if dense_floor <= largest {
+                after_hold(DeviceFit::Fits, Some(largest), DraftFate::ShardedOrHeld)
+            } else {
+                after_hold(
+                    DeviceFit::SpawnDecides,
+                    Some(pool),
+                    DraftFate::ShardedOrHeld,
+                )
+            }
+        }
+        None => {
+            if dense_floor <= largest {
+                after_hold(DeviceFit::Fits, Some(largest), DraftFate::ShardedOrHeld)
+            } else {
+                after_hold(DeviceFit::SpawnDecides, None, DraftFate::ShardedOrHeld)
+            }
+        }
+    }
+}
+
 /// Host-memory lane for the unified host-RAM ledger: how a resident
 /// engine child's pages read against `MemAvailable`. The kernel already
 /// excludes anonymous RSS from `MemAvailable`, so only lanes whose
@@ -3229,6 +3735,86 @@ pub fn host_levers() -> [&'static str; 4] {
 /// 182.7 tok/s at 4 slots - an 18-70x hole a stale pin dug. The pin
 /// is honored only on a real deficit (floor > budget), where it
 /// expresses "offload more than the minimum" intent.
+/// Quantization methods the sglang 0.5.23 paged-experts `MoE` runners
+/// read: triton takes unquantized + FP8/INT8 families, Marlin takes
+/// GPTQ/AWQ/FP4 families (upstream paged-experts table, 0.5.23). A
+/// checkpoint outside this set can still be paged MANUALLY (warned,
+/// never silently); AUTO engagement skips it - the ladder never bets
+/// the spawn on an unverified runner/quant pairing. Keep aligned with
+/// the upstream table when the lane re-probes.
+pub const SGLANG_PAGED_QUANT_METHODS: &[&str] = &[
+    "awq",
+    "awq_marlin",
+    "blockwise_int8",
+    "compressed-tensors",
+    "fp8",
+    "gptq",
+    "gptq_marlin",
+    "modelopt_fp4",
+    "modelopt_fp8",
+    "mxfp4",
+    "nvfp4_online",
+    "quark_mxfp4",
+    "w8a8_fp8",
+    "w8a8_int8",
+];
+
+/// Split a `MoE` checkpoint's weights between the GPU and the paged
+/// expert host store at `k` resident experts per layer: device keeps
+/// the dense slice (attention, embeddings, shared experts, engine
+/// overhead) plus `k` expert slots; the host store pins ALL experts
+/// (the resident `k` are copies, not moves - upstream keeps the full
+/// pinned store). `k` is clamped to the router floor and expert count
+/// so the split can never express an engine-illegal plan. Returns
+/// `(device_bytes, host_pinned_bytes)`.
+#[must_use]
+pub fn paged_expert_split(
+    weights_bytes: u64,
+    geom: &crate::hfmeta::MoeGeometry,
+    k: u64,
+) -> (u64, u64) {
+    let k = k.clamp(geom.top_k, geom.experts);
+    let device = weights_bytes
+        .saturating_sub(geom.expert_weights_bytes)
+        .saturating_add(k.saturating_mul(geom.per_expert_bytes));
+    (device, geom.expert_weights_bytes)
+}
+
+/// Hardware-adaptive resident-expert count: every expert slot the
+/// budget holds past the dense slice and the KV floor, clamped to
+/// `[top_k, experts]`. The floor is upstream law (a router that
+/// activates `top_k` experts cannot run with fewer resident); the
+/// ceiling is physics ( paging every expert is just residency).
+/// Shared by the compile-side ladder and the supervisor admission
+/// gate so argv, admission and the spawn guard price one number.
+#[must_use]
+pub fn paged_expert_resident_k(
+    budget_bytes: u64,
+    non_expert_bytes: u64,
+    kv_floor_bytes: u64,
+    geom: &crate::hfmeta::MoeGeometry,
+) -> u64 {
+    let per_expert = geom.per_expert_bytes.max(1);
+    let room = budget_bytes
+        .saturating_sub(non_expert_bytes)
+        .saturating_sub(kv_floor_bytes);
+    (room / per_expert).clamp(geom.top_k, geom.experts)
+}
+
+/// Host-RAM floor for a paged spawn, sibling of the offload floor the
+/// J3 guard charges: the expert store is pinned for the child's whole
+/// lifetime (not staged and released like the load window), and the
+/// rest of the checkpoint still streams through host memory at half
+/// the dense slice. Both numbers named, never guessed.
+#[must_use]
+pub fn paged_host_floor_mib(model_mib: u64, expert_mib: u64) -> u64 {
+    model_mib
+        .saturating_sub(expert_mib)
+        .div_ceil(2)
+        .saturating_add(expert_mib)
+        .saturating_add(512)
+}
+
 #[must_use]
 pub fn sglang_effective_offload_bytes(
     standing_floor_bytes: u64,
@@ -5193,6 +5779,19 @@ fn vllm_tool_parser_for(architecture: &str) -> Option<&'static str> {
         .map(|(_, parser)| *parser)
 }
 
+/// Spec-decoding argv flags that must not ALSO ride `extra_args` while the
+/// first-class `spec_method`/`spec_num_tokens` knobs are set: upstream's
+/// `create_speculative_config` treats the group flags and
+/// `--speculative-config` as mutually exclusive and refuses the overlap at
+/// child argv parse (the knob lane mirrors the refusal with the conflicting
+/// flag named, so the spawn never reaches the engine's own parse).
+const SPEC_ARGV_FLAGS: [&str; 4] = [
+    "--spec-method",
+    "--spec-model",
+    "--spec-tokens",
+    "--speculative-config",
+];
+
 /// config default, clamped to the trained ceiling), GPU memory
 /// fraction (ALWAYS emitted - vllm's 0.9 default claims nearly the
 /// whole card and starves co-tenants on shared GPUs), and the
@@ -5283,6 +5882,58 @@ fn compile_vllm(input: &ProfileInput<'_>) -> Result<Profile, String> {
             "vllm tuning",
             "--tool-call-parser",
             &parser,
+            &mut warnings,
+        );
+    }
+
+    // --- speculative decoding (opt-in, draft-free): suffix/ngram
+    // propose continuations from the request stream itself - no
+    // second model - so the pair is a plain spawn flag set. The token
+    // window defaults shallow (4): vllm's own unset default is
+    // min(8, tree_depth), deep enough to cost throughput at high
+    // concurrency, and every proposed token is one the verifier must
+    // check. vllm refuses spec_tokens + 1 > max-model-len, but only
+    // after the model load - the same bound fires here, pre-load,
+    // with both numbers.
+    if let Some(method) = &tun.spec_method {
+        let k = tun.spec_num_tokens.unwrap_or(4);
+        if u64::from(ctx) <= k {
+            return Err(format!(
+                "vllm.spec_num_tokens ({k}) must stay below the compiled \
+                 --max-model-len ({ctx}) - vllm refuses the pair at boot, \
+                 after the model load; shrink the window or raise ctx"
+            ));
+        }
+        // Upstream treats the group flags and --speculative-config as
+        // mutually exclusive (create_speculative_config refuses the
+        // overlap), so a knob set plus a manual spec flag riding
+        // extra_args would die at child argv parse - it dies here
+        // with the conflicting flag named.
+        if let Some(extra) = &input.overlay.extra_args {
+            for tok in extra {
+                if SPEC_ARGV_FLAGS.contains(&tok.as_str()) {
+                    return Err(format!(
+                        "vllm extra_args carries {tok} while spec_method is set - \
+                         the speculator is first-class here; upstream refuses \
+                         the manual flags and the knob together, so pick one"
+                    ));
+                }
+            }
+        }
+        push_tuned(
+            &mut argv,
+            input.supported_flags,
+            "vllm tuning",
+            "--spec-method",
+            method,
+            &mut warnings,
+        );
+        push_tuned(
+            &mut argv,
+            input.supported_flags,
+            "vllm tuning",
+            "--spec-tokens",
+            &k.to_string(),
             &mut warnings,
         );
     }
@@ -7438,6 +8089,7 @@ fn sglang_run_fit_ladder(
                 let ceiling_pool = (f64::from(ceiling) * engine_total as f64).round() as u64;
                 let budget = ceiling_pool;
                 let geom = SglangFitGeometry {
+                    moe: crate::hfmeta::moe_geometry(std::path::Path::new(input.model_path)),
                     shard,
                     vram,
                     engine_total,
@@ -7492,6 +8144,11 @@ fn sglang_run_fit_ladder(
 /// helpers and the mem-fraction derive read by name at call sites.
 struct SglangFitGeometry {
     shard: u32,
+    /// Routed-MoE geometry when the checkpoint declares one the
+    /// paged-experts plan can size (read once from the model dir, at
+    /// the top of the ladder). `None` = dense or incomplete - every
+    /// paged decision skips on it.
+    moe: Option<crate::hfmeta::MoeGeometry>,
     vram: u64,
     /// Total device memory the engine applies `--mem-fraction-static`
     /// against - sglang fractions the card TOTAL, not the free slice the
@@ -7703,6 +8360,254 @@ fn sglang_push_pinned_offload(
     clamped
 }
 
+/// How the paged-experts ladder engages for one spawn.
+#[derive(Debug)]
+enum PagedEngagement {
+    /// `paged_experts = true`: the user asked to page. Carries the
+    /// manual K pin when one was set.
+    Manual { k_pin: Option<u64> },
+    /// Ladder-auto: eligible by every static gate; the ladder still
+    /// decides engagement against the live tier verdict.
+    Auto,
+}
+
+/// Resolve paged-experts engagement from the static facts (knobs,
+/// geometry, lane flags, spec, shard). `Err` = a manual request that
+/// cannot be honored (unknown geometry, engine-illegal K, a lane the
+/// engine refuses the pairing on) - teaching text, never a silent
+/// skip of user intent. `Ok(None)` = not engaged: auto conditions
+/// unmet, `paged_experts = false` (exact pre-feature rollback), or no
+/// geometry to size a plan from.
+fn sglang_paged_engagement(
+    tun: &SglangTuning,
+    geom: &SglangFitGeometry,
+    supported_flags: &std::collections::BTreeSet<String>,
+) -> Result<Option<PagedEngagement>, String> {
+    let Some(moe) = geom.moe.as_ref() else {
+        // Manual on a dense/incomplete dir: the user asked to page a
+        // checkpoint with nothing pageable in it.
+        if tun.paged_experts == Some(true) {
+            return Err("sglang.paged_experts = true but the model dir declares no \
+                 routed experts to page (no MoE expert tensors or no router \
+                 top-k in its metadata) - unset the knob or serve a MoE \
+                 checkpoint (blazar fit previews a repo's MoE variants)"
+                .to_string());
+        }
+        return Ok(None);
+    };
+    // A spec lane and paged experts are mutually exclusive upstream
+    // (0.5.23 rejects speculative decoding with paging); the spec
+    // verdict is spawn-resolved, so this gate - not parse-time
+    // validation - is where the pair can first be seen together.
+    if geom.spec_engaged && tun.paged_experts == Some(true) {
+        return Err(
+            "sglang.paged_experts cannot run with speculative decoding - \
+             upstream refuses the pairing. Drop one: options.spec = off (or \
+             models.<name>.spec = off) to page, or unset paged_experts to \
+             speculate"
+                .into(),
+        );
+    }
+    // Upstream paged experts are single-GPU: a sharded plan (manual or
+    // auto TP) cannot page.
+    if geom.shard > 1 && tun.paged_experts == Some(true) {
+        return Err(
+            "sglang.paged_experts is single-GPU in sglang 0.5.23 but this \
+             spawn shards across ranks - unset the parallel pins (tp_size / \
+             dp_size / pp_size / ep_size) or the paged knob"
+                .into(),
+        );
+    }
+    // K bounds are engine startup errors; both numbers are known here.
+    if let Some(k) = tun
+        .paged_experts_num_resident
+        .filter(|_| tun.paged_experts == Some(true))
+    {
+        if k < moe.top_k {
+            return Err(format!(
+                "sglang.paged_experts_num_resident {k} is below the router \
+                 top-k {} - every token activates {} experts, the engine \
+                 refuses fewer resident; raise the pin or unset it (the \
+                 ladder derives one from free VRAM)",
+                moe.top_k, moe.top_k
+            ));
+        }
+        if k > moe.experts {
+            return Err(format!(
+                "sglang.paged_experts_num_resident {k} exceeds the expert \
+                 count {} - there is nothing past {} to keep resident; lower \
+                 the pin or unset it",
+                moe.experts, moe.experts
+            ));
+        }
+    }
+    match tun.paged_experts {
+        Some(true) => {
+            // The engine must actually carry the flags: a manual ask on
+            // a lane too old to page is a refusal with the upgrade
+            // lever, not a silently-ignored knob.
+            for flag in ["--enable-paged-experts", "--paged-experts-num-resident"] {
+                if !supported_flags.contains(flag) {
+                    return Err(format!(
+                        "sglang.paged_experts = true but this sglang engine \
+                         lacks {flag} - page-capable lanes ship 0.5.23+ \
+                         (blazar engine install updates it)"
+                    ));
+                }
+            }
+            // A quant outside the runner table is warned at the flag
+            // emission site (warnings live there); the engine stays
+            // the authority on what it can page.
+            Ok(Some(PagedEngagement::Manual {
+                k_pin: tun.paged_experts_num_resident,
+            }))
+        }
+        Some(false) => Ok(None),
+        None => {
+            // Ladder-auto gates: geometry (checked), single GPU, no
+            // host offload pin, no spec lane, engine carries the
+            // flags, quant inside the runner table (unquantized
+            // checkpoints carry no method string and ride triton).
+            let static_ok = geom.shard == 1
+                && tun.cpu_offload_gb.is_none_or(|gb| gb == 0.0)
+                && !geom.spec_engaged
+                && ["--enable-paged-experts", "--paged-experts-num-resident"]
+                    .iter()
+                    .all(|f| supported_flags.contains(*f))
+                && moe
+                    .quant_method
+                    .as_deref()
+                    .is_none_or(|m| SGLANG_PAGED_QUANT_METHODS.contains(&m));
+            Ok(static_ok.then_some(PagedEngagement::Auto))
+        }
+    }
+}
+
+/// Paged-experts posture for one fit attempt. When the engagement
+/// rules hold and the split lands inside the budget, this emits both
+/// engine flags plus the teaching warnings and returns the post-split
+/// device demand with the host-relief GiB the outcome tiers report.
+/// Any other shape (no engagement, or an auto split that cannot fit)
+/// returns the UNSPLIT weights with zero relief, so the tier ladder
+/// stays byte-identical to the pre-feature behavior.
+#[allow(clippy::too_many_lines)] // one posture emission: split, flags, and the teaching warns read as one block
+fn sglang_paged_device_demand(
+    input: &ProfileInput<'_>,
+    argv: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+    geom: &SglangFitGeometry,
+    engagement: Option<&PagedEngagement>,
+    full_residency_fits: bool,
+    kv8_floor: u64,
+) -> Result<(u64, f32), String> {
+    let paged_manual = matches!(engagement, Some(PagedEngagement::Manual { .. }));
+    let paged_auto = matches!(engagement, Some(PagedEngagement::Auto)) && !full_residency_fits;
+    let mut paged_relief_gb: f32 = 0.0;
+    let weights = if paged_manual || paged_auto {
+        let moe = geom.moe.as_ref().expect("engagement guarantees geometry");
+        let k_pin = match engagement {
+            Some(PagedEngagement::Manual { k_pin }) => *k_pin,
+            _ => None,
+        };
+        let k = k_pin.unwrap_or_else(|| {
+            paged_expert_resident_k(
+                geom.budget,
+                geom.weights.saturating_sub(moe.expert_weights_bytes),
+                kv8_floor,
+                moe,
+            )
+        });
+        let (device, host_pinned) = paged_expert_split(geom.weights, moe, k);
+        let paged_fits = device.saturating_add(kv8_floor) <= geom.budget;
+        if !paged_fits && paged_manual {
+            return Err(format!(
+                "model {} does not page onto this GPU: the dense slice plus \
+                 top-{} resident experts plus KV still exceeds the usable \
+                 VRAM budget - paging cannot shrink the dense slice. Use a \
+                 smaller checkpoint, lower ctx, or unset paged_experts for a \
+                 host offload plan",
+                input.model_name, moe.top_k
+            ));
+        }
+        if paged_fits {
+            push_tuned(
+                argv,
+                input.supported_flags,
+                "sglang.paged_experts",
+                "--enable-paged-experts",
+                "",
+                warnings,
+            );
+            push_tuned(
+                argv,
+                input.supported_flags,
+                "sglang.paged_experts",
+                "--paged-experts-num-resident",
+                &k.to_string(),
+                warnings,
+            );
+            #[allow(clippy::cast_precision_loss)]
+            let relief = (geom.weights.saturating_sub(device)) as f32 / 1e9;
+            paged_relief_gb = relief;
+            // Manual engagement on a quant outside the runner table:
+            // the engine is the authority - warn, never refuse.
+            if paged_manual
+                && moe
+                    .quant_method
+                    .as_deref()
+                    .is_some_and(|m| !SGLANG_PAGED_QUANT_METHODS.contains(&m))
+            {
+                warnings.push(format!(
+                    "sglang.paged_experts on quant_method '{}' is outside the \
+                     paged runner table (GPTQ/AWQ/FP8/MXFP4/INT8 families and \
+                     unquantized are the verified shapes) - upstream may refuse \
+                     the pairing at load",
+                    moe.quant_method.as_deref().unwrap_or_default()
+                ));
+            }
+            warnings.push(format!(
+                "fit ladder: paged experts engaged - {} of {} experts resident \
+                 per layer, {} paged in on demand; the host store pins every \
+                 expert (~{:.2} GiB) and compute stays on the GPU, so decode \
+                 sits between full residency and a host offload. Override with \
+                 models.<name>.sglang.paged_experts_num_resident, or unset \
+                 paged_experts for the classic tiers",
+                k,
+                moe.experts,
+                moe.experts.saturating_sub(k),
+                bytes_gib(host_pinned)
+            ));
+            // Host-budget mirror of the Tier C gate: the pinned store
+            // must fit the 40%-of-RAM host budget, or the spawn guard
+            // will refuse it - teach here so `blazar fit`-class
+            // previews see the posture before spawn.
+            let host_budget_mib = input
+                .hardware
+                .total_ram_mib
+                .saturating_mul(4)
+                .saturating_div(10);
+            if host_pinned > Hardware::bytes(host_budget_mib) {
+                warnings.push(format!(
+                    "paged expert host store {:.2} GiB exceeds the {:.2} GiB \
+                     host budget (40% of RAM): upstream pins ALL experts - the \
+                     spawn may refuse at the memory guard",
+                    bytes_gib(host_pinned),
+                    bytes_gib(Hardware::bytes(host_budget_mib))
+                ));
+            }
+            device
+        } else {
+            // Auto path that cannot land: classic tiers, no flags, no
+            // split - exact pre-feature behavior.
+            geom.weights
+        }
+    } else {
+        geom.weights
+    };
+    Ok((weights, paged_relief_gb))
+}
+
+#[allow(clippy::too_many_lines)] // one fit derivation across the tiers; splitting it scatters the budget math
 fn sglang_gpu_fit(
     input: &ProfileInput<'_>,
     tun: &SglangTuning,
@@ -7767,6 +8672,25 @@ fn sglang_gpu_fit(
         }
     }
     let (slots, spec_engaged) = (geom.slots, geom.spec_engaged);
+    // --- paged experts: split the routed-expert weights out of the
+    // device demand BEFORE the tier ladder runs, so every tier gate,
+    // the mem-fraction derive and the spawn guards below price one
+    // post-split posture. Manual (`paged_experts = true`) engages
+    // whenever the geometry reads; ladder-auto engages only when full
+    // residency already failed AND the split lands a plan inside the
+    // budget - otherwise the classic tiers run, byte-identical to the
+    // pre-feature behavior.
+    let engagement = sglang_paged_engagement(tun, geom, input.supported_flags)?;
+    let (weights, paged_relief_gb) = sglang_paged_device_demand(
+        input,
+        argv,
+        warnings,
+        geom,
+        engagement.as_ref(),
+        full_residency_fits,
+        kv_floor(kv8_v),
+    )?;
+
     if weights.saturating_add(kv16_v) <= budget {
         // Tier A: full GPU, f16 KV.
         if tun.kv_cache_dtype.is_none() && input.overlay.cache_type.is_none() {
@@ -7783,7 +8707,7 @@ fn sglang_gpu_fit(
                 input.supported_flags,
                 slots,
                 headroom,
-                weights,
+                geom.weights,
                 tun,
                 spec_engaged,
                 warnings,
@@ -7792,7 +8716,7 @@ fn sglang_gpu_fit(
         Ok(SglangFitOutcome {
             gpu_label: "full",
             kv_est_bytes: Some(kv16_v),
-            offload_gb: offload_total_gb,
+            offload_gb: offload_total_gb + paged_relief_gb,
         })
     } else if weights.saturating_add(kv8_v) <= budget {
         // Tier B: fp8 KV fits.
@@ -7813,13 +8737,16 @@ fn sglang_gpu_fit(
                     .into(),
             );
         }
+        // Graph slope follows the TOTAL model (activations capture
+        // wherever the weights live); the headroom counts only what
+        // stays on the GPU - under paging those two diverge.
         let headroom = budget.saturating_sub(weights).saturating_sub(kv8_v);
         sglang_tight_fit_knobs(
             argv,
             input.supported_flags,
             slots,
             headroom,
-            weights,
+            geom.weights,
             tun,
             spec_engaged,
             warnings,
@@ -7827,7 +8754,7 @@ fn sglang_gpu_fit(
         Ok(SglangFitOutcome {
             gpu_label: "full",
             kv_est_bytes: Some(kv8_v),
-            offload_gb: offload_total_gb,
+            offload_gb: offload_total_gb + paged_relief_gb,
         })
     } else {
         sglang_tier_c_host_offload(input, tun, argv, warnings, geom, offload_total_gb)
@@ -9096,73 +10023,70 @@ fn capacity_bytes(hw: &Hardware) -> u64 {
     }
 }
 
-/// True when the speculative draft will actually ride this spawn:
-/// path known, file present, and the picked card fits dense + draft +
-/// KV floor + spawn overhead. Rule 4's gpu-layers unpin and rule 7's
-/// capacity gate must AGREE - a declined draft (running dense) must not
-/// needlessly hand gpu-layers to the live fitter (live-repro'd: 9B with
-/// an MTP pair too big for the card ran dense but unpinned).
-fn spec_draft_will_attach(input: &ProfileInput<'_>) -> bool {
-    let Some(draft) = input.draft_path else {
-        return false;
-    };
-    let draft_bytes = std::fs::metadata(draft).map_or(0, |m| m.len());
-    if draft_bytes == 0 {
-        return false;
-    }
-    let card_free_bytes: u64 = input
-        .hardware
-        .gpus
+/// Free VRAM the planner's capacity checks judge, summed over the cards
+/// in `hardware`'s scope (the supervisor scopes it to the picked card
+/// before compile).
+fn card_free_bytes(hw: &Hardware) -> u64 {
+    hw.gpus
         .iter()
         .map(|g| g.free_mib.saturating_mul(1024 * 1024))
-        .sum();
-    input
-        .model_bytes
-        .saturating_add(draft_bytes)
-        .saturating_add(KV_UNIFIED_VRAM_FLOOR_BYTES)
-        .saturating_add(UNIFIED_SPAWN_OVERHEAD_BYTES)
-        <= card_free_bytes
+        .sum()
 }
 
-/// True when the projector actually rides THIS spawn. Mirrors the argv
-/// mmproj block in `compile` (explicit `-mm` arg, caller force, or attach
-/// policy with engine flag support) - keep the two in lockstep. Skip and
-/// Lazy policies hold the projector back, and an engine without the flag
-/// cannot load it; charging its bytes then would falsely drop
-/// `--gpu-layers` into the engine `auto` band.
-fn mmproj_rides_spawn(input: &ProfileInput<'_>) -> bool {
-    let explicit_mm = overlay_extra_mmproj(input).is_some();
-    if explicit_mm || input.mmproj_force {
-        return true;
-    }
-    match mmproj_policy_effective(input.config, input.model_name, input.overlay) {
-        crate::config::MmprojPolicy::Skip | crate::config::MmprojPolicy::Lazy => false,
-        crate::config::MmprojPolicy::Attach => {
-            input.mmproj_path.is_some()
-                && (input.supported_flags.contains("--mmproj")
-                    || input.supported_flags.contains("-mm"))
-        }
-    }
+/// Census VRAM of the same cards (`card_free_bytes`'s empty-box twin):
+/// the budget the unpulled-draft advice judges, because a pull is worth
+/// its disk only if the card could host the pair when it is idle.
+fn card_total_bytes(hw: &Hardware) -> u64 {
+    hw.gpus
+        .iter()
+        .map(|g| g.total_mib.saturating_mul(1024 * 1024))
+        .sum()
 }
 
-/// Explicit `-mm/--mmproj` projector path from either extra-args lane
-/// (model overlay first, then the config's overlay row for the model).
-fn overlay_extra_mmproj(input: &ProfileInput<'_>) -> Option<String> {
-    input
-        .overlay
-        .extra_args
-        .as_deref()
-        .and_then(find_mmproj_arg)
-        .map(str::to_string)
-        .or_else(|| {
-            input
-                .config
-                .overlay_for(input.model_name)
-                .extra_args
-                .as_deref()
-                .and_then(find_mmproj_arg)
-                .map(str::to_string)
-        })
+/// Device bytes of the projector this spawn loads; 0 when none rides
+/// (skip / lazy policy, engine without the flag, nothing pulled).
+fn riding_projector_bytes(input: &ProfileInput<'_>) -> u64 {
+    riding_projector(
+        input.config,
+        input.model_name,
+        input.overlay,
+        input.mmproj_path,
+        input.mmproj_force,
+        input.supported_flags,
+    )
+    .and_then(|p| std::fs::metadata(p).ok())
+    .map_or(0, |m| m.len())
+}
+
+/// Device demand of a spawn that carries its draft: model + riding
+/// projector + draft + KV floor + spawn overhead, through the same
+/// [`spec_pair_floor_bytes`] the spawn gate charges.
+fn spec_pair_demand_bytes(input: &ProfileInput<'_>, draft_bytes: u64) -> u64 {
+    spec_pair_floor_bytes(
+        input.model_bytes,
+        riding_projector_bytes(input),
+        draft_bytes,
+    )
+}
+
+/// Rule 7's capacity gate: the draft rides the SAME card as the model,
+/// and the pre-spawn census's free MiB predates the main load - so the
+/// pair must fit alongside model + projector + KV floor + spawn
+/// overhead. Rule 4's gpu-layers unpin and rule 11's argv emission both
+/// consult this one predicate - a declined draft (running dense) must
+/// not needlessly hand gpu-layers to the live fitter, and an armed one
+/// must not boot-OOM (live-measured: draft-on-CPU is 2x slower, so a
+/// partial-fit spawn is never the fallback).
+fn spec_pair_fits_card(input: &ProfileInput<'_>, draft_bytes: u64) -> bool {
+    draft_bytes > 0 && spec_pair_demand_bytes(input, draft_bytes) <= card_free_bytes(input.hardware)
+}
+
+/// True when the speculative draft will actually ride this spawn: path
+/// known, file non-empty, and the picked card fits the pair.
+fn spec_draft_will_attach(input: &ProfileInput<'_>) -> bool {
+    input.draft_path.is_some_and(|draft| {
+        spec_pair_fits_card(input, std::fs::metadata(draft).map_or(0, |m| m.len()))
+    })
 }
 
 fn resolve_gpu_offload(
@@ -9182,14 +10106,7 @@ fn resolve_gpu_offload(
     // against a 7807 MiB free card turned a 5878 MiB real demand
     // (weights+KV) into "auto", parking layers on CPU for -18% decode
     // throughput while the card sat at 80%.
-    let mmproj = if mmproj_rides_spawn(input) {
-        input
-            .mmproj_path
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map_or(0, |m| m.len())
-    } else {
-        0
-    };
+    let mmproj = riding_projector_bytes(input);
     let resident = input.model_bytes.saturating_add(mmproj);
     let kv = kv_f16_bytes(input, ctx).unwrap_or(0);
     if resident > vram_bytes {
@@ -9360,36 +10277,32 @@ fn push_spec_args(
             }
             // Capacity gate: the draft rides the SAME card as the main
             // model, and the pre-spawn census's free MiB predates the
-            // main load - so the draft must fit alongside model + KV
-            // floor + spawn overhead. Without this an 8 GiB card
-            // (main 5.4 GiB + MTP draft 5.9 GiB) boot-OOMs instead of
-            // serving dense (live-measured: draft-on-CPU is 2x slower,
-            // so a partial-fit spawn is never the fallback).
+            // main load - so the pair must fit alongside model +
+            // projector + KV floor + spawn overhead (one predicate with
+            // rule 4's unpin - `spec_pair_fits_card`). Without this an
+            // 8 GiB card (main 5.4 GiB + MTP draft 5.6 GiB) boot-OOMs
+            // instead of serving dense (live-measured: draft-on-CPU is
+            // 2x slower, so a partial-fit spawn is never the fallback).
             let draft_bytes = std::fs::metadata(draft).map_or(0, |m| m.len());
-            let card_free_bytes: u64 = input
-                .hardware
-                .gpus
-                .iter()
-                .map(|g| g.free_mib.saturating_mul(1024 * 1024))
-                .sum();
-            let needed = input
-                .model_bytes
-                .saturating_add(draft_bytes)
-                .saturating_add(KV_UNIFIED_VRAM_FLOOR_BYTES)
-                .saturating_add(UNIFIED_SPAWN_OVERHEAD_BYTES);
-            // Same predicate rule 4 consults (spec_draft_will_attach)
-            // - keep the local math only for the warning numbers.
-            if draft_bytes == 0 || needed > card_free_bytes {
+            let card_free = card_free_bytes(input.hardware);
+            if !spec_pair_fits_card(input, draft_bytes) {
+                let projector = riding_projector_bytes(input) / (1024 * 1024);
+                let projector_note = if projector > 0 {
+                    format!(" + projector {projector} MiB")
+                } else {
+                    String::new()
+                };
                 warnings.push(format!(
                     "spec=auto: draft {} ({} MiB) does not fit the picked card \
-                         alongside {} (model {} MiB + KV floor + spawn overhead vs \
-                         {} MiB free); running dense - speculation engages \
-                         automatically on a card that fits both",
+                     alongside {} (model {} MiB{} + KV floor + spawn overhead vs \
+                     {} MiB free); running dense - speculation engages \
+                     automatically on a card that fits both",
                     pair.spec_type,
                     draft_bytes / (1024 * 1024),
                     input.model_name,
                     input.model_bytes / (1024 * 1024),
-                    card_free_bytes / (1024 * 1024)
+                    projector_note,
+                    card_free / (1024 * 1024)
                 ));
                 return false;
             }
@@ -9411,10 +10324,24 @@ fn push_spec_args(
         // resolves to an empty path and the child exits fatally,
         // verified live 2026-09-07 - revisit if upstream fixes
         // draft-side HF resolution.)
-        warnings.push(format!(
-            "spec=auto: draft pair {} for {} is not pulled; running dense - run: \
-                     blazar pull {} to enable speculation",
-            pair.spec_type, input.model_name, pair.draft_repo
+        //
+        // A draft the spawn gate held back IS on disk: surface the
+        // gate's note (it names the pair floor and the card budget).
+        if let Some(note) = input.draft_hold_note {
+            warnings.push(note.to_string());
+            return false;
+        }
+        // The pull advice must be worth the disk: it names the
+        // condition under which the pull pays off and stops once even
+        // a model-only spawn leaves no draft room.
+        let mib = |b: u64| b / (1024 * 1024);
+        warnings.push(unpulled_draft_teaching(
+            input.model_name,
+            &pair.spec_type,
+            &pair.draft_repo,
+            mib(input.model_bytes),
+            mib(spec_pair_demand_bytes(input, 0)),
+            mib(card_total_bytes(input.hardware)),
         ));
         return false;
     }
@@ -9975,6 +10902,7 @@ mod tests {
             loras: &[],
             draft_path: None,
             draft_gguf: None,
+            draft_hold_note: None,
             mmproj_path: None,
             components: &[],
             mmproj_force: false,
@@ -14061,6 +14989,734 @@ mod tests {
         );
     }
 
+    /// On-disk file of exactly `bytes` with no disk blocks behind it, for
+    /// size-driven pins; removed on drop.
+    struct SparseFile(String);
+
+    impl SparseFile {
+        fn new(tag: &str, bytes: u64) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("blazar-{tag}-{}.bin", std::process::id()));
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .unwrap();
+            file.set_len(bytes).unwrap();
+            Self(path.to_string_lossy().into_owned())
+        }
+
+        fn path(&self) -> &str {
+            &self.0
+        }
+    }
+
+    impl Drop for SparseFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// The spawn gate holds a resolved draft back when no card can host
+    /// the pair. The planner must then surface the gate's teaching note -
+    /// its own default advice ("not pulled - run blazar pull") would send
+    /// the user to re-download a draft that is already on disk.
+    #[test]
+    fn unit__push_spec_args__held_draft_surfaces_the_gate_note_not_pull_advice() {
+        static SPEC_TYPES: LazyLock<Vec<String>> =
+            LazyLock::new(|| vec!["draft-mtp".to_string(), "ngram-simple".to_string()]);
+        let cfg = Config {
+            spec: "auto".into(),
+            ..Config::default()
+        };
+        let hw = gpu_hw(8_188, 32_000, 8);
+        let g = meta();
+        let mut inp = input_named_with_spec("qwen3.5-9b", &g, &hw, &cfg, &ALL_FLAGS, &SPEC_TYPES);
+        let note = draft_hold_teaching("qwen3.5-9b", "draft-mtp", 5_366, 5_596, 12_174, 8_188);
+        inp.draft_hold_note = Some(&note);
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        assert!(
+            p.warnings
+                .iter()
+                .any(|w| w.contains("can never fit alongside qwen3.5-9b")),
+            "the gate's note reaches the warnings channel: {:?}",
+            p.warnings
+        );
+        assert!(
+            !p.warnings.iter().any(|w| w.contains("is not pulled")),
+            "a held draft IS pulled - pull advice would re-download 5.5 GiB for nothing: {:?}",
+            p.warnings
+        );
+        assert!(
+            !p.argv.iter().any(|a| a == "--spec-draft-model"),
+            "a held draft never reaches argv: {:?}",
+            p.argv
+        );
+    }
+
+    /// Live receipt 2026-11-27: 35 spawns told the user to pull a 5.5 GiB
+    /// draft that an 8 GiB card can never host next to the model. The
+    /// unpulled advice must name the condition under which the pull pays
+    /// off, and must stop advertising the pull once even the model alone
+    /// leaves no room for a draft.
+    #[test]
+    fn unit__push_spec_args__unpulled_advice_states_the_fit_condition() {
+        let cfg = Config {
+            spec: "auto".into(),
+            ..Config::default()
+        };
+        let g = meta();
+
+        // 5000 MiB model on a 12 GiB card: a small draft could fit, so
+        // the pull stays worth suggesting - now with the condition.
+        let roomy = gpu_hw(12_000, 32_000, 8);
+        let inp = input_with_spec(&g, &roomy, &cfg, &ALL_FLAGS, &DRAFT_AND_NGRAM_SPEC_TYPES);
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        let advice = p
+            .warnings
+            .iter()
+            .find(|w| w.contains("is not pulled"))
+            .expect("pull advice for a card with room");
+        assert!(
+            advice.contains("blazar pull ggml-org/Qwen3-0.6B-GGUF"),
+            "{advice}"
+        );
+        assert!(
+            advice.contains("only when") && advice.contains("12000 MiB card"),
+            "the advice names the fit condition: {advice}"
+        );
+
+        // 5000 MiB model on a 6000 MiB card: KV floor + spawn overhead
+        // alone overflow it - no draft can ever ride, so the pull is a
+        // trap and must not be advertised.
+        let tight = gpu_hw(6_000, 32_000, 8);
+        let inp = input_with_spec(&g, &tight, &cfg, &ALL_FLAGS, &DRAFT_AND_NGRAM_SPEC_TYPES);
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        let teaching = p
+            .warnings
+            .iter()
+            .find(|w| w.contains("is not pulled"))
+            .expect("the unpulled pair still teaches");
+        assert!(
+            teaching.contains("cannot host") && !teaching.contains("blazar pull"),
+            "no pull advice for a pair this card can never hold: {teaching}"
+        );
+    }
+
+    /// The spec-pair capacity gate must charge a projector that rides the
+    /// spawn: lazy/skip hold it back, attach and explicit `-mm` load it
+    /// next to model + draft on the same card.
+    #[test]
+    fn unit__spec_auto_capacity_gate__counts_a_riding_projector() {
+        const MIB: u64 = 1024 * 1024;
+        static SPEC_TYPES: LazyLock<Vec<String>> =
+            LazyLock::new(|| vec!["draft-mtp".to_string(), "ngram-simple".to_string()]);
+        let model_mib = 5_366u64;
+        let draft_mib = 5_596u64;
+        let projector_mib = 879u64;
+        // Room for model + draft + KV floor + spawn overhead, nothing more.
+        let hw = gpu_hw(model_mib + draft_mib + 512 + 700 + 8, 32_000, 8);
+        let g = meta();
+        let draft = SparseFile::new("pair-gate-draft", draft_mib * MIB);
+        let projector = SparseFile::new("pair-gate-projector", projector_mib * MIB);
+        let run = |policy: MmprojPolicy| {
+            let cfg = Config {
+                spec: "auto".into(),
+                slots: 1,
+                ..Config::default()
+            };
+            let overlay = ModelOverride {
+                mmproj: Some(policy),
+                ..ModelOverride::default()
+            };
+            let mut inp =
+                input_named_with_spec("qwen3.5-9b", &g, &hw, &cfg, &ALL_FLAGS, &SPEC_TYPES);
+            inp.model_bytes = model_mib * MIB;
+            inp.overlay = &overlay;
+            inp.draft_path = Some(draft.path());
+            inp.draft_gguf = Some(&g);
+            inp.mmproj_path = Some(projector.path());
+            let p = compile(&inp, &TuningOverrides::default()).unwrap();
+            let armed = p.argv.iter().any(|a| a == "--spec-draft-model");
+            let projector_loaded = p.argv.iter().any(|a| a == "-mm");
+            (armed, projector_loaded, p.warnings)
+        };
+
+        let (armed, projector_loaded, _) = run(MmprojPolicy::Attach);
+        assert!(projector_loaded, "attach policy loads the projector");
+        assert!(
+            !armed,
+            "pair + riding projector exceeds the card: the draft must be declined"
+        );
+
+        let (armed, projector_loaded, warnings) = run(MmprojPolicy::Lazy);
+        assert!(!projector_loaded, "lazy holds the projector back");
+        assert!(
+            armed,
+            "without the projector the pair fits - the draft rides: {warnings:?}"
+        );
+    }
+
+    struct Case {
+        tag: &'static str,
+        cfg: Config,
+        overlay: ModelOverride,
+        mmproj_path: Option<String>,
+        mmproj_force: bool,
+        flagless_engine: bool,
+        expect: Option<&'static str>,
+    }
+
+    fn riding_projector_cases(path: &str, explicit_path: &str) -> Vec<Case> {
+        let attach_cfg = Config {
+            mmproj_policy: Some(MmprojPolicy::Attach),
+            ..Config::default()
+        };
+        let mut config_overlay_cfg = Config::default();
+        config_overlay_cfg.model_overrides.insert(
+            "qwen3-8b".to_string(),
+            ModelOverride {
+                extra_args: Some(vec!["--mmproj".to_string(), explicit_path.to_string()]),
+                mmproj: Some(MmprojPolicy::Skip),
+                ..ModelOverride::default()
+            },
+        );
+        vec![
+            Case {
+                tag: "explicit -mm in the model overlay wins over skip",
+                cfg: Config::default(),
+                overlay: ModelOverride {
+                    extra_args: Some(vec!["-mm".to_string(), explicit_path.to_string()]),
+                    mmproj: Some(MmprojPolicy::Skip),
+                    ..ModelOverride::default()
+                },
+                mmproj_path: Some(path.to_string()),
+                mmproj_force: false,
+                flagless_engine: false,
+                expect: Some("__explicit__"),
+            },
+            Case {
+                tag: "explicit --mmproj from the config overlay row",
+                cfg: config_overlay_cfg,
+                overlay: ModelOverride::default(),
+                mmproj_path: Some(path.to_string()),
+                mmproj_force: false,
+                flagless_engine: false,
+                expect: Some("__explicit__"),
+            },
+            Case {
+                tag: "caller-mandated attach rides over lazy",
+                cfg: Config::default(),
+                overlay: ModelOverride::default(),
+                mmproj_path: Some(path.to_string()),
+                mmproj_force: true,
+                flagless_engine: false,
+                expect: Some("__path__"),
+            },
+            Case {
+                tag: "skip policy holds the projector back",
+                cfg: Config::default(),
+                overlay: ModelOverride {
+                    mmproj: Some(MmprojPolicy::Skip),
+                    ..ModelOverride::default()
+                },
+                mmproj_path: Some(path.to_string()),
+                mmproj_force: false,
+                flagless_engine: false,
+                expect: None,
+            },
+            Case {
+                tag: "lazy default holds the projector back",
+                cfg: Config::default(),
+                overlay: ModelOverride::default(),
+                mmproj_path: Some(path.to_string()),
+                mmproj_force: false,
+                flagless_engine: false,
+                expect: None,
+            },
+            Case {
+                tag: "attach policy loads it on a capable engine",
+                cfg: attach_cfg.clone(),
+                overlay: ModelOverride::default(),
+                mmproj_path: Some(path.to_string()),
+                mmproj_force: false,
+                flagless_engine: false,
+                expect: Some("__path__"),
+            },
+            Case {
+                tag: "attach policy on an engine without the flag",
+                cfg: attach_cfg.clone(),
+                overlay: ModelOverride::default(),
+                mmproj_path: Some(path.to_string()),
+                mmproj_force: false,
+                flagless_engine: true,
+                expect: None,
+            },
+            Case {
+                tag: "attach policy without a pulled projector",
+                cfg: attach_cfg.clone(),
+                overlay: ModelOverride::default(),
+                mmproj_path: None,
+                mmproj_force: false,
+                flagless_engine: false,
+                expect: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn unit__riding_projector__agrees_with_the_argv_emission() {
+        const MIB: u64 = 1024 * 1024;
+        let g = meta();
+        let hw = gpu_hw(24_000, 32_000, 8);
+        let projector = SparseFile::new("riding-projector", MIB);
+        let explicit = SparseFile::new("riding-explicit", MIB);
+        let path = projector.path().to_string();
+        let explicit_path = explicit.path().to_string();
+        let cases = riding_projector_cases(&path, &explicit_path);
+        for case in cases {
+            let flags: BTreeSet<String> = if case.flagless_engine {
+                ALL_FLAGS
+                    .iter()
+                    .filter(|f| *f != "-mm" && *f != "--mmproj")
+                    .cloned()
+                    .collect()
+            } else {
+                ALL_FLAGS.clone()
+            };
+            let riding = riding_projector(
+                &case.cfg,
+                "qwen3-8b",
+                &case.overlay,
+                case.mmproj_path.as_deref(),
+                case.mmproj_force,
+                &flags,
+            )
+            .map(|p| match p.as_str() {
+                s if s == path => "__path__".to_string(),
+                s if s == explicit_path => "__explicit__".to_string(),
+                other => other.to_string(),
+            });
+            assert_eq!(riding.as_deref(), case.expect, "{}", case.tag);
+
+            let mut inp = input_with_spec(&g, &hw, &case.cfg, &flags, &DRAFT_AND_NGRAM_SPEC_TYPES);
+            inp.overlay = &case.overlay;
+            inp.mmproj_path = case.mmproj_path.as_deref();
+            inp.mmproj_force = case.mmproj_force;
+            let p = compile(&inp, &TuningOverrides::default()).unwrap();
+            let emitted: Option<&str> = p
+                .argv
+                .windows(2)
+                .find(|w| w[0] == "-mm")
+                .map(|w| w[1].as_str());
+            let emitted = emitted.map(|s| match s {
+                s if s == path => "__path__".to_string(),
+                s if s == explicit_path => "__explicit__".to_string(),
+                other => other.to_string(),
+            });
+            assert_eq!(
+                emitted.as_deref(),
+                riding.as_deref(),
+                "{}: the charge predicate must mirror the argv emission",
+                case.tag
+            );
+        }
+    }
+
+    #[test]
+    fn unit__draft_pair_rides__mode_and_engine_support_gate() {
+        static MTP_TYPES: LazyLock<Vec<String>> = LazyLock::new(|| vec!["draft-mtp".to_string()]);
+        let no_types: Vec<String> = Vec::new();
+        let draft = "/models/unsloth--Qwen3.5-9B-MTP-GGUF--Qwen3.5-9B-Q4_K_M.gguf";
+        let main = "/models/Qwen3.5-9B-Q4_K_M.gguf";
+        assert!(
+            draft_pair_rides(
+                "qwen3.5-9b",
+                "auto",
+                main,
+                Some(draft),
+                &ALL_FLAGS,
+                &MTP_TYPES
+            ),
+            "auto + catalog pair + engine support: the draft rides"
+        );
+        assert!(
+            !draft_pair_rides(
+                "qwen3.5-9b",
+                "auto",
+                main,
+                Some(draft),
+                &ALL_FLAGS,
+                &no_types
+            ),
+            "an engine without the spec type runs dense: nothing to charge"
+        );
+        assert!(
+            !draft_pair_rides(
+                "qwen3.5-9b",
+                "auto",
+                main,
+                Some(main),
+                &ALL_FLAGS,
+                &MTP_TYPES
+            ),
+            "a draft that resolves to the main file never rides"
+        );
+        assert!(
+            !draft_pair_rides(
+                "qwen3.5-9b",
+                "off",
+                main,
+                Some(draft),
+                &ALL_FLAGS,
+                &MTP_TYPES
+            ),
+            "spec = off never rides"
+        );
+        assert!(
+            !draft_pair_rides("qwen3.5-9b", "auto", main, None, &ALL_FLAGS, &MTP_TYPES),
+            "no resolved draft: nothing to charge"
+        );
+    }
+
+    #[test]
+    fn unit__spec_pair_floor_and_fit__one_rule_for_gate_and_surfaces() {
+        const MIB: u64 = 1024 * 1024;
+        let floor = spec_pair_floor_bytes(5_366 * MIB, 0, 5_596 * MIB);
+        assert_eq!(floor, (5_366 + 5_596 + 512 + 700) * MIB);
+        assert_eq!(
+            spec_pair_floor_bytes(5_366 * MIB, 879 * MIB, 0),
+            admission_floor_bytes(5_366 * MIB, 879 * MIB)
+        );
+        assert_eq!(
+            spec_pair_floor_bytes(u64::MAX, u64::MAX, u64::MAX),
+            u64::MAX
+        );
+
+        assert_eq!(
+            spec_pair_fit(floor, Some(8_188 * MIB)),
+            SpecPairFit::NeverFits
+        );
+        assert_eq!(spec_pair_fit(floor, Some(24_000 * MIB)), SpecPairFit::Fits);
+        assert_eq!(spec_pair_fit(floor, Some(floor)), SpecPairFit::Fits);
+        assert_eq!(spec_pair_fit(floor, None), SpecPairFit::Unknown);
+    }
+
+    #[test]
+    fn unit__draft_hold_teaching__names_the_pair_the_budget_and_the_posture() {
+        let note = draft_hold_teaching("qwen3.5-9b", "draft-mtp", 5_366, 5_596, 12_174, 8_188);
+        assert!(
+            note.starts_with("spec=auto: draft draft-mtp (5596 MiB)"),
+            "{note}"
+        );
+        assert!(note.contains("qwen3.5-9b (5366 MiB)"), "{note}");
+        assert!(
+            note.contains("12174 MiB") && note.contains("8188 MiB"),
+            "{note}"
+        );
+        assert!(note.contains("running dense"), "{note}");
+    }
+
+    #[test]
+    fn unit__draft_device_bytes__charges_the_file_only_when_it_sits_on_a_device() {
+        // The draft is a second set of weights on the GPU; admission
+        // charges its file unless it is pinned off the GPU or missing.
+        let tmp = tempfile::tempdir().unwrap();
+        let draft = tmp.path().join("draft.gguf");
+        std::fs::write(&draft, vec![0u8; 4096]).unwrap();
+        let path = draft.to_string_lossy().into_owned();
+        assert_eq!(draft_device_bytes(Some(&path), ""), 4096);
+        assert_eq!(draft_device_bytes(Some(&path), "cuda:1"), 4096);
+        assert_eq!(draft_device_bytes(Some(&path), " CPU "), 0);
+        assert_eq!(draft_device_bytes(None, ""), 0);
+        let missing = tmp.path().join("absent.gguf");
+        let missing = missing.to_string_lossy().into_owned();
+        assert_eq!(draft_device_bytes(Some(&missing), ""), 0);
+    }
+
+    #[test]
+    fn unit__unpulled_draft_teaching__advertises_the_pull_only_when_it_could_pay_off() {
+        let worth = unpulled_draft_teaching(
+            "qwen3-8b",
+            "draft-simple",
+            "ggml-org/Qwen3-0.6B-GGUF",
+            5_000,
+            6_212,
+            12_000,
+        );
+        assert!(
+            worth.contains("is not pulled")
+                && worth.contains("`blazar pull ggml-org/Qwen3-0.6B-GGUF` engages it only when"),
+            "{worth}"
+        );
+        let wasted = unpulled_draft_teaching(
+            "qwen3-8b",
+            "draft-simple",
+            "ggml-org/Qwen3-0.6B-GGUF",
+            5_000,
+            6_212,
+            6_000,
+        );
+        assert!(
+            wasted.contains("cannot host a draft") && !wasted.contains("blazar pull"),
+            "{wasted}"
+        );
+    }
+
+    /// The spawn gate and the surfaces that predict a spawn read ONE
+    /// derivation of what rides the device: the live receipt is a 5.2 GiB
+    /// model whose 5.5 GiB catalog draft and lazy projector were charged
+    /// although the planner loaded neither.
+    #[test]
+    fn unit__device_charge__one_derivation_for_the_gate_and_its_previews() {
+        let mib = |m: u64| m * 1024 * 1024;
+        let draft = SparseFile::new("device-charge-draft", mib(5_596));
+        let projector = SparseFile::new("device-charge-projector", mib(879));
+        let charge = |cfg: &Config,
+                      overlay: &ModelOverride,
+                      gguf: &GgufMeta,
+                      mode: &str,
+                      flags: &BTreeSet<String>|
+         -> DeviceCharge {
+            device_charge(&SpawnLoad {
+                model_name: "qwen3.5-9b",
+                spec_mode: mode,
+                model_path: "/models/main.gguf",
+                draft_path: Some(draft.path()),
+                gguf: Some(gguf),
+                config: cfg,
+                overlay,
+                mmproj_path: Some(projector.path()),
+                mmproj_force: false,
+                supported_flags: flags,
+                spec_types: &MTP_SPEC_TYPES,
+            })
+        };
+
+        // Default posture: the pair rides, the lazy projector does not.
+        let dense_gguf = meta();
+        let base = charge(
+            &Config::default(),
+            &ModelOverride::default(),
+            &dense_gguf,
+            "auto",
+            &ALL_FLAGS,
+        );
+        assert_eq!(
+            base,
+            DeviceCharge {
+                embedded_mtp: EmbeddedMtp::Absent,
+                draft_rides: true,
+                draft_bytes: mib(5_596),
+                projector_bytes: 0,
+                projector_explicit: false,
+            }
+        );
+
+        // `attach` puts the pulled projector on the device.
+        let attach = ModelOverride {
+            mmproj: Some(MmprojPolicy::Attach),
+            ..ModelOverride::default()
+        };
+        let with_projector = charge(&Config::default(), &attach, &dense_gguf, "auto", &ALL_FLAGS);
+        assert_eq!(with_projector.projector_bytes, mib(879));
+        assert!(!with_projector.projector_explicit);
+        assert_eq!(with_projector.draft_bytes, base.draft_bytes);
+
+        // A draft pinned off the GPU rides but adds no device bytes.
+        let cpu_draft = Config {
+            spec_draft_device: "cpu".into(),
+            ..Config::default()
+        };
+        let pinned = charge(
+            &cpu_draft,
+            &ModelOverride::default(),
+            &dense_gguf,
+            "auto",
+            &ALL_FLAGS,
+        );
+        assert!(pinned.draft_rides);
+        assert_eq!(pinned.draft_bytes, 0);
+
+        // The GGUF's own MTP head wins in auto: the catalog file is
+        // never loaded, so there is nothing to charge.
+        let mtp_gguf = meta_with_mtp(1);
+        let embedded = charge(
+            &Config::default(),
+            &ModelOverride::default(),
+            &mtp_gguf,
+            "auto",
+            &ALL_FLAGS,
+        );
+        assert_eq!(embedded.embedded_mtp, EmbeddedMtp::Engages);
+        assert!(!embedded.draft_rides);
+        assert_eq!(embedded.draft_bytes, 0);
+
+        // `off` seeks no drafter at all.
+        let off = charge(
+            &Config::default(),
+            &ModelOverride::default(),
+            &dense_gguf,
+            "off",
+            &ALL_FLAGS,
+        );
+        assert!(!off.draft_rides);
+        assert_eq!(off.draft_bytes, 0);
+
+        // An engine without --spec-type runs dense whatever the mode.
+        let flagless = BTreeSet::new();
+        let old_engine = charge(
+            &Config::default(),
+            &ModelOverride::default(),
+            &mtp_gguf,
+            "auto",
+            &flagless,
+        );
+        assert_eq!(old_engine.embedded_mtp, EmbeddedMtp::EngineLacks);
+        assert!(!old_engine.draft_rides);
+    }
+
+    #[test]
+    fn unit__device_charge__flagless_lane_never_attaches_a_projector() {
+        let mib = |m: u64| m * 1024 * 1024;
+        let projector = SparseFile::new("flagless-projector", mib(879));
+        let charge = |flags: &BTreeSet<String>| {
+            device_charge(&SpawnLoad {
+                model_name: "qwen3.5-9b",
+                spec_mode: "auto",
+                model_path: "/models/main.gguf",
+                draft_path: None,
+                gguf: Some(&meta()),
+                config: &Config::default(),
+                overlay: &ModelOverride {
+                    mmproj: Some(MmprojPolicy::Attach),
+                    ..ModelOverride::default()
+                },
+                mmproj_path: Some(projector.path()),
+                mmproj_force: false,
+                supported_flags: flags,
+                spec_types: &MTP_SPEC_TYPES,
+            })
+        };
+        // A lane that cannot emit -mm/--mmproj never loads the pulled
+        // projector, so the gate must not charge one (live receipt
+        // 2026-11-27: the sglang admission charged a projector the
+        // spawn never loads).
+        let no_mmproj_flags: BTreeSet<String> = ALL_FLAGS
+            .iter()
+            .filter(|f| **f != "-mm" && **f != "--mmproj")
+            .cloned()
+            .collect();
+        assert_eq!(
+            charge(&no_mmproj_flags).projector_bytes,
+            0,
+            "a lane without -mm/--mmproj support cannot attach a projector"
+        );
+        // The same overlay on a flag-capable lane does charge it - the
+        // flags are the discriminator, not the policy.
+        assert_eq!(charge(&ALL_FLAGS).projector_bytes, mib(879));
+    }
+
+    #[test]
+    fn unit__preview_device_admission__mirrors_the_gate_hold_and_refusal() {
+        let mib = |m: u64| m * 1024 * 1024;
+        let card = 8_188;
+        let one_card = DeviceBudgets {
+            largest: Some(mib(card)),
+            pool: Some(mib(card)),
+            cards: 1,
+        };
+        let two_cards = DeviceBudgets {
+            largest: Some(mib(card)),
+            pool: Some(mib(2 * card)),
+            cards: 2,
+        };
+        let pair = DeviceCharge {
+            embedded_mtp: EmbeddedMtp::Absent,
+            draft_rides: true,
+            draft_bytes: mib(5_596),
+            projector_bytes: 0,
+            projector_explicit: false,
+        };
+        let model = mib(5_366);
+        let pair_floor = spec_pair_floor_bytes(model, 0, mib(5_596));
+        let dense_floor = spec_pair_floor_bytes(model, 0, 0);
+        assert!(pair_floor > mib(card) && dense_floor <= mib(card));
+
+        // The live receipt: the pair overflows an 8 GiB card, auto holds
+        // the draft back and the dense spawn fits the card.
+        let auto = preview_device_admission(model, &pair, "auto", one_card, false);
+        assert_eq!(auto.fit, DeviceFit::Fits);
+        assert_eq!(auto.draft, DraftFate::Held);
+        assert_eq!(auto.floor, dense_floor);
+        assert_eq!(auto.pair_floor, pair_floor);
+        assert_eq!(auto.budget, one_card.largest);
+
+        // A typed mode asks for the pair and keeps the hard error.
+        let typed = preview_device_admission(model, &pair, "eagle3", one_card, false);
+        assert_eq!(typed.fit, DeviceFit::Refused);
+        assert_eq!(typed.draft, DraftFate::Rides);
+        assert_eq!(typed.floor, pair_floor);
+        assert_eq!(typed.budget, one_card.largest);
+
+        // A pair one card hosts rides.
+        let small_draft = DeviceCharge {
+            draft_bytes: mib(600),
+            ..pair
+        };
+        let rides = preview_device_admission(model, &small_draft, "auto", one_card, false);
+        assert_eq!(rides.fit, DeviceFit::Fits);
+        assert_eq!(rides.draft, DraftFate::Rides);
+        assert_eq!(rides.floor, spec_pair_floor_bytes(model, 0, mib(600)));
+
+        // A dense model beyond every card: auto has nothing left to hold.
+        let huge = mib(8_000);
+        let refused = preview_device_admission(huge, &pair, "auto", one_card, false);
+        assert_eq!(refused.fit, DeviceFit::Refused);
+        assert_eq!(refused.draft, DraftFate::Held);
+        assert_eq!(refused.floor, spec_pair_floor_bytes(huge, 0, 0));
+        assert_eq!(refused.budget, one_card.largest);
+
+        // Two cards: the pair overflows one card but fits the pool - the
+        // spawn planner decides between sharding it and running dense.
+        let sharded = preview_device_admission(model, &pair, "auto", two_cards, false);
+        assert_eq!(sharded.fit, DeviceFit::Fits);
+        assert_eq!(sharded.draft, DraftFate::ShardedOrHeld);
+        assert_eq!(sharded.floor, dense_floor);
+        let typed_sharded = preview_device_admission(model, &pair, "eagle3", two_cards, false);
+        assert_eq!(typed_sharded.fit, DeviceFit::SpawnDecides);
+        assert_eq!(typed_sharded.budget, two_cards.pool);
+
+        // A dense floor that only the pool holds is the sharded spawn's
+        // question, not a refusal.
+        let wide = mib(7_500);
+        let wide_dense = spec_pair_floor_bytes(wide, 0, 0);
+        assert!(wide_dense > mib(card) && wide_dense <= mib(2 * card));
+        let sharded_dense = preview_device_admission(wide, &pair, "auto", two_cards, false);
+        assert_eq!(sharded_dense.fit, DeviceFit::SpawnDecides);
+        assert_eq!(sharded_dense.draft, DraftFate::ShardedOrHeld);
+        assert_eq!(sharded_dense.budget, two_cards.pool);
+
+        // An rpc fleet adds VRAM the gate only probes at spawn: the local
+        // pool is no bound to refuse against, a fitting card still fits.
+        let fleet = preview_device_admission(model, &pair, "auto", one_card, true);
+        assert_eq!(fleet.fit, DeviceFit::Fits);
+        assert_eq!(fleet.draft, DraftFate::ShardedOrHeld);
+        let fleet_typed = preview_device_admission(model, &pair, "eagle3", one_card, true);
+        assert_eq!(fleet_typed.fit, DeviceFit::SpawnDecides);
+        assert_eq!(fleet_typed.budget, None);
+
+        // No judgeable card: the preview never refuses.
+        let blind = preview_device_admission(model, &pair, "auto", DeviceBudgets::default(), false);
+        assert_eq!(blind.fit, DeviceFit::SpawnDecides);
+        assert_eq!(blind.budget, None);
+        let blind_typed =
+            preview_device_admission(model, &pair, "eagle3", DeviceBudgets::default(), false);
+        assert_eq!(blind_typed.fit, DeviceFit::SpawnDecides);
+        assert_eq!(blind_typed.draft, DraftFate::Rides);
+    }
+
     #[test]
     fn unit__cache_idle_slots__opt_out_only() {
         // Default (true, upstream default): nothing emitted. The knob
@@ -14609,6 +16265,7 @@ mod tests {
             loras: &[],
             draft_path: None,
             draft_gguf: None,
+            draft_hold_note: None,
             mmproj_path: None,
             components: &[],
             mmproj_force: false,
@@ -18803,6 +20460,7 @@ mod tests {
             dtype: Some("bfloat16".into()),
             quant_bits: None,
             quant_method: None,
+            quant_gptq_marlin_convertible: false,
             vision_tower: false,
             rope_fingerprint: None,
             kv: crate::hfmeta::KvGeom {
@@ -19111,6 +20769,7 @@ mod tests {
             dtype: Some("bfloat16".into()),
             quant_bits: None,
             quant_method: None,
+            quant_gptq_marlin_convertible: false,
             vision_tower: false,
             rope_fingerprint: None,
             kv: crate::hfmeta::KvGeom {
@@ -19179,6 +20838,7 @@ mod tests {
             loras: &[],
             draft_path: None,
             draft_gguf: None,
+            draft_hold_note: None,
             mmproj_path: None,
             components: &[],
             mmproj_force: false,
@@ -19453,6 +21113,498 @@ mod tests {
                 .windows(2)
                 .any(|w| w[0] == "--mem-fraction-static" && w[1] == "0.876")
         );
+    }
+
+    // --- paged experts (sglang 0.5.23 routed-MoE paging) -------------
+
+    /// Page-capable lane surface: the 0.5.23 probe adds the two paged
+    /// flags to the 0.5.19-era base set. Fixtures that page pin their
+    /// input to this set; the bare base set doubles as the "lane too
+    /// old to page" arm.
+    fn sglang_flags_paged() -> BTreeSet<String> {
+        let mut flags = sglang_flags();
+        flags.insert("--enable-paged-experts".to_string());
+        flags.insert("--paged-experts-num-resident".to_string());
+        flags
+    }
+
+    static SGLANG_FLAGS_PAGED: LazyLock<BTreeSet<String>> = LazyLock::new(sglang_flags_paged);
+
+    /// Write a routed-MoE model dir the ladder can size: `config.json`
+    /// with the expert count and router top-k, plus one root
+    /// safetensors whose HEADER declares the expert tensors. The
+    /// geometry reader trusts declared shapes (stored truth, same as
+    /// the real HF dirs it serves), so a GiB-scale expert store is
+    /// faked from a KB-scale file; the dense companion tensor keeps
+    /// the tensor walk honest. The tempdir is leaked so `model_path`
+    /// can borrow a `&'static str`.
+    fn write_moe_repo(
+        experts: u64,
+        top_k: u64,
+        expert_weights_mib: u64,
+        layers: u64,
+        quant_method: Option<&str>,
+    ) -> &'static str {
+        let dir: &'static tempfile::TempDir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        let quant_cfg = quant_method
+            .map(|method| format!(",\"quantization_config\":{{\"quant_method\":\"{method}\"}}"))
+            .unwrap_or_default();
+        let mut config = format!(
+            "{{\"architectures\":[\"OlmoeForCausalLM\"],\"num_experts\":{experts},\
+             \"num_experts_per_tok\":{top_k},\"num_hidden_layers\":{layers}{quant_cfg}"
+        );
+        config.push('}');
+        std::fs::write(dir.path().join("config.json"), config).unwrap();
+        // One declared expert tensor per (layer, expert): F16 elements
+        // chosen so the summed bytes equal `expert_weights_mib` exactly
+        // (12_000 MiB over 2 layers x 40 experts = 150 MiB per tensor).
+        let numel = expert_weights_mib * MIB / (layers * experts) / 2;
+        let mut tensors: Vec<String> = Vec::new();
+        for layer in 0..layers {
+            for expert in 0..experts {
+                tensors.push(format!(
+                    "\"model.layers.{layer}.experts.{expert}.down_proj.weight\":\
+                     {{\"dtype\":\"F16\",\"shape\":[{numel}],\"data_offsets\":[0,0]}}"
+                ));
+            }
+        }
+        tensors.push(
+            "\"model.layers.0.self_attn.q_proj.weight\":{\"dtype\":\"F32\",\"shape\":[4,4],\
+             \"data_offsets\":[0,0]}"
+                .to_string(),
+        );
+        let header = format!("{{{}}}", tensors.join(","));
+        let mut bytes = Vec::with_capacity(8 + header.len());
+        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(header.as_bytes());
+        std::fs::write(dir.path().join("model.safetensors"), bytes).unwrap();
+        Box::leak(dir.path().to_str().unwrap().to_string().into_boxed_str())
+    }
+
+    /// Dense twin of `write_moe_repo` with identical total model bytes:
+    /// same KV geometry, same `model_bytes` input, no expert tensors -
+    /// the fixture pair the byte-identical rollback pin compares.
+    fn write_dense_repo() -> &'static str {
+        let dir: &'static tempfile::TempDir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        std::fs::write(
+            dir.path().join("config.json"),
+            "{\"architectures\":[\"Qwen2ForCausalLM\"],\"num_hidden_layers\":2}",
+        )
+        .unwrap();
+        let header = "{\"model.layers.0.self_attn.q_proj.weight\":{\"dtype\":\"F32\",\
+                      \"shape\":[4,4],\"data_offsets\":[0,0]}}";
+        let mut bytes = Vec::with_capacity(8 + header.len());
+        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(header.as_bytes());
+        std::fs::write(dir.path().join("model.safetensors"), bytes).unwrap();
+        Box::leak(dir.path().to_str().unwrap().to_string().into_boxed_str())
+    }
+
+    /// Geometry for direct `sglang_paged_engagement` calls: 12 GiB card,
+    /// ~10.7 GiB pool, a 40-expert/top-4 `MoE` of 12 GiB.
+    fn paged_test_geom(
+        moe: Option<crate::hfmeta::MoeGeometry>,
+        spec_engaged: bool,
+        shard: u32,
+    ) -> SglangFitGeometry {
+        SglangFitGeometry {
+            moe,
+            shard,
+            vram: Hardware::bytes(12_000),
+            engine_total: Hardware::bytes(12_000),
+            budget: Hardware::bytes(10_700),
+            weights: Hardware::bytes(13_212),
+            draft_weights: 0,
+            kv16_v: 939_524_096,
+            kv8_v: 469_762_048,
+            ceiling_pool: Hardware::bytes(10_700),
+            slots: 2,
+            ctx: 32_768,
+            spec_engaged,
+            spec_trained_drafter: false,
+        }
+    }
+
+    fn test_moe_geometry() -> crate::hfmeta::MoeGeometry {
+        crate::hfmeta::MoeGeometry {
+            experts: 40,
+            top_k: 4,
+            expert_weights_bytes: Hardware::bytes(12_000),
+            per_expert_bytes: Hardware::bytes(300),
+            quant_method: Some("gptq".to_string()),
+        }
+    }
+
+    #[test]
+    fn unit__paged_expert_split__clamps_to_router_law_and_counts_copies() {
+        let geom = test_moe_geometry();
+        let weights = Hardware::bytes(13_212);
+        // k = 12: device keeps the dense slice plus 12 slots; the host
+        // store pins ALL experts (the resident 12 are copies).
+        let (device, host) = paged_expert_split(weights, &geom, 12);
+        assert_eq!(device, Hardware::bytes(1_212) + 12 * Hardware::bytes(300));
+        assert_eq!(host, Hardware::bytes(12_000));
+        // k below the router floor clamps up: the engine refuses fewer
+        // resident experts than top-k.
+        let (device, _) = paged_expert_split(weights, &geom, 2);
+        assert_eq!(device, Hardware::bytes(1_212) + 4 * Hardware::bytes(300));
+        // k above the expert count clamps down: paging everything is
+        // just residency.
+        let (device, _) = paged_expert_split(weights, &geom, 99);
+        assert_eq!(device, Hardware::bytes(1_212) + 40 * Hardware::bytes(300));
+        // A checkpoint smaller than its expert slice saturates instead
+        // of underflowing.
+        let (device, host) = paged_expert_split(Hardware::bytes(6_000), &geom, 12);
+        assert_eq!(device, 12 * Hardware::bytes(300));
+        assert_eq!(host, Hardware::bytes(12_000));
+    }
+
+    #[test]
+    fn unit__paged_expert_resident_k__every_slot_the_budget_holds() {
+        let geom = test_moe_geometry();
+        // room = 10_700 - 1_212 - 448 = 9_040 MiB; 9_040/300 = 30.
+        let k = paged_expert_resident_k(
+            Hardware::bytes(10_700),
+            Hardware::bytes(1_212),
+            Hardware::bytes(448),
+            &geom,
+        );
+        assert_eq!(k, 30);
+        // A budget that holds everything caps at E.
+        let k = paged_expert_resident_k(
+            Hardware::bytes(40_000),
+            Hardware::bytes(1_212),
+            Hardware::bytes(448),
+            &geom,
+        );
+        assert_eq!(k, 40);
+        // No room at all floors at the router top-k.
+        let k = paged_expert_resident_k(Hardware::bytes(0), 0, 0, &geom);
+        assert_eq!(k, 4);
+    }
+
+    #[test]
+    fn unit__paged_host_floor_mib__dense_half_plus_full_pinned_store() {
+        // The expert store is pinned for the child's whole lifetime;
+        // the dense slice still streams at load like any checkpoint.
+        assert_eq!(paged_host_floor_mib(10_000, 6_000), 2_000 + 6_000 + 512);
+        // A model smaller than its expert slice: the dense half-charge
+        // saturates away - the pinned store dominates the floor.
+        assert_eq!(paged_host_floor_mib(4_000, 6_000), 6_000 + 512);
+    }
+
+    #[test]
+    fn unit__sglang_paged_engagement__spec_and_shard_refuse_the_manual_pairing() {
+        let mut tun = SglangTuning {
+            paged_experts: Some(true),
+            ..Default::default()
+        };
+        let flags = sglang_flags_paged();
+        // Upstream rejects speculative decoding with paging - the
+        // refusal teaches the spec off lever.
+        let err = sglang_paged_engagement(
+            &tun,
+            &paged_test_geom(Some(test_moe_geometry()), true, 1),
+            &flags,
+        )
+        .unwrap_err();
+        assert!(err.contains("speculative"), "{err}");
+        // And paged experts are single-GPU in 0.5.23.
+        let err = sglang_paged_engagement(
+            &tun,
+            &paged_test_geom(Some(test_moe_geometry()), false, 2),
+            &flags,
+        )
+        .unwrap_err();
+        assert!(err.contains("single-GPU"), "{err}");
+        // Auto never trips those refusals: it just declines to engage.
+        tun.paged_experts = None;
+        assert!(
+            sglang_paged_engagement(
+                &tun,
+                &paged_test_geom(Some(test_moe_geometry()), true, 1),
+                &flags
+            )
+            .is_ok_and(|e| e.is_none())
+        );
+        assert!(
+            sglang_paged_engagement(
+                &tun,
+                &paged_test_geom(Some(test_moe_geometry()), false, 2),
+                &flags
+            )
+            .is_ok_and(|e| e.is_none())
+        );
+    }
+
+    #[test]
+    fn unit__sglang__paged_manual_pin_emits_both_flags() {
+        let cfg = Config::default();
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let hf = hf_meta();
+        let repo = write_moe_repo(40, 4, 12_000, 2, Some("gptq"));
+        let overlay = ModelOverride {
+            ctx: Some(32_768),
+            sglang: Some(SglangTuning {
+                paged_experts: Some(true),
+                paged_experts_num_resident: Some(12),
+                ..Default::default()
+            }),
+            ..DEFAULT_OVERLAY.clone()
+        };
+        let mut inp = sglang_input(&hf, &hw, &cfg, 12_700 * MIB);
+        inp.model_path = repo;
+        inp.overlay = &overlay;
+        inp.supported_flags = &SGLANG_FLAGS_PAGED;
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        // Manual pages whenever the geometry reads - even where full
+        // residency would fit: the user asked for the host store.
+        assert!(
+            p.argv.iter().any(|a| a == "--enable-paged-experts"),
+            "argv: {:?}",
+            p.argv
+        );
+        assert!(
+            p.argv
+                .windows(2)
+                .any(|w| w[0] == "--paged-experts-num-resident" && w[1] == "12")
+        );
+        assert!(!p.argv.iter().any(|a| a == "--cpu-offload-gb"));
+        assert!(
+            p.warnings
+                .iter()
+                .any(|w| w.contains("paged experts engaged"))
+        );
+        // device = 13212 - 12000 + 12*300 = 4812 MiB; +kv16 896 fits
+        // the ~10.7 GiB pool: Tier A, no KV dtype flag.
+        assert!(!p.argv.iter().any(|a| a == "--kv-cache-dtype"));
+        assert_eq!(p.gpu, "full");
+    }
+
+    #[test]
+    fn unit__sglang__paged_auto_deficit_derives_resident_k() {
+        let cfg = Config::default();
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let hf = hf_meta();
+        let repo = write_moe_repo(40, 4, 12_000, 2, Some("gptq"));
+        let overlay = sglang_ctx_overlay();
+        // Weights 13212 MiB (12700 model + 512 overhead) vs the ~10.7
+        // GiB pool: full residency fails, so ladder-auto engages. k =
+        // floor((pool - 1212 dense - 448 kv8) / 300 per-expert) = 30;
+        // device = 1212 + 9000 = 10212 MiB, +448 kv8 = 10660 fits ->
+        // Tier B with fp8 KV.
+        let mut inp = sglang_input(&hf, &hw, &cfg, 12_700 * MIB);
+        inp.model_path = repo;
+        inp.overlay = &overlay;
+        inp.supported_flags = &SGLANG_FLAGS_PAGED;
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        assert!(
+            p.argv.iter().any(|a| a == "--enable-paged-experts"),
+            "argv: {:?}",
+            p.argv
+        );
+        assert!(
+            p.argv
+                .windows(2)
+                .any(|w| w[0] == "--paged-experts-num-resident" && w[1] == "30")
+        );
+        assert!(
+            p.argv
+                .windows(2)
+                .any(|w| w[0] == "--kv-cache-dtype" && w[1] == "fp8_e5m2")
+        );
+        assert!(!p.argv.iter().any(|a| a == "--cpu-offload-gb"));
+        assert!(
+            p.warnings
+                .iter()
+                .any(|w| w.contains("30 of 40 experts resident"))
+        );
+        assert_eq!(p.gpu, "full");
+        assert_eq!(p.kv_est_bytes, Some(469_762_048));
+    }
+
+    #[test]
+    fn unit__sglang__paged_auto_not_engaged_when_residency_fits() {
+        let cfg = Config::default();
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let hf = hf_meta();
+        let repo = write_moe_repo(40, 4, 12_000, 2, Some("gptq"));
+        let overlay = sglang_ctx_overlay();
+        // 8000 MiB model + 512 overhead + 896 kv16 = 9408 MiB: fits the
+        // pool whole - auto declines, the classic Tier A plan runs.
+        let mut inp = sglang_input(&hf, &hw, &cfg, 8_000 * MIB);
+        inp.model_path = repo;
+        inp.overlay = &overlay;
+        inp.supported_flags = &SGLANG_FLAGS_PAGED;
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        assert!(!p.argv.iter().any(|a| a == "--enable-paged-experts"));
+        assert!(!p.argv.iter().any(|a| a == "--paged-experts-num-resident"));
+        assert!(!p.argv.iter().any(|a| a == "--cpu-offload-gb"));
+        assert!(!p.argv.iter().any(|a| a == "--kv-cache-dtype"));
+        assert_eq!(p.gpu, "full");
+    }
+
+    #[test]
+    fn unit__sglang__paged_opt_out_is_byte_identical_classic_plan() {
+        let cfg = Config::default();
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let hf = hf_meta();
+        let repo = write_moe_repo(40, 4, 12_000, 2, Some("gptq"));
+        let dense = write_dense_repo();
+        // paged_experts = false is the exact rollback: the MoE repo
+        // plans the same classic host-offload argv a dense repo of the
+        // same size plans - no paged flags, Tier C offload engaged.
+        let overlay = ModelOverride {
+            ctx: Some(32_768),
+            sglang: Some(SglangTuning {
+                paged_experts: Some(false),
+                ..Default::default()
+            }),
+            ..DEFAULT_OVERLAY.clone()
+        };
+        let mut moe_inp = sglang_input(&hf, &hw, &cfg, 12_700 * MIB);
+        moe_inp.model_path = repo;
+        moe_inp.overlay = &overlay;
+        moe_inp.supported_flags = &SGLANG_FLAGS_PAGED;
+        let paged_off = compile(&moe_inp, &TuningOverrides::default()).unwrap();
+        let mut dense_inp = sglang_input(&hf, &hw, &cfg, 12_700 * MIB);
+        dense_inp.model_path = dense;
+        dense_inp.overlay = &overlay;
+        dense_inp.supported_flags = &SGLANG_FLAGS_PAGED;
+        let dense_p = compile(&dense_inp, &TuningOverrides::default()).unwrap();
+        assert_eq!(paged_off.argv, dense_p.argv);
+        assert!(!paged_off.argv.iter().any(|a| a == "--enable-paged-experts"));
+        assert!(
+            paged_off
+                .argv
+                .windows(2)
+                .any(|w| w[0] == "--cpu-offload-gb")
+        );
+        assert_eq!(paged_off.gpu, "partial");
+    }
+
+    #[test]
+    fn unit__sglang__paged_manual_on_dense_model_refuses() {
+        let cfg = Config::default();
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let hf = hf_meta();
+        let dense = write_dense_repo();
+        let overlay = ModelOverride {
+            ctx: Some(32_768),
+            sglang: Some(SglangTuning {
+                paged_experts: Some(true),
+                ..Default::default()
+            }),
+            ..DEFAULT_OVERLAY.clone()
+        };
+        let mut inp = sglang_input(&hf, &hw, &cfg, 12_700 * MIB);
+        inp.model_path = dense;
+        inp.overlay = &overlay;
+        inp.supported_flags = &SGLANG_FLAGS_PAGED;
+        let err = compile(&inp, &TuningOverrides::default()).unwrap_err();
+        assert!(err.contains("no routed experts to page"), "{err}");
+    }
+
+    #[test]
+    fn unit__sglang__paged_k_outside_router_bounds_refuses() {
+        let cfg = Config::default();
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let hf = hf_meta();
+        let repo = write_moe_repo(40, 4, 12_000, 2, Some("gptq"));
+        for bad_k in [2u64, 41] {
+            let overlay = ModelOverride {
+                ctx: Some(32_768),
+                sglang: Some(SglangTuning {
+                    paged_experts: Some(true),
+                    paged_experts_num_resident: Some(bad_k),
+                    ..Default::default()
+                }),
+                ..DEFAULT_OVERLAY.clone()
+            };
+            let mut inp = sglang_input(&hf, &hw, &cfg, 12_700 * MIB);
+            inp.model_path = repo;
+            inp.overlay = &overlay;
+            inp.supported_flags = &SGLANG_FLAGS_PAGED;
+            let err = compile(&inp, &TuningOverrides::default()).unwrap_err();
+            if bad_k < 4 {
+                assert!(err.contains("below the router top-k 4"), "{err}");
+            } else {
+                assert!(err.contains("exceeds the expert count 40"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn unit__sglang__paged_manual_on_old_lane_refuses() {
+        let cfg = Config::default();
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let hf = hf_meta();
+        let repo = write_moe_repo(40, 4, 12_000, 2, Some("gptq"));
+        let overlay = ModelOverride {
+            ctx: Some(32_768),
+            sglang: Some(SglangTuning {
+                paged_experts: Some(true),
+                ..Default::default()
+            }),
+            ..DEFAULT_OVERLAY.clone()
+        };
+        let mut inp = sglang_input(&hf, &hw, &cfg, 12_700 * MIB);
+        inp.model_path = repo;
+        inp.overlay = &overlay;
+        // The bare 0.5.19-era flag set: the lane predates paging.
+        inp.supported_flags = &SGLANG_FLAGS;
+        let err = compile(&inp, &TuningOverrides::default()).unwrap_err();
+        assert!(err.contains("lacks --enable-paged-experts"), "{err}");
+    }
+
+    #[test]
+    fn unit__sglang__paged_auto_requires_page_capable_lane() {
+        let cfg = Config::default();
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let hf = hf_meta();
+        let repo = write_moe_repo(40, 4, 12_000, 2, Some("gptq"));
+        let overlay = sglang_ctx_overlay();
+        let mut inp = sglang_input(&hf, &hw, &cfg, 12_700 * MIB);
+        inp.model_path = repo;
+        inp.overlay = &overlay;
+        inp.supported_flags = &SGLANG_FLAGS;
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        // Same deficit hardware, lane without the flags: auto declines
+        // and the classic Tier C host-offload plan runs.
+        assert!(!p.argv.iter().any(|a| a == "--enable-paged-experts"));
+        assert!(p.argv.windows(2).any(|w| w[0] == "--cpu-offload-gb"));
+        assert_eq!(p.gpu, "partial");
+    }
+
+    #[test]
+    fn unit__sglang__paged_manual_out_of_table_quant_warns() {
+        let cfg = Config::default();
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let hf = hf_meta();
+        let repo = write_moe_repo(40, 4, 12_000, 2, Some("aqlm"));
+        let overlay = ModelOverride {
+            ctx: Some(32_768),
+            sglang: Some(SglangTuning {
+                paged_experts: Some(true),
+                paged_experts_num_resident: Some(12),
+                ..Default::default()
+            }),
+            ..DEFAULT_OVERLAY.clone()
+        };
+        let mut inp = sglang_input(&hf, &hw, &cfg, 12_700 * MIB);
+        inp.model_path = repo;
+        inp.overlay = &overlay;
+        inp.supported_flags = &SGLANG_FLAGS_PAGED;
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        // The engine stays the authority: warn, never refuse.
+        assert!(
+            p.warnings
+                .iter()
+                .any(|w| w.contains("outside the paged runner table")),
+            "warnings: {:?}",
+            p.warnings
+        );
+        assert!(p.argv.iter().any(|a| a == "--enable-paged-experts"));
     }
 
     #[test]
@@ -21635,6 +23787,7 @@ mod tests {
             loras: &[],
             draft_path: None,
             draft_gguf: None,
+            draft_hold_note: None,
             mmproj_path: None,
             components: &[],
             mmproj_force: false,
@@ -21758,6 +23911,8 @@ mod tests {
             "--kv-transfer-config",
             "--enable-auto-tool-choice",
             "--tool-call-parser",
+            "--spec-method",
+            "--spec-tokens",
         ]
         .iter()
         .map(|f| (*f).to_string())
@@ -21786,6 +23941,7 @@ mod tests {
             loras: &[],
             draft_path: None,
             draft_gguf: None,
+            draft_hold_note: None,
             mmproj_path: None,
             components: &[],
             mmproj_force: false,
@@ -21884,6 +24040,8 @@ mod tests {
             gpu_memory_utilization: None,
             kv_offload: crate::config::VllmKvOffload::default(),
             tool_call_parser: Some("pythonic".into()),
+            spec_method: None,
+            spec_num_tokens: None,
         });
         let inp = vllm_input(&hf, &hw, &cfg, &overlay);
         let p = compile(&inp, &TuningOverrides::default()).unwrap();
@@ -21904,6 +24062,121 @@ mod tests {
                 .windows(2)
                 .any(|w| w[0] == "--tool-call-parser" && w[1] == "hermes"),
             "family default must not double-ride: {:?}",
+            p.argv
+        );
+    }
+
+    #[test]
+    fn unit__vllm_compile__spec_knobs_emit_method_and_token_pair() {
+        // The draft-free speculator pair is a plain spawn flag set:
+        // method rides verbatim, the explicit window rides verbatim.
+        let cfg = Config::default();
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let hf = hf_meta();
+        let mut overlay = DEFAULT_OVERLAY.clone();
+        overlay.vllm = Some(crate::config::VllmTuning {
+            spec_method: Some("suffix".into()),
+            spec_num_tokens: Some(6),
+            ..Default::default()
+        });
+        let inp = vllm_input(&hf, &hw, &cfg, &overlay);
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        assert!(
+            p.argv
+                .windows(2)
+                .any(|w| w[0] == "--spec-method" && w[1] == "suffix"),
+            "method rides verbatim: {:?}",
+            p.argv
+        );
+        assert!(
+            p.argv
+                .windows(2)
+                .any(|w| w[0] == "--spec-tokens" && w[1] == "6"),
+            "window rides verbatim: {:?}",
+            p.argv
+        );
+    }
+
+    #[test]
+    fn unit__vllm_compile__spec_window_defaults_shallow_when_unset() {
+        // An unset window pairs with 4, not vllm's deep min(8, tree
+        // depth) default that costs throughput at high concurrency.
+        let cfg = Config::default();
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let hf = hf_meta();
+        let mut overlay = DEFAULT_OVERLAY.clone();
+        overlay.vllm = Some(crate::config::VllmTuning {
+            spec_method: Some("ngram".into()),
+            ..Default::default()
+        });
+        let inp = vllm_input(&hf, &hw, &cfg, &overlay);
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        assert!(
+            p.argv
+                .windows(2)
+                .any(|w| w[0] == "--spec-tokens" && w[1] == "4"),
+            "default window is the shallow 4: {:?}",
+            p.argv
+        );
+    }
+
+    #[test]
+    fn unit__vllm_compile__spec_window_at_ctx_refuses_pre_load() {
+        // vllm refuses spec_tokens + 1 > max-model-len, but only
+        // after the multi-GB load; the same bound fires here with
+        // both numbers instead.
+        let cfg = Config::default();
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let hf = hf_meta(); // ctx_train 32768
+        let mut overlay = DEFAULT_OVERLAY.clone();
+        overlay.ctx = Some(4_096);
+        overlay.vllm = Some(crate::config::VllmTuning {
+            spec_method: Some("suffix".into()),
+            spec_num_tokens: Some(4_096),
+            ..Default::default()
+        });
+        let inp = vllm_input(&hf, &hw, &cfg, &overlay);
+        let err = compile(&inp, &TuningOverrides::default()).unwrap_err();
+        assert!(
+            err.contains("must stay below the compiled") && err.contains("4096"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn unit__vllm_compile__spec_flags_in_extra_args_refuse_when_knob_set() {
+        // Upstream treats the group flags and --speculative-config as
+        // mutually exclusive; a knob set plus a smuggled manual spec
+        // flag would die at child argv parse - so it dies here.
+        let cfg = Config::default();
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let hf = hf_meta();
+        let mut overlay = DEFAULT_OVERLAY.clone();
+        overlay.vllm = Some(crate::config::VllmTuning {
+            spec_method: Some("suffix".into()),
+            ..Default::default()
+        });
+        overlay.extra_args = Some(vec!["--spec-method".to_string(), "suffix".to_string()]);
+        let inp = vllm_input(&hf, &hw, &cfg, &overlay);
+        let err = compile(&inp, &TuningOverrides::default()).unwrap_err();
+        assert!(
+            err.contains("extra_args") && err.contains("--spec-method"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn unit__vllm_compile__unset_spec_knobs_stay_out_of_the_argv() {
+        // No spec knobs, no spec flags: the classic plan is untouched.
+        let cfg = Config::default();
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let hf = hf_meta();
+        let inp = vllm_input(&hf, &hw, &cfg, &DEFAULT_OVERLAY);
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        assert!(
+            !p.argv.contains(&"--spec-method".to_string())
+                && !p.argv.contains(&"--spec-tokens".to_string()),
+            "unset knobs stay out of the argv: {:?}",
             p.argv
         );
     }
@@ -21959,6 +24232,8 @@ mod tests {
                 gpu_memory_utilization: Some(0.6),
                 kv_offload: crate::config::VllmKvOffload::default(),
                 tool_call_parser: None,
+                spec_method: None,
+                spec_num_tokens: None,
             },
             ..Config::default()
         };
@@ -21979,6 +24254,8 @@ mod tests {
             gpu_memory_utilization: Some(0.3),
             kv_offload: crate::config::VllmKvOffload::default(),
             tool_call_parser: None,
+            spec_method: None,
+            spec_num_tokens: None,
         });
         let inp = vllm_input(&hf, &hw, &cfg, &overlay);
         let p = compile(&inp, &TuningOverrides::default()).unwrap();
@@ -22045,6 +24322,8 @@ mod tests {
                 connector: crate::config::KvConnectorChoice::default(),
             },
             tool_call_parser: None,
+            spec_method: None,
+            spec_num_tokens: None,
         });
         let inp = vllm_input(&hf, &hw, &cfg, &overlay);
         let p = compile(&inp, &TuningOverrides::default()).unwrap();
@@ -22089,6 +24368,8 @@ mod tests {
                 connector: crate::config::KvConnectorChoice::default(),
             },
             tool_call_parser: None,
+            spec_method: None,
+            spec_num_tokens: None,
         });
         let inp = vllm_input(&hf, &hw, &cfg, &overlay);
         let p = compile(&inp, &TuningOverrides::default()).unwrap();
@@ -22137,6 +24418,8 @@ mod tests {
                 ..Default::default()
             },
             tool_call_parser: None,
+            spec_method: None,
+            spec_num_tokens: None,
         });
         let inp = vllm_input(&hf, &hw, &cfg, &overlay);
         let err = compile(&inp, &TuningOverrides::default()).unwrap_err();

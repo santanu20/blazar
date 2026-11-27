@@ -1057,7 +1057,7 @@ mod tests {
         let out = cap_notes(&notes, "new note".len());
         assert!(out.contains("new note"));
         assert!(!out.contains("old note"));
-        assert!(!cap_notes(&[], 100).is_empty());
+        assert_ne!(cap_notes(&[], 100), String::new());
     }
 
     struct MockRound {
@@ -1115,7 +1115,7 @@ mod tests {
             .unwrap();
         let requests = transport.requests();
         let reduce = requests.last().unwrap();
-        assert!(!reduce["messages"].as_array().unwrap().is_empty());
+        assert_ne!(reduce["messages"].as_array().map(Vec::len), Some(0));
         let last = reduce["messages"].as_array().unwrap().last().unwrap();
         assert!(last["content"].as_str().unwrap().contains("Notes:"));
         assert!(
