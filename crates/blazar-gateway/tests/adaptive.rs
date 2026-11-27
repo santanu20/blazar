@@ -4256,6 +4256,69 @@ async fn e2e__agent_decompose_grounds_a_round_one_answer_that_skipped_the_tools(
     }
 }
 
+/// Stage sub-calls carry their own bounded output budget and the caller's
+/// template kwargs: a caller capping the whole run at 200 tokens with
+/// thinking off must not starve the reduce call into an empty answer.
+#[tokio::test]
+async fn e2e__map_reduce_sub_calls_keep_their_own_budget_and_the_caller_s_template_kwargs() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("note one"),
+        Reply::completion("note two"),
+        Reply::completion("note three"),
+        Reply::completion("reduce answer"),
+    ]);
+    let mut cfg = with_remote(auto_config(), "far", &remote.base);
+    cfg.model_overrides.insert(
+        "far:m1".to_string(),
+        blazar_core::ModelOverride {
+            ctx: Some(128),
+            ..Default::default()
+        },
+    );
+    cfg.adaptive.decompose_mode = blazar_core::DecomposeMode::MapReduce;
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &json!({
+            "model": "far:m1",
+            "max_tokens": 200,
+            "chat_template_kwargs": {"enable_thinking": false},
+            "messages": [{"role": "user", "content": huge_prompt()}],
+        }),
+        &[
+            ("x-blazar-adaptive", "auto"),
+            (
+                "x-blazar-adaptive-budget",
+                "max_calls=4;max_parallel=2;deadline_ms=60000",
+            ),
+        ],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(
+        remote.calls(),
+        4,
+        "three extracts plus one reduce: {}",
+        outcome.receipt
+    );
+    assert_eq!(outcome.content(), "reduce answer");
+    for index in 0..4 {
+        let sub_call = remote.request(index);
+        assert_eq!(
+            sub_call["max_tokens"],
+            json!(512),
+            "sub-call {index} keeps the stage output cap: {sub_call}"
+        );
+        assert_eq!(
+            sub_call["chat_template_kwargs"]["enable_thinking"],
+            json!(false),
+            "sub-call {index} keeps the caller's thinking preference: {sub_call}"
+        );
+    }
+}
+
 /// After a contract failure the think stage re-asks the same request with
 /// thinking enabled; the child's diag log proves the flipped control arrived
 /// while the reply it certifies stays schema-valid.

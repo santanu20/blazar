@@ -33,6 +33,7 @@ const TRUNCATION_MARKER: &str = "\n[truncated]";
 /// Extract and sub-query replies stay short on purpose: the notes must fit
 /// beside the question in the reduce call.
 const EXTRACT_MAX_TOKENS: u64 = 512;
+const REDUCE_MAX_TOKENS: u64 = 512;
 const SUB_QUERY_MAX_TOKENS: u64 = 512;
 /// Fallback chunk size when the usable context is unknown; the router only
 /// leads with decomposition when it is known, so this is a safety net.
@@ -569,9 +570,10 @@ async fn map_reduce(
         ],
     });
     merge_system_and_params(request, &mut reduce_request);
-    if let Some(max_tokens) = request.get("max_tokens") {
-        reduce_request["max_tokens"] = max_tokens.clone();
-    }
+    // The reduce is a stage call, not the caller's: it gets the stage
+    // output cap so a small caller-side `max_tokens` cannot starve the
+    // final answer into nothing.
+    reduce_request["max_tokens"] = json!(REDUCE_MAX_TOKENS);
     let response = bounded_round(transport, &reduce_request, deadline).await?;
     calls = calls.saturating_add(1);
 
@@ -617,6 +619,15 @@ fn merge_system_and_params(request: &Value, target: &mut Value) {
             if let Some(value) = request.get(key) {
                 map.insert(key.to_string(), value.clone());
             }
+        }
+        // The caller's template kwargs state the thinking preference; a
+        // stage call that drops them silently re-enables thinking and can
+        // burn its whole output budget on reasoning.
+        if let Some(kwargs) = request
+            .get("chat_template_kwargs")
+            .filter(|kwargs| kwargs.is_object())
+        {
+            map.insert("chat_template_kwargs".to_string(), kwargs.clone());
         }
     }
 }
