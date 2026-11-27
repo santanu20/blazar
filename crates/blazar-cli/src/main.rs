@@ -14345,13 +14345,28 @@ fn ready_card_line(v: &serde_json::Value) -> Option<String> {
         .as_u64()
         .map_or_else(|| "cold".to_string(), |n| format!("resident, {n} slot(s)"));
     Some(format!(
-        "profile: engine {engine} | ctx {ctx} ({}) | kv {}/{} | spec {}{} | {warm}",
+        "profile: engine {engine} | ctx {ctx} ({}) | kv {}/{} | spec {}{}{} | {warm}",
         or_unknown(&v["context"]["effective_source"]),
         or_unknown(&v["cache"]["kv_k"]),
         or_unknown(&v["cache"]["kv_v"]),
         or_unknown(&v["speculation"]["mode"]),
+        spec_effective_note(&v["speculation"]),
         spec_held_note(&v["speculation"]),
     ))
+}
+
+/// Effective-posture suffix for the ready-card spec line: when a live
+/// child is resident and what `auto` resolved to differs from the
+/// configured mode, say what is actually running (`spec auto→n-gram`).
+/// An `off` child reporting `dense` is the same fact twice - silent.
+fn spec_effective_note(sp: &serde_json::Value) -> String {
+    let (Some(mode), Some(eff)) = (sp["mode"].as_str(), sp["effective"].as_str()) else {
+        return String::new();
+    };
+    if eff == mode || (mode == "off" && eff == "dense") {
+        return String::new();
+    }
+    format!("→{eff}")
 }
 
 /// The admission-refusal teach from the run ready-card: when the
@@ -16220,14 +16235,30 @@ fn ps_row_cells(m: &serde_json::Value) -> (String, String, String) {
     };
     // Spec cell: the mode this instance spawned under, draft file
     // suffixed when one rode along (`eagle3+qwen3-0.6b-...gguf`).
+    // When a live child engages a posture the configured mode did not
+    // spell out (`auto` resolving to n-gram), the effective posture
+    // rides along (`auto→n-gram`) - what runs, not what was asked.
     // Router rows carry an empty mode - a shared child has none.
     let spec = match (
         m["blazar_spec"].as_str().unwrap_or(""),
         m["blazar_draft"].as_str(),
     ) {
         ("", _) => "-".to_string(),
-        (mode, Some(draft)) => format!("{mode}+{draft}"),
-        (mode, None) => mode.to_string(),
+        (mode, draft) => {
+            let effective = m["blazar_spec_effective"].as_str().unwrap_or("");
+            let base = if !effective.is_empty()
+                && effective != mode
+                && !(mode == "off" && effective == "dense")
+            {
+                format!("{mode}→{effective}")
+            } else {
+                mode.to_string()
+            };
+            match draft {
+                Some(d) => format!("{base}+{d}"),
+                None => base,
+            }
+        }
     };
     let hit = match m["blazar_cache_hit"].as_f64() {
         Some(r) => format!("{:.0}%", r * 100.0),
@@ -18315,6 +18346,14 @@ fn render_explain_card(v: &serde_json::Value) -> String {
             .map_or_else(|| "none".into(), str::to_string),
     );
     line(&mut s, "source", or_unknown(&sp["source"]));
+    // What the live child engages right now (what `auto` resolved to).
+    line(
+        &mut s,
+        "effective",
+        sp["effective"]
+            .as_str()
+            .map_or_else(|| "no child resident".to_string(), str::to_string),
+    );
     // The pair's verdict on this card: draft size, pair floor, card
     // budget, and the lever when the draft cannot engage here.
     line(&mut s, "verdict", or_unknown(&sp["verdict"]));
@@ -33436,7 +33475,7 @@ mod tests {
 
         // A held draft rides the profile line - the banner says what the
         // spawn actually runs instead of implying the pair is live.
-        let mut held = card;
+        let mut held = card.clone();
         held["speculation"]["verdict"] = serde_json::json!("card-too-small");
         let line = ready_card_line(&held).expect("held card renders");
         assert!(
@@ -33444,10 +33483,54 @@ mod tests {
             "{line}"
         );
 
+        // A live child that resolved `auto` to n-gram says so on the
+        // profile line - what runs, not what was asked.
+        let mut live = card.clone();
+        live["speculation"]["effective"] = serde_json::json!("n-gram");
+        let line = ready_card_line(&live).expect("live posture renders");
+        assert!(line.contains("spec auto→n-gram |"), "{line}");
+        // `off` spawning dense is the same fact twice - no arrow noise.
+        let mut off = resident;
+        off["speculation"]["effective"] = serde_json::json!("dense");
+        let line = ready_card_line(&off).expect("off-dense stays quiet");
+        assert!(line.contains("spec off |"), "{line}");
+
         assert!(
             ready_card_line(&serde_json::json!({})).is_none(),
             "a card with no engine tag is not worth a line"
         );
+    }
+
+    #[test]
+    fn unit__ps_row_cells__spec_cell_shows_the_engaged_posture() {
+        let row = |spec: &str, effective: &str| {
+            serde_json::json!({
+                "blazar_gpu": "full",
+                "blazar_spec": spec,
+                "blazar_spec_effective": effective,
+            })
+        };
+        // `auto` resolving to n-gram on this box: the cell carries both.
+        let (_, spec, _) = ps_row_cells(&row("auto", "n-gram"));
+        assert_eq!(spec, "auto→n-gram");
+        // A posture equal to the mode, or off-spawning-dense, adds no
+        // noise - the mode alone is the whole truth.
+        let (_, spec, _) = ps_row_cells(&row("off", "dense"));
+        assert_eq!(spec, "off");
+        // External drafts keep their file suffix on top of the posture.
+        let mut draft = row("eagle3", "draft");
+        draft["blazar_draft"] = serde_json::json!("qwen3-0.6b-draft.gguf");
+        let (_, spec, _) = ps_row_cells(&draft);
+        assert_eq!(spec, "eagle3→draft+qwen3-0.6b-draft.gguf");
+        // Older daemon without the effective field: the cell renders
+        // exactly as before (additive JSON, no behavior change).
+        let mut legacy = row("auto", "");
+        legacy
+            .as_object_mut()
+            .expect("row object")
+            .remove("blazar_spec_effective");
+        let (_, spec, _) = ps_row_cells(&legacy);
+        assert_eq!(spec, "auto");
     }
 
     #[test]

@@ -2030,6 +2030,7 @@ mod tests {
             bytes: 1024,
             projector_bytes: 0,
             draft_bytes: 0,
+            spec_effective: "dense".into(),
             heat: 0,
             keep_alive_secs: None,
             host_rss_mib: 0,

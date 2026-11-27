@@ -812,6 +812,7 @@ pub async fn ps(State(state): State<Arc<AppState>>) -> Response {
                 "blazar_device_id": p.device_id,
                 "blazar_warnings": p.warnings,
                 "blazar_spec": p.spec_mode,
+                "blazar_spec_effective": p.spec_effective,
                 "blazar_draft": p.draft,
                 "blazar_cache_hit": state.obs.hit_ratio(&p.name),
                 "blazar_in_flight": p.in_flight,

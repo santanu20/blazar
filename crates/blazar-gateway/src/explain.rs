@@ -416,6 +416,7 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
                 "device": p.device,
                 "pid": p.pid,
                 "spec_mode": p.spec_mode,
+                "spec_effective": p.spec_effective,
                 "draft": p.draft,
                 "warnings": p.warnings,
             })
@@ -440,9 +441,20 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
     let live_spec = residents
         .iter()
         .find(|r| !r["spec_mode"].as_str().unwrap_or("").is_empty())
-        .map(|r| (r["spec_mode"].clone(), r["draft"].clone()));
-    let (mode, draft, source) = match &live_spec {
-        Some((m, d)) => (m.clone(), d.clone(), "live child".to_string()),
+        .map(|r| {
+            (
+                r["spec_mode"].clone(),
+                r["draft"].clone(),
+                r["spec_effective"].clone(),
+            )
+        });
+    let (mode, draft, source, effective) = match &live_spec {
+        Some((m, d, e)) => (
+            m.clone(),
+            d.clone(),
+            "live child".to_string(),
+            e.as_str().unwrap_or_default().to_string(),
+        ),
         None => (
             static_mode.clone().into(),
             static_draft_path.clone().map_or(Value::Null, Value::String),
@@ -451,6 +463,9 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
             } else {
                 format!("config spec = {}", state.cfg().spec)
             },
+            // No live child: `auto` has not resolved to anything yet -
+            // the verdict below teaches what it WILL resolve to here.
+            String::new(),
         ),
     };
     let seeks_draft = matches!(static_mode.as_str(), "auto" | "eagle3" | "eagle");
@@ -475,6 +490,9 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
         "mode": mode,
         "source": source,
         "draft_model": draft,
+        // Posture the LIVE child engages (what `auto` resolved to);
+        // null when no child is resident - the verdict covers that tier.
+        "effective": if effective.is_empty() { Value::Null } else { json!(effective) },
         "note": if seeks_draft && static_draft_row.is_none() && live_spec.is_none() {
             "mode seeks an external draft model but none is pulled (catalog pair missing or not pulled)"
         } else {

@@ -1096,6 +1096,7 @@ mod tests {
             bytes,
             projector_bytes: 0,
             draft_bytes: 0,
+            spec_effective: "dense".into(),
             heat: 0,
             keep_alive_secs: None,
             host_rss_mib: 0,
@@ -1169,6 +1170,7 @@ mod tests {
         let mut riding = gpu_row("qwen", 43, 100);
         riding.projector_bytes = 3 * super::MIB;
         riding.draft_bytes = 2 * super::MIB;
+        riding.spec_effective = "draft".into();
         let out = join_accuracy_rows(&[riding], None, 0);
         assert_eq!(out[0].predicted_mib, 100 + 3 + 2 + 512 + 700);
     }

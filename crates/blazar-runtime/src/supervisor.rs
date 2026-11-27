@@ -2469,6 +2469,44 @@ fn argv_riding_bytes(argv: &[String]) -> (u64, u64) {
     (projector, draft)
 }
 
+/// The speculation posture a live child's argv actually engages - the
+/// answer to "what is this child doing RIGHT NOW" when the configured
+/// mode says `auto` and only the spawn knows what auto chose. llama
+/// lanes carry `--spec-type` (`ngram-*` self-drafts, `draft-mtp*`
+/// embedded heads, everything else rides an external draft file via
+/// `--spec-draft-model`); sglang carries `--speculative-algorithm`
+/// with `--speculative-draft-model-path` for external drafts. No spec
+/// flag at all means the child decodes dense - that is a posture, not
+/// an absence of information.
+fn argv_spec_posture(argv: &[String]) -> String {
+    let flag_value = |flag: &str| argv.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
+    if let Some(kind) = flag_value("--spec-type") {
+        if kind.starts_with("ngram") {
+            return "n-gram".into();
+        }
+        if kind.starts_with("draft-mtp") {
+            return "mtp".into();
+        }
+        if argv.windows(2).any(|w| w[0] == "--spec-draft-model") {
+            return "draft".into();
+        }
+        return kind;
+    }
+    if argv
+        .windows(2)
+        .any(|w| w[0] == "--speculative-draft-model-path")
+    {
+        return "draft".into();
+    }
+    if let Some(alg) = flag_value("--speculative-algorithm") {
+        if alg.eq_ignore_ascii_case("ngram") {
+            return "n-gram".into();
+        }
+        return alg.to_lowercase();
+    }
+    "dense".into()
+}
+
 /// Value of a two-element flag (`--flag N`) in a child argv.
 fn argv_flag_u32(argv: &[String], flag: &str) -> Option<u32> {
     argv.windows(2)
@@ -2567,6 +2605,12 @@ pub struct PsRow {
     /// dense). Kept separate from `draft`, which is a display label;
     /// this is the byte charge for the join.
     pub draft_bytes: u64,
+    /// Speculation posture the child's argv engages right now
+    /// ("n-gram" | "mtp" | "draft" | "dense" | the raw spec type) -
+    /// what `auto` resolved to on this box, as spawned. Distinct from
+    /// `spec_mode`, which is the configured request. Router rows carry
+    /// "dense" (the front child owns no speculation of its own).
+    pub spec_effective: String,
     /// Prefix heat (computed under the INSTANCE key so replica rows
     /// carry their own warmth).
     pub heat: u64,
@@ -12109,6 +12153,9 @@ drop them from rpc_servers in config.toml",
                 // What the child's argv actually carries - the join's
                 // charge, kept honest by the same rule as the gate.
                 let (projector_bytes, draft_bytes) = argv_riding_bytes(&i.argv);
+                // What the child's argv engages - the posture `auto`
+                // actually resolved to, not the configured mode.
+                let spec_effective = argv_spec_posture(&i.argv);
                 PsRow {
                     // Display keeps the `+lora` variant marker (dense vs
                     // adapted children must be distinguishable); heat,
@@ -12161,6 +12208,8 @@ drop them from rpc_servers in config.toml",
                     // charge, kept honest by the same rule as the gate.
                     projector_bytes,
                     draft_bytes,
+                    // Posture the argv engages (what `auto` resolved to).
+                    spec_effective,
                     heat,
                     keep_alive_secs: i
                         .keep_until
@@ -16237,6 +16286,66 @@ mod routing_tests {
             ),
         ]));
         assert_eq!((p, d), (0, 5 * 1024 * 1024));
+    }
+
+    #[test]
+    fn unit__argv_spec_posture__reads_the_engaged_posture_off_the_argv() {
+        let argv = |pairs: &[(&str, &str)]| -> Vec<String> {
+            pairs
+                .iter()
+                .flat_map(|(flag, val)| vec![(*flag).to_string(), (*val).to_string()])
+                .collect()
+        };
+        // No spec flag at all: the child decodes dense - a posture, not
+        // an unknown.
+        assert_eq!(argv_spec_posture(&argv(&[])), "dense");
+        // llama n-gram self-draft (what `auto` falls back to when the
+        // pair can never fit) and its typed variants.
+        assert_eq!(
+            argv_spec_posture(&argv(&[("--spec-type", "ngram-simple")])),
+            "n-gram"
+        );
+        assert_eq!(
+            argv_spec_posture(&argv(&[("--spec-type", "ngram-map-k4v")])),
+            "n-gram"
+        );
+        // Embedded MTP head: rides inside the weights, no draft file.
+        assert_eq!(
+            argv_spec_posture(&argv(&[("--spec-type", "draft-mtp")])),
+            "mtp"
+        );
+        assert_eq!(
+            argv_spec_posture(&argv(&[("--spec-type", "draft-mtp-adaptive")])),
+            "mtp"
+        );
+        // External draft lanes: the posture is "draft"; the file name is
+        // already displayed by the row's `draft` field.
+        assert_eq!(
+            argv_spec_posture(&argv(&[
+                ("--spec-type", "draft-eagle3"),
+                ("--spec-draft-model", "/models/draft.gguf"),
+            ])),
+            "draft"
+        );
+        // sglang: NGRAM (either case) folds to the same posture; other
+        // algorithms pass through lowercased; the external draft flag
+        // dominates the algorithm label when both ride.
+        assert_eq!(
+            argv_spec_posture(&argv(&[("--speculative-algorithm", "NGRAM")])),
+            "n-gram"
+        );
+        assert_eq!(
+            argv_spec_posture(&argv(&[(
+                "--speculative-draft-model-path",
+                "/models/draft.safetensors"
+            )])),
+            "draft"
+        );
+        // An unknown future spec type reports itself, never a guess.
+        assert_eq!(
+            argv_spec_posture(&argv(&[("--spec-type", "medusa")])),
+            "medusa"
+        );
     }
 
     #[cfg(unix)]
