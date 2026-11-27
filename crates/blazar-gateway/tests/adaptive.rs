@@ -64,6 +64,57 @@ impl Reply {
         }
     }
 
+    /// A completion whose reasoning used up the whole token budget: no
+    /// answer, `finish_reason: length`.
+    fn exhausted(reasoning: &str) -> Self {
+        Self {
+            status: "200 OK",
+            body: json!({
+                "id": "chatcmpl-scripted",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "m1",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "reasoning_content": reasoning
+                    },
+                    "logprobs": null,
+                    "finish_reason": "length"
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+            })
+            .to_string(),
+            park: None,
+            hold_open: None,
+        }
+    }
+
+    /// An answer the token limit cut short, but that still says something.
+    fn cut_off(content: &str) -> Self {
+        Self {
+            status: "200 OK",
+            body: json!({
+                "id": "chatcmpl-scripted",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "m1",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": content},
+                    "logprobs": null,
+                    "finish_reason": "length"
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+            })
+            .to_string(),
+            park: None,
+            hold_open: None,
+        }
+    }
+
     /// A buffered completion from a thinking model: the message carries
     /// its reasoning beside the answer.
     fn thinking_completion(reasoning: &str, content: &str) -> Self {
@@ -921,9 +972,53 @@ async fn e2e__deep_consensus_plurality_replaces_the_first_answer() {
 }
 
 /// 6. Deep, no check: the rescue finds no plurality either, so the
-/// first attempt is kept with `stop=no_consensus`.
+/// first attempt is kept with `stop=no_consensus`. Every sample is a
+/// cut-off answer: it fails the contract (so the rescue runs) but
+/// still says something (so it can be returned).
 #[tokio::test]
 async fn e2e__deep_consensus_split_keeps_the_first_sample() {
+    let remote = spawn_scripted(vec![
+        Reply::cut_off("first answer"),
+        Reply::cut_off("second answer"),
+        Reply::cut_off("third answer"),
+        Reply::cut_off("fourth answer"),
+    ]);
+    let cfg = with_remote(deep_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request("Pick a number."),
+        &[(
+            "x-blazar-adaptive-budget",
+            "max_calls=4;max_parallel=3;deadline_ms=5000",
+        )],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(
+        outcome.content(),
+        "first answer",
+        "the split vote keeps the first attempt"
+    );
+    assert_eq!(remote.calls(), 4);
+    for expected in [
+        "selection=first_attempt",
+        "agreement=1/4",
+        "stop=no_consensus",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+}
+
+/// 6b. The same split vote over a blank first attempt: nothing was
+/// answered, so the kept sample is an error, never an empty 200.
+#[tokio::test]
+async fn e2e__deep_consensus_split_on_a_blank_first_sample_is_an_error() {
     let remote = spawn_scripted(vec![
         Reply::completion(""),
         Reply::completion(""),
@@ -942,24 +1037,15 @@ async fn e2e__deep_consensus_split_keeps_the_first_sample() {
     )
     .await;
     ts.state.sup.shutdown_all().await.unwrap();
-    assert_eq!(outcome.status, reqwest::StatusCode::OK);
-    assert_eq!(
-        outcome.content(),
-        "",
-        "the split vote keeps the empty first attempt"
+    assert_eq!(outcome.status, reqwest::StatusCode::BAD_GATEWAY);
+    assert_eq!(remote.calls(), 4, "the vote still ran to its ceiling");
+    let details = outcome.body["error"]["details"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        details.contains("stop=no_consensus") && details.contains("selection=first_attempt"),
+        "the error names the settled stop and selection: {details}"
     );
-    assert_eq!(remote.calls(), 4);
-    for expected in [
-        "selection=first_attempt",
-        "agreement=1/4",
-        "stop=no_consensus",
-    ] {
-        assert!(
-            outcome.receipt.contains(expected),
-            "receipt must contain {expected}: {}",
-            outcome.receipt
-        );
-    }
 }
 
 /// 7. The budget header tightens the plan; an invalid header is a 400.
@@ -2798,6 +2884,108 @@ async fn e2e__mcp_budget_without_room_for_tools_names_the_real_knob() {
     assert!(
         !message.contains("mcp_max_request_secs"),
         "the wall clock was never the bound: {message}"
+    );
+}
+
+/// A model that spent its whole token budget on reasoning produced no
+/// answer. With no trusted check to escalate on, the run ends there - and
+/// must say so, not hand the caller a 200 with nothing in it.
+#[tokio::test]
+async fn e2e__a_blank_answer_is_an_error_not_a_success() {
+    let remote = spawn_scripted(vec![Reply::exhausted("the user wants a number, so")]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request(UNIT_PROMPT),
+        &[("x-blazar-adaptive", "auto")],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(
+        outcome.status,
+        reqwest::StatusCode::BAD_GATEWAY,
+        "a blank answer is not a success: receipt={} body={}",
+        outcome.receipt,
+        outcome.body
+    );
+    let details = outcome.body["error"]["details"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        details.contains("stop=no_trusted_check"),
+        "the error says where the run stopped: {details}"
+    );
+    let message = outcome.body["error"]["message"]
+        .as_str()
+        .or_else(|| outcome.body["error"].as_str())
+        .unwrap_or_default();
+    assert!(
+        message.contains("reasoning") && message.contains("answer"),
+        "the message names the reasoning that never turned into an answer: {message}"
+    );
+}
+
+/// The same blank answer under a trusted check with a single call to
+/// spend: no candidate passes and nothing is left to try. Running out of
+/// budget is not a licence to return the blank first attempt as a success.
+#[tokio::test]
+async fn e2e__a_blank_answer_is_an_error_when_the_budget_runs_out() {
+    let remote = spawn_scripted(vec![Reply::exhausted("the user wants an object, so")]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &schema_request(UNIT_PROMPT),
+        &[
+            ("x-blazar-adaptive", "auto"),
+            (
+                "x-blazar-adaptive-budget",
+                "max_calls=1;max_parallel=2;deadline_ms=60000",
+            ),
+        ],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(
+        outcome.status,
+        reqwest::StatusCode::BAD_GATEWAY,
+        "a blank answer is not a success: receipt={} body={}",
+        outcome.receipt,
+        outcome.body
+    );
+    let details = outcome.body["error"]["details"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        details.contains("stop=no_candidate_passed"),
+        "the error says where the run stopped: {details}"
+    );
+}
+
+/// An answer the token limit cut short still says something. When nothing
+/// can repair it, it is what the caller gets.
+#[tokio::test]
+async fn e2e__a_cut_off_answer_still_stands_when_nothing_can_repair_it() {
+    let remote = spawn_scripted(vec![Reply::cut_off("60 minutes, give or take")]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request(UNIT_PROMPT),
+        &[("x-blazar-adaptive", "auto")],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK, "{}", outcome.body);
+    assert_eq!(
+        outcome.body["choices"][0]["message"]["content"], "60 minutes, give or take",
+        "the cut-off answer is still the answer"
+    );
+    assert_eq!(
+        remote.calls(),
+        2,
+        "the repair got its one call and could do no better"
     );
 }
 

@@ -1068,7 +1068,7 @@ pub(crate) async fn run(
     if message_has_tool_calls(&samples[0].body) {
         // Caller-owned function calls remain handoffs; the controller
         // does not execute them or mistake them for an answer.
-        return Ok(settle_and_record(
+        return settle_and_record(
             state,
             model,
             mode,
@@ -1089,12 +1089,12 @@ pub(crate) async fn run(
             decompose,
             calls,
             0,
-        ));
+        );
     }
     if !samples[0].response.status.is_success() {
         // The engine answered an error: repairing a dead engine wastes
         // the budget, so the answer is terminal (the PR's behaviour).
-        return Ok(settle_and_record(
+        return settle_and_record(
             state,
             model,
             mode,
@@ -1115,7 +1115,7 @@ pub(crate) async fn run(
             decompose,
             calls,
             0,
-        ));
+        );
     }
 
     // ---- evaluate, then escalate ----
@@ -1137,7 +1137,7 @@ pub(crate) async fn run(
     } else if trusted_check || !plan.ladder.contains(&Stage::Parallel) {
         // Every check passed and no consensus vote is due: the first
         // response is the answer.
-        return Ok(settle_and_record(
+        return settle_and_record(
             state,
             model,
             mode,
@@ -1158,7 +1158,7 @@ pub(crate) async fn run(
             decompose,
             calls,
             0,
-        ));
+        );
     }
 
     let mut winner = 0_usize;
@@ -1551,7 +1551,7 @@ pub(crate) async fn run(
         }
     }
 
-    Ok(settle_and_record(
+    settle_and_record(
         state,
         model,
         mode,
@@ -1572,7 +1572,7 @@ pub(crate) async fn run(
         decompose,
         calls,
         extra_samples,
-    ))
+    )
 }
 
 /// The earliest contract-passing sample beyond the first that holds the
@@ -1690,7 +1690,10 @@ fn rescued_by(stop: Stop, repair_gained: bool, selection: Selection) -> bool {
 /// Settle the run and file its one outcome. Every terminal path of
 /// [`run`] goes through here (or through [`record_terminal`] when
 /// there is no answer to settle), so a request counts exactly once.
+/// A winner that carries neither text nor a tool call is an error,
+/// never an answer: the outcome is still recorded first.
 #[allow(clippy::too_many_arguments)] // settle plus its recording; a struct would only relocate it
+#[allow(clippy::result_large_err)] // the lane error is the response the caller must return verbatim
 fn settle_and_record(
     state: &Arc<AppState>,
     model: &str,
@@ -1712,7 +1715,7 @@ fn settle_and_record(
     mut decompose: DecomposeRun,
     calls: u32,
     extra_samples: u32,
-) -> RunOutcome {
+) -> Result<RunOutcome, axum::response::Response> {
     // The decomposition's answer passed every check and settled the run,
     // on its own or by a 2/2 agreement: it is the caller's answer.
     if matches!(stop, Stop::FirstPass | Stop::Consensus)
@@ -1740,7 +1743,11 @@ fn settle_and_record(
         search_receipt.is_some(),
         selection == Selection::Search,
     );
-    settle(
+    let settled = &samples[winner];
+    if settled.response.status.is_success() && answer_is_blank(&settled.body) {
+        return Err(blank_answer_error(settled, stop, selection));
+    }
+    Ok(settle(
         state,
         model,
         request,
@@ -1753,6 +1760,44 @@ fn settle_and_record(
         selection,
         agreement,
         search_receipt,
+    ))
+}
+
+/// A 2xx body that carries neither answer text nor a tool call: the
+/// engine stopped (token limit, reasoning that never ended) without
+/// answering.
+fn answer_is_blank(body: &Value) -> bool {
+    super::decompose::message_text(&body["choices"][0]["message"])
+        .trim()
+        .is_empty()
+        && !message_has_tool_calls(body)
+}
+
+/// The lane's error for a settled winner that is blank: the contract
+/// verdict already names the cause (a token budget a runaway reasoning
+/// ate, an engine that stopped early).
+fn blank_answer_error(
+    settled: &Sample,
+    stop: Stop,
+    selection: Selection,
+) -> axum::response::Response {
+    let message = settled
+        .verdicts
+        .iter()
+        .find(|verdict| verdict.failed() && verdict.source == super::checks::Check::Contract)
+        .map_or_else(
+            || "the model produced no answer".to_string(),
+            |verdict| verdict.detail.clone(),
+        );
+    let message = if message.contains("answer") {
+        message
+    } else {
+        format!("the model produced no answer: {message}")
+    };
+    super::error(
+        axum::http::StatusCode::BAD_GATEWAY,
+        &message,
+        &format!("stop={} selection={}", stop.as_str(), selection.as_str()),
     )
 }
 

@@ -396,7 +396,7 @@ fn conversation_text(request: &Value) -> String {
     parts.join("\n\n")
 }
 
-fn message_text(message: &Value) -> String {
+pub(super) fn message_text(message: &Value) -> String {
     match message.get("content") {
         Some(Value::String(text)) => text.clone(),
         Some(Value::Array(parts)) => parts
