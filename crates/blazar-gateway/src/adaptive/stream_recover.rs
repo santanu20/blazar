@@ -1039,6 +1039,8 @@ fn record_outcome(
             reasoning_chars,
             reasoning_cut: cut,
             reasoning_cut_gained: cut && !matches!(outcome, TailOutcome::Unrepaired),
+            search_used: false,
+            search_gained: false,
         },
     );
 }

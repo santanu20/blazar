@@ -1086,7 +1086,6 @@ async fn e2e__prm_breaker_opens_and_the_search_aborts_to_the_ladder() {
         Reply::completion("more not json"),
         Reply::completion("even more not json"),
         Reply::completion("not json again"),
-        Reply::completion("not json at all"),
         // The one search expansion: three proposed branches.
         Reply::completion(
             &json!({"branches": [
@@ -1098,7 +1097,6 @@ async fn e2e__prm_breaker_opens_and_the_search_aborts_to_the_ladder() {
         ),
     ]);
     let mut cfg = deep_config();
-    cfg.adaptive.experimental_search = true;
     cfg.reasoning_prm = Some(blazar_core::ReasoningPrmConfig {
         url: format!("{}/score", prm.base),
         calibration_id: Some("math-prm-test".into()),
@@ -1116,8 +1114,8 @@ async fn e2e__prm_breaker_opens_and_the_search_aborts_to_the_ladder() {
     assert_eq!(outcome.content(), "not json");
     assert_eq!(
         remote.calls(),
-        7,
-        "direct, repair, a burst of four, one search expansion"
+        6,
+        "direct, repair, a burst of three, one search expansion"
     );
     // The breaker opened on the PRM endpoint with exactly one state
     // change - the one warn.
@@ -1150,9 +1148,10 @@ async fn e2e__prm_breaker_opens_and_the_search_aborts_to_the_ladder() {
     );
 }
 
-/// 10. Search stays off in deep mode with the switch off.
+/// 10. Search never joins under the `off` policy, not even with a
+/// pinned PRM configured.
 #[tokio::test]
-async fn e2e__search_stays_off_without_the_experimental_switch() {
+async fn e2e__search_stays_off_under_the_off_policy() {
     let prm = spawn_scripted(vec![Reply::json(
         "200 OK",
         json!({"score": 0.9, "uncertainty": 0.1, "calibration_id": "math-prm-test"}).to_string(),
@@ -1166,8 +1165,7 @@ async fn e2e__search_stays_off_without_the_experimental_switch() {
         Reply::completion("not json at all"),
     ]);
     let mut cfg = deep_config();
-    // experimental_search stays false (the default) even with a pinned
-    // PRM configured.
+    cfg.adaptive.reasoning_search = blazar_core::SearchPolicy::Off;
     cfg.reasoning_prm = Some(blazar_core::ReasoningPrmConfig {
         url: format!("{}/score", prm.base),
         calibration_id: Some("math-prm-test".into()),
@@ -1195,6 +1193,144 @@ async fn e2e__search_stays_off_without_the_experimental_switch() {
         outcome.receipt
     );
     assert_eq!(prm.calls(), 0, "the PRM was never consulted");
+}
+
+/// A script whose every ladder round answers nothing and whose search
+/// expansions each propose one final answer. The ladder spends five of
+/// the seven calls; the search keeps the other two for itself.
+fn ladder_empty_then_search_answers() -> Vec<Reply> {
+    let mut script: Vec<Reply> = (0..5).map(|_| Reply::completion("")).collect();
+    script.push(Reply::completion(
+        &json!({"branches": [{"step": "write the number", "prior": 0.9, "final_answer": "3600"}]})
+            .to_string(),
+    ));
+    script
+}
+
+/// 10b. Under the default `auto` policy a calibrated PRM is a value
+/// signal on its own: a deep request with no schema and no verifier,
+/// whose every ladder round came back empty, is settled by the search
+/// stage with the PRM-ranked answer, and the stats record the gain.
+#[tokio::test]
+async fn e2e__auto_search_ranks_a_plain_request_with_a_calibrated_prm() {
+    let prm = spawn_scripted(vec![Reply::json(
+        "200 OK",
+        json!({"score": 0.9, "uncertainty": 0.1, "calibration_id": "math-prm-test"}).to_string(),
+    )]);
+    let remote = spawn_scripted(ladder_empty_then_search_answers());
+    let mut cfg = deep_config();
+    cfg.reasoning_prm = Some(blazar_core::ReasoningPrmConfig {
+        url: format!("{}/score", prm.base),
+        calibration_id: Some("math-prm-test".into()),
+        timeout_ms: 500,
+        ..blazar_core::ReasoningPrmConfig::default()
+    });
+    let cfg = with_remote(cfg, "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request("A stick is 3 m long. How long is it in millimetres?"),
+        &[],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK, "{}", outcome.body);
+    assert_eq!(
+        outcome.content(),
+        "3600",
+        "receipt={} search={} calls={}",
+        outcome.receipt,
+        outcome.search,
+        remote.calls()
+    );
+    assert!(
+        outcome.receipt.contains("selection=search"),
+        "{}",
+        outcome.receipt
+    );
+    assert!(
+        outcome.search.contains("algorithm=prefix_puct"),
+        "search receipt: {}",
+        outcome.search
+    );
+    assert!(
+        outcome.search.contains("prm_calibrated_nodes="),
+        "the PRM scored the nodes: {}",
+        outcome.search
+    );
+    assert!(prm.calls() >= 1, "the PRM was consulted");
+    assert_eq!(
+        remote.calls(),
+        6,
+        "the ladder spends five calls and the search one: {}",
+        outcome.receipt
+    );
+    assert!(
+        outcome.search.contains("expansions=1")
+            && outcome.search.contains("stop=no_expandable_state"),
+        "the one expansion proposes a terminal branch, so nothing is left to expand: {}",
+        outcome.search
+    );
+    let pairs = stats_pairs(&ts.base).await;
+    assert_eq!(pairs.len(), 1, "one pair: {pairs:?}");
+    assert_eq!(pairs[0]["search_runs"], json!(1));
+    assert_eq!(
+        pairs[0]["search_gain"],
+        json!(1.0),
+        "the search's answer is the answer"
+    );
+}
+
+/// 10c. The `on` policy is the operator's explicit choice: the search
+/// joins a deep ladder with no value signal at all and still settles
+/// the request on a proposed answer.
+#[tokio::test]
+async fn e2e__on_policy_searches_without_any_value_signal() {
+    let remote = spawn_scripted(ladder_empty_then_search_answers());
+    let mut cfg = deep_config();
+    cfg.adaptive.reasoning_search = blazar_core::SearchPolicy::On;
+    let cfg = with_remote(cfg, "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request("A stick is 3 m long. How long is it in millimetres?"),
+        &[],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK, "{}", outcome.body);
+    assert_eq!(
+        outcome.content(),
+        "3600",
+        "receipt={} search={} calls={}",
+        outcome.receipt,
+        outcome.search,
+        remote.calls()
+    );
+    assert!(
+        outcome.receipt.contains("selection=search"),
+        "{}",
+        outcome.receipt
+    );
+    assert!(
+        outcome.search.contains("algorithm=prefix_puct"),
+        "search receipt: {}",
+        outcome.search
+    );
+    assert_eq!(
+        remote.calls(),
+        6,
+        "the ladder spends five calls and the search one: {}",
+        outcome.receipt
+    );
+    assert!(
+        outcome.search.contains("expansions=1")
+            && outcome.search.contains("stop=no_expandable_state"),
+        "the one expansion proposes a terminal branch, so nothing is left to expand: {}",
+        outcome.search
+    );
 }
 
 /// 11. Usage is the sum over calls.
@@ -2830,8 +2966,8 @@ async fn e2e__ollama_streaming_auto_direct_only_is_byte_identical_legacy() {
     }
 }
 
-/// 28. The ollama lane, buffered: a deep schema request with the
-/// experimental search switch and a verifier (the value signal) runs
+/// 28. The ollama lane, buffered: a deep schema request under the
+/// `auto` search policy with a verifier (the value signal) runs
 /// the ladder and the search stage, and the translated ollama JSON
 /// answer carries BOTH receipts - the search header survived the
 /// dialect rebuild through the lane's capture-and-restamp path.
@@ -2842,7 +2978,6 @@ async fn e2e__ollama_buffered_adaptive_stamps_the_receipt_and_search_header() {
         json!({"verdict": "pass"}).to_string(),
     )]);
     let mut cfg = deep_config();
-    cfg.adaptive.experimental_search = true;
     cfg.reasoning_verifier = Some(blazar_core::ReasoningVerifierConfig {
         url: format!("{}/score", verifier.base),
         ..blazar_core::ReasoningVerifierConfig::default()
@@ -3097,8 +3232,8 @@ async fn e2e__anthropic_config_switch_drives_adaptive_budget_and_receipts() {
 
 /// 33. The anthropic lane carries the search receipt too: a verifier
 /// that fails every answer drives the ladder through repair and burst
-/// into the (switched-on) search stage, and the translated response
-/// keeps both controller headers.
+/// into the search stage (the `auto` policy joins on a verifier), and
+/// the translated response keeps both controller headers.
 #[tokio::test]
 async fn e2e__anthropic_search_receipt_is_carried_onto_the_translated_response() {
     let verifier = spawn_scripted(vec![Reply::json(
@@ -3106,7 +3241,6 @@ async fn e2e__anthropic_search_receipt_is_carried_onto_the_translated_response()
         json!({"verdict": "fail", "feedback": "the answer is not a city"}).to_string(),
     )]);
     let mut cfg = deep_config();
-    cfg.adaptive.experimental_search = true;
     cfg.reasoning_verifier = Some(blazar_core::ReasoningVerifierConfig {
         url: format!("{}/score", verifier.base),
         ..blazar_core::ReasoningVerifierConfig::default()
@@ -3134,10 +3268,11 @@ async fn e2e__anthropic_search_receipt_is_carried_onto_the_translated_response()
     );
 }
 
-/// 34. Search wiring, the positive side (v3 §2 rule 5): with the
-/// experimental switch on and a PRM whose calibration pin matches, the
-/// search stage runs after the failed ladder, its branch answer is
-/// schema-verified, and both receipts are stamped - selection=search.
+/// 34. Search wiring, the positive side (v3 §2 rule 5): under the
+/// `auto` policy a PRM whose calibration pin matches is the value
+/// signal - the search stage runs after the failed ladder, its branch
+/// answer is schema-verified, and both receipts are stamped -
+/// selection=search.
 #[tokio::test]
 async fn e2e__calibrated_prm_runs_the_search_stage_and_stamps_both_receipts() {
     let prm = spawn_scripted(vec![Reply::json(
@@ -3150,7 +3285,6 @@ async fn e2e__calibrated_prm_runs_the_search_stage_and_stamps_both_receipts() {
         Reply::completion("more not json"),
         Reply::completion("even more not json"),
         Reply::completion("not json again"),
-        Reply::completion("not json at all"),
         // The one search expansion: a branch that is ready, carrying a
         // final answer the schema check accepts.
         Reply::completion(
@@ -3162,7 +3296,6 @@ async fn e2e__calibrated_prm_runs_the_search_stage_and_stamps_both_receipts() {
         ),
     ]);
     let mut cfg = deep_config();
-    cfg.adaptive.experimental_search = true;
     cfg.reasoning_prm = Some(blazar_core::ReasoningPrmConfig {
         url: format!("{}/score", prm.base),
         calibration_id: Some("math-prm-test".into()),
@@ -3176,8 +3309,8 @@ async fn e2e__calibrated_prm_runs_the_search_stage_and_stamps_both_receipts() {
     assert_eq!(outcome.status, reqwest::StatusCode::OK);
     assert_eq!(
         remote.calls(),
-        7,
-        "direct, repair, a burst of four, one search expansion"
+        6,
+        "direct, repair, a burst of three, one search expansion"
     );
     assert_eq!(outcome.content(), "{\"city\": \"Oslo\"}");
     for expected in [

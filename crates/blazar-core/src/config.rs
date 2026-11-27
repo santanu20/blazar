@@ -3624,6 +3624,24 @@ impl DecomposeMode {
     }
 }
 
+/// `[adaptive]` `reasoning_search`: when the tree search - a PUCT over
+/// the model's own step proposals - may join the ladder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchPolicy {
+    /// Only in `deep` mode, when something can score a candidate (a
+    /// verifier, a calibrated process reward model or a requested
+    /// schema), and while the pair's own record shows the search pays
+    /// off.
+    #[default]
+    Auto,
+    /// In `deep` mode under a trusted check, with or without a value
+    /// signal and whatever the record shows.
+    On,
+    /// Never.
+    Off,
+}
+
 /// `[adaptive]`: server ceilings and stage switches for the adaptive
 /// router. They bound what one request may spend; a request still runs
 /// the stages only when it opted in (its header, or `mode`).
@@ -3653,8 +3671,8 @@ pub struct AdaptiveConfig {
     pub decompose: bool,
     /// Which decomposition runs.
     pub decompose_mode: DecomposeMode,
-    /// Allow tree search; it still needs a value signal to run.
-    pub experimental_search: bool,
+    /// When the tree search may join the ladder.
+    pub reasoning_search: SearchPolicy,
 }
 
 impl Default for AdaptiveConfig {
@@ -3670,7 +3688,7 @@ impl Default for AdaptiveConfig {
             think_max_tokens: 2048,
             decompose: true,
             decompose_mode: DecomposeMode::MapReduce,
-            experimental_search: false,
+            reasoning_search: SearchPolicy::Auto,
         }
     }
 }
@@ -10275,7 +10293,11 @@ rpc_servers = "127.0.0.1:51001,127.0.0.1:51002"
             defaults.repair && defaults.parallel && defaults.think && defaults.decompose,
             "every stage is allowed by default"
         );
-        assert!(!defaults.experimental_search, "search is opt-in");
+        assert_eq!(
+            defaults.reasoning_search,
+            SearchPolicy::Auto,
+            "search decides on its own evidence"
+        );
         // A config file written before the section existed still parses,
         // to exactly these values.
         let legacy = Config::from_toml("port = 11435\n").expect("config without [adaptive]");
@@ -10366,6 +10388,23 @@ rpc_servers = "127.0.0.1:51001,127.0.0.1:51002"
     }
 
     #[test]
+    fn unit__validation__reasoning_search_policy_parses_its_three_states() {
+        for (text, policy) in [
+            ("auto", SearchPolicy::Auto),
+            ("on", SearchPolicy::On),
+            ("off", SearchPolicy::Off),
+        ] {
+            let cfg = Config::from_toml(&format!("[adaptive]\nreasoning_search = \"{text}\"\n"))
+                .expect("a policy value must parse");
+            assert_eq!(cfg.adaptive.reasoning_search, policy);
+        }
+        assert!(
+            Config::from_toml("[adaptive]\nreasoning_search = \"maybe\"\n").is_err(),
+            "an unknown policy is rejected, never guessed"
+        );
+    }
+
+    #[test]
     fn unit__validation__adaptive_toml_round_trip() {
         let cfg = Config {
             adaptive: AdaptiveConfig {
@@ -10379,7 +10418,7 @@ rpc_servers = "127.0.0.1:51001,127.0.0.1:51002"
                 think_max_tokens: 4096,
                 decompose: true,
                 decompose_mode: DecomposeMode::Agent,
-                experimental_search: true,
+                reasoning_search: SearchPolicy::On,
             },
             ..Config::default()
         };
@@ -10403,7 +10442,7 @@ rpc_servers = "127.0.0.1:51001,127.0.0.1:51002"
             "think = false",
             "think_max_tokens = 4096",
             "decompose_mode = \"agent\"",
-            "experimental_search = true",
+            "reasoning_search = \"on\"",
         ] {
             assert!(
                 table.iter().any(|row| row == &line),

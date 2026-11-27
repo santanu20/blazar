@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use super::router::learned::{LearnedGate, ReasoningRead};
+use super::router::learned::{LearnedGate, ReasoningRead, SearchRead};
 
 /// Pairs kept before the oldest one leaves.
 pub const MAX_ENTRIES: usize = 256;
@@ -66,6 +66,10 @@ pub struct RequestOutcome {
     pub reasoning_cut: bool,
     /// A cut request ended with a passing answer.
     pub reasoning_cut_gained: bool,
+    /// The request ran the tree search.
+    pub search_used: bool,
+    /// A search run ended with the search's own answer.
+    pub search_gained: bool,
 }
 
 /// Averages of one pair.
@@ -108,6 +112,12 @@ pub struct FamilyStats {
     pub reasoning_cuts: u64,
     /// Share of the cuts that ended with a passing answer; 0 until one.
     pub reasoning_cut_gain: f64,
+    /// Requests that ran the tree search. A plain total: it is the
+    /// sample count the search gate's floor reads.
+    pub search_runs: u64,
+    /// Share of the search runs that ended with the search's own
+    /// answer; 0 until one runs.
+    pub search_gain: f64,
 }
 
 impl FamilyStats {
@@ -132,9 +142,12 @@ impl FamilyStats {
                 reasoning_samples: 0,
                 reasoning_cuts: 0,
                 reasoning_cut_gain: 0.0,
+                search_runs: 0,
+                search_gain: 0.0,
             };
             self.observe_reasoning(outcome.reasoning_chars);
             self.observe_cut(outcome);
+            self.observe_search(outcome);
             return;
         }
         self.requests += 1;
@@ -155,6 +168,25 @@ impl FamilyStats {
         self.extra_calls = step(self.extra_calls, f64::from(outcome.extra_calls));
         self.observe_reasoning(outcome.reasoning_chars);
         self.observe_cut(outcome);
+        self.observe_search(outcome);
+    }
+
+    /// Fold one search run into its count and its gain share. Only
+    /// requests that ran the search are counted, so the share is the
+    /// rescue rate of the search itself, whatever the pair's other
+    /// traffic. The first run seeds the share, like every other average
+    /// here.
+    fn observe_search(&mut self, outcome: RequestOutcome) {
+        if !outcome.search_used {
+            return;
+        }
+        self.search_runs += 1;
+        let gained = f64::from(u8::from(outcome.search_gained));
+        if self.search_runs == 1 {
+            self.search_gain = gained;
+        } else {
+            self.search_gain = step(self.search_gain, gained);
+        }
     }
 
     /// Fold one cut into its count and its gain share. The first cut
@@ -263,10 +295,11 @@ impl AdaptiveStats {
     }
 
     /// The learned-gate reading for one pair: the gain it measured, the
-    /// request count that gain rests on, and the reasoning lengths the
-    /// streaming cutoff budgets from. `None` while the pair is a cold
-    /// start - the router then runs at full size. The lookup is exact: a
-    /// pair recorded under another family never gates this one.
+    /// request count that gain rests on, the reasoning lengths the
+    /// streaming cutoff budgets from, and what the search runs bought.
+    /// `None` while the pair is a cold start - the router then runs at
+    /// full size. The lookup is exact: a pair recorded under another
+    /// family never gates this one.
     #[must_use]
     pub fn gate(&self, model: &str, task_family: &str) -> Option<LearnedGate> {
         let entry = self.entries.get(&StatsKey {
@@ -282,6 +315,10 @@ impl AdaptiveStats {
                 variance: entry.stats.reasoning_variance,
                 cuts: entry.stats.reasoning_cuts,
                 cut_gain: entry.stats.reasoning_cut_gain,
+            },
+            search: SearchRead {
+                samples: entry.stats.search_runs,
+                gain: entry.stats.search_gain,
             },
         })
     }
@@ -512,6 +549,8 @@ mod tests {
                 "repairs",
                 "requests",
                 "samples",
+                "search_gain",
+                "search_runs",
                 "task_family",
                 "think_used",
             ]
@@ -523,6 +562,38 @@ mod tests {
         assert_eq!(first["gain"], json!(0.0));
         assert_eq!(first["agreement"], serde_json::Value::Null);
         assert_eq!(stats.len(), 3);
+    }
+
+    #[test]
+    fn unit__record__search_gain_averages_only_over_requests_that_searched() {
+        let searched = |gained: bool| RequestOutcome {
+            search_used: true,
+            search_gained: gained,
+            ..failed(3)
+        };
+        let search_share = |stats: &AdaptiveStats| {
+            let gate = stats.gate("m", "consensus").expect("the pair is held");
+            (gate.search.samples, gate.search.gain)
+        };
+        let mut stats = AdaptiveStats::default();
+        // A request that never searched leaves the search record cold.
+        stats.record(pair("m", "consensus"), failed(3));
+        assert_eq!(search_share(&stats), (0, 0.0));
+
+        // The first search that answered seeds the share at one, a
+        // fruitless search moves it one step, and a request without a
+        // search leaves it where it is.
+        stats.record(pair("m", "consensus"), searched(true));
+        assert!(nearly(search_share(&stats).1, 1.0));
+        stats.record(pair("m", "consensus"), searched(false));
+        assert_eq!(search_share(&stats).0, 2);
+        assert!(
+            nearly(search_share(&stats).1, DECAY),
+            "{}",
+            search_share(&stats).1
+        );
+        stats.record(pair("m", "consensus"), failed(3));
+        assert_eq!(search_share(&stats), (2, DECAY));
     }
 
     #[test]

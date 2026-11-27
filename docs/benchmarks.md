@@ -153,9 +153,10 @@ measures what the ladder actually buys:
   comment after `data: [DONE]`).
 - **Deep:** adds parallel consensus — a rescue that fires only while the
   answer is failing, never a referee over a passing first answer — a think
-  re-ask on thinking-capable local models, and experimental tree search behind
-  `adaptive.experimental_search` (a calibrated `[reasoning_prm]` pin or a
-  trusted verifier is required for search to run).
+  re-ask on thinking-capable local models, and the tree-search stage under
+  `adaptive.reasoning_search` (the default `auto` policy joins it only with a
+  value signal: a calibrated `[reasoning_prm]` pin, a trusted verifier, or a
+  requested JSON Schema).
 - **Decompose:** prompts that overflow the context window are chunked and
   answered map-reduce style (or agent style) instead of being refused.
 
@@ -206,7 +207,7 @@ per-domain ablations and confidence intervals. The design record
 (`docs/research/2026-11-26-adaptive-inference-v2.md`) documents the evidence
 base and citations for each stage of the ladder.
 
-**Process-reward status:** experimental search consumes a
+**Process-reward status:** the tree-search stage consumes a
 `ProcessRewardModel` HTTP adapter (`[reasoning_prm]`: `url`, optional
 `api_key_env`, optional `calibration_id`, `timeout_ms` 100–5,000; protocol
 `blazar-process-reward-v1`). Scores count as calibrated only when the returned

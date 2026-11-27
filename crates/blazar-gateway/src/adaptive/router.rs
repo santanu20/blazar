@@ -22,14 +22,14 @@
 //!   else, auto ──────────► [Direct]                                   4
 //!   else, deep ──────────► [Direct, Parallel, (Think)]                4
 //!                                 │
-//!   deep, search on, value signal ──────────► ... + Search            5
+//!   deep + policy ────────────────────────► ... + Search            5
 //! ```
 
 pub mod features;
 pub mod headroom;
 pub mod learned;
 
-use blazar_core::{AdaptiveConfig, AdaptiveMode, DecomposeMode};
+use blazar_core::{AdaptiveConfig, AdaptiveMode, DecomposeMode, SearchPolicy};
 
 use super::budget::{self, Budget, BudgetCeilings};
 use features::RequestFeatures;
@@ -40,7 +40,7 @@ use learned::LearnedGate;
 /// drawn from, echoed verbatim in the receipt's `route_reason=`.
 pub mod reason {
     /// Every reason, for receipts and for tests that check membership.
-    pub const ALL: [&str; 23] = [
+    pub const ALL: [&str; 22] = [
         MODE_OFF,
         CALLER_TOOLS,
         MULTI_COMPLETION,
@@ -60,7 +60,6 @@ pub mod reason {
         MODEL_CANNOT_THINK,
         DEEP_CONSENSUS,
         SEARCH,
-        SEARCH_NO_VALUE_SIGNAL,
         LEARNED_NO_GAIN,
         REASONING_CUT_ENGINE,
         REASONING_CUT_ABORT,
@@ -104,10 +103,9 @@ pub mod reason {
     pub const MODEL_CANNOT_THINK: &str = "model_cannot_think";
     /// `deep` without a trusted check takes a consensus vote.
     pub const DEEP_CONSENSUS: &str = "deep_consensus";
-    /// Search is switched on and something can score a partial answer.
+    /// Search is allowed, scored where a candidate can be scored, and
+    /// joins the ladder as its last resort.
     pub const SEARCH: &str = "search";
-    /// Search is switched on but nothing can score a partial answer.
-    pub const SEARCH_NO_VALUE_SIGNAL: &str = "search_no_value_signal";
     /// The statistics of this pair measured no gain, so sampling and thinking are skipped.
     pub const LEARNED_NO_GAIN: &str = "learned_no_gain";
     /// A streamed first attempt's reasoning outran the pair's learned
@@ -367,6 +365,9 @@ fn escalation(ctx: &RouteContext, reasons: &mut Vec<&'static str>) -> Vec<Stage>
             ladder.push(Stage::Think);
         }
     }
+    // A calibrated process reward model can rank candidates where no
+    // check can settle one: the search is then the ladder's tie-breaker.
+    append_search(ctx, reasons, &mut ladder);
     ladder
 }
 
@@ -383,17 +384,30 @@ fn thinks(ctx: &RouteContext, reasons: &mut Vec<&'static str>) -> bool {
     true
 }
 
-/// Rule 5. Search runs only in `deep`, under a trusted check, when it is
-/// switched on and something can score a partial answer.
+/// Rule 5. The tree search is the ladder's last resort under `deep`,
+/// and only runs while the ladder keeps failing (`next_move`). Whether
+/// it joins the ladder at all is the `reasoning_search` policy: `off`
+/// never; `on` always; `auto` only while something can score a
+/// candidate - a verifier, a calibrated process reward model or a
+/// requested schema - and the pair's own record shows the search pays
+/// off. The schema counts because every proposed final answer is
+/// checked against it before the tree trusts it.
 fn append_search(ctx: &RouteContext, reasons: &mut Vec<&'static str>, ladder: &mut Vec<Stage>) {
-    if ctx.mode != AdaptiveMode::Deep || !ctx.server.experimental_search {
+    if ctx.mode != AdaptiveMode::Deep {
         return;
     }
-    if ctx.prm_calibrated || ctx.verifier_configured {
+    let joins = match ctx.server.reasoning_search {
+        SearchPolicy::Off => false,
+        SearchPolicy::On => true,
+        SearchPolicy::Auto => {
+            let scored =
+                ctx.verifier_configured || ctx.prm_calibrated || ctx.features.schema_requested();
+            scored && learned::search_pays_off(ctx.learned)
+        }
+    };
+    if joins {
         reasons.push(reason::SEARCH);
         ladder.push(Stage::Search);
-    } else {
-        reasons.push(reason::SEARCH_NO_VALUE_SIGNAL);
     }
 }
 
@@ -709,25 +723,43 @@ mod tests {
     #[test]
     fn unit__plan__rule3_runs_direct_repair_parallel_under_a_trusted_check() {
         let schema = schema_ask("Return an object.");
-        for (features, mode, verifier) in [
-            (&schema, AdaptiveMode::Auto, false),
-            (&schema, AdaptiveMode::Deep, false),
-            (&schema, AdaptiveMode::Auto, true),
-            (&ask("What is 2 + 2?"), AdaptiveMode::Auto, true),
-        ] {
+        for features in [&schema, &ask("What is 2 + 2?")] {
             let ctx = RouteContext {
-                mode,
-                verifier_configured: verifier,
+                mode: AdaptiveMode::Auto,
+                verifier_configured: true,
                 ..context(features)
             };
             assert_eq!(
                 plan(&ctx).ladder,
                 [Stage::Direct, Stage::Repair, Stage::Parallel],
-                "mode {mode:?}, verifier {verifier}, schema {}",
+                "verifier with schema {}",
                 features.schema_requested()
             );
             assert_eq!(reasons_of(&ctx), [reason::TRUSTED_CHECK]);
         }
+        // The schema alone is a trusted check too.
+        let schema_only = RouteContext {
+            mode: AdaptiveMode::Auto,
+            verifier_configured: false,
+            ..context(&schema)
+        };
+        assert_eq!(
+            plan(&schema_only).ladder,
+            [Stage::Direct, Stage::Repair, Stage::Parallel]
+        );
+        assert_eq!(reasons_of(&schema_only), [reason::TRUSTED_CHECK]);
+        // In `deep` that same trusted check is the value signal that
+        // lets the search join behind the resample.
+        let deep = RouteContext {
+            mode: AdaptiveMode::Deep,
+            verifier_configured: false,
+            ..context(&schema)
+        };
+        assert_eq!(
+            plan(&deep).ladder,
+            [Stage::Direct, Stage::Repair, Stage::Parallel, Stage::Search]
+        );
+        assert_eq!(reasons_of(&deep), [reason::TRUSTED_CHECK, reason::SEARCH]);
     }
 
     #[test]
@@ -956,56 +988,103 @@ mod tests {
     }
 
     #[test]
-    fn unit__plan__rule5_appends_search_only_in_deep_under_a_trusted_check_with_a_value_signal() {
+    fn unit__plan__rule5_offers_the_search_by_policy_in_deep_only() {
         let f = schema_ask("Return an object.");
-        let searched = |mode, search: bool, prm: bool, verifier: bool| {
+        let searched = |mode, policy, prm, verifier, learned| {
             let ctx = RouteContext {
                 mode,
                 server: AdaptiveConfig {
-                    experimental_search: search,
+                    reasoning_search: policy,
                     ..AdaptiveConfig::default()
                 },
                 prm_calibrated: prm,
                 verifier_configured: verifier,
+                learned,
                 ..context(&f)
             };
             let plan = plan(&ctx);
             let last = plan.ladder.last().copied();
             (last == Some(Stage::Search), plan.reasons)
         };
-        for (prm, verifier) in [(true, false), (false, true), (true, true)] {
-            let (has_search, reasons) = searched(AdaptiveMode::Deep, true, prm, verifier);
+        // The schema alone scores a candidate, so `auto` joins unasked,
+        // with or without a process reward model or a verifier.
+        for (prm, verifier) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (has_search, reasons) =
+                searched(AdaptiveMode::Deep, SearchPolicy::Auto, prm, verifier, None);
             assert!(has_search, "prm {prm}, verifier {verifier}");
             assert_eq!(reasons, [reason::TRUSTED_CHECK, reason::SEARCH]);
         }
-        // Not in auto, not when switched off.
-        assert!(!searched(AdaptiveMode::Auto, true, true, false).0);
-        let (off, reasons) = searched(AdaptiveMode::Deep, false, true, false);
+        // `on` needs nothing scored; `off` never joins and says nothing.
+        assert!(searched(AdaptiveMode::Deep, SearchPolicy::On, false, false, None).0);
+        let (off, reasons) = searched(AdaptiveMode::Deep, SearchPolicy::Off, true, true, None);
         assert!(!off);
         assert_eq!(reasons, [reason::TRUSTED_CHECK]);
-        // Switched on with nothing to score a partial answer: said, not
-        // run. A verifier would be a value signal, so the trusted check
-        // here is the schema alone.
-        let (no_signal, reasons) = searched(AdaptiveMode::Deep, true, false, false);
-        assert!(!no_signal);
-        assert_eq!(
-            reasons,
-            [reason::TRUSTED_CHECK, reason::SEARCH_NO_VALUE_SIGNAL]
+        // Never outside `deep`.
+        assert!(!searched(AdaptiveMode::Auto, SearchPolicy::On, true, true, None).0);
+        // `auto` stands down once the pair's search runs measured
+        // fruitless; one run short of the floor is still unjudged.
+        let fruitless = LearnedGate {
+            search: learned::SearchRead {
+                samples: learned::MIN_SAMPLES,
+                gain: 0.0,
+            },
+            ..LearnedGate::default()
+        };
+        let (gated, reasons) = searched(
+            AdaptiveMode::Deep,
+            SearchPolicy::Auto,
+            false,
+            false,
+            Some(fruitless),
+        );
+        assert!(!gated);
+        assert_eq!(reasons, [reason::TRUSTED_CHECK]);
+        let mut unjudged = fruitless;
+        unjudged.search.samples -= 1;
+        assert!(
+            searched(
+                AdaptiveMode::Deep,
+                SearchPolicy::Auto,
+                false,
+                false,
+                Some(unjudged)
+            )
+            .0
+        );
+        // `on` is the operator's choice: the record does not overrule it.
+        assert!(
+            searched(
+                AdaptiveMode::Deep,
+                SearchPolicy::On,
+                false,
+                false,
+                Some(fruitless)
+            )
+            .0
         );
 
-        // Without a trusted check the request takes rule 4, whatever the value signal.
+        // Without a trusted check the request takes rule 4: the search
+        // joins only what a calibrated process reward model can rank.
         let plain = ask("What is 2 + 2?");
-        let ctx = RouteContext {
+        let plain_ctx = |policy, prm| RouteContext {
             mode: AdaptiveMode::Deep,
             server: AdaptiveConfig {
-                experimental_search: true,
+                reasoning_search: policy,
                 ..AdaptiveConfig::default()
             },
-            prm_calibrated: true,
+            prm_calibrated: prm,
             ..context(&plain)
         };
         assert_eq!(
-            plan(&ctx).ladder,
+            plan(&plain_ctx(SearchPolicy::Auto, true)).ladder,
+            [Stage::Direct, Stage::Parallel, Stage::Think, Stage::Search]
+        );
+        assert_eq!(
+            plan(&plain_ctx(SearchPolicy::Auto, false)).ladder,
+            [Stage::Direct, Stage::Parallel, Stage::Think]
+        );
+        assert_eq!(
+            plan(&plain_ctx(SearchPolicy::Off, true)).ladder,
             [Stage::Direct, Stage::Parallel, Stage::Think]
         );
     }
@@ -1105,7 +1184,7 @@ mod tests {
             parallel: false,
             think: false,
             decompose: false,
-            experimental_search: true,
+            reasoning_search: SearchPolicy::On,
             ..AdaptiveConfig::default()
         };
         let mut checked = 0;

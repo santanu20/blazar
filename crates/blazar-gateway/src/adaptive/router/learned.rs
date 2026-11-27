@@ -26,6 +26,11 @@ const LOOSE_CUT_SPREAD: f64 = 6.0;
 /// Share of cuts that must end with a passing answer for the margin to
 /// stay at [`CUT_SPREAD`].
 const CUT_GAIN_FLOOR: f64 = 0.5;
+/// Share of search runs that must end with the search's own answer for
+/// the `auto` policy to keep offering the search. The search only runs
+/// on requests the rest of the ladder already failed, so even a modest
+/// rescue rate is pure gain; under this it spends calls for nothing.
+pub const SEARCH_MIN_GAIN: f64 = 0.1;
 
 /// What the statistics of one (model, task family) pair measured.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -37,6 +42,17 @@ pub struct LearnedGate {
     /// The pair's reasoning lengths: what a passing first attempt
     /// needed, and what cutting the others bought.
     pub reasoning: ReasoningRead,
+    /// What the pair's search runs bought.
+    pub search: SearchRead,
+}
+
+/// The search runs one pair measured.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SearchRead {
+    /// Requests that ran the search.
+    pub samples: u64,
+    /// Share of the runs that ended with the search's own answer.
+    pub gain: f64,
 }
 
 /// The reasoning lengths one pair measured.
@@ -95,6 +111,19 @@ pub fn parallel_scale(gate: Option<LearnedGate>) -> f64 {
         Some(gate) if gate.samples >= MIN_SAMPLES => (2.0 * gate.gain).clamp(SCALE_FLOOR, 1.0),
         _ => 1.0,
     }
+}
+
+/// Whether the pair's record still speaks for the tree search. True for
+/// a cold pair and until [`MIN_SAMPLES`] search runs were counted: an
+/// unmeasured search is never switched off, only a measured fruitless
+/// one. Consulted by the `auto` search policy alone - `on` is the
+/// operator's explicit choice and `off` never asks.
+#[must_use]
+pub fn search_pays_off(gate: Option<LearnedGate>) -> bool {
+    let Some(search) = gate.map(|gate| gate.search) else {
+        return true;
+    };
+    search.samples < MIN_SAMPLES || search.gain >= SEARCH_MIN_GAIN
 }
 
 /// Apply learned gating to a drawn plan. For a pair whose measured gain
@@ -161,6 +190,7 @@ mod tests {
             gain,
             samples,
             reasoning: ReasoningRead::default(),
+            search: SearchRead::default(),
         }
     }
 
@@ -301,6 +331,29 @@ mod tests {
         );
         assert!(!skipped(Some(reading(0.4, 10_000))), "a healthy gain");
         assert!(!skipped(None), "no statistics: cold start");
+    }
+
+    #[test]
+    fn unit__search_pays_off__only_a_measured_fruitless_search_is_switched_off() {
+        let searched = |gain: f64, samples: u64| {
+            let mut gate = reading(1.0, 10_000);
+            gate.search = SearchRead { samples, gain };
+            Some(gate)
+        };
+        assert!(search_pays_off(None), "no statistics: cold start");
+        assert!(
+            search_pays_off(searched(0.0, MIN_SAMPLES - 1)),
+            "too few search runs to judge"
+        );
+        assert!(
+            search_pays_off(searched(SEARCH_MIN_GAIN, MIN_SAMPLES)),
+            "at the gain edge"
+        );
+        assert!(
+            !search_pays_off(searched(SEARCH_MIN_GAIN.next_down(), MIN_SAMPLES)),
+            "one representable step below the gain edge"
+        );
+        assert!(search_pays_off(searched(0.9, 10_000)), "a paying search");
     }
 
     #[test]

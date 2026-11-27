@@ -1800,6 +1800,8 @@ fn record_adaptive_outcome(
             reasoning_chars: None,
             reasoning_cut: false,
             reasoning_cut_gained: false,
+            search_used: false,
+            search_gained: false,
         },
     );
 }

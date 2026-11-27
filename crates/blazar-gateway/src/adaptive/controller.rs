@@ -287,8 +287,9 @@ pub(crate) fn next_move(plan: &RoutePlan, state: &TurnState) -> Move {
     // The ladder ran out: a clean answer finished first_pass. An
     // unsettled one under a trusted check is the resample that found
     // nothing; without one the bounded repair already ran and could
-    // not settle it either (a `deep` consensus vote is terminal
-    // inside its own stage, so this path is unreachable there).
+    // not settle it either (a `deep` consensus vote settles its request
+    // inside its own stage unless a drawn search takes over a vote that
+    // settled nothing).
     Move::Finish(if !state.failing {
         Stop::FirstPass
     } else if state.trusted_check {
@@ -298,12 +299,32 @@ pub(crate) fn next_move(plan: &RoutePlan, state: &TurnState) -> Move {
     })
 }
 
+/// The calls held for a search drawn behind a burst or a vote: one
+/// expansion to reach a terminal, doubled so the tree can look past its
+/// first proposal.
+pub(crate) const SEARCH_RESERVE: u32 = 2;
+
+/// The calls a search in this plan keeps for itself out of the call
+/// budget. A budget too small to fund the reserve without starving the
+/// ladder funds none.
+pub(crate) fn search_reserve(plan: &RoutePlan) -> u32 {
+    if plan.ladder.contains(&Stage::Search) {
+        SEARCH_RESERVE.min(plan.budget.max_calls / 3)
+    } else {
+        0
+    }
+}
+
 /// How many samples one burst may issue: the parallel budget (zero
-/// headroom leaves one call at a time) capped by the calls that remain.
+/// headroom leaves one call at a time) capped by the calls that remain
+/// once a search behind this burst keeps its foothold.
 pub(crate) fn burst_size(plan: &RoutePlan, calls_spent: u32) -> u32 {
-    plan.budget
-        .max_parallel
-        .min(plan.budget.max_calls.saturating_sub(calls_spent).max(1))
+    let left = plan
+        .budget
+        .max_calls
+        .saturating_sub(calls_spent)
+        .saturating_sub(search_reserve(plan));
+    plan.budget.max_parallel.min(left.max(1))
 }
 
 /// The outcome of one consensus vote over everything the request
@@ -862,6 +883,8 @@ pub(crate) async fn run(
                         calls,
                         0,
                         None,
+                        false,
+                        false,
                     );
                     return Err(super::error(
                         axum::http::StatusCode::BAD_GATEWAY,
@@ -885,6 +908,8 @@ pub(crate) async fn run(
                     calls,
                     0,
                     None,
+                    false,
+                    false,
                 );
                 return Err(response);
             }
@@ -903,6 +928,8 @@ pub(crate) async fn run(
                     calls,
                     0,
                     None,
+                    false,
+                    false,
                 );
                 return Err(super::error(
                     axum::http::StatusCode::GATEWAY_TIMEOUT,
@@ -929,6 +956,8 @@ pub(crate) async fn run(
                     1,
                     0,
                     None,
+                    false,
+                    false,
                 );
                 return Err(response);
             }
@@ -947,6 +976,8 @@ pub(crate) async fn run(
                     1,
                     0,
                     None,
+                    false,
+                    false,
                 );
                 return Err(super::error(
                     axum::http::StatusCode::GATEWAY_TIMEOUT,
@@ -979,6 +1010,8 @@ pub(crate) async fn run(
             calls,
             0,
             None,
+            false,
+            false,
         );
         return Ok(RunOutcome {
             response: first,
@@ -1360,9 +1393,11 @@ pub(crate) async fn run(
                         break;
                     }
                 }
-                // Disagreement (or a lost round): take the rest of the
-                // call budget, then vote.
-                while calls < plan.budget.max_calls {
+                // Disagreement (or a lost round): take what the call
+                // budget leaves after a search behind the vote keeps
+                // its foothold, then vote.
+                let vote_ceiling = plan.budget.max_calls.saturating_sub(search_reserve(&plan));
+                while calls < vote_ceiling {
                     let size = burst_size(&plan, calls);
                     let burst = match issue_burst(transport, request, deadline, extra_samples, size)
                         .await
@@ -1412,6 +1447,16 @@ pub(crate) async fn run(
                     ConsensusOutcome::FirstKept { .. } => Stop::Consensus,
                     ConsensusOutcome::Split { .. } => Stop::NoConsensus,
                 };
+                if stop == Stop::NoConsensus
+                    && search_reserve(&plan) > 0
+                    && !samples[0].checks_passed
+                {
+                    // The vote settled nothing: exactly the request the
+                    // search was drawn for. It keeps the vote's answer
+                    // as its fallback if it settles nothing either.
+                    resampled = true;
+                    continue;
+                }
                 break;
             }
             Move::Search => {
@@ -1455,6 +1500,8 @@ pub(crate) async fn run(
                         outcome.calls,
                         extra_samples,
                         None,
+                        true,
+                        true,
                     );
                     return Ok(settle_with_answer(
                         state,
@@ -1549,6 +1596,8 @@ fn record_terminal(
     calls: u32,
     samples_issued: u32,
     reasoning_chars: Option<u32>,
+    search_used: bool,
+    search_gained: bool,
 ) {
     let first_pass = stop == Stop::FirstPass;
     let agreement = match stop {
@@ -1575,6 +1624,8 @@ fn record_terminal(
             reasoning_chars,
             reasoning_cut: false,
             reasoning_cut_gained: false,
+            search_used,
+            search_gained,
         },
     );
 }
@@ -1645,6 +1696,8 @@ fn settle_and_record(
         calls,
         extra_samples,
         first_attempt_reasoning(&samples, stop),
+        search_receipt.is_some(),
+        selection == Selection::Search,
     );
     settle(
         state,
@@ -2443,6 +2496,22 @@ pub(crate) mod tests {
         assert_eq!(burst_size(&plan, 6), 1);
         // One call left: one sample.
         assert_eq!(burst_size(&schema_plan(2, 4), 1), 1);
+    }
+
+    #[test]
+    fn unit__search_reserve__holds_two_calls_for_a_search_behind_the_vote() {
+        assert_eq!(search_reserve(&search_plan(7)), 2);
+        assert_eq!(search_reserve(&search_plan(4)), 1);
+        // A budget that cannot fund the reserve leaves it all to the
+        // ladder.
+        assert_eq!(search_reserve(&search_plan(2)), 0);
+        // No search drawn: every call stays with the ladder.
+        assert_eq!(search_reserve(&schema_plan(7, 4)), 0);
+        assert_eq!(search_reserve(&consensus_plan(7, 4)), 0);
+        // A burst ahead of the search never spends its foothold.
+        assert_eq!(burst_size(&search_plan(7), 3), 2);
+        assert_eq!(burst_size(&search_plan(7), 5), 1);
+        assert_eq!(burst_size(&schema_plan(7, 4), 3), 4);
     }
 
     #[test]
