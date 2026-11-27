@@ -1749,7 +1749,14 @@ fn settle_and_record(
         decompose,
         calls,
         extra_samples,
-        first_attempt_reasoning(&samples, stop),
+        // A decomposition that answers is the stage's work, not a direct
+        // first attempt: its reasoning length would stretch the learned
+        // budget every oversized request runs.
+        if matches!(selection, Selection::Decompose(_)) {
+            None
+        } else {
+            first_attempt_reasoning(&samples, stop)
+        },
         search_receipt.is_some(),
         selection == Selection::Search,
     );

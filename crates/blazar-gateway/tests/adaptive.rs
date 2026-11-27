@@ -4319,6 +4319,62 @@ async fn e2e__map_reduce_sub_calls_keep_their_own_budget_and_the_caller_s_templa
     }
 }
 
+/// A decomposition that answers is not a direct first attempt: the
+/// reasoning its reduce call carried must not feed the pair's learned
+/// reasoning budget, or a staged plan stretches the cutoff every
+/// oversized request runs.
+#[tokio::test]
+async fn e2e__a_decompose_answer_does_not_feed_the_reasoning_length_stats() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("note one"),
+        Reply::completion("note two"),
+        Reply::completion("note three"),
+        Reply::thinking_completion("a staged plan", "reduce answer"),
+    ]);
+    let mut cfg = with_remote(auto_config(), "far", &remote.base);
+    cfg.model_overrides.insert(
+        "far:m1".to_string(),
+        blazar_core::ModelOverride {
+            ctx: Some(128),
+            ..Default::default()
+        },
+    );
+    cfg.adaptive.decompose_mode = blazar_core::DecomposeMode::MapReduce;
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &json!({
+            "model": "far:m1",
+            "messages": [{"role": "user", "content": huge_prompt()}],
+        }),
+        &[
+            ("x-blazar-adaptive", "auto"),
+            (
+                "x-blazar-adaptive-budget",
+                "max_calls=4;max_parallel=2;deadline_ms=60000",
+            ),
+        ],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(outcome.content(), "reduce answer");
+    let pairs = stats_pairs(&ts.base).await;
+    assert_eq!(pairs.len(), 1, "one pair: {pairs:?}");
+    let pair = &pairs[0];
+    assert_eq!(pair["requests"], json!(1));
+    assert_eq!(
+        pair["reasoning_samples"],
+        json!(0),
+        "a decompose answer is not a direct attempt: {pair}"
+    );
+    assert!(
+        pair["reasoning_chars"].as_f64() == Some(0.0),
+        "no mean is seeded from the stage's reasoning: {pair}"
+    );
+}
+
 /// After a contract failure the think stage re-asks the same request with
 /// thinking enabled; the child's diag log proves the flipped control arrived
 /// while the reply it certifies stays schema-valid.
