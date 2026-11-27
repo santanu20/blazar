@@ -1035,6 +1035,8 @@ fn record_outcome(
             rescued,
             think_used: false,
             decompose_used: false,
+            decompose_agent: false,
+            decompose_gained: false,
             extra_calls: u32::from(repair_ran),
             reasoning_chars,
             reasoning_cut: cut,

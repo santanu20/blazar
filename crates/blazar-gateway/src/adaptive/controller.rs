@@ -28,7 +28,9 @@ use super::checks::{self, Check, SchemaRequest, Verdict};
 use super::router::features;
 use super::router::headroom::Headroom;
 use super::router::learned::LearnedGate;
-use super::router::{self, FirstAttempt, ModelCapabilities, RouteContext, RoutePlan, Stage};
+use super::router::{
+    self, Decomposition, FirstAttempt, ModelCapabilities, RouteContext, RoutePlan, Stage,
+};
 use super::stats::{RequestOutcome, StatsKey};
 use super::stream_recover::TailOutcome;
 use super::transport::{BufferedResponse, ChatRound};
@@ -124,6 +126,18 @@ enum Selection {
     /// The answer a decomposition stage produced (`map_reduce` or `agent`).
     Decompose(&'static str),
     Search,
+}
+
+/// How the request's decomposition ended, for the pair's statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecomposeRun {
+    /// The request ran no decomposition.
+    Absent,
+    /// The decomposition ran but its answer is not the caller's: it
+    /// produced none, or a later stage replaced it.
+    Overruled(Decomposition),
+    /// The decomposition's answer is the caller's.
+    Answered(Decomposition),
 }
 
 impl Selection {
@@ -826,11 +840,11 @@ pub(crate) async fn run(
     // usage object; the receipt's `calls`/`parallel` carry the true cost.
     let mut calls: u32 = 1;
     let mut think_used = false;
-    let mut decompose_used = false;
+    let mut decompose = DecomposeRun::Absent;
     // Set when the decompose lead produced the answer; every settle path
     // must carry it instead of resetting the receipt to first_attempt.
     let mut decompose_selection: Option<&'static str> = None;
-    let first = if let Some(Stage::Decompose(decompose_mode)) = plan.ladder.first().copied() {
+    let first = if let Some(Stage::Decompose(decomposition)) = plan.ladder.first().copied() {
         match super::decompose::run(
             transport,
             request,
@@ -838,7 +852,7 @@ pub(crate) async fn run(
             // pathological value saturates instead of panicking.
             u32::try_from(capabilities.usable_context_tokens.unwrap_or_default())
                 .unwrap_or(u32::MAX),
-            decompose_mode,
+            decomposition,
             plan.budget.max_parallel,
             plan.budget.max_calls,
             deadline,
@@ -847,7 +861,7 @@ pub(crate) async fn run(
         {
             Ok(outcome) => {
                 calls = outcome.calls;
-                decompose_used = true;
+                decompose = DecomposeRun::Overruled(decomposition);
                 decompose_selection = Some(outcome.selection);
                 receipt.route = vec!["decompose"];
                 receipt.stage = "decompose";
@@ -879,7 +893,7 @@ pub(crate) async fn run(
                         false,
                         false,
                         false,
-                        true,
+                        DecomposeRun::Overruled(decomposition),
                         calls,
                         0,
                         None,
@@ -904,7 +918,7 @@ pub(crate) async fn run(
                     false,
                     false,
                     false,
-                    true,
+                    DecomposeRun::Overruled(decomposition),
                     calls,
                     0,
                     None,
@@ -924,7 +938,7 @@ pub(crate) async fn run(
                     false,
                     false,
                     false,
-                    true,
+                    DecomposeRun::Overruled(decomposition),
                     calls,
                     0,
                     None,
@@ -952,7 +966,7 @@ pub(crate) async fn run(
                     false,
                     false,
                     false,
-                    false,
+                    DecomposeRun::Absent,
                     1,
                     0,
                     None,
@@ -972,7 +986,7 @@ pub(crate) async fn run(
                     false,
                     false,
                     false,
-                    false,
+                    DecomposeRun::Absent,
                     1,
                     0,
                     None,
@@ -1006,7 +1020,7 @@ pub(crate) async fn run(
             false,
             false,
             think_used,
-            decompose_used,
+            decompose,
             calls,
             0,
             None,
@@ -1062,7 +1076,7 @@ pub(crate) async fn run(
             0,
             false,
             think_used,
-            decompose_used,
+            decompose,
             calls,
             0,
         ));
@@ -1088,7 +1102,7 @@ pub(crate) async fn run(
             0,
             false,
             think_used,
-            decompose_used,
+            decompose,
             calls,
             0,
         ));
@@ -1131,7 +1145,7 @@ pub(crate) async fn run(
             0,
             false,
             think_used,
-            decompose_used,
+            decompose,
             calls,
             0,
         ));
@@ -1496,7 +1510,7 @@ pub(crate) async fn run(
                         repair_gained,
                         rescued_by(stop, repair_gained, selection),
                         think_used,
-                        decompose_used,
+                        decompose,
                         outcome.calls,
                         extra_samples,
                         None,
@@ -1545,7 +1559,7 @@ pub(crate) async fn run(
         repairs,
         repair_gained,
         think_used,
-        decompose_used,
+        decompose,
         calls,
         extra_samples,
     ))
@@ -1580,8 +1594,9 @@ fn top_key_of(keys: &[Option<u64>]) -> Option<u64> {
 /// count in the denominator. The family is derived from the request's
 /// shape, not its outcome, so one pair's numbers stay comparable.
 /// `reasoning_chars` is the first attempt's reasoning length when that
-/// attempt passed on its own, and `None` for every other stop.
-#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)] // one terminal recording; a struct would only relocate it, and the four flags are the run's own outcome shape
+/// attempt passed on its own, and `None` for every other stop. `decompose`
+/// says whether a decomposition ran and whether its answer is the caller's.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)] // one terminal recording; a struct would only relocate it, and the flags are the run's own outcome shape
 fn record_terminal(
     state: &Arc<AppState>,
     model: &str,
@@ -1592,7 +1607,7 @@ fn record_terminal(
     repair_gained: bool,
     rescued: bool,
     think_used: bool,
-    decompose_used: bool,
+    decompose: DecomposeRun,
     calls: u32,
     samples_issued: u32,
     reasoning_chars: Option<u32>,
@@ -1619,7 +1634,13 @@ fn record_terminal(
             agreement,
             rescued,
             think_used,
-            decompose_used,
+            decompose_used: decompose != DecomposeRun::Absent,
+            decompose_agent: matches!(
+                decompose,
+                DecomposeRun::Answered(Decomposition::Agent)
+                    | DecomposeRun::Overruled(Decomposition::Agent)
+            ),
+            decompose_gained: matches!(decompose, DecomposeRun::Answered(_)),
             extra_calls: calls.saturating_sub(1),
             reasoning_chars,
             reasoning_cut: false,
@@ -1678,10 +1699,20 @@ fn settle_and_record(
     repairs: u32,
     repair_gained: bool,
     think_used: bool,
-    decompose_used: bool,
+    mut decompose: DecomposeRun,
     calls: u32,
     extra_samples: u32,
 ) -> RunOutcome {
+    // The decomposition's answer passed every check and settled the run,
+    // on its own or by a 2/2 agreement: it is the caller's answer.
+    if matches!(stop, Stop::FirstPass | Stop::Consensus)
+        && matches!(selection, Selection::Decompose(_))
+    {
+        decompose = match decompose {
+            DecomposeRun::Overruled(mode) => DecomposeRun::Answered(mode),
+            run => run,
+        };
+    }
     record_terminal(
         state,
         model,
@@ -1692,7 +1723,7 @@ fn settle_and_record(
         repair_gained,
         rescued_by(stop, repair_gained, selection),
         think_used,
-        decompose_used,
+        decompose,
         calls,
         extra_samples,
         first_attempt_reasoning(&samples, stop),
@@ -2132,7 +2163,7 @@ pub(crate) mod tests {
     #![allow(non_snake_case)] // suite convention: unit__scenario__expected
 
     use super::*;
-    use blazar_core::{AdaptiveConfig, AdaptiveMode, DecomposeMode};
+    use blazar_core::{AdaptiveConfig, AdaptiveMode};
     use serde_json::json;
 
     /// A routable plan drawn the way the controller draws it for a
@@ -2469,7 +2500,7 @@ pub(crate) mod tests {
         // walks on to Repair.
         let plan = RoutePlan {
             ladder: vec![
-                Stage::Decompose(DecomposeMode::MapReduce),
+                Stage::Decompose(Decomposition::MapReduce),
                 Stage::Direct,
                 Stage::Think,
                 Stage::Repair,

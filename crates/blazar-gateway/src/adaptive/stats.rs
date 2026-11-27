@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use super::router::learned::{LearnedGate, ReasoningRead, SearchRead};
+use super::router::learned::{DecomposeRead, LearnedGate, ReasoningRead, Share};
 
 /// Pairs kept before the oldest one leaves.
 pub const MAX_ENTRIES: usize = 256;
@@ -31,7 +31,7 @@ pub struct StatsKey {
 /// What one finished request used. Counts and yes/no observations; the
 /// averages are taken over requests.
 #[derive(Debug, Clone, Copy, Default)]
-// Four independent yes/no observations per request; a bitfield would hide them.
+// Independent yes/no observations per request; a bitfield would hide them.
 #[allow(clippy::struct_excessive_bools)]
 pub struct RequestOutcome {
     /// The first attempt passed every applicable check.
@@ -53,6 +53,11 @@ pub struct RequestOutcome {
     pub think_used: bool,
     /// The request decomposed its input.
     pub decompose_used: bool,
+    /// The decomposition was the agent loop, not map-reduce.
+    pub decompose_agent: bool,
+    /// A decomposition's own answer is what the caller received: it
+    /// passed its checks, or won the vote.
+    pub decompose_gained: bool,
     /// Model calls beyond the first attempt.
     pub extra_calls: u32,
     /// Reasoning characters the first attempt showed when it passed on
@@ -99,6 +104,16 @@ pub struct FamilyStats {
     pub think_used: f64,
     /// Share of requests that decomposed their input.
     pub decompose_used: f64,
+    /// Requests the agent loop decomposed. A plain total: it is the
+    /// sample count the decompose choice's floor reads.
+    pub decompose_agent_runs: u64,
+    /// Share of the agent runs whose answer the caller received; 0
+    /// until one runs.
+    pub decompose_agent_gain: f64,
+    /// Requests map-reduce decomposed; the same reading as the agent's.
+    pub decompose_map_runs: u64,
+    /// Share of the map-reduce runs whose answer the caller received.
+    pub decompose_map_gain: f64,
     /// Extra model calls per request.
     pub extra_calls: f64,
     /// Mean reasoning length of the pair's passing first attempts, in
@@ -136,6 +151,10 @@ impl FamilyStats {
                 gain: flag(outcome.rescued),
                 think_used: flag(outcome.think_used),
                 decompose_used: flag(outcome.decompose_used),
+                decompose_agent_runs: 0,
+                decompose_agent_gain: 0.0,
+                decompose_map_runs: 0,
+                decompose_map_gain: 0.0,
                 extra_calls: f64::from(outcome.extra_calls),
                 reasoning_chars: 0.0,
                 reasoning_variance: 0.0,
@@ -148,6 +167,7 @@ impl FamilyStats {
             self.observe_reasoning(outcome.reasoning_chars);
             self.observe_cut(outcome);
             self.observe_search(outcome);
+            self.observe_decompose(outcome);
             return;
         }
         self.requests += 1;
@@ -169,39 +189,56 @@ impl FamilyStats {
         self.observe_reasoning(outcome.reasoning_chars);
         self.observe_cut(outcome);
         self.observe_search(outcome);
+        self.observe_decompose(outcome);
     }
 
     /// Fold one search run into its count and its gain share. Only
     /// requests that ran the search are counted, so the share is the
     /// rescue rate of the search itself, whatever the pair's other
-    /// traffic. The first run seeds the share, like every other average
-    /// here.
+    /// traffic.
     fn observe_search(&mut self, outcome: RequestOutcome) {
         if !outcome.search_used {
             return;
         }
-        self.search_runs += 1;
-        let gained = f64::from(u8::from(outcome.search_gained));
-        if self.search_runs == 1 {
-            self.search_gain = gained;
+        fold_run(
+            &mut self.search_runs,
+            &mut self.search_gain,
+            outcome.search_gained,
+        );
+    }
+
+    /// Fold one decomposition into its mode's count and gain share: the
+    /// two modes are measured apart, because the router chooses between
+    /// them on exactly these numbers.
+    fn observe_decompose(&mut self, outcome: RequestOutcome) {
+        if !outcome.decompose_used {
+            return;
+        }
+        if outcome.decompose_agent {
+            fold_run(
+                &mut self.decompose_agent_runs,
+                &mut self.decompose_agent_gain,
+                outcome.decompose_gained,
+            );
         } else {
-            self.search_gain = step(self.search_gain, gained);
+            fold_run(
+                &mut self.decompose_map_runs,
+                &mut self.decompose_map_gain,
+                outcome.decompose_gained,
+            );
         }
     }
 
-    /// Fold one cut into its count and its gain share. The first cut
-    /// seeds the share, like every other average here.
+    /// Fold one cut into its count and its gain share.
     fn observe_cut(&mut self, outcome: RequestOutcome) {
         if !outcome.reasoning_cut {
             return;
         }
-        self.reasoning_cuts += 1;
-        let gained = f64::from(u8::from(outcome.reasoning_cut_gained));
-        if self.reasoning_cuts == 1 {
-            self.reasoning_cut_gain = gained;
-        } else {
-            self.reasoning_cut_gain = step(self.reasoning_cut_gain, gained);
-        }
+        fold_run(
+            &mut self.reasoning_cuts,
+            &mut self.reasoning_cut_gain,
+            outcome.reasoning_cut_gained,
+        );
     }
 
     /// Fold one measured reasoning length into its mean and variance
@@ -229,6 +266,19 @@ impl FamilyStats {
 /// One step of an average: mostly the past, a little the new sample.
 fn step(previous: f64, sample: f64) -> f64 {
     DECAY * previous + (1.0 - DECAY) * sample
+}
+
+/// Fold one run of a stage into its count and its gain share: only the
+/// requests that ran the stage count, and the first run seeds the share
+/// instead of averaging a zero into it.
+fn fold_run(runs: &mut u64, gain: &mut f64, gained: bool) {
+    *runs += 1;
+    let sample = f64::from(u8::from(gained));
+    *gain = if *runs == 1 {
+        sample
+    } else {
+        step(*gain, sample)
+    };
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -316,9 +366,19 @@ impl AdaptiveStats {
                 cuts: entry.stats.reasoning_cuts,
                 cut_gain: entry.stats.reasoning_cut_gain,
             },
-            search: SearchRead {
+            search: Share {
                 samples: entry.stats.search_runs,
                 gain: entry.stats.search_gain,
+            },
+            decompose: DecomposeRead {
+                agent: Share {
+                    samples: entry.stats.decompose_agent_runs,
+                    gain: entry.stats.decompose_agent_gain,
+                },
+                map: Share {
+                    samples: entry.stats.decompose_map_runs,
+                    gain: entry.stats.decompose_map_gain,
+                },
             },
         })
     }
@@ -535,6 +595,10 @@ mod tests {
             keys,
             [
                 "agreement",
+                "decompose_agent_gain",
+                "decompose_agent_runs",
+                "decompose_map_gain",
+                "decompose_map_runs",
                 "decompose_used",
                 "extra_calls",
                 "first_pass",
@@ -594,6 +658,40 @@ mod tests {
         );
         stats.record(pair("m", "consensus"), failed(3));
         assert_eq!(search_share(&stats), (2, DECAY));
+    }
+
+    #[test]
+    fn unit__record__decompose_gain_averages_each_mode_apart() {
+        let decomposed = |agent: bool, gained: bool| RequestOutcome {
+            decompose_used: true,
+            decompose_agent: agent,
+            decompose_gained: gained,
+            ..failed(3)
+        };
+        let shares = |stats: &AdaptiveStats| {
+            let gate = stats.gate("m", "chat").expect("the pair is held");
+            (
+                (gate.decompose.agent.samples, gate.decompose.agent.gain),
+                (gate.decompose.map.samples, gate.decompose.map.gain),
+            )
+        };
+        let mut stats = AdaptiveStats::default();
+        // A request that never decomposed leaves both modes cold.
+        stats.record(pair("m", "chat"), failed(3));
+        assert_eq!(shares(&stats), ((0, 0.0), (0, 0.0)));
+
+        // Each mode counts and seeds its own share; the other one is
+        // not touched by it.
+        stats.record(pair("m", "chat"), decomposed(true, true));
+        stats.record(pair("m", "chat"), decomposed(true, false));
+        let ((agent_runs, agent_gain), map) = shares(&stats);
+        assert_eq!((agent_runs, map), (2, (0, 0.0)));
+        assert!(nearly(agent_gain, DECAY), "{agent_gain}");
+        stats.record(pair("m", "chat"), decomposed(false, false));
+        assert_eq!(shares(&stats).1, (1, 0.0));
+        // The overall share still counts both modes, as a moving average.
+        let overall = stats.snapshot()[0].stats.decompose_used;
+        assert!(nearly(overall, 1.0 - DECAY * DECAY * DECAY), "{overall}");
     }
 
     #[test]

@@ -40,7 +40,7 @@ use learned::LearnedGate;
 /// drawn from, echoed verbatim in the receipt's `route_reason=`.
 pub mod reason {
     /// Every reason, for receipts and for tests that check membership.
-    pub const ALL: [&str; 22] = [
+    pub const ALL: [&str; 24] = [
         MODE_OFF,
         CALLER_TOOLS,
         MULTI_COMPLETION,
@@ -49,6 +49,8 @@ pub mod reason {
         CONTEXT_OVERFLOW,
         DECOMPOSE_DISABLED,
         AGENT_NEEDS_TOOL_CALLING,
+        MAP_REDUCE_EXCEEDS_BUDGET,
+        DECOMPOSE_AUTO,
         TRUSTED_CHECK,
         NO_TRUSTED_CHECK,
         REPAIR_DISABLED,
@@ -79,8 +81,15 @@ pub mod reason {
     pub const CONTEXT_OVERFLOW: &str = "context_overflow";
     /// The input does not fit but the decompose stage is switched off.
     pub const DECOMPOSE_DISABLED: &str = "decompose_disabled";
-    /// Agent decomposition was asked for, but the model cannot call tools; map-reduce runs.
+    /// The agent loop was the decomposition to run, but the model cannot
+    /// call tools; map-reduce runs instead.
     pub const AGENT_NEEDS_TOOL_CALLING: &str = "agent_needs_tool_calling";
+    /// The call budget cannot extract every chunk, so map-reduce answers
+    /// from the first ones; the agent's search tools can still reach the rest.
+    pub const MAP_REDUCE_EXCEEDS_BUDGET: &str = "map_reduce_exceeds_budget";
+    /// The router chose the decomposition: by fit, by the pair's measured
+    /// gain, or to measure the mode it would not have picked.
+    pub const DECOMPOSE_AUTO: &str = "decompose_auto";
     /// A requested schema or a configured verifier can judge the answer.
     pub const TRUSTED_CHECK: &str = "trusted_check";
     /// Nothing can judge the answer, so no stage may replace an answer
@@ -129,9 +138,40 @@ pub enum Stage {
     /// One re-ask with thinking enabled.
     Think,
     /// Split an input that does not fit. The variant says how.
-    Decompose(DecomposeMode),
+    Decompose(Decomposition),
     /// Tree search under the same budget.
     Search,
+}
+
+/// The decomposition that runs for an input that does not fit. The
+/// config's `decompose_mode` names one of these or `auto`; the router
+/// always resolves it before the ladder is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decomposition {
+    /// One sub-call per chunk of the offloaded text, then one reduce call.
+    MapReduce,
+    /// An orchestrator loop over gateway-built tools.
+    Agent,
+}
+
+impl Decomposition {
+    /// The name the receipt's `selection=` carries.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MapReduce => "map_reduce",
+            Self::Agent => "agent",
+        }
+    }
+
+    /// The other decomposition.
+    #[must_use]
+    pub const fn other(self) -> Self {
+        match self {
+            Self::MapReduce => Self::Agent,
+            Self::Agent => Self::MapReduce,
+        }
+    }
 }
 
 /// The router's decision for one request.
@@ -236,7 +276,7 @@ pub fn plan(ctx: &RouteContext) -> RoutePlan {
         reasons.extend(legacy);
         vec![Stage::Direct]
     } else if budget.max_calls > 1 {
-        draw_ladder(ctx, &mut reasons)
+        draw_ladder(ctx, &mut reasons, budget.max_calls)
     } else {
         reasons.push(reason::NO_EXTRA_CALLS);
         vec![Stage::Direct]
@@ -267,9 +307,9 @@ fn legacy_reasons(ctx: &RouteContext) -> Vec<&'static str> {
     legacy
 }
 
-fn draw_ladder(ctx: &RouteContext, reasons: &mut Vec<&'static str>) -> Vec<Stage> {
+fn draw_ladder(ctx: &RouteContext, reasons: &mut Vec<&'static str>, max_calls: u32) -> Vec<Stage> {
     let mut ladder = Vec::with_capacity(5);
-    if let Some(decompose) = decompose_lead(ctx, reasons) {
+    if let Some(decompose) = decompose_lead(ctx, reasons, max_calls) {
         ladder.push(decompose);
     }
     ladder.extend(escalation(ctx, reasons));
@@ -279,7 +319,11 @@ fn draw_ladder(ctx: &RouteContext, reasons: &mut Vec<&'static str>) -> Vec<Stage
 /// Rule 2. An input the estimate puts above [`FIT_PERCENT`] of the
 /// usable context, or one the engine already refused, is decomposed
 /// before anything else.
-fn decompose_lead(ctx: &RouteContext, reasons: &mut Vec<&'static str>) -> Option<Stage> {
+fn decompose_lead(
+    ctx: &RouteContext,
+    reasons: &mut Vec<&'static str>,
+    max_calls: u32,
+) -> Option<Stage> {
     let overflows_estimate = ctx
         .capabilities
         .usable_context_tokens
@@ -296,17 +340,44 @@ fn decompose_lead(ctx: &RouteContext, reasons: &mut Vec<&'static str>) -> Option
         return None;
     }
     reasons.push(trigger);
-    // The agent loop drives tools; a model without them gets map-reduce.
-    let agent_requested = ctx.server.decompose_mode == DecomposeMode::Agent;
-    let agent = agent_requested && ctx.capabilities.can_call_tools;
-    if agent_requested && !agent {
-        reasons.push(reason::AGENT_NEEDS_TOOL_CALLING);
+    Some(Stage::Decompose(decomposition(ctx, reasons, max_calls)))
+}
+
+/// The decomposition rule 2 runs. A pinned mode keeps its word, with the
+/// one exception it cannot keep; `auto` fits the input to the call budget
+/// and lets the pair's record speak.
+fn decomposition(
+    ctx: &RouteContext,
+    reasons: &mut Vec<&'static str>,
+    max_calls: u32,
+) -> Decomposition {
+    let can_call_tools = ctx.capabilities.can_call_tools;
+    match ctx.server.decompose_mode {
+        // The agent loop drives tools; a model without them gets map-reduce.
+        DecomposeMode::Agent if can_call_tools => Decomposition::Agent,
+        pinned @ (DecomposeMode::MapReduce | DecomposeMode::Agent) => {
+            if pinned == DecomposeMode::Agent {
+                reasons.push(reason::AGENT_NEEDS_TOOL_CALLING);
+            }
+            Decomposition::MapReduce
+        }
+        DecomposeMode::Auto => {
+            reasons.push(reason::DECOMPOSE_AUTO);
+            // One call per chunk and the reduce: map-reduce covers the
+            // input when both fit into the budget.
+            let covers = super::decompose::estimated_chunks(
+                ctx.features.prompt_tokens,
+                ctx.capabilities.usable_context_tokens,
+            ) < u64::from(max_calls);
+            if !covers {
+                reasons.push(reason::MAP_REDUCE_EXCEEDS_BUDGET);
+                if !can_call_tools {
+                    reasons.push(reason::AGENT_NEEDS_TOOL_CALLING);
+                }
+            }
+            learned::decompose(ctx.learned, can_call_tools, covers)
+        }
     }
-    Some(Stage::Decompose(if agent {
-        DecomposeMode::Agent
-    } else {
-        DecomposeMode::MapReduce
-    }))
 }
 
 /// Rules 3 to 5, after the optional decomposition.
@@ -599,6 +670,10 @@ mod tests {
     #[test]
     fn unit__plan__rule2_decomposes_first_strictly_above_the_fit_ratio() {
         let mut f = ask("What is 2 + 2?");
+        let pinned = AdaptiveConfig {
+            decompose_mode: DecomposeMode::MapReduce,
+            ..AdaptiveConfig::default()
+        };
         // 850 of 1000 is exactly 85%: it fits.
         f.prompt_tokens = 850;
         assert_eq!(
@@ -608,10 +683,13 @@ mod tests {
         );
         // One token more does not fit.
         f.prompt_tokens = 851;
-        let ctx = context(&f);
+        let ctx = RouteContext {
+            server: pinned,
+            ..context(&f)
+        };
         assert_eq!(
             plan(&ctx).ladder,
-            [Stage::Decompose(DecomposeMode::MapReduce), Stage::Direct]
+            [Stage::Decompose(Decomposition::MapReduce), Stage::Direct]
         );
         assert_eq!(
             reasons_of(&ctx),
@@ -638,12 +716,16 @@ mod tests {
             },
             first_attempt: FirstAttempt::ContextOverflow,
             mode: AdaptiveMode::Deep,
+            server: AdaptiveConfig {
+                decompose_mode: DecomposeMode::MapReduce,
+                ..AdaptiveConfig::default()
+            },
             ..context(&f)
         };
         assert_eq!(
             plan(&ctx).ladder,
             [
-                Stage::Decompose(DecomposeMode::MapReduce),
+                Stage::Decompose(Decomposition::MapReduce),
                 Stage::Direct,
                 Stage::Parallel
             ]
@@ -692,7 +774,7 @@ mod tests {
         };
         assert_eq!(
             plan(&agent_model).ladder,
-            [Stage::Decompose(DecomposeMode::Agent), Stage::Direct]
+            [Stage::Decompose(Decomposition::Agent), Stage::Direct]
         );
         assert_eq!(
             reasons_of(&agent_model),
@@ -708,7 +790,7 @@ mod tests {
         };
         assert_eq!(
             plan(&plain_model).ladder,
-            [Stage::Decompose(DecomposeMode::MapReduce), Stage::Direct]
+            [Stage::Decompose(Decomposition::MapReduce), Stage::Direct]
         );
         assert_eq!(
             reasons_of(&plain_model),
@@ -717,6 +799,175 @@ mod tests {
                 reason::AGENT_NEEDS_TOOL_CALLING,
                 reason::NO_TRUSTED_CHECK
             ]
+        );
+    }
+
+    #[test]
+    fn unit__plan__rule2_auto_fits_the_input_to_the_call_budget() {
+        // A 1000-token context cuts 256-token chunks: the 851-token ask
+        // is four chunks, which the seven-call budget extracts whole.
+        let mut covered = ask("What is 2 + 2?");
+        covered.prompt_tokens = 851;
+        let ctx = context(&covered);
+        assert_eq!(
+            plan(&ctx).ladder,
+            [Stage::Decompose(Decomposition::MapReduce), Stage::Direct]
+        );
+        assert_eq!(
+            reasons_of(&ctx),
+            [
+                reason::INPUT_DOES_NOT_FIT,
+                reason::DECOMPOSE_AUTO,
+                reason::NO_TRUSTED_CHECK
+            ]
+        );
+        // A budget header that cannot extract every chunk hands the input
+        // to the agent loop, whose search tools reach the rest.
+        let tight = RouteContext {
+            header: Some(BudgetCeilings {
+                max_calls: 4,
+                max_parallel: 2,
+                deadline_ms: 60_000,
+            }),
+            ..ctx
+        };
+        assert_eq!(
+            plan(&tight).ladder,
+            [Stage::Decompose(Decomposition::Agent), Stage::Direct]
+        );
+        assert_eq!(
+            reasons_of(&tight),
+            [
+                reason::INPUT_DOES_NOT_FIT,
+                reason::DECOMPOSE_AUTO,
+                reason::MAP_REDUCE_EXCEEDS_BUDGET,
+                reason::NO_TRUSTED_CHECK
+            ]
+        );
+        // Thirty-nine chunks never fit; a model without tools still gets
+        // map-reduce over what the budget covers.
+        let mut huge = ask("What is 2 + 2?");
+        huge.prompt_tokens = 9_900;
+        let with_tools = context(&huge);
+        assert_eq!(
+            plan(&with_tools).ladder,
+            [Stage::Decompose(Decomposition::Agent), Stage::Direct]
+        );
+        assert_eq!(
+            reasons_of(&with_tools),
+            [
+                reason::INPUT_DOES_NOT_FIT,
+                reason::DECOMPOSE_AUTO,
+                reason::MAP_REDUCE_EXCEEDS_BUDGET,
+                reason::NO_TRUSTED_CHECK
+            ]
+        );
+        let without_tools = RouteContext {
+            capabilities: ModelCapabilities {
+                can_call_tools: false,
+                ..with_tools.capabilities
+            },
+            ..with_tools
+        };
+        assert_eq!(
+            plan(&without_tools).ladder,
+            [Stage::Decompose(Decomposition::MapReduce), Stage::Direct]
+        );
+        assert_eq!(
+            reasons_of(&without_tools),
+            [
+                reason::INPUT_DOES_NOT_FIT,
+                reason::DECOMPOSE_AUTO,
+                reason::MAP_REDUCE_EXCEEDS_BUDGET,
+                reason::AGENT_NEEDS_TOOL_CALLING,
+                reason::NO_TRUSTED_CHECK
+            ]
+        );
+        // A model without tools loses nothing when the budget covers.
+        let covered_plain = RouteContext {
+            capabilities: without_tools.capabilities,
+            ..ctx
+        };
+        assert_eq!(
+            reasons_of(&covered_plain),
+            [
+                reason::INPUT_DOES_NOT_FIT,
+                reason::DECOMPOSE_AUTO,
+                reason::NO_TRUSTED_CHECK
+            ]
+        );
+    }
+
+    #[test]
+    fn unit__plan__rule2_auto_lets_the_pair_s_record_speak() {
+        // A 1000-token context cuts 256-token chunks: the 851-token ask
+        // is four chunks, which the seven-call budget extracts whole.
+        let mut covered = ask("What is 2 + 2?");
+        covered.prompt_tokens = 851;
+        let read = |agent: (u64, f64), map: (u64, f64)| LearnedGate {
+            decompose: learned::DecomposeRead {
+                agent: learned::Share {
+                    samples: agent.0,
+                    gain: agent.1,
+                },
+                map: learned::Share {
+                    samples: map.0,
+                    gain: map.1,
+                },
+            },
+            ..LearnedGate::default()
+        };
+        let runs = learned::DECOMPOSE_MIN_SAMPLES;
+        // Both modes measured: the one whose answers stood more often wins,
+        // fit or no fit.
+        let agent_wins = RouteContext {
+            learned: Some(read((runs, 0.9), (runs, 0.2))),
+            ..context(&covered)
+        };
+        assert_eq!(
+            plan(&agent_wins).ladder,
+            [Stage::Decompose(Decomposition::Agent), Stage::Direct]
+        );
+        let mut huge = covered;
+        huge.prompt_tokens = 9_900;
+        let map_wins = RouteContext {
+            learned: Some(read((runs, 0.2), (runs, 0.9))),
+            ..context(&huge)
+        };
+        assert_eq!(
+            plan(&map_wins).ladder,
+            [Stage::Decompose(Decomposition::MapReduce), Stage::Direct]
+        );
+        assert_eq!(
+            reasons_of(&map_wins),
+            [
+                reason::INPUT_DOES_NOT_FIT,
+                reason::DECOMPOSE_AUTO,
+                reason::MAP_REDUCE_EXCEEDS_BUDGET,
+                reason::NO_TRUSTED_CHECK
+            ]
+        );
+        // Nothing measured yet: every fourth request of the pair runs the
+        // mode the fit would not have picked, so it gets measured.
+        let cold = LearnedGate::default();
+        let fitted = RouteContext {
+            learned: Some(cold),
+            ..context(&covered)
+        };
+        assert_eq!(
+            plan(&fitted).ladder,
+            [Stage::Decompose(Decomposition::MapReduce), Stage::Direct]
+        );
+        let exploring = RouteContext {
+            learned: Some(LearnedGate {
+                samples: learned::DECOMPOSE_EXPLORE_EVERY - 1,
+                ..cold
+            }),
+            ..fitted
+        };
+        assert_eq!(
+            plan(&exploring).ladder,
+            [Stage::Decompose(Decomposition::Agent), Stage::Direct]
         );
     }
 
@@ -1024,7 +1275,7 @@ mod tests {
         // `auto` stands down once the pair's search runs measured
         // fruitless; one run short of the floor is still unjudged.
         let fruitless = LearnedGate {
-            search: learned::SearchRead {
+            search: learned::Share {
                 samples: learned::MIN_SAMPLES,
                 gain: 0.0,
             },

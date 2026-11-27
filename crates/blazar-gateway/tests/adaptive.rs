@@ -3646,7 +3646,10 @@ fn huge_prompt() -> String {
 }
 
 /// An oversized remote prompt is decomposed into bounded per-chunk extract
-/// calls and one reduce call instead of being refused outright.
+/// calls and one reduce call instead of being refused outright. The mode is
+/// pinned: under the default `auto` policy an input this far past the budget
+/// goes to the agent loop instead (see
+/// `e2e__auto_decompose_hands_an_input_map_reduce_cannot_cover_to_the_agent_loop`).
 #[tokio::test]
 async fn e2e__oversized_remote_prompt_decomposes_into_extracts_and_a_reduce_call() {
     let remote = spawn_scripted(vec![
@@ -3661,6 +3664,7 @@ async fn e2e__oversized_remote_prompt_decomposes_into_extracts_and_a_reduce_call
             ..Default::default()
         },
     );
+    cfg.adaptive.decompose_mode = blazar_core::DecomposeMode::MapReduce;
     let ts = start(cfg).await;
     let outcome = chat(
         &ts.base,
@@ -3770,6 +3774,143 @@ async fn e2e__agent_decompose_runs_tool_rounds_then_answers() {
             outcome.receipt
         );
     }
+}
+
+/// Under the default `auto` policy an input map-reduce could not cover
+/// inside the call budget goes to the agent loop, whose search tools still
+/// reach every chunk; the receipt names the policy and the reason.
+#[tokio::test]
+async fn e2e__auto_decompose_hands_an_input_map_reduce_cannot_cover_to_the_agent_loop() {
+    let remote = spawn_scripted(vec![tool_call_reply(), Reply::completion("final answer")]);
+    let mut cfg = with_remote(auto_config(), "far", &remote.base);
+    cfg.model_overrides.insert(
+        "far:m1".to_string(),
+        blazar_core::ModelOverride {
+            ctx: Some(128),
+            ..Default::default()
+        },
+    );
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request(&huge_prompt()),
+        &[
+            ("x-blazar-adaptive", "auto"),
+            (
+                "x-blazar-adaptive-budget",
+                "max_calls=7;max_parallel=2;deadline_ms=60000",
+            ),
+        ],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(
+        remote.calls(),
+        2,
+        "one tool round and one plain answer: {}",
+        outcome.receipt
+    );
+    assert_eq!(outcome.content(), "final answer");
+    for expected in [
+        "route=decompose",
+        "selection=agent",
+        "calls=2",
+        "decompose_auto,map_reduce_exceeds_budget",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+}
+
+/// A prompt just past the fit ratio is one chunk, so a cold pair runs the
+/// fitted map-reduce; every fourth recorded request explores the other mode
+/// so the pair learns which decomposition actually answers.
+#[tokio::test]
+async fn e2e__auto_decompose_explores_the_other_mode_every_fourth_request() {
+    let just_over = format!(
+        "{}\n\nWhat is the quota?",
+        "quota report context line. ".repeat(17)
+    );
+    let overflow = plain_request(&just_over);
+    let pin = |base: &str| {
+        let mut cfg = with_remote(auto_config(), "far", base);
+        cfg.model_overrides.insert(
+            "far:m1".to_string(),
+            blazar_core::ModelOverride {
+                ctx: Some(128),
+                ..Default::default()
+            },
+        );
+        cfg
+    };
+    let headers = [("x-blazar-adaptive", "auto")];
+
+    let remote = spawn_scripted(vec![
+        Reply::completion("note one"),
+        Reply::completion("reduce answer"),
+    ]);
+    let ts = start(pin(&remote.base)).await;
+    let fitted = chat(&ts.base, &overflow, &headers).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(fitted.status, reqwest::StatusCode::OK);
+    assert_eq!(
+        remote.calls(),
+        2,
+        "one extract and one reduce: {}",
+        fitted.receipt
+    );
+    assert_eq!(fitted.content(), "reduce answer");
+    assert!(
+        fitted.receipt.contains("selection=map_reduce")
+            && fitted.receipt.contains("decompose_auto"),
+        "a cold pair runs the fitted map-reduce: {}",
+        fitted.receipt
+    );
+    assert!(
+        !fitted.receipt.contains("map_reduce_exceeds_budget"),
+        "one chunk fits the budget: {}",
+        fitted.receipt
+    );
+
+    let remote = spawn_scripted(vec![
+        Reply::completion("fine"),
+        Reply::completion("fine"),
+        Reply::completion("fine"),
+        tool_call_reply(),
+        Reply::completion("final answer"),
+    ]);
+    let ts = start(pin(&remote.base)).await;
+    for _ in 0..3 {
+        let warm = chat(
+            &ts.base,
+            &plain_request("What is the capital of France?"),
+            &headers,
+        )
+        .await;
+        assert_eq!(warm.status, reqwest::StatusCode::OK, "{}", warm.body);
+    }
+    let explored = chat(&ts.base, &overflow, &headers).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(explored.status, reqwest::StatusCode::OK);
+    assert_eq!(explored.content(), "final answer");
+    assert_eq!(
+        remote.calls(),
+        5,
+        "three warm-ups, a tool round and a plain answer: {}",
+        explored.receipt
+    );
+    assert!(
+        explored.receipt.contains("selection=agent"),
+        "the fourth recorded request explores the other mode: {}",
+        explored.receipt
+    );
 }
 
 /// A model that never stops calling tools is bounded: eight tool rounds,
@@ -3974,6 +4115,7 @@ async fn e2e__fit_refusal_stays_exact_when_off_and_is_absorbed_when_auto() {
 
     let mut cfg_auto = auto_config();
     cfg_auto.default_ctx = 64;
+    cfg_auto.adaptive.decompose_mode = blazar_core::DecomposeMode::MapReduce;
     let on = start(cfg_auto).await;
     let absorbed = chat(&on.base, &request, &[("x-blazar-adaptive", "auto")]).await;
     on.state.sup.shutdown_all().await.unwrap();

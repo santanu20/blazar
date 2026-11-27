@@ -1796,6 +1796,8 @@ fn record_adaptive_outcome(
             rescued,
             think_used: false,
             decompose_used: false,
+            decompose_agent: false,
+            decompose_gained: false,
             extra_calls: calls.saturating_sub(1),
             reasoning_chars: None,
             reasoning_cut: false,

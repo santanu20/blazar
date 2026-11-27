@@ -18,9 +18,9 @@
 use std::fmt::Write as _;
 use std::time::Instant;
 
-use blazar_core::DecomposeMode;
 use serde_json::{Value, json};
 
+use crate::adaptive::router::Decomposition;
 use crate::adaptive::transport::{BufferedResponse, ChatRound};
 
 /// The orchestrator gives up after this many tool rounds and asks for a final
@@ -88,7 +88,7 @@ pub(crate) async fn run(
     transport: &dyn ChatRound,
     request: &Value,
     usable_context_tokens: u32,
-    mode: DecomposeMode,
+    mode: Decomposition,
     max_parallel: u32,
     remaining_calls: u32,
     deadline: Instant,
@@ -96,7 +96,7 @@ pub(crate) async fn run(
     let chunk_tokens = chunk_cap(usable_context_tokens);
     let store = ContextStore::new(&conversation_text(request), chunk_tokens);
     match mode {
-        DecomposeMode::MapReduce => {
+        Decomposition::MapReduce => {
             map_reduce(
                 transport,
                 request,
@@ -108,8 +108,24 @@ pub(crate) async fn run(
             )
             .await
         }
-        DecomposeMode::Agent => agent(transport, request, &store, remaining_calls, deadline).await,
+        Decomposition::Agent => agent(transport, request, &store, remaining_calls, deadline).await,
     }
+}
+
+/// Chunk size the store cuts for a model with this much usable context,
+/// as the controller resolves it. `None` (unknown) falls back to
+/// [`DEFAULT_CHUNK_TOKENS`], the same way [`run`] does.
+pub(crate) fn chunk_cap_for(usable_context_tokens: Option<u64>) -> u32 {
+    chunk_cap(u32::try_from(usable_context_tokens.unwrap_or_default()).unwrap_or(u32::MAX))
+}
+
+/// Chunks a prompt of `prompt_tokens` tokens is cut into, by the same
+/// size [`run`] cuts with. The router reads it to tell whether the call
+/// budget can extract every chunk.
+pub(crate) fn estimated_chunks(prompt_tokens: u64, usable_context_tokens: Option<u64>) -> u64 {
+    prompt_tokens
+        .div_ceil(u64::from(chunk_cap_for(usable_context_tokens)))
+        .max(1)
 }
 
 fn chunk_cap(usable_context_tokens: u32) -> u32 {
@@ -481,7 +497,7 @@ async fn map_reduce(
             response: Some(response),
             calls: 1,
             parallel: 1,
-            selection: "map_reduce",
+            selection: Decomposition::MapReduce.as_str(),
             tool_rounds: 0,
             chunk_count,
         });
@@ -563,7 +579,7 @@ async fn map_reduce(
         response: Some(response),
         calls,
         parallel,
-        selection: "map_reduce",
+        selection: Decomposition::MapReduce.as_str(),
         tool_rounds: 0,
         chunk_count,
     })
@@ -737,7 +753,7 @@ async fn agent(
                 response: Some(response),
                 calls,
                 parallel: 1,
-                selection: "agent",
+                selection: Decomposition::Agent.as_str(),
                 tool_rounds,
                 chunk_count,
             });
@@ -798,7 +814,7 @@ async fn agent(
         response: Some(response),
         calls,
         parallel: 1,
-        selection: "agent",
+        selection: Decomposition::Agent.as_str(),
         tool_rounds,
         chunk_count,
     })

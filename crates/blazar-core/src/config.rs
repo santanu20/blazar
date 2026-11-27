@@ -3605,9 +3605,15 @@ impl AdaptiveMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecomposeMode {
+    /// The router chooses per request (the default): the agent loop
+    /// when the call budget cannot extract every chunk and the model
+    /// can call tools, map-reduce otherwise, and the one whose answers
+    /// stood more often once both are measured for the model and task
+    /// family.
+    #[default]
+    Auto,
     /// One sub-call per chunk of the offloaded text, then one reduce
     /// call; needs no tool calling.
-    #[default]
     MapReduce,
     /// An orchestrator loop over gateway-built tools; needs a model
     /// that can call tools.
@@ -3618,6 +3624,7 @@ impl DecomposeMode {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::MapReduce => "map_reduce",
             Self::Agent => "agent",
         }
@@ -3669,7 +3676,7 @@ pub struct AdaptiveConfig {
     pub think_max_tokens: u32,
     /// Allow decomposition of inputs that do not fit.
     pub decompose: bool,
-    /// Which decomposition runs.
+    /// Which decomposition runs; `auto` lets the router choose.
     pub decompose_mode: DecomposeMode,
     /// When the tree search may join the ladder.
     pub reasoning_search: SearchPolicy,
@@ -3687,7 +3694,7 @@ impl Default for AdaptiveConfig {
             think: true,
             think_max_tokens: 2048,
             decompose: true,
-            decompose_mode: DecomposeMode::MapReduce,
+            decompose_mode: DecomposeMode::Auto,
             reasoning_search: SearchPolicy::Auto,
         }
     }
@@ -10288,7 +10295,7 @@ rpc_servers = "127.0.0.1:51001,127.0.0.1:51002"
         assert_eq!(defaults.max_parallel, 4);
         assert_eq!(defaults.deadline_secs, 120);
         assert_eq!(defaults.think_max_tokens, 2048);
-        assert_eq!(defaults.decompose_mode, DecomposeMode::MapReduce);
+        assert_eq!(defaults.decompose_mode, DecomposeMode::Auto);
         assert!(
             defaults.repair && defaults.parallel && defaults.think && defaults.decompose,
             "every stage is allowed by default"
@@ -10402,6 +10409,20 @@ rpc_servers = "127.0.0.1:51001,127.0.0.1:51002"
             Config::from_toml("[adaptive]\nreasoning_search = \"maybe\"\n").is_err(),
             "an unknown policy is rejected, never guessed"
         );
+    }
+
+    #[test]
+    fn unit__validation__decompose_mode_parses_its_three_states() {
+        for (text, mode) in [
+            ("auto", DecomposeMode::Auto),
+            ("map_reduce", DecomposeMode::MapReduce),
+            ("agent", DecomposeMode::Agent),
+        ] {
+            let cfg = Config::from_toml(&format!("[adaptive]\ndecompose_mode = \"{text}\"\n"))
+                .expect("a mode value must parse");
+            assert_eq!(cfg.adaptive.decompose_mode, mode);
+            assert_eq!(mode.as_str(), text, "the name round-trips");
+        }
     }
 
     #[test]

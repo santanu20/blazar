@@ -1,14 +1,23 @@
 //! Learned gating: what the per-(model, task family) statistics say
 //! about spending extra calls here, applied to a drawn plan. Statistics
-//! can only take stages away or shrink a burst; they never add work.
+//! can only take stages away or shrink a burst; they never add work. The
+//! one choice they settle is between the two decompositions, which the
+//! ladder already holds either way.
 
-use super::{RoutePlan, Stage, reason};
+use super::{Decomposition, RoutePlan, Stage, reason};
 use crate::adaptive::budget::{self, Budget};
 
 /// A pair is only judged once this many requests shaped its numbers.
 pub const MIN_SAMPLES: u64 = 30;
 /// Below this share of rescued escalations the optional stages are skipped.
 pub const MIN_GAIN: f64 = 0.05;
+/// Runs one decomposition needs before its gain may overrule the fit
+/// rule. Decompositions are rare next to ordinary traffic, so this sits
+/// far below [`MIN_SAMPLES`].
+pub const DECOMPOSE_MIN_SAMPLES: u64 = 6;
+/// Every n-th request of a pair runs the decomposition the router would
+/// not have picked, so the other mode is measured before it is judged.
+pub const DECOMPOSE_EXPLORE_EVERY: u64 = 4;
 /// Smallest burst multiplier: a weak gain still keeps a quarter of the burst.
 const SCALE_FLOOR: f64 = 0.25;
 /// Smallest reasoning budget any pair gets, in characters. A pair is
@@ -43,16 +52,27 @@ pub struct LearnedGate {
     /// needed, and what cutting the others bought.
     pub reasoning: ReasoningRead,
     /// What the pair's search runs bought.
-    pub search: SearchRead,
+    pub search: Share,
+    /// What the pair's decompositions bought, per mode.
+    pub decompose: DecomposeRead,
 }
 
-/// The search runs one pair measured.
+/// Runs of one optional stage, and the share of them that paid off.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct SearchRead {
-    /// Requests that ran the search.
+pub struct Share {
+    /// Requests that ran the stage.
     pub samples: u64,
-    /// Share of the runs that ended with the search's own answer.
+    /// Share of the runs that ended with the stage's own answer.
     pub gain: f64,
+}
+
+/// The decompose runs of one pair, one reading per mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DecomposeRead {
+    /// The agent loop's runs.
+    pub agent: Share,
+    /// Map-reduce's runs.
+    pub map: Share,
 }
 
 /// The reasoning lengths one pair measured.
@@ -126,6 +146,56 @@ pub fn search_pays_off(gate: Option<LearnedGate>) -> bool {
     search.samples < MIN_SAMPLES || search.gain >= SEARCH_MIN_GAIN
 }
 
+/// Which decomposition the `auto` policy runs for one request. The fit
+/// rule comes first: map-reduce while the call budget can extract every
+/// chunk, otherwise the agent loop when the model can call tools, and
+/// map-reduce over whatever it can cover when it cannot. Measurement
+/// overrules the fit once both modes ran [`DECOMPOSE_MIN_SAMPLES`] times
+/// for the pair - the mode whose answers stood more often wins, and a
+/// tie keeps the fit. Until then every [`DECOMPOSE_EXPLORE_EVERY`]-th
+/// request of the pair runs the other mode, so the alternative is
+/// measured; a fitted mode that already measured almost no gain is left
+/// at once rather than after the full count.
+#[must_use]
+pub fn decompose(
+    gate: Option<LearnedGate>,
+    agent_available: bool,
+    map_reduce_covers: bool,
+) -> Decomposition {
+    let fitted = if map_reduce_covers || !agent_available {
+        Decomposition::MapReduce
+    } else {
+        Decomposition::Agent
+    };
+    let other = fitted.other();
+    if other == Decomposition::Agent && !agent_available {
+        return fitted;
+    }
+    let read = |mode| {
+        let read = gate.map(|gate| gate.decompose);
+        match mode {
+            Decomposition::Agent => read.map(|read| read.agent),
+            Decomposition::MapReduce => read.map(|read| read.map),
+        }
+    };
+    let measured =
+        |share: Option<Share>| share.is_some_and(|share| share.samples >= DECOMPOSE_MIN_SAMPLES);
+    let gain_of = |share: Option<Share>| share.map_or(0.0, |share| share.gain);
+    if measured(read(fitted)) && measured(read(other)) {
+        return if gain_of(read(other)) > gain_of(read(fitted)) {
+            other
+        } else {
+            fitted
+        };
+    }
+    if measured(read(fitted)) && gain_of(read(fitted)) < MIN_GAIN {
+        return other;
+    }
+    let explores = gate
+        .is_some_and(|gate| gate.samples % DECOMPOSE_EXPLORE_EVERY == DECOMPOSE_EXPLORE_EVERY - 1);
+    if explores { other } else { fitted }
+}
+
 /// Apply learned gating to a drawn plan. For a pair whose measured gain
 /// is about zero, the sampling and thinking stages are skipped and the
 /// burst collapses to one call. Repair is never skipped: a failed schema
@@ -165,7 +235,6 @@ mod tests {
     #![allow(non_snake_case)] // suite convention: unit__scenario__expected
 
     use super::*;
-    use blazar_core::DecomposeMode;
 
     fn nearly(a: f64, b: f64) -> bool {
         (a - b).abs() <= 1e-9
@@ -190,8 +259,26 @@ mod tests {
             gain,
             samples,
             reasoning: ReasoningRead::default(),
-            search: SearchRead::default(),
+            search: Share::default(),
+            decompose: DecomposeRead::default(),
         }
+    }
+
+    /// The statistics of a pair that decomposed so many times per mode,
+    /// each reading given as `(runs, gain)`.
+    fn decomposed(agent: (u64, f64), map: (u64, f64)) -> LearnedGate {
+        let mut gate = reading(1.0, 10_000);
+        gate.decompose = DecomposeRead {
+            agent: Share {
+                samples: agent.0,
+                gain: agent.1,
+            },
+            map: Share {
+                samples: map.0,
+                gain: map.1,
+            },
+        };
+        gate
     }
 
     /// The reasoning lengths of a measured pair.
@@ -337,7 +424,7 @@ mod tests {
     fn unit__search_pays_off__only_a_measured_fruitless_search_is_switched_off() {
         let searched = |gain: f64, samples: u64| {
             let mut gate = reading(1.0, 10_000);
-            gate.search = SearchRead { samples, gain };
+            gate.search = Share { samples, gain };
             Some(gate)
         };
         assert!(search_pays_off(None), "no statistics: cold start");
@@ -360,7 +447,7 @@ mod tests {
     fn unit__adjust__never_skips_repair_nor_the_stages_it_does_not_own() {
         let gated = adjust(
             drawn(&[
-                Stage::Decompose(DecomposeMode::MapReduce),
+                Stage::Decompose(Decomposition::MapReduce),
                 Stage::Direct,
                 Stage::Repair,
                 Stage::Parallel,
@@ -372,7 +459,7 @@ mod tests {
         assert_eq!(
             gated.ladder,
             [
-                Stage::Decompose(DecomposeMode::MapReduce),
+                Stage::Decompose(Decomposition::MapReduce),
                 Stage::Direct,
                 Stage::Repair,
                 Stage::Search
@@ -405,5 +492,132 @@ mod tests {
             plan
         );
         assert_eq!(adjust(plan.clone(), Some(reading(MIN_GAIN, 1_000))), plan);
+    }
+
+    #[test]
+    fn unit__decompose__fit_rule_first_on_a_cold_pair() {
+        assert_eq!(
+            decompose(None, true, true),
+            Decomposition::MapReduce,
+            "a covered input is extracted chunk by chunk"
+        );
+        assert_eq!(
+            decompose(None, true, false),
+            Decomposition::Agent,
+            "an input the budget cannot cover is searched instead"
+        );
+        assert_eq!(
+            decompose(None, false, false),
+            Decomposition::MapReduce,
+            "without tools map-reduce covers what it can"
+        );
+        assert_eq!(
+            decompose(Some(decomposed((0, 0.0), (0, 0.0))), true, true),
+            Decomposition::MapReduce,
+            "held statistics without a decompose run decide nothing"
+        );
+    }
+
+    #[test]
+    fn unit__decompose__explores_the_other_mode_every_fourth_request() {
+        let mut gate = decomposed((0, 0.0), (0, 0.0));
+        gate.samples = DECOMPOSE_EXPLORE_EVERY - 1;
+        assert_eq!(
+            decompose(Some(gate), true, true),
+            Decomposition::Agent,
+            "the explore slot tries what the fit would not"
+        );
+        assert_eq!(
+            decompose(Some(gate), true, false),
+            Decomposition::MapReduce,
+            "and the other way round when the agent loop is the fit"
+        );
+        assert_eq!(
+            decompose(Some(gate), false, true),
+            Decomposition::MapReduce,
+            "nothing to explore for a model without tools"
+        );
+        gate.samples = DECOMPOSE_EXPLORE_EVERY;
+        assert_eq!(
+            decompose(Some(gate), true, true),
+            Decomposition::MapReduce,
+            "off the slot the fit stands"
+        );
+    }
+
+    #[test]
+    fn unit__decompose__measured_gain_overrules_the_fit_once_both_modes_ran() {
+        assert_eq!(
+            decompose(
+                Some(decomposed(
+                    (DECOMPOSE_MIN_SAMPLES, 0.9),
+                    (DECOMPOSE_MIN_SAMPLES, 0.2)
+                )),
+                true,
+                true
+            ),
+            Decomposition::Agent,
+            "a better measured agent wins over the fit"
+        );
+        assert_eq!(
+            decompose(
+                Some(decomposed(
+                    (DECOMPOSE_MIN_SAMPLES, 0.2),
+                    (DECOMPOSE_MIN_SAMPLES, 0.9)
+                )),
+                true,
+                false
+            ),
+            Decomposition::MapReduce,
+            "a better measured map-reduce wins over the fit"
+        );
+        assert_eq!(
+            decompose(
+                Some(decomposed(
+                    (DECOMPOSE_MIN_SAMPLES, 0.5),
+                    (DECOMPOSE_MIN_SAMPLES, 0.5)
+                )),
+                true,
+                false
+            ),
+            Decomposition::Agent,
+            "a tie keeps the fit"
+        );
+        assert_eq!(
+            decompose(
+                Some(decomposed(
+                    (DECOMPOSE_MIN_SAMPLES, 0.9),
+                    (DECOMPOSE_MIN_SAMPLES - 1, 0.2),
+                )),
+                true,
+                true
+            ),
+            Decomposition::MapReduce,
+            "one mode a run short of the floor is not a measurement"
+        );
+    }
+
+    #[test]
+    fn unit__decompose__drops_a_fitted_mode_that_measured_no_gain() {
+        let fruitless = Some(decomposed((0, 0.0), (DECOMPOSE_MIN_SAMPLES, 0.0)));
+        assert_eq!(
+            decompose(fruitless, true, true),
+            Decomposition::Agent,
+            "a map-reduce that never answered is left at once"
+        );
+        assert_eq!(
+            decompose(fruitless, false, true),
+            Decomposition::MapReduce,
+            "unless there is nothing to run instead"
+        );
+        assert_eq!(
+            decompose(
+                Some(decomposed((0, 0.0), (DECOMPOSE_MIN_SAMPLES, MIN_GAIN))),
+                true,
+                true
+            ),
+            Decomposition::MapReduce,
+            "exactly the minimum gain is not below it"
+        );
     }
 }

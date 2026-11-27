@@ -65,7 +65,9 @@ fn local(state: &Arc<AppState>, model: &str) -> ModelCapabilities {
 /// `OpenAI` protocol the remote speaks carries tool definitions, and
 /// the agent loop degrades in one bounded call when the model never
 /// uses them - a `decompose_mode = agent` pin is the admin's statement
-/// that the remote's models do call tools. The usable context is read
+/// that the remote's models do call tools, and the default `auto`
+/// policy draws the loop only for an input map-reduce cannot cover or
+/// to measure it against map-reduce. The usable context is read
 /// only from an explicit per-model override: an unpinned remote's real
 /// window is unknowable, and the global default would be a guess the
 /// estimate path could decompose a servable request on. No template
