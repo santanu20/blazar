@@ -44,7 +44,7 @@ test pins this table against the enum, so the two cannot drift.
 | `MODEL_NOT_FOUND` | 404 | no model with this name is installed | pull the model first: `blazar pull <model>` |
 | `MODEL_UNSUPPORTED_ENGINE` | 400 | format/quantization not supported by the engine lane it reached | pick a sibling quant/format, or install/select another engine (`blazar engine --help`) |
 | `MODEL_LOAD_TIMEOUT` | 503 | model did not become healthy within model_load_timeout | check `blazar ps`; raise model_load_timeout on slow boxes |
-| `ENGINE_CIRCUIT_OPEN` | 503 | engine keeps crashing, breaker open | inspect crash causes, then `blazar ps --reset` |
+| `ENGINE_CIRCUIT_OPEN` | 503 | engine keeps crashing, breaker open | wait the `Retry-After` seconds (time until the 60 s window rolls) or inspect crash causes, then `blazar ps --reset` |
 | `ALL_SLOTS_BUSY` | 503 | all serving slots busy, bounded admission wait expired | retry when capacity frees, or lower concurrent load |
 | `MODEL_TOO_LARGE` | 503 | cannot fit this machine even empty (admission floor) | smaller quantization or more VRAM/RAM |
 | `INSUFFICIENT_MEMORY` | 507 | box lacks memory now; freeing co-residents would change it | evict co-resident models (`blazar ps`) or smaller quantization |
