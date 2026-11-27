@@ -26,6 +26,7 @@ pub mod controller;
 pub mod decompose;
 pub mod eval;
 pub mod ndjson;
+pub mod reasoning_control;
 pub mod router;
 pub mod runtime;
 pub mod search;

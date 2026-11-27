@@ -40,7 +40,7 @@ use learned::LearnedGate;
 /// drawn from, echoed verbatim in the receipt's `route_reason=`.
 pub mod reason {
     /// Every reason, for receipts and for tests that check membership.
-    pub const ALL: [&str; 21] = [
+    pub const ALL: [&str; 23] = [
         MODE_OFF,
         CALLER_TOOLS,
         MULTI_COMPLETION,
@@ -62,6 +62,8 @@ pub mod reason {
         SEARCH,
         SEARCH_NO_VALUE_SIGNAL,
         LEARNED_NO_GAIN,
+        REASONING_CUT_ENGINE,
+        REASONING_CUT_ABORT,
     ];
 
     /// The server switch is `off`: the request never enters the router.
@@ -108,6 +110,12 @@ pub mod reason {
     pub const SEARCH_NO_VALUE_SIGNAL: &str = "search_no_value_signal";
     /// The statistics of this pair measured no gain, so sampling and thinking are skipped.
     pub const LEARNED_NO_GAIN: &str = "learned_no_gain";
+    /// A streamed first attempt's reasoning outran the pair's learned
+    /// budget; the engine ended it and answered in the same stream.
+    pub const REASONING_CUT_ENGINE: &str = "reasoning_cut_engine";
+    /// A streamed first attempt's reasoning outran the pair's learned
+    /// budget; the stream was dropped for a thinking-off re-ask.
+    pub const REASONING_CUT_ABORT: &str = "reasoning_cut_abort";
 }
 
 /// One step of the ladder.
@@ -862,6 +870,7 @@ mod tests {
             learned: Some(LearnedGate {
                 gain: 0.0,
                 samples: learned::MIN_SAMPLES,
+                ..LearnedGate::default()
             }),
             ..deep
         };
@@ -1035,6 +1044,7 @@ mod tests {
             learned: Some(LearnedGate {
                 gain: 0.0,
                 samples: learned::MIN_SAMPLES,
+                ..LearnedGate::default()
             }),
             ..failed
         };
@@ -1056,6 +1066,7 @@ mod tests {
             learned: Some(LearnedGate {
                 gain: 0.375,
                 samples: learned::MIN_SAMPLES,
+                ..LearnedGate::default()
             }),
             ..failed
         };
@@ -1071,6 +1082,7 @@ mod tests {
             learned: Some(LearnedGate {
                 gain: 0.0,
                 samples: learned::MIN_SAMPLES - 1,
+                ..LearnedGate::default()
             }),
             ..failed
         };

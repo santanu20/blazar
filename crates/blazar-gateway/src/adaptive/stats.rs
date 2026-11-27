@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use super::router::learned::LearnedGate;
+use super::router::learned::{LearnedGate, ReasoningRead};
 
 /// Pairs kept before the oldest one leaves.
 pub const MAX_ENTRIES: usize = 256;
@@ -60,6 +60,12 @@ pub struct RequestOutcome {
     /// length must read what a healthy attempt thinks, never a ramble
     /// or a cut stream.
     pub reasoning_chars: Option<u32>,
+    /// The first attempt's reasoning outran its learned budget and was
+    /// cut: ended by the engine in place, or dropped for a thinking-off
+    /// re-ask.
+    pub reasoning_cut: bool,
+    /// A cut request ended with a passing answer.
+    pub reasoning_cut_gained: bool,
 }
 
 /// Averages of one pair.
@@ -98,6 +104,10 @@ pub struct FamilyStats {
     pub reasoning_variance: f64,
     /// First attempts the two reasoning averages rest on.
     pub reasoning_samples: u64,
+    /// First attempts whose reasoning was cut.
+    pub reasoning_cuts: u64,
+    /// Share of the cuts that ended with a passing answer; 0 until one.
+    pub reasoning_cut_gain: f64,
 }
 
 impl FamilyStats {
@@ -120,8 +130,11 @@ impl FamilyStats {
                 reasoning_chars: 0.0,
                 reasoning_variance: 0.0,
                 reasoning_samples: 0,
+                reasoning_cuts: 0,
+                reasoning_cut_gain: 0.0,
             };
             self.observe_reasoning(outcome.reasoning_chars);
+            self.observe_cut(outcome);
             return;
         }
         self.requests += 1;
@@ -141,6 +154,22 @@ impl FamilyStats {
         self.decompose_used = step(self.decompose_used, flag(outcome.decompose_used));
         self.extra_calls = step(self.extra_calls, f64::from(outcome.extra_calls));
         self.observe_reasoning(outcome.reasoning_chars);
+        self.observe_cut(outcome);
+    }
+
+    /// Fold one cut into its count and its gain share. The first cut
+    /// seeds the share, like every other average here.
+    fn observe_cut(&mut self, outcome: RequestOutcome) {
+        if !outcome.reasoning_cut {
+            return;
+        }
+        self.reasoning_cuts += 1;
+        let gained = f64::from(u8::from(outcome.reasoning_cut_gained));
+        if self.reasoning_cuts == 1 {
+            self.reasoning_cut_gain = gained;
+        } else {
+            self.reasoning_cut_gain = step(self.reasoning_cut_gain, gained);
+        }
     }
 
     /// Fold one measured reasoning length into its mean and variance
@@ -233,10 +262,11 @@ impl AdaptiveStats {
         self.entries.len()
     }
 
-    /// The learned-gate reading for one pair: the gain it measured and
-    /// the request count that gain rests on. `None` while the pair is a
-    /// cold start - the router then runs at full size. The lookup is
-    /// exact: a pair recorded under another family never gates this one.
+    /// The learned-gate reading for one pair: the gain it measured, the
+    /// request count that gain rests on, and the reasoning lengths the
+    /// streaming cutoff budgets from. `None` while the pair is a cold
+    /// start - the router then runs at full size. The lookup is exact: a
+    /// pair recorded under another family never gates this one.
     #[must_use]
     pub fn gate(&self, model: &str, task_family: &str) -> Option<LearnedGate> {
         let entry = self.entries.get(&StatsKey {
@@ -246,6 +276,13 @@ impl AdaptiveStats {
         Some(LearnedGate {
             gain: entry.stats.gain,
             samples: entry.stats.requests,
+            reasoning: ReasoningRead {
+                samples: entry.stats.reasoning_samples,
+                mean: entry.stats.reasoning_chars,
+                variance: entry.stats.reasoning_variance,
+                cuts: entry.stats.reasoning_cuts,
+                cut_gain: entry.stats.reasoning_cut_gain,
+            },
         })
     }
 
@@ -396,9 +433,10 @@ mod tests {
         let kept = families(&stats);
         assert_eq!(kept.len(), MAX_ENTRIES);
         assert!(!kept.iter().any(|family| family == "2"));
-        assert!(kept
-            .iter()
-            .any(|family| family == &(MAX_ENTRIES + 1).to_string()));
+        assert!(
+            kept.iter()
+                .any(|family| family == &(MAX_ENTRIES + 1).to_string())
+        );
     }
 
     #[test]
@@ -466,6 +504,8 @@ mod tests {
                 "gain",
                 "model",
                 "reasoning_chars",
+                "reasoning_cut_gain",
+                "reasoning_cuts",
                 "reasoning_samples",
                 "reasoning_variance",
                 "repair_gained",

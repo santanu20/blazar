@@ -967,6 +967,13 @@ pub async fn openai_proxy(
                 // body, then wrap the upstream stream with it.
                 let mut recover_request = request.clone();
                 recover_request["stream"] = serde_json::Value::Bool(false);
+                let plan = crate::adaptive::controller::direct_only_plan(
+                    &state,
+                    mode,
+                    request,
+                    budget_ceilings,
+                );
+                let can_repair = state.cfg().adaptive.repair && plan.budget.max_calls >= 2;
                 let arm = crate::adaptive::stream_recover::RecoverArm {
                     state: state.clone(),
                     lane: crate::adaptive::stream_recover::Lane::Remote {
@@ -982,15 +989,16 @@ pub async fn openai_proxy(
                         .pointer("/stream_options/include_usage")
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false),
-                    plan: crate::adaptive::controller::direct_only_plan(
-                        &state,
-                        mode,
-                        request,
-                        budget_ceilings,
-                    ),
+                    plan,
                     // chat_template_kwargs is not an OpenAI field: a remote
                     // retry is a plain re-ask.
                     toggles: &[],
+                    // A remote engine takes no reasoning control: a cut
+                    // can only be answered by a repair round.
+                    reasoning: crate::adaptive::stream_recover::RecoverArm::reasoning_budget(
+                        &state, mode, &model, can_repair, false,
+                    ),
+                    control: None,
                 };
                 let forwarded = crate::remotes::forward_with_health(
                     &state,
@@ -1386,7 +1394,11 @@ pub async fn openai_proxy(
     // objective non-answer (an empty ramble cut off by the token limit)
     // can still be repaired after the stream ends; applied to the
     // response once the proxy round returns below.
-    let mut stream_recover_arm = None;
+    let mut stream_recover_arm: Option<Box<crate::adaptive::stream_recover::RecoverArm>> = None;
+    // Set when the child request gained a field the caller never wrote
+    // (`reasoning_control`): the forwarded bytes are then the parsed
+    // body again, not the caller's raw bytes.
+    let mut reasoning_armed = false;
     if uri.path().ends_with("/chat/completions")
         && let Some(v) = parsed_body.as_mut()
     {
@@ -1424,29 +1436,18 @@ pub async fn openai_proxy(
             // the request for one repair round and the plan's budget
             // to bound it. Recipe lanes are a pinned legacy dialect
             // and stay out of scope.
-            let mut recover_request = v.clone();
-            recover_request["stream"] = serde_json::Value::Bool(false);
-            stream_recover_arm = Some(crate::adaptive::stream_recover::RecoverArm {
-                state: state.clone(),
-                lane: crate::adaptive::stream_recover::Lane::Local(engine.clone()),
-                key: key_ext.as_ref().map(|axum::Extension(k)| k.clone()),
-                headers: headers.clone(),
+            let (arm, armed) = streaming_recovery_arm(
+                &state,
+                &engine,
+                v,
                 mode,
-                model: model_name.clone(),
-                request: recover_request,
-                include_usage: v
-                    .pointer("/stream_options/include_usage")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-                plan: crate::adaptive::controller::direct_only_plan(
-                    &state,
-                    mode,
-                    v,
-                    budget_ceilings,
-                ),
-                toggles: crate::adaptive::capabilities::resolve(&state, &model_name)
-                    .thinking_toggles,
-            });
+                &model_name,
+                &headers,
+                key_ext.as_ref(),
+                budget_ceilings,
+            );
+            stream_recover_arm = arm;
+            reasoning_armed = armed;
         }
         if adaptive_enters || sel.is_some() {
             if recipe_lane.is_some() {
@@ -1603,6 +1604,12 @@ pub async fn openai_proxy(
             let bytes = serde_json::to_vec(&rendered).unwrap_or_default();
             (axum::body::Bytes::from(bytes), Some(lane))
         }
+        None if reasoning_armed => {
+            // The armed request exists only as the parsed body.
+            let armed = parsed_body.clone().unwrap_or(serde_json::Value::Null);
+            let bytes = serde_json::to_vec(&armed).unwrap_or_default();
+            (axum::body::Bytes::from(bytes), None)
+        }
         None => (body, None),
     };
     // Forced tool_choice teaching: the llamacpp lane binds forcing only
@@ -1636,7 +1643,7 @@ pub async fn openai_proxy(
     // Byte-faithful until the terminal frame; the held tail decides
     // between release and repair after the stream ends.
     if let Some(arm) = stream_recover_arm {
-        resp = crate::adaptive::stream_recover::wrap(arm, resp);
+        resp = crate::adaptive::stream_recover::wrap(*arm, resp);
     }
     // Pool attribution: the member that actually serves this request
     // rides the response so the usage meter (and clients) can see
@@ -3048,6 +3055,62 @@ pub(crate) fn extract_model_multipart(body: &[u8], content_type: &str) -> Option
         pos = header_end;
     }
     None
+}
+
+/// The tail-recovery arm for a streaming Direct-only plan on a local
+/// lane, boxed because it rides inside a request future that is
+/// already large. Also returns whether the child request gained a
+/// field the caller never wrote: a lane whose engine takes realtime
+/// reasoning control arms the completion, so a ramble can be ended
+/// where it runs instead of after the token limit.
+#[allow(clippy::too_many_arguments)] // one request's routing inputs handed over unchanged; a struct would only relocate them
+fn streaming_recovery_arm(
+    state: &Arc<AppState>,
+    engine: &blazar_runtime::EngineRef,
+    request: &mut serde_json::Value,
+    mode: crate::adaptive::Mode,
+    model: &str,
+    headers: &axum::http::HeaderMap,
+    key: Option<&Extension<crate::keys::KeyCtx>>,
+    budget_ceilings: Option<crate::adaptive::budget::BudgetCeilings>,
+) -> (
+    Option<Box<crate::adaptive::stream_recover::RecoverArm>>,
+    bool,
+) {
+    let mut recover_request = request.clone();
+    recover_request["stream"] = serde_json::Value::Bool(false);
+    let plan = crate::adaptive::controller::direct_only_plan(state, mode, request, budget_ceilings);
+    let capabilities = crate::adaptive::capabilities::resolve(state, model);
+    let control = crate::adaptive::reasoning_control::handle(state, engine, capabilities.can_think);
+    if control.is_some() {
+        request["reasoning_control"] = serde_json::Value::Bool(true);
+    }
+    let can_repair = state.cfg().adaptive.repair && plan.budget.max_calls >= 2;
+    let arm = crate::adaptive::stream_recover::RecoverArm {
+        state: Arc::clone(state),
+        lane: crate::adaptive::stream_recover::Lane::Local(engine.clone()),
+        key: key.map(|Extension(key)| key.clone()),
+        headers: headers.clone(),
+        mode,
+        model: model.to_string(),
+        request: recover_request,
+        include_usage: request
+            .pointer("/stream_options/include_usage")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        plan,
+        toggles: capabilities.thinking_toggles,
+        reasoning: crate::adaptive::stream_recover::RecoverArm::reasoning_budget(
+            state,
+            mode,
+            model,
+            can_repair,
+            control.is_some(),
+        ),
+        control,
+    };
+    let armed = arm.control.is_some();
+    (Some(Box::new(arm)), armed)
 }
 
 /// WFQ identity for the admission queue: (key name, weight). Absent for

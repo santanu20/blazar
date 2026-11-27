@@ -1573,6 +1573,8 @@ fn record_terminal(
             decompose_used,
             extra_calls: calls.saturating_sub(1),
             reasoning_chars,
+            reasoning_cut: false,
+            reasoning_cut_gained: false,
         },
     );
 }

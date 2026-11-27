@@ -10,23 +10,26 @@
 mod support;
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::{client, config_with_keys, start, start_env, with_remote};
 
 /// One scripted reply: a status line and a JSON body. `park` models an
 /// upstream that accepts the request and never answers, so a
-/// deadline-bounded caller times out first.
+/// deadline-bounded caller times out first. `hold_open` models a stream
+/// that delivers its frames and then stalls: the body stays open for the
+/// given time and closes without a terminal frame afterwards.
 #[derive(Clone)]
 struct Reply {
     status: &'static str,
     body: String,
     park: Option<Duration>,
+    hold_open: Option<Duration>,
 }
 
 impl Reply {
@@ -48,6 +51,7 @@ impl Reply {
             })
             .to_string(),
             park: None,
+            hold_open: None,
         }
     }
 
@@ -56,6 +60,7 @@ impl Reply {
             status,
             body,
             park: None,
+            hold_open: None,
         }
     }
 
@@ -83,6 +88,7 @@ impl Reply {
             })
             .to_string(),
             park: None,
+            hold_open: None,
         }
     }
 
@@ -106,6 +112,7 @@ impl Reply {
                 frame("{}", "\"stop\""),
             ),
             park: None,
+            hold_open: None,
         }
     }
 
@@ -116,6 +123,38 @@ impl Reply {
             status: "200 OK",
             body: String::new(),
             park: Some(Duration::from_secs(3600)),
+            hold_open: None,
+        }
+    }
+
+    /// A stream of the given deltas: the turn opens, every delta follows
+    /// in its own frame, and the stream ends with the given finish reason
+    /// or - without one - stalls before any terminal frame, for `hold`.
+    fn stream_of(deltas: &[Value], finish: Option<&str>, hold: Option<Duration>) -> Self {
+        let frame = |delta: &str, finish: &str| {
+            format!(
+                "{{\"id\":\"chatcmpl-scripted\",\"object\":\"chat.completion.chunk\",\
+                 \"created\":1,\"model\":\"m1\",\"choices\":[{{\"index\":0,\
+                 \"delta\":{delta},\"finish_reason\":{finish}}}]}}"
+            )
+        };
+        let mut body = format!("data: {}\n\n", frame("{\"role\":\"assistant\"}", "null"));
+        for delta in deltas {
+            let delta = frame(&delta.to_string(), "null");
+            body.push_str("data: ");
+            body.push_str(&delta);
+            body.push_str("\n\n");
+        }
+        if let Some(finish) = finish {
+            body.push_str("data: ");
+            body.push_str(&frame("{}", &json!(finish).to_string()));
+            body.push_str("\n\ndata: [DONE]\n\n");
+        }
+        Self {
+            status: "200 OK",
+            body,
+            park: None,
+            hold_open: hold,
         }
     }
 
@@ -144,6 +183,7 @@ impl Reply {
                 frame("{}", "\"length\""),
             ),
             park: None,
+            hold_open: None,
         }
     }
 
@@ -166,6 +206,7 @@ impl Reply {
                 frame("{}", "\"length\""),
             ),
             park: None,
+            hold_open: None,
         }
     }
 }
@@ -260,6 +301,16 @@ fn serve_scripted_connection(
             std::thread::sleep(park);
         }
         write_reply(&mut writer, &reply)?;
+        // A held-open reply declared one empty line more than it wrote.
+        // The gateway is expected to hang up on a stalled stream, so a
+        // failed finish is that reply's normal ending, not an error.
+        if let Some(hold) = reply.hold_open {
+            std::thread::sleep(hold);
+            if write!(writer, "\n\n").is_ok() {
+                let _ = writer.shutdown(Shutdown::Write);
+            }
+            return Ok(());
+        }
     }
 }
 
@@ -314,19 +365,27 @@ fn route_scripted(
 
 fn write_reply(writer: &mut TcpStream, reply: &Reply) -> std::io::Result<()> {
     // A body that opens with an SSE frame is a stream: the content type
-    // must say so, or the gateway treats the reply as buffered JSON.
+    // must say so, or the gateway treats the reply as buffered JSON. A
+    // held-open stream declares the empty line that closes it only after
+    // the hold, so its body never reads as complete while it stalls.
     let content_type = if reply.body.starts_with("data:") {
         "text/event-stream"
     } else {
         "application/json"
     };
+    let declared = reply.body.len() + usize::from(reply.hold_open.is_some()) * 2;
+    // A reply that hangs up after its hold must say so: a keep-alive
+    // promise the server then breaks races the client's next request
+    // onto a connection that is already closing.
+    let connection = if reply.hold_open.is_some() {
+        "close"
+    } else {
+        "keep-alive"
+    };
     write!(
         writer,
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
-        reply.status,
-        content_type,
-        reply.body.len(),
-        reply.body
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{}",
+        reply.status, content_type, declared, connection, reply.body
     )
 }
 
@@ -1881,6 +1940,268 @@ async fn e2e__stats_measure_the_reasoning_length_of_passing_first_attempts() {
     assert!((mean - 12.02).abs() < 1e-9, "mean: {mean}");
     let variance = pair["reasoning_variance"].as_f64().expect("a number");
     assert!((variance - 0.0196).abs() < 1e-9, "variance: {variance}");
+}
+
+/// The headers of a streaming `auto` request in the reasoning-cut tests.
+fn streaming_auto_headers() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("x-blazar-adaptive", "auto"),
+        (
+            "x-blazar-adaptive-budget",
+            "max_calls=4;max_parallel=3;deadline_ms=30000",
+        ),
+    ]
+}
+
+async fn stream_auto(base: &str) -> StreamOutcome {
+    let mut request = plain_request("37 * 3 = ?");
+    request["stream"] = json!(true);
+    chat_stream(base, &request, &streaming_auto_headers()).await
+}
+
+/// A reasoning delta of about `chars` characters (never more).
+fn reasoning_of(chars: usize) -> Value {
+    json!({ "reasoning_content": "thinking ".repeat(chars / 9) })
+}
+
+/// A script that teaches the pair how long a passing first attempt
+/// reasons (thirty healthy streams), then answers the request under
+/// test and every later round with a plain completion whose id differs
+/// from the streams'.
+fn taught_script(under_test: Reply) -> Vec<Reply> {
+    let mut script: Vec<Reply> = (0..30)
+        .map(|_| Reply::thinking_stream("a short plan", "42"))
+        .collect();
+    script.push(under_test);
+    let mut repair = Reply::completion("111");
+    repair.body = repair.body.replace("chatcmpl-scripted", "chatcmpl-repair");
+    script.push(repair);
+    script
+}
+
+/// The stats pairs a gateway serves.
+async fn stats_pairs(base: &str) -> Vec<Value> {
+    let stats: Value = client()
+        .get(format!("{base}/api/adaptive/stats"))
+        .bearer_auth("plm_admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    stats["pairs"].as_array().expect("pairs is a list").clone()
+}
+
+/// 20b. A first attempt that reasons past the learned budget and then
+/// stalls is cut: the gateway hangs up on the stream, re-asks with the
+/// reasoning mode off, and appends the answer as the tail long before
+/// the stall would have ended. The caller keeps the reasoning already
+/// delivered and the stream's own identity; the receipt names the cut
+/// and the stats count it.
+#[tokio::test]
+async fn e2e__streaming_auto_cuts_a_stalled_reasoning_and_repairs_in_the_tail() {
+    let stall = Reply::stream_of(&[reasoning_of(4800)], None, Some(Duration::from_secs(20)));
+    let remote = spawn_scripted(taught_script(stall));
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    for _ in 0..30 {
+        let seeded = stream_auto(&ts.base).await;
+        assert_eq!(
+            seeded.content(),
+            "42",
+            "the pair is taught on healthy streams"
+        );
+        assert!(
+            seeded.receipt.is_empty(),
+            "a healthy stream is delivered untouched: {}",
+            seeded.raw
+        );
+    }
+    let began = Instant::now();
+    let outcome = stream_auto(&ts.base).await;
+    let elapsed = began.elapsed();
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(
+        outcome.content(),
+        "111",
+        "the tail is the repaired answer: {}",
+        outcome.raw
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "the cut ends the stall long before it would have ended: {elapsed:?}"
+    );
+    assert!(
+        outcome.raw.contains(&"thinking ".repeat(400)),
+        "the reasoning the caller already saw stays delivered: {}",
+        outcome.raw
+    );
+    assert_eq!(
+        outcome.events.last(),
+        Some(&"[DONE]".to_string()),
+        "the stream terminates: {:?}",
+        outcome.events
+    );
+    assert!(
+        !outcome.raw.contains("chatcmpl-repair"),
+        "the tail continues the stream's own identity: {}",
+        outcome.raw
+    );
+    assert_receipt_comment_after_done(
+        &outcome,
+        &[
+            "mode=auto",
+            "reasoning_cut_abort",
+            "calls=2",
+            "selection=repair",
+            "stop=repaired",
+        ],
+    );
+    assert_eq!(
+        remote.calls(),
+        32,
+        "thirty taught requests, the cut attempt, and one repair"
+    );
+    assert_eq!(
+        remote.request(31)["stream"],
+        json!(false),
+        "the repair round is buffered: {}",
+        remote.request(31)
+    );
+
+    let pairs = stats_pairs(&ts.base).await;
+    assert_eq!(pairs.len(), 1, "one pair: {pairs:?}");
+    assert_eq!(
+        pairs[0]["reasoning_samples"],
+        json!(30),
+        "a cut attempt does not teach the natural reasoning length"
+    );
+    assert_eq!(pairs[0]["reasoning_cuts"], json!(1));
+    assert_eq!(
+        pairs[0]["reasoning_cut_gain"],
+        json!(1.0),
+        "the cut ended in an answer"
+    );
+}
+
+/// 20c. The watch only acts on a stream that is still all reasoning: a
+/// reasoning inside the budget, and a stream whose answer started
+/// before a long reasoning, are delivered untouched with no repair.
+#[tokio::test]
+async fn e2e__streaming_auto_leaves_a_reasoning_inside_the_budget_and_a_started_answer_alone() {
+    let mut script: Vec<Reply> = (0..30)
+        .map(|_| Reply::thinking_stream("a short plan", "42"))
+        .collect();
+    script.push(Reply::stream_of(
+        &[reasoning_of(4000), json!({ "content": "77" })],
+        Some("stop"),
+        None,
+    ));
+    script.push(Reply::stream_of(
+        &[json!({ "content": "9" }), reasoning_of(6000)],
+        Some("stop"),
+        None,
+    ));
+    let remote = spawn_scripted(script);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let mut outcomes = Vec::new();
+    for _ in 0..30 {
+        stream_auto(&ts.base).await;
+    }
+    for _ in 0..2 {
+        outcomes.push(stream_auto(&ts.base).await);
+    }
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    let contents: Vec<String> = outcomes.iter().map(StreamOutcome::content).collect();
+    assert_eq!(contents, ["77", "9"], "both answers arrive as streamed");
+    for outcome in &outcomes {
+        assert!(
+            outcome.receipt.is_empty(),
+            "an untouched stream carries no receipt: {}",
+            outcome.raw
+        );
+        assert!(
+            !outcome.raw.contains("reasoning_cut"),
+            "no cut ran: {}",
+            outcome.raw
+        );
+    }
+    assert_eq!(remote.calls(), 32, "no repair round ran");
+    let pairs = stats_pairs(&ts.base).await;
+    assert_eq!(pairs[0]["reasoning_cuts"], json!(0));
+}
+
+/// 20d. The cut needs both a measured pair and a repair to follow: a
+/// cold pair waits the stall out, and a gateway with repair switched
+/// off lets the reasoning run to the stream's end.
+#[tokio::test]
+async fn e2e__streaming_auto_never_cuts_on_a_cold_pair_or_without_a_repair() {
+    let stall = Reply::stream_of(&[reasoning_of(4800)], None, Some(Duration::from_secs(3)));
+
+    let remote = spawn_scripted(vec![stall.clone(), Reply::completion("111")]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let began = Instant::now();
+    let outcome = stream_auto(&ts.base).await;
+    let elapsed = began.elapsed();
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert!(
+        elapsed >= Duration::from_secs(3),
+        "a cold pair waits the stall out: {elapsed:?}"
+    );
+    assert!(
+        !outcome.raw.contains("reasoning_cut"),
+        "no cut ran on a cold pair: {}",
+        outcome.raw
+    );
+    assert_eq!(
+        outcome.status,
+        reqwest::StatusCode::OK,
+        "the stream answers OK: {}",
+        outcome.raw
+    );
+    assert_eq!(
+        outcome.content(),
+        "111",
+        "the stream's end still repairs the non-answer: {} | receipt {} | calls {} | last request {}",
+        outcome.raw,
+        outcome.receipt,
+        remote.calls(),
+        remote.request(remote.calls() - 1)
+    );
+    assert_eq!(remote.calls(), 2, "the first attempt and its repair");
+
+    let remote = spawn_scripted(taught_script(stall));
+    let mut cfg = with_remote(auto_config(), "far", &remote.base);
+    cfg.adaptive.repair = false;
+    let ts = start(cfg).await;
+    for _ in 0..30 {
+        stream_auto(&ts.base).await;
+    }
+    let began = Instant::now();
+    let outcome = stream_auto(&ts.base).await;
+    let elapsed = began.elapsed();
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert!(
+        elapsed >= Duration::from_secs(3),
+        "without a repair to follow the reasoning runs its course: {elapsed:?}"
+    );
+    assert!(
+        !outcome.raw.contains("reasoning_cut"),
+        "no cut ran without a repair: {}",
+        outcome.raw
+    );
+    assert_eq!(remote.calls(), 31, "no repair round ran");
+    assert_eq!(
+        outcome.content(),
+        "",
+        "the stalled reasoning is all the caller gets"
+    );
 }
 
 /// 21. The pass-B skip: `headroom::snapshot` reads live state off a

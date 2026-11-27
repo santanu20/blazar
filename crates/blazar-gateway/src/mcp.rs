@@ -1798,6 +1798,8 @@ fn record_adaptive_outcome(
             decompose_used: false,
             extra_calls: calls.saturating_sub(1),
             reasoning_chars: None,
+            reasoning_cut: false,
+            reasoning_cut_gained: false,
         },
     );
 }

@@ -103,20 +103,39 @@ pub(crate) fn render(body: &Value, include_usage: bool) -> axum::body::Bytes {
     axum::body::Bytes::from(out)
 }
 
+/// The identity of a live stream: the id, model and created fields the
+/// client has already seen, so a tail rendered later continues the same
+/// completion instead of starting a new one.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct StreamIdentity<'a> {
+    pub(crate) id: Option<&'a str>,
+    pub(crate) model: Option<&'a str>,
+    pub(crate) created: Option<u64>,
+}
+
 /// Render the tail of a repaired stream: the content chunks, the finish
 /// chunk, the usage chunk and `[DONE]`, with no role frame - the first
 /// attempt's stream already opened the turn, so the repair continues it
 /// rather than starting a new one. Byte-compatible with [`render`] from
-/// the first content frame onward.
-pub(crate) fn render_tail(body: &Value, include_usage: bool) -> axum::body::Bytes {
-    let id = body
-        .get("id")
-        .and_then(Value::as_str)
+/// the first content frame onward. The stream's own identity wins over
+/// the repair round's: the client is mid-completion, and a tail that
+/// suddenly names another completion id breaks client-side accumulation.
+pub(crate) fn render_tail(
+    body: &Value,
+    stream: StreamIdentity<'_>,
+    include_usage: bool,
+) -> axum::body::Bytes {
+    let id = stream
+        .id
+        .or_else(|| body.get("id").and_then(Value::as_str))
         .unwrap_or("chatcmpl-adaptive");
-    let model = body.get("model").and_then(Value::as_str).unwrap_or("");
-    let created = body
-        .get("created")
-        .and_then(Value::as_u64)
+    let model = stream
+        .model
+        .or_else(|| body.get("model").and_then(Value::as_str))
+        .unwrap_or("");
+    let created = stream
+        .created
+        .or_else(|| body.get("created").and_then(Value::as_u64))
         .unwrap_or_default();
     let message = body
         .pointer("/choices/0/message")
@@ -174,6 +193,19 @@ pub(crate) fn render_tail(body: &Value, include_usage: bool) -> axum::body::Byte
             body.get("usage").unwrap_or(&Value::Null),
         ));
     }
+    out.push_str(DONE);
+    axum::body::Bytes::from(out)
+}
+
+/// Close a stream that was cut before its engine finished it: one frame
+/// carrying the finish reason, then `[DONE]`, under the stream's own
+/// identity. No usage frame rides along - the cut attempt never
+/// reported one, and the stream never invents numbers.
+pub(crate) fn render_close(stream: StreamIdentity<'_>, finish: &str) -> axum::body::Bytes {
+    let id = stream.id.unwrap_or("chatcmpl-adaptive");
+    let model = stream.model.unwrap_or("");
+    let created = stream.created.unwrap_or_default();
+    let mut out = chunk_line(id, model, created, &serde_json::json!({}), Some(finish));
     out.push_str(DONE);
     axum::body::Bytes::from(out)
 }
@@ -399,6 +431,51 @@ mod tests {
         );
         let finish: Value = serde_json::from_str(&rendered[3]).expect("frame is JSON");
         assert_eq!(finish["choices"][0]["finish_reason"], json!("tool_calls"));
+    }
+
+    #[test]
+    fn unit__render_tail__continues_the_live_stream_identity() {
+        let mut body = completion("the answer");
+        body["id"] = json!("chatcmpl-repair");
+        body["created"] = json!(99);
+        let stream = StreamIdentity {
+            id: Some("chatcmpl-first"),
+            model: Some("m-first"),
+            created: Some(11),
+        };
+        // The body carries a usage block, so the usage chunk is the third frame.
+        let rendered = frames(&render_tail(&body, stream, true));
+        assert_eq!(rendered.len(), 4, "{rendered:?}");
+        let (done, chunks) = rendered.split_last().expect("the tail is not empty");
+        assert_eq!(done, "[DONE]");
+        for frame in chunks {
+            let parsed: Value = serde_json::from_str(frame).expect("frame is JSON");
+            assert_eq!(parsed["id"], json!("chatcmpl-first"));
+            assert_eq!(parsed["model"], json!("m-first"));
+            assert_eq!(parsed["created"], json!(11));
+        }
+        // Without a live identity the repair round's own fields stand in.
+        let fallback = frames(&render_tail(&body, StreamIdentity::default(), false));
+        let first: Value = serde_json::from_str(&fallback[0]).expect("frame is JSON");
+        assert_eq!(first["id"], json!("chatcmpl-repair"));
+        assert_eq!(first["created"], json!(99));
+    }
+
+    #[test]
+    fn unit__render_close__finishes_under_the_stream_identity_without_usage() {
+        let stream = StreamIdentity {
+            id: Some("chatcmpl-cut"),
+            model: Some("m1"),
+            created: Some(5),
+        };
+        let rendered = frames(&render_close(stream, "length"));
+        assert_eq!(rendered.len(), 2, "{rendered:?}");
+        let finish: Value = serde_json::from_str(&rendered[0]).expect("frame is JSON");
+        assert_eq!(finish["id"], json!("chatcmpl-cut"));
+        assert_eq!(finish["choices"][0]["delta"], json!({}));
+        assert_eq!(finish["choices"][0]["finish_reason"], json!("length"));
+        assert!(finish.get("usage").is_none());
+        assert_eq!(rendered[1], "[DONE]");
     }
 
     #[tokio::test]
