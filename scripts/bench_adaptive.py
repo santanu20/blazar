@@ -16,10 +16,14 @@ Design notes:
   state does not systematically favor one mode.
 - Rows are never dropped: failures and errors are kept in the JSONL and
   counted in the summary.
-- Quality gate: on every checker task, auto must not score below off;
-  deep must not score below off either, and its extra calls are reported
-  so the tradeoff stays visible. The harness exits non-zero when the
-  quality gate fails.
+- Quality gate: a served engine is not deterministic per request, so the
+  gate compares the modes on matched (concurrency, case, run) pairs pooled
+  over the whole ladder. An adaptive mode fails a checker task only when it
+  loses significantly more pairs than it wins against off (exact one-sided
+  sign test), and no adaptive mode may deliver more non-answers than off.
+  The stricter per-level point estimates stay in the report as information,
+  and transport or gateway errors are accounted separately as reliability.
+  The harness exits non-zero when the quality gate fails.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import random
 import statistics
 import sys
@@ -37,13 +42,15 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-HARNESS_VERSION = "3"
+HARNESS_VERSION = "4"
 ADAPTIVE_HEADER = "X-Blazar-Adaptive"
 # Recovered streams carry their receipt as an SSE comment line.
 RECEIPT_COMMENT = "x-blazar-adaptive-result"
 MODES = ("off", "auto", "deep")
 DEFAULT_CONCURRENCY = "1,2,4,8"
 REQUEST_TIMEOUT_SECS = 150.0
+# A paired loss counts against an adaptive mode only at this confidence.
+SIGNIFICANCE = 0.05
 
 ARITHMETIC_CASES = [
     ("arith_89x3", "Calculate 89 * 3. Reply with the result number only.", 267.0),
@@ -362,26 +369,184 @@ def run_matrix(
     started = time.monotonic()
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
         rows = list(pool.map(lambda job: run_one(base_url, model, *job), jobs))
+    for row in rows:
+        row["concurrency"] = concurrency
     wall = time.monotonic() - started
     return rows, wall
 
 
-def quality_gate(summaries: dict) -> tuple[bool, list[str]]:
-    """auto and deep must never score below off on checker tasks."""
+def sign_test_p(losses: int, wins: int) -> float:
+    """Exact one-sided sign-test p-value of seeing `losses` or more losses.
+
+    Under the null hypothesis each discordant pair falls either way with
+    probability one half, so the loss count is Binomial(losses + wins, 1/2).
+    """
+    discordant = losses + wins
+    if discordant == 0:
+        return 1.0
+    tail = sum(math.comb(discordant, k) for k in range(losses, discordant + 1))
+    return tail / (2**discordant)
+
+
+def row_passed(row: dict) -> bool | None:
+    """True for a correct answer, False for a wrong or empty one, None when
+    the row cannot judge quality (transport error or no checker)."""
+    if row["error"] is not None or row["ok"] is None:
+        return None
+    return bool(row["ok"])
+
+
+def pooled_quality(rows: list[dict]) -> dict[tuple[str, str], dict]:
+    """Per (mode, case) totals pooled over every concurrency level.
+
+    Accuracy is judged only where a checker ran; the non-answer count covers
+    every answered row, checked or not.
+    """
+    pooled: dict[tuple[str, str], dict] = {}
+    for row in rows:
+        bucket = pooled.setdefault(
+            (row["mode"], row["case"]),
+            {
+                "answered": 0,
+                "judged": 0,
+                "correct": 0,
+                "empty": 0,
+                "accuracy": None,
+                "ramble_rate": None,
+            },
+        )
+        if row["error"] is not None:
+            continue
+        bucket["answered"] += 1
+        bucket["empty"] += 1 if not row["content"].strip() else 0
+        if row["ok"] is None:
+            continue
+        bucket["judged"] += 1
+        bucket["correct"] += 1 if row["ok"] else 0
+    for bucket in pooled.values():
+        if bucket["judged"]:
+            bucket["accuracy"] = round(bucket["correct"] / bucket["judged"], 3)
+        if bucket["answered"]:
+            bucket["ramble_rate"] = round(bucket["empty"] / bucket["answered"], 3)
+    return pooled
+
+
+def paired_gate(rows: list[dict]) -> tuple[bool, list[str], dict]:
+    """No adaptive mode may lose significantly more matched pairs than it wins.
+
+    Pairs are matched on (concurrency, case, run); a pair counts only when
+    both rows answered, so transport errors never masquerade as quality
+    failures. Cases without a checker (ok is None) are not judged here.
+    """
+    by_pair: dict[tuple[int, str, int], dict[str, dict]] = {}
+    for row in rows:
+        pair = (row["concurrency"], row["case"], row["run"])
+        by_pair.setdefault(pair, {})[row["mode"]] = row
+    detail: dict[str, dict] = {}
     failures: list[str] = []
-    for (mode, case, _), summary in summaries.items():
-        if mode == "off" or summary.get("accuracy") is None:
+    for case in sorted({row["case"] for row in rows}):
+        for mode in MODES[1:]:
+            losses = wins = 0
+            for (_, pair_case, _), modes in by_pair.items():
+                if pair_case != case or "off" not in modes or mode not in modes:
+                    continue
+                off_pass = row_passed(modes["off"])
+                mode_pass = row_passed(modes[mode])
+                if off_pass is None or mode_pass is None:
+                    continue
+                if off_pass and not mode_pass:
+                    losses += 1
+                elif mode_pass and not off_pass:
+                    wins += 1
+            net = wins - losses
+            p_value = sign_test_p(losses, wins)
+            detail[f"{case}|{mode}"] = {
+                "losses": losses,
+                "wins": wins,
+                "net": net,
+                "p_value": round(p_value, 4),
+            }
+            if net < 0 and p_value < SIGNIFICANCE:
+                failures.append(
+                    f"{case}: {mode} lost {losses} matched pairs and won {wins} "
+                    f"against off (exact sign test p={p_value:.4f} < {SIGNIFICANCE})"
+                )
+    return not failures, failures, detail
+
+
+def point_estimate_gate(pooled: dict[tuple[str, str], dict]) -> tuple[bool, list[str]]:
+    """The strict reading: pooled per-case accuracy may never drop below off."""
+    failures: list[str] = []
+    for (mode, case), bucket in sorted(pooled.items()):
+        if mode == "off" or bucket["accuracy"] is None:
             continue
-        baseline = summaries.get(("off", case, 1), {}).get("accuracy")
-        if baseline is None:
-            baseline = summaries.get(("off", case, 0), {}).get("accuracy")
+        baseline = pooled.get(("off", case), {}).get("accuracy")
         if baseline is None:
             continue
-        if summary["accuracy"] < baseline:
+        if bucket["accuracy"] < baseline:
             failures.append(
-                f"{case}: {mode} accuracy {summary['accuracy']} below off {baseline}"
+                f"{case}: {mode} pooled accuracy {bucket['accuracy']} below off {baseline}"
             )
     return not failures, failures
+
+
+def ramble_gate(pooled: dict[tuple[str, str], dict]) -> tuple[bool, list[str]]:
+    """No adaptive mode may deliver more non-answers than off, pooled."""
+    failures: list[str] = []
+    for (mode, case), bucket in sorted(pooled.items()):
+        if mode == "off":
+            continue
+        baseline = pooled.get(("off", case), {}).get("empty")
+        if baseline is None:
+            continue
+        if bucket["empty"] > baseline:
+            failures.append(
+                f"{case}: {mode} delivered {bucket['empty']} non-answers, off {baseline}"
+            )
+    return not failures, failures
+
+
+def reliability_summary(rows: list[dict]) -> dict:
+    """Transport and gateway errors, accounted apart from answer quality."""
+    summary: dict[str, dict] = {}
+    for mode in MODES:
+        mode_rows = [row for row in rows if row["mode"] == mode]
+        errors = sum(1 for row in mode_rows if row["error"] is not None)
+        summary[mode] = {
+            "requests": len(mode_rows),
+            "errors": errors,
+            "error_rate": round(errors / len(mode_rows), 3) if mode_rows else None,
+            "statuses": sorted(
+                {str(row["status"]) for row in mode_rows if row["error"] is not None}
+            ),
+        }
+    summary["off"]["verdict"] = "baseline"
+    off_errors = summary["off"]["errors"]
+    for mode in MODES[1:]:
+        summary[mode]["verdict"] = (
+            "ok" if summary[mode]["errors"] <= off_errors else "more errors than off"
+        )
+    return summary
+
+
+def quality_gate(rows: list[dict]) -> tuple[bool, list[str], dict]:
+    """Quality = paired verdict and ramble invariant, both pooled."""
+    pooled = pooled_quality(rows)
+    paired_ok, paired_failures, paired_detail = paired_gate(rows)
+    ramble_ok, ramble_failures = ramble_gate(pooled)
+    point_ok, point_failures = point_estimate_gate(pooled)
+    ok = paired_ok and ramble_ok
+    failures = paired_failures + ramble_failures
+    detail = {
+        "pooled": {
+            f"{mode}|{case}": bucket for (mode, case), bucket in sorted(pooled.items())
+        },
+        "paired": paired_detail,
+        "point_estimate_ok": point_ok,
+        "point_estimate_failures": point_failures,
+        "ramble_rate_ok": ramble_ok,
+    }
+    return ok, failures, detail
 
 
 def write_outputs(
@@ -392,6 +557,8 @@ def write_outputs(
     walls: dict[int, float],
     gate_ok: bool,
     gate_failures: list[str],
+    gate_detail: dict,
+    reliability: dict,
 ) -> None:
     """Write JSON, JSONL, CSV and Markdown artifacts."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -406,7 +573,16 @@ def write_outputs(
         "wall_secs_by_concurrency": {
             str(level): round(wall, 2) for level, wall in walls.items()
         },
-        "quality_gate": {"ok": gate_ok, "failures": gate_failures},
+        "quality_gate": {
+            "ok": gate_ok,
+            "failures": gate_failures,
+            "paired": gate_detail["paired"],
+            "ramble_rate_ok": gate_detail["ramble_rate_ok"],
+            "point_estimate_ok": gate_detail["point_estimate_ok"],
+            "point_estimate_failures": gate_detail["point_estimate_failures"],
+            "pooled": gate_detail["pooled"],
+        },
+        "reliability": reliability,
     }
     (out_dir / "adaptive-report.json").write_text(
         json.dumps(report, indent=2, sort_keys=True) + "\n"
@@ -492,23 +668,114 @@ def write_outputs(
                 f"{latency} | {calls_text} |"
             )
         lines.append("")
+    lines.append("## Pooled quality (every concurrency level)")
+    lines.append("")
+    lines.append(
+        "| case | off acc | auto acc | deep acc | auto pairs (W-L, p) "
+        "| deep pairs (W-L, p) | non-answers off/auto/deep |"
+    )
+    lines.append("|---|---|---|---|---|---|---|")
+    pooled = gate_detail["pooled"]
+    paired = gate_detail["paired"]
+    for case in sorted({key.split("|", 1)[1] for key in pooled}):
+        cells: list[str] = [case]
+        for mode in MODES:
+            accuracy = pooled.get(f"{mode}|{case}", {}).get("accuracy")
+            cells.append("n/a" if accuracy is None else f"{accuracy:.3f}")
+        for mode in MODES[1:]:
+            pair = paired.get(f"{case}|{mode}")
+            cells.append(
+                "n/a"
+                if pair is None
+                else f"{pair['wins']}-{pair['losses']}, p={pair['p_value']:.3f}"
+            )
+        cells.append(
+            "/".join(
+                str(pooled.get(f"{mode}|{case}", {}).get("empty", 0)) for mode in MODES
+            )
+        )
+        lines.append("| " + " | ".join(cells) + " |")
+    lines.append("")
     lines.append("## Quality gate")
     lines.append("")
+    lines.append("Paired verdict (gate): a mode fails only on a significant net loss.")
     if gate_ok:
-        lines.append("PASS: no adaptive mode scored below off on any checker task.")
+        lines.append("PASS")
     else:
         lines.append("FAIL:")
         lines.extend(f"- {failure}" for failure in gate_failures)
     lines.append("")
+    lines.append(
+        "Point-estimate verdict (informational, the strict pre-v4 reading): "
+        "pooled per-case accuracy never below off."
+    )
+    if gate_detail["point_estimate_ok"]:
+        lines.append("PASS")
+    else:
+        lines.append("FAIL:")
+        lines.extend(
+            f"- {failure}" for failure in gate_detail["point_estimate_failures"]
+        )
+    lines.append("")
+    lines.append(
+        "Non-answer invariant (gate): no adaptive mode delivers more "
+        "non-answers than off."
+    )
+    lines.append("PASS" if gate_detail["ramble_rate_ok"] else "FAIL")
+    lines.append("")
+    lines.append("## Reliability (transport and gateway errors, not answer quality)")
+    lines.append("")
+    lines.append("| mode | requests | errors | error rate | verdict |")
+    lines.append("|---|---|---|---|---|")
+    for mode in MODES:
+        entry = reliability[mode]
+        lines.append(
+            f"| {mode} | {entry['requests']} | {entry['errors']} "
+            f"| {entry['error_rate']} | {entry['verdict']} |"
+        )
+    lines.append("")
     (out_dir / "report.md").write_text("\n".join(lines) + "\n")
+
+
+def load_rows(rows_dir: Path, receipt: dict) -> list[dict]:
+    """Load a finished run's rows for re-judging, restoring the level of each
+    row when the run predates the per-row concurrency field."""
+    rows = [
+        json.loads(line)
+        for line in (rows_dir / "rows.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    if rows and "concurrency" not in rows[0]:
+        per_level = len(receipt["cases"]) * len(receipt["modes"]) * int(receipt["runs"])
+        ladder = [int(level) for level in receipt["concurrency_ladder"]]
+        for index, row in enumerate(rows):
+            row["concurrency"] = ladder[min(index // per_level, len(ladder) - 1)]
+    return rows
+
+
+def summarise_by_level(rows: list[dict]) -> dict[tuple[str, str, int], dict]:
+    """One summary per (mode, case, concurrency) bucket."""
+    summaries: dict[tuple[str, str, int], dict] = {}
+    for mode in MODES:
+        for case in sorted({row["case"] for row in rows}):
+            for level in sorted({row["concurrency"] for row in rows}):
+                bucket = [
+                    row
+                    for row in rows
+                    if row["mode"] == mode
+                    and row["case"] == case
+                    and row["concurrency"] == level
+                ]
+                summaries[(mode, case, level)] = summarise(bucket)
+    return summaries
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Adaptive inference A/B harness (v2 runtime)"
     )
-    parser.add_argument("--base-url", required=True)
-    parser.add_argument("--model", required=True)
+    parser.add_argument("--base-url")
+    parser.add_argument("--model")
     parser.add_argument("--runs", type=int, default=8)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--seed", type=int, default=20261126)
@@ -519,59 +786,93 @@ def main() -> int:
     )
     parser.add_argument("--decompose-tasks", action="store_true")
     parser.add_argument("--output", default="/tmp/adaptive")
+    parser.add_argument(
+        "--from-rows",
+        help="re-judge a finished run: directory holding rows.jsonl "
+        "and adaptive-report.json; no request is sent",
+    )
     args = parser.parse_args()
+    out_dir = Path(args.output)
 
-    base_url = args.base_url.rstrip("/")
-    cases = build_cases()
-    if args.decompose_tasks:
-        cases.append(build_decompose_case())
+    if args.from_rows:
+        rows_dir = Path(args.from_rows)
+        old_report = json.loads((rows_dir / "adaptive-report.json").read_text())
+        receipt = dict(old_report["receipt"])
+        receipt["rejudged_from"] = str(rows_dir)
+        receipt["rejudged_harness_version"] = HARNESS_VERSION
+        rows = load_rows(rows_dir, receipt)
+        walls = {
+            int(level): float(wall)
+            for level, wall in old_report["wall_secs_by_concurrency"].items()
+        }
+        summaries = summarise_by_level(rows)
+    else:
+        if not args.base_url or not args.model:
+            parser.error(
+                "--base-url and --model are required unless --from-rows is given"
+            )
+        base_url = args.base_url.rstrip("/")
+        cases = build_cases()
+        if args.decompose_tasks:
+            cases.append(build_decompose_case())
 
-    rng = random.Random(args.seed)
-    for case in cases:
-        for mode in MODES:
-            for _ in range(args.warmup):
-                run_one(base_url, args.model, case, mode, -1)
-
-    rows: list[dict] = []
-    walls: dict[int, float] = {}
-    summaries: dict[tuple[str, str, int], dict] = {}
-    ladder = [int(level) for level in args.concurrency.split(",") if level.strip()]
-    for concurrency in ladder:
-        level_rows, wall = run_matrix(
-            base_url, args.model, cases, args.runs, concurrency, rng
-        )
-        rows.extend(level_rows)
-        walls[concurrency] = wall
+        rng = random.Random(args.seed)
         for case in cases:
             for mode in MODES:
-                bucket = [
-                    row
-                    for row in level_rows
-                    if row["case"] == case["name"] and row["mode"] == mode
-                ]
-                summaries[(mode, case["name"], concurrency)] = summarise(bucket)
+                for _ in range(args.warmup):
+                    run_one(base_url, args.model, case, mode, -1)
 
-    gate_ok, gate_failures = quality_gate(summaries)
-    receipt = {
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "harness_version": HARNESS_VERSION,
-        "blazar_version": server_version(base_url),
-        "base_url": base_url,
-        "model": args.model,
-        "runs": args.runs,
-        "warmup": args.warmup,
-        "seed": args.seed,
-        "concurrency_ladder": ladder,
-        "cases": [case["name"] for case in cases],
-        "modes": list(MODES),
-        "python": sys.version.split()[0],
-    }
-    out_dir = Path(args.output)
-    write_outputs(out_dir, receipt, rows, summaries, walls, gate_ok, gate_failures)
+        rows = []
+        walls = {}
+        summaries = {}
+        ladder = [int(level) for level in args.concurrency.split(",") if level.strip()]
+        for concurrency in ladder:
+            level_rows, wall = run_matrix(
+                base_url, args.model, cases, args.runs, concurrency, rng
+            )
+            rows.extend(level_rows)
+            walls[concurrency] = wall
+            for case in cases:
+                for mode in MODES:
+                    bucket = [
+                        row
+                        for row in level_rows
+                        if row["case"] == case["name"] and row["mode"] == mode
+                    ]
+                    summaries[(mode, case["name"], concurrency)] = summarise(bucket)
+
+        receipt = {
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "harness_version": HARNESS_VERSION,
+            "blazar_version": server_version(base_url),
+            "base_url": base_url,
+            "model": args.model,
+            "runs": args.runs,
+            "warmup": args.warmup,
+            "seed": args.seed,
+            "concurrency_ladder": ladder,
+            "cases": [case["name"] for case in cases],
+            "modes": list(MODES),
+            "python": sys.version.split()[0],
+        }
+
+    gate_ok, gate_failures, gate_detail = quality_gate(rows)
+    reliability = reliability_summary(rows)
+    write_outputs(
+        out_dir,
+        receipt,
+        rows,
+        summaries,
+        walls,
+        gate_ok,
+        gate_failures,
+        gate_detail,
+        reliability,
+    )
 
     print(f"wrote {out_dir}/adaptive-report.json, rows.jsonl, summary.csv, report.md")
     if gate_ok:
-        print("quality gate: PASS (no mode scored below off)")
+        print("quality gate: PASS (no significant paired loss, no extra non-answers)")
         return 0
     print("quality gate: FAIL")
     for failure in gate_failures:

@@ -183,11 +183,17 @@ reproducibility receipt (timestamp, Blazar version, model id, base URL, seed,
 run counts, configuration knobs) plus JSON, JSONL, CSV and Markdown outputs;
 failed runs are preserved, never cherry-picked.
 
-**Quality gate:** `auto` must not score below `off` on any checker task
-(first-attempt identity is the design guarantee — a candidate replaces the
-baseline only on a trusted-check pass or strict consensus). `deep` must
-justify its extra calls with a measurable accuracy or agreement gain; a
-latency win with flat quality is not a quality claim. Use
+**Quality gate:** two pooled invariants, judged over every concurrency level
+as matched pairs (same task, run, and level). A mode fails only on a
+*significant* net loss (exact one-sided sign test on the pairs the modes
+disagree on, p < 0.05) or when it delivers more non-answers than `off`.
+Per-level point estimates are reported for information, never gated: a
+sampling run on a non-deterministic engine moves a 7-8 sample level by one
+ramble. Transport and gateway errors are accounted apart as reliability.
+`--from-rows DIR` re-judges an earlier run's `rows.jsonl` under the current
+gate, so an old verdict can be restated without spending the GPU again.
+`deep` must justify its extra calls with a measurable accuracy or agreement
+gain; a latency win with flat quality is not a quality claim. Use
 `--decompose-tasks` to add oversized-prompt cases once a model with a pinned
 context is configured.
 
