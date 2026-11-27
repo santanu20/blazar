@@ -690,6 +690,47 @@ async fn integration__crash__respawn_and_circuit() {
 
 #[tokio::test]
 #[allow(non_snake_case)]
+async fn integration__crash__revive_lane_single_flights_the_stale_ready_window() {
+    // Crash-window shape (live 2026-11-27): the child is killed while
+    // many requests are in flight. Each transport failure reports the
+    // lane while it still reads Ready; the callers must share ONE triage
+    // and ONE respawn instead of failing one by one on the dead endpoint.
+    let (_t, dirs) = setup(&[("m1", 500)]);
+    let sup = supervisor(&dirs, base_config(), false);
+    let first = sup.ensure("m1").await.unwrap();
+    let dead_pid = sup.ps()[0].pid;
+    unsafe { libc::kill(i32::try_from(dead_pid).unwrap_or(-1), libc::SIGKILL) };
+    let mut callers = Vec::new();
+    for _ in 0..16 {
+        let sup = sup.clone();
+        let failed = first.endpoint.clone();
+        callers.push(tokio::spawn(
+            async move { sup.revive_lane("m1", &failed).await },
+        ));
+    }
+    let mut served = Vec::new();
+    for caller in callers {
+        let live = match tokio::time::timeout(Duration::from_secs(20), caller).await {
+            Ok(Ok(Ok(live))) => live,
+            Ok(Ok(Err(e))) => panic!("revive failed: {e}"),
+            Ok(Err(e)) => panic!("caller task failed: {e}"),
+            Err(elapsed) => panic!("caller was never released: {elapsed}"),
+        };
+        served.push(live);
+    }
+    let respawned = &served[0].endpoint;
+    assert!(
+        served.iter().all(|live| &live.endpoint == respawned),
+        "every caller retried on the one respawned lane"
+    );
+    let rows = sup.ps();
+    assert_eq!(rows.len(), 1, "exactly one respawn");
+    assert_ne!(rows[0].pid, dead_pid, "the dead child was replaced");
+    sup.shutdown_all().await.unwrap();
+}
+
+#[tokio::test]
+#[allow(non_snake_case)]
 async fn integration__crash__spawn_phase_death_counts_toward_circuit() {
     // num_ctx-storm shape (live 2026-09-13): a child that dies during
     // LOAD never becomes a tracked instance, so record_restart never

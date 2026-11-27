@@ -2622,6 +2622,11 @@ pub struct Supervisor {
     /// `reap_dead_children`, consumed by the spawn success path,
     /// cleared by a clean evict (user stop / idle / capacity).
     unclean_dead: DashMap<String, ()>,
+    /// Lanes under crash triage: a child transport failed while the
+    /// instance still read `Ready`. The first caller settles the lane;
+    /// every other caller of the key waits on the same mark instead of
+    /// being handed the endpoint under suspicion.
+    triage: DashMap<String, Arc<LaneTriage>>,
     /// Requests mid-`ensure_routed` (entry-incremented, Drop-decremented
     /// guard). The detached bank-restore defers while this is > 0: the
     /// triggering request is otherwise invisible to an in-flight poll
@@ -3008,6 +3013,7 @@ impl Supervisor {
             load_results: DashMap::new(),
             restarts: DashMap::new(),
             unclean_dead: DashMap::new(),
+            triage: DashMap::new(),
             pending_ctx: DashMap::new(),
             pending_spec: DashMap::new(),
             heat: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -4968,11 +4974,122 @@ impl Supervisor {
         self.ensure_key_opts(key, true).await
     }
 
+    /// Hold a caller while the lane it asks for is under triage, so the
+    /// fast path cannot hand out the endpoint that is being settled.
+    async fn wait_for_triage(&self, key: &str) {
+        let settling = self.triage.get(key).map(|live| live.clone());
+        if let Some(settling) = settling {
+            settling.join().await;
+        }
+    }
+
+    /// Settle a lane whose child transport just failed and hand back a
+    /// lane that is known good to retry on.
+    ///
+    /// A transport failure is the FIRST evidence of a crash: it lands
+    /// while the child is still listed `Ready`, usually before the
+    /// process has exited. Re-ensuring the key in that window hands the
+    /// retry the same dead endpoint - 171 instant 502s were measured in
+    /// one such window, one per concurrent request. So the first caller
+    /// triages the lane and every concurrent caller joins that triage:
+    ///
+    /// * the child exited - it is reaped here and the key respawns;
+    /// * the child lives but its endpoint refuses connections - it is
+    ///   evicted and the key respawns, counted toward the circuit
+    ///   breaker like any other unclean death;
+    /// * the endpoint still accepts - the failure was transient and the
+    ///   retry runs on the same lane, which keeps its other streams.
+    ///
+    /// `failed_endpoint` names the instance the caller actually talked
+    /// to: a lane that a fresh replica already replaced is left alone.
+    /// Callers inside a request future MUST detach - see
+    /// [`Self::ensure_key`].
+    pub async fn revive_lane(
+        &self,
+        key: &str,
+        failed_endpoint: &Endpoint,
+    ) -> Result<EngineRef, SupervisionError> {
+        let suspect = match self.instances.get(key) {
+            Some(live)
+                if live.endpoint == *failed_endpoint
+                    && matches!(
+                        *live.state.read().expect("state lock"),
+                        InstanceState::Ready | InstanceState::Sleeping
+                    ) =>
+            {
+                Some(live.clone())
+            }
+            _ => None,
+        };
+        let Some(suspect) = suspect else {
+            return self.ensure_key(key).await;
+        };
+        // The election is synchronous: the entry guard never crosses an
+        // await, it dies with this expression.
+        let election = match self.triage.entry(key.to_string()) {
+            dashmap::mapref::entry::Entry::Vacant(vacant) => {
+                let started = Arc::new(LaneTriage::new());
+                vacant.insert(started.clone());
+                Ok(started)
+            }
+            dashmap::mapref::entry::Entry::Occupied(occupied) => Err(occupied.get().clone()),
+        };
+        let triage = match election {
+            Err(settling) => {
+                settling.join().await;
+                return self.ensure_key(key).await;
+            }
+            Ok(triage) => triage,
+        };
+        let guard = TriageGuard {
+            sup: self,
+            key,
+            triage,
+        };
+        let began = Instant::now();
+        let verdict = settle_lane(&suspect, began, settle_budget(self.shutdown_grace)).await;
+        match verdict {
+            LaneVerdict::Exited(status) => self.reap_exited(&suspect, status),
+            LaneVerdict::Unresponsive => {
+                tracing::warn!(
+                    model = %suspect.name,
+                    settle = ?began.elapsed(),
+                    "lane stopped accepting requests while its child was still running; evicting it before the respawn"
+                );
+                if self
+                    .instances
+                    .get(key)
+                    .is_some_and(|live| Arc::ptr_eq(&live, &suspect))
+                {
+                    if let Err(e) = self.evict(key).await {
+                        tracing::warn!(model = %suspect.name, "evict of the unresponsive lane failed: {e:#}");
+                    }
+                    // A clean evict clears the crash history, but this
+                    // death was not clean: the respawn counts toward the
+                    // breaker.
+                    self.unclean_dead.insert(suspect.name.clone(), ());
+                }
+            }
+            LaneVerdict::Serving => {
+                tracing::info!(
+                    model = %suspect.name,
+                    "lane accepted a connection after a transport failure; retrying on it"
+                );
+            }
+            LaneVerdict::Gone => {}
+        }
+        // The mark must be gone before the respawn, or the respawn waits
+        // on its own triage.
+        drop(guard);
+        self.ensure_key(key).await
+    }
+
     async fn ensure_key_opts(
         &self,
         key: &str,
         captive: bool,
     ) -> Result<EngineRef, SupervisionError> {
+        self.wait_for_triage(key).await;
         // Fast path: running (or sleeping - the child wakes on traffic).
         if let Some(inst) = self.instances.get(key) {
             let snapshot = (
@@ -5128,6 +5245,140 @@ impl Drop for LoadAbort<'_> {
         self.notify.notify_waiters();
         self.sup.loading.remove(self.key);
         self.sup.load_results.remove(self.key);
+    }
+}
+
+/// A lane whose child transport failed while it still read `Ready`, under
+/// triage by the caller that reported the failure first. Every later
+/// caller of the key waits on the same mark.
+struct LaneTriage {
+    settled: Notify,
+    done: AtomicBool,
+}
+
+impl LaneTriage {
+    fn new() -> Self {
+        Self {
+            settled: Notify::new(),
+            done: AtomicBool::new(false),
+        }
+    }
+
+    async fn join(&self) {
+        loop {
+            let settled = self.settled.notified();
+            tokio::pin!(settled);
+            // Register before re-reading `done`: the settle can land
+            // between the two without being missed.
+            settled.as_mut().enable();
+            if self.done.load(Ordering::Acquire) {
+                return;
+            }
+            settled.await;
+        }
+    }
+}
+
+/// Ends a triage when its leader returns or is cancelled, and wakes every
+/// joiner. The cleanup is synchronous, so the mark can never outlive the
+/// leader's future.
+struct TriageGuard<'a> {
+    sup: &'a Supervisor,
+    key: &'a str,
+    triage: Arc<LaneTriage>,
+}
+
+impl Drop for TriageGuard<'_> {
+    fn drop(&mut self) {
+        self.sup
+            .triage
+            .remove_if(self.key, |_, live| Arc::ptr_eq(live, &self.triage));
+        self.triage.done.store(true, Ordering::Release);
+        self.triage.settled.notify_waiters();
+    }
+}
+
+/// What the triage leader learned about a lane whose transport failed.
+enum LaneVerdict {
+    /// The child process exited while it was still listed `Ready`.
+    Exited(std::process::ExitStatus),
+    /// The child is alive but its endpoint no longer accepts connections.
+    Unresponsive,
+    /// The endpoint still accepts connections: the failure was transient.
+    Serving,
+    /// The lane was replaced or evicted by someone else while settling.
+    Gone,
+}
+
+/// How long a failing child was observed to take from its first transport
+/// failure to its exit (measured on a swapping host). The kernel keeps
+/// completing handshakes on a listen socket until the process is gone, so
+/// a listener that accepts before this point proves nothing yet.
+const EXIT_SETTLE_FLOOR: Duration = Duration::from_millis(250);
+
+/// How long the triage leader gives a failing child to exit. Derived from
+/// the shutdown grace (a child that has not exited by then is treated as
+/// hung and evicted) and clamped to a band that starts at the measured
+/// exit floor. The budget is only spent in full on a hung child: an exit
+/// ends the triage the moment it lands, a live listener [`EXIT_SETTLE_FLOOR`].
+fn settle_budget(shutdown_grace: Duration) -> Duration {
+    (shutdown_grace / 4).clamp(EXIT_SETTLE_FLOOR, Duration::from_secs(2))
+}
+
+/// One connection attempt against the lane's endpoint within `budget`.
+async fn endpoint_accepts(endpoint: &Endpoint, budget: Duration) -> bool {
+    match endpoint {
+        Endpoint::Tcp { host, port } => tokio::time::timeout(
+            budget,
+            tokio::net::TcpStream::connect((host.as_str(), *port)),
+        )
+        .await
+        .is_ok_and(|connected| connected.is_ok()),
+        Endpoint::Unix { socket } => {
+            #[cfg(unix)]
+            {
+                tokio::time::timeout(budget, tokio::net::UnixStream::connect(socket))
+                    .await
+                    .is_ok_and(|connected| connected.is_ok())
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (socket, budget);
+                false
+            }
+        }
+    }
+}
+
+/// Settle one suspect lane: poll its child for the exit and probe its
+/// listener until the child exits, the listener proves it outlived the
+/// exit floor, or the budget runs out on a listener that refuses.
+async fn settle_lane(suspect: &Instance, began: Instant, budget: Duration) -> LaneVerdict {
+    let floor = EXIT_SETTLE_FLOOR.min(budget);
+    loop {
+        let exited = {
+            let mut child = suspect.child.lock().await;
+            if !matches!(
+                *suspect.state.read().expect("state lock"),
+                InstanceState::Ready | InstanceState::Sleeping
+            ) {
+                return LaneVerdict::Gone;
+            }
+            // A poll error is not evidence of an exit: keep settling.
+            child.try_status().ok().flatten()
+        };
+        if let Some(status) = exited {
+            return LaneVerdict::Exited(status);
+        }
+        let accepts = endpoint_accepts(&suspect.endpoint, Duration::from_millis(500)).await;
+        let elapsed = began.elapsed();
+        if elapsed >= floor && accepts {
+            return LaneVerdict::Serving;
+        }
+        if elapsed >= budget && !accepts {
+            return LaneVerdict::Unresponsive;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
@@ -11726,55 +11977,60 @@ drop them from rpc_servers in config.toml",
         // this snapshot removes the map guard from the await path.
         let snapshot: Vec<std::sync::Arc<Instance>> =
             self.instances.iter().map(|e| e.value().clone()).collect();
-        let mut crashed: Vec<std::sync::Arc<Instance>> = Vec::new();
+        let mut crashed: Vec<(std::sync::Arc<Instance>, std::process::ExitStatus)> = Vec::new();
         for inst in &snapshot {
             let mut child = inst.child.lock().await;
             match child.try_status() {
-                Ok(Some(status)) => {
-                    // Exit 0 = the child shut itself down on purpose
-                    // (--sleep-idle-seconds idle exit, upstream clean
-                    // shutdown) - not a crash; ERROR here would cry wolf.
-                    if status.success() {
-                        tracing::info!(
-                            model = %inst.name,
-                            "engine exited cleanly ({status}) - idle sleep or upstream shutdown; next request will respawn"
-                        );
-                    } else {
-                        tracing::error!(
-                            model = %inst.name,
-                            "engine crashed ({status}); next request will respawn"
-                        );
-                        // Unclean death: the next successful spawn of
-                        // this key counts toward the circuit breaker.
-                        self.unclean_dead.insert(inst.name.clone(), ());
-                    }
-                    crashed.push(inst.clone());
-                }
+                Ok(Some(status)) => crashed.push((inst.clone(), status)),
                 Ok(None) => {}
                 Err(e) => tracing::warn!(model = %inst.name, "child poll: {e}"),
             }
         }
-        for inst in crashed {
-            // F1: only drop the map entry (and runtime files) when the
-            // live entry is still the CRASHED instance - a concurrent
-            // ensure() may have already respawned a fresh child under
-            // this name; deleting it here would orphan it. F3: the
-            // crash lane now also removes the child-auth keyfile (it
-            // previously leaked as a stale secret file).
-            let name = inst.name.clone();
-            if self
-                .instances
-                .remove_if(&name, |_k, live| Arc::ptr_eq(live, &inst))
-                .is_some()
-            {
-                let _ = std::fs::remove_file(self.dirs.run_dir().join(format!("{name}.pid")));
-                let _ = std::fs::remove_file(self.dirs.run_dir().join(format!("{name}.apikey")));
-            }
-            self.bus.publish(BlazarEvent::InstanceStateChanged {
-                name,
-                state: InstanceState::Crashed,
-            });
+        for (inst, status) in crashed {
+            self.reap_exited(&inst, status);
         }
+    }
+
+    /// Drop a child that exited from the instance map and announce it.
+    /// Shared by the reaper and the crash triage so both agree on what an
+    /// exit means.
+    fn reap_exited(&self, inst: &Arc<Instance>, status: std::process::ExitStatus) {
+        // Exit 0 = the child shut itself down on purpose
+        // (--sleep-idle-seconds idle exit, upstream clean shutdown) -
+        // not a crash; ERROR here would cry wolf.
+        if status.success() {
+            tracing::info!(
+                model = %inst.name,
+                "engine exited cleanly ({status}) - idle sleep or upstream shutdown; next request will respawn"
+            );
+        } else {
+            tracing::error!(
+                model = %inst.name,
+                "engine crashed ({status}); next request will respawn"
+            );
+            // Unclean death: the next successful spawn of
+            // this key counts toward the circuit breaker.
+            self.unclean_dead.insert(inst.name.clone(), ());
+        }
+        // F1: only drop the map entry (and runtime files) when the
+        // live entry is still the CRASHED instance - a concurrent
+        // ensure() may have already respawned a fresh child under
+        // this name; deleting it here would orphan it. F3: the
+        // crash lane now also removes the child-auth keyfile (it
+        // previously leaked as a stale secret file).
+        let name = inst.name.clone();
+        if self
+            .instances
+            .remove_if(&name, |_k, live| Arc::ptr_eq(live, inst))
+            .is_some()
+        {
+            let _ = std::fs::remove_file(self.dirs.run_dir().join(format!("{name}.pid")));
+            let _ = std::fs::remove_file(self.dirs.run_dir().join(format!("{name}.apikey")));
+        }
+        self.bus.publish(BlazarEvent::InstanceStateChanged {
+            name,
+            state: InstanceState::Crashed,
+        });
     }
 }
 
@@ -13154,6 +13410,173 @@ mod routing_tests {
         // The serving engine tag rides every row - the `engine rm`
         // live-children guard keys off it.
         assert_eq!(rows[0].engine, "test-engine");
+        kill_all(&[pid]);
+    }
+
+    #[test]
+    fn unit__settle_budget__derived_from_shutdown_grace_and_bounded() {
+        // A hung child is never awaited for the whole shutdown grace: a
+        // quarter of it, inside the band that covers a measured exit.
+        assert_eq!(
+            settle_budget(Duration::from_secs(10)),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            settle_budget(Duration::from_secs(4)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            settle_budget(Duration::from_millis(200)),
+            Duration::from_millis(250)
+        );
+    }
+
+    #[tokio::test]
+    async fn unit__lane_triage__guard_releases_the_mark_and_every_joiner() {
+        let (sup, _root) = gpu_sup();
+        let triage = Arc::new(LaneTriage::new());
+        sup.triage.insert("m".to_string(), triage.clone());
+        let mut joiners = Vec::new();
+        for _ in 0..8 {
+            let joined = triage.clone();
+            joiners.push(tokio::spawn(async move { joined.join().await }));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Nobody moves while the lane is under triage.
+        assert!(joiners.iter().all(|joiner| !joiner.is_finished()));
+        let guard = TriageGuard {
+            sup: &sup,
+            key: "m",
+            triage,
+        };
+        drop(guard);
+        for joiner in joiners {
+            tokio::time::timeout(Duration::from_secs(2), joiner)
+                .await
+                .expect("joiner released")
+                .unwrap();
+        }
+        assert!(sup.triage.get("m").is_none(), "mark released");
+    }
+
+    #[tokio::test]
+    async fn unit__ensure_key__waits_while_the_lane_is_under_triage() {
+        let (sup, _root) = gpu_sup();
+        let (inst, pid) = gpu_instance("m", 1000, 0);
+        let endpoint = inst.endpoint.clone();
+        sup.instances.insert("m".to_string(), inst);
+        let triage = Arc::new(LaneTriage::new());
+        sup.triage.insert("m".to_string(), triage.clone());
+        let wait = sup.ensure_key("m");
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut wait)
+                .await
+                .is_err(),
+            "the fast path must not hand out a lane under triage"
+        );
+        let guard = TriageGuard {
+            sup: &sup,
+            key: "m",
+            triage,
+        };
+        drop(guard);
+        let live = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .expect("ensure released by the triage end")
+            .unwrap();
+        assert_eq!(live.endpoint, endpoint);
+        assert_eq!(sup.ps()[0].pid, pid, "the settled lane is the one served");
+        assert!(sup.triage.get("m").is_none());
+        kill_all(&[pid]);
+    }
+
+    #[tokio::test]
+    async fn unit__revive_lane__listener_alive_keeps_the_lane() {
+        let (sup, _root) = gpu_sup();
+        let (mut inst, pid) = gpu_instance("m", 1000, 0);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind a live listener");
+        let live_endpoint = Endpoint::Tcp {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().expect("listener address").port(),
+        };
+        if let Some(owned) = Arc::get_mut(&mut inst) {
+            owned.endpoint = live_endpoint.clone();
+        }
+        sup.instances.insert("m".to_string(), inst);
+        let began = Instant::now();
+        let live = sup.revive_lane("m", &live_endpoint).await.unwrap();
+        // A transient transport failure keeps the child: its other
+        // streams are unaffected. The exit floor is paid first - a child
+        // that is still dying must not pass for healthy.
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert_eq!(live.endpoint, live_endpoint);
+        assert_eq!(sup.ps().len(), 1);
+        assert_eq!(sup.ps()[0].pid, pid);
+        assert!(sup.triage.get("m").is_none());
+        assert!(!sup.unclean_dead.contains_key("m"));
+        kill_all(&[pid]);
+    }
+
+    #[tokio::test]
+    async fn unit__revive_lane__replaced_lane_is_left_alone() {
+        let (sup, _root) = gpu_sup();
+        let (inst, pid) = gpu_instance("m", 1000, 0);
+        let live_endpoint = inst.endpoint.clone();
+        sup.instances.insert("m".to_string(), inst);
+        // The caller talked to an endpoint the map no longer holds: a
+        // fresh replica already took the lane, nothing to settle.
+        let stale = Endpoint::Tcp {
+            host: "127.0.0.1".into(),
+            port: 1,
+        };
+        let live = sup.revive_lane("m", &stale).await.unwrap();
+        assert_eq!(live.endpoint, live_endpoint);
+        assert_eq!(sup.ps()[0].pid, pid);
+        assert!(sup.triage.get("m").is_none());
+        kill_all(&[pid]);
+    }
+
+    #[tokio::test]
+    async fn unit__revive_lane__exited_child_is_reaped_before_the_respawn() {
+        let (sup, _root) = gpu_sup();
+        let (inst, pid) = gpu_instance("m", 1000, 0);
+        let failed = inst.endpoint.clone();
+        sup.instances.insert("m".to_string(), inst);
+        kill_all(&[pid]);
+        // The crash lands while the map still reads Ready: no reap and
+        // no sleep ahead of the call - the triage must find the exit.
+        let outcome = sup.revive_lane("m", &failed).await;
+        assert!(sup.ps().is_empty(), "dead child dropped from the map");
+        assert!(
+            sup.unclean_dead.contains_key("m"),
+            "counted as an unclean death"
+        );
+        assert!(sup.triage.get("m").is_none(), "triage mark released");
+        // The model store is empty in this harness, so the respawn has
+        // nothing to spawn; the lane state above is the contract.
+        assert!(outcome.is_err());
+    }
+
+    #[tokio::test]
+    async fn unit__revive_lane__child_without_listener_is_evicted() {
+        let (mut sup, _root) = gpu_sup();
+        let (inst, pid) = gpu_instance("m", 1000, 0);
+        let failed = inst.endpoint.clone();
+        sup.instances.insert("m".to_string(), inst);
+        // Port 0 never accepts: the child is alive but not serving. The
+        // settle budget floors at 250 ms; a short grace keeps the
+        // terminate quick.
+        sup.shutdown_grace = Duration::from_millis(200);
+        let began = Instant::now();
+        let outcome = sup.revive_lane("m", &failed).await;
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert!(sup.ps().is_empty(), "unresponsive child evicted");
+        assert!(sup.unclean_dead.contains_key("m"));
+        assert!(sup.triage.get("m").is_none());
+        assert!(outcome.is_err());
         kill_all(&[pid]);
     }
 
