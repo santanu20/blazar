@@ -7,7 +7,7 @@ doc_kind: "Documentation"
 
 # Config code-path map (exhaustive)
 
-Generated 2026-11-27 against working tree `regen via scripts/regen_config_code_paths.py`+ (blazar-core/src/config.rs).
+Generated 2026-11-28 against working tree `regen via scripts/regen_config_code_paths.py`+ (blazar-core/src/config.rs).
 Every serializable field of every config.rs struct, cross-referenced to its real
 consumption site(s) under `crates/` (comment-only matches excluded; test functions
 are not consumption sites - a test exercises a key, it does not read it at runtime -
@@ -97,7 +97,7 @@ token quality are surfaced as drift.
 | spec_cache | true | engine-argv | `blazar-core/src/profile.rs:823` in `the`; `blazar-core/src/profile.rs:1754` in `the` |
 | warm_peg | WarmPeg::default() | runtime/gateway | `crates/blazar-runtime/src/supervisor.rs:6577` in `spawn_instance_forced` |
 | model_load_timeout_secs | None | runtime/gateway | `crates/blazar-runtime/src/supervisor.rs:2967` in `new` |
-| engine_routing | EngineRouting::default() | gateway-http + cli + runtime/gateway | `crates/blazar-gateway/src/proxy.rs:2554` in `resolve_serving`; `crates/blazar-gateway/src/proxy.rs:2554` in `resolve_serving`; `crates/blazar-cli/src/main.rs:5805` in `routed_engine_lane`; `crates/blazar-cli/src/main.rs:5805` in `routed_engine_lane`; `crates/blazar-runtime/src/supervisor.rs:736` in `remedy_suffix`; `crates/blazar-runtime/src/supervisor.rs:6265` in `resolve_routed_engine` |
+| engine_routing | EngineRouting::default() | gateway-http + cli + runtime/gateway | `crates/blazar-gateway/src/proxy.rs:2604` in `resolve_serving`; `crates/blazar-gateway/src/proxy.rs:2604` in `resolve_serving`; `crates/blazar-cli/src/main.rs:5805` in `routed_engine_lane`; `crates/blazar-cli/src/main.rs:5805` in `routed_engine_lane`; `crates/blazar-runtime/src/supervisor.rs:736` in `remedy_suffix`; `crates/blazar-runtime/src/supervisor.rs:6265` in `resolve_routed_engine` |
 | ctx_extend | 0.0 | engine-argv + cli | `blazar-core/src/profile.rs:1792` in `the`; `blazar-core/src/profile.rs:1793` in `the` |
 | cpu_moe_n | 0 | engine-argv | `blazar-core/src/profile.rs:1829` in `the`; `blazar-core/src/profile.rs:1830` in `the` |
 | cpu_ffn_n | 0 | engine-argv | `blazar-core/src/profile.rs:1834` in `the`; `blazar-core/src/profile.rs:1835` in `the` |
@@ -125,8 +125,8 @@ token quality are surfaced as drift.
 | slot_prompt_similarity | 0.0 | engine-argv | `blazar-core/src/profile.rs:1858` in `the`; `blazar-core/src/profile.rs:1860` in `the` |
 | sentinel | true | cli + runtime/gateway + gateway-http | `crates/blazar-cli/src/main.rs:6964` in `doctor_group`; `crates/blazar-gateway/src/openai.rs:661` in `openai_proxy`; `crates/blazar-gateway/src/openai.rs:661` in `openai_proxy` |
 | sentinel_stall_secs | 30 | gateway-http | `crates/blazar-gateway/src/state.rs:50` in `new` |
-| child_header_timeout_secs | 120 | gateway-http | `crates/blazar-gateway/src/proxy.rs:987` in `child_send`; `crates/blazar-gateway/src/proxy.rs:987` in `child_send` |
-| sdcpp_child_header_timeout_secs | 900 | gateway-http | `crates/blazar-gateway/src/proxy.rs:987` in `child_send`; `crates/blazar-gateway/src/proxy.rs:987` in `child_send` |
+| child_header_timeout_secs | 120 | gateway-http | `crates/blazar-gateway/src/proxy.rs:1037` in `child_send`; `crates/blazar-gateway/src/proxy.rs:1037` in `child_send` |
+| sdcpp_child_header_timeout_secs | 900 | gateway-http | `crates/blazar-gateway/src/proxy.rs:1037` in `child_send`; `crates/blazar-gateway/src/proxy.rs:1037` in `child_send` |
 | sdcpp_cache_mode | None | engine-argv | `crates/blazar-core/src/profile.rs:4313` in `push_sdcpp_tuning` |
 | sdcpp_flash_attention | true | engine-argv | `crates/blazar-core/src/profile.rs:4313` in `push_sdcpp_tuning` |
 | sdcpp_vae_tiling | false | engine-argv | `crates/blazar-core/src/profile.rs:4313` in `push_sdcpp_tuning` |
@@ -238,7 +238,7 @@ token quality are surfaced as drift.
 | control_vectors | Vec::new() | engine-argv + gateway-http | `blazar-core/src/profile.rs:1904` in `the` |
 | control_vectors_scaled | Vec::new() | engine-argv | `blazar-core/src/profile.rs:1908` in `the` |
 | control_vector_layer_range | String::new() | engine-argv | `blazar-core/src/profile.rs:1912` in `the`; `blazar-core/src/profile.rs:1914` in `the` |
-| tensor_preset | String::new() | engine-argv |  |
+| tensor_preset | String::new() | engine-argv | `crates/blazar-core/src/config.rs:5531` in `effective_override_tensor` |
 | pii_scrub | true | gateway-http | `crates/blazar-gateway/src/ollama.rs:113` in `watch`; `crates/blazar-gateway/src/ollama.rs:191` in `why` |
 | video_ffmpeg_dir | String::new() | engine-argv | `blazar-core/src/profile.rs:1945` in `the`; `blazar-core/src/profile.rs:1947` in `the` |
 | video_fps | 0.0 | engine-argv | `blazar-core/src/profile.rs:1949` in `the`; `blazar-core/src/profile.rs:1951` in `the` |
@@ -576,7 +576,7 @@ token quality are surfaced as drift.
 | mcp_access | None | gateway-http | `crates/blazar-gateway/src/keys.rs` in the posture match (`tools`/`catalog`/`off`; unset = tools); `crates/blazar-gateway/src/lib.rs` in `keys_add` (parses `mcp_access` from the request body); `crates/blazar-core/src/config.rs` in `Config::validate` (posture vocabulary check) |
 | mcp_servers | Vec::new() | gateway-http | `crates/blazar-gateway/src/keys.rs` in `mcp_server_permits` (per-key MCP server allowlist; empty = all servers); `crates/blazar-gateway/src/lib.rs` in `keys_add` (parses `mcp_servers` from the request body) |
 | mcp_tools | Vec::new() | gateway-http | `crates/blazar-gateway/src/keys.rs` in `mcp_tool_permits` (per-key MCP tool allowlist, `<server>:<tool>` selectors; empty = all tools of permitted servers); `crates/blazar-gateway/src/lib.rs` in `keys_add` (parses `mcp_tools` from the request body) |
-| tpm | - | gateway-http + cli | `crates/blazar-gateway/src/proxy.rs:1386` in `proxy_request`; `crates/blazar-gateway/src/lib.rs:1095` in `keys_list`; `crates/blazar-cli/src/main.rs:9430` in `doctor_keys`; `crates/blazar-cli/src/main.rs:18203` in `create_cmd` |
+| tpm | - | gateway-http + cli | `crates/blazar-gateway/src/proxy.rs:1436` in `proxy_request`; `crates/blazar-gateway/src/lib.rs:1095` in `keys_list`; `crates/blazar-cli/src/main.rs:9430` in `doctor_keys`; `crates/blazar-cli/src/main.rs:18203` in `create_cmd` |
 | daily_tokens | - | gateway-http + cli | `crates/blazar-gateway/src/ollama.rs:1339` in `chat`; `crates/blazar-gateway/src/ollama.rs:1339` in `chat`; `crates/blazar-cli/src/main.rs:9430` in `doctor_keys`; `crates/blazar-cli/src/main.rs:18203` in `create_cmd` |
 | max_concurrent | - | gateway-http + cli | `crates/blazar-gateway/src/lib.rs:110` in `auth`; `crates/blazar-gateway/src/lib.rs:1095` in `keys_list`; `crates/blazar-cli/src/main.rs:18203` in `create_cmd`; `crates/blazar-cli/src/main.rs:18382` in `keys_cmd` |
 | weight | - | gateway-http | `crates/blazar-gateway/src/lib.rs:110` in `auth`; `crates/blazar-gateway/src/lib.rs:110` in `auth` |
@@ -595,7 +595,7 @@ token quality are surfaced as drift.
 | field | default | lane | consumption site (fn) |
 |---|---|---|---|
 | mode | RoutingMode::Auto | other + gateway-http + engine-argv + runtime/gateway + cli | `crates/blazar-gateway/src/images.rs:1105` in `generations`; `crates/blazar-gateway/src/images.rs:1105` in `generations`; `blazar-core/src/profile.rs:663` in `the`; `blazar-core/src/profile.rs:664` in `the`; `blazar-runtime/src/diffusion.rs:76` in `?`; `blazar-runtime/src/diffusion.rs:116` in `?`; `crates/blazar-cli/src/main.rs:5805` in `routed_engine_lane`; `crates/blazar-cli/src/main.rs:6139` in `lane_state_for` |
-| policy | RoutingPolicy::Quality | other + engine-argv + gateway-http + cli + runtime/gateway | `crates/blazar-core/src/engine_kind.rs:188` in `route_format`; `crates/blazar-core/src/engine_kind.rs:188` in `route_format`; `crates/blazar-core/src/profile.rs:5400` in `compile_sglang`; `crates/blazar-core/src/profile.rs:5400` in `compile_sglang`; `crates/blazar-gateway/src/proxy.rs:2554` in `resolve_serving`; `crates/blazar-cli/src/main.rs:5805` in `routed_engine_lane`; `crates/blazar-cli/src/main.rs:6139` in `lane_state_for`; `crates/blazar-runtime/src/hf.rs:802` in `with_bases`; `crates/blazar-runtime/src/hf.rs:802` in `with_bases` |
+| policy | RoutingPolicy::Quality | other + engine-argv + gateway-http + cli + runtime/gateway | `crates/blazar-core/src/engine_kind.rs:188` in `route_format`; `crates/blazar-core/src/engine_kind.rs:188` in `route_format`; `crates/blazar-core/src/profile.rs:5400` in `compile_sglang`; `crates/blazar-core/src/profile.rs:5400` in `compile_sglang`; `crates/blazar-gateway/src/proxy.rs:2604` in `resolve_serving`; `crates/blazar-cli/src/main.rs:5805` in `routed_engine_lane`; `crates/blazar-cli/src/main.rs:6139` in `lane_state_for`; `crates/blazar-runtime/src/hf.rs:802` in `with_bases`; `crates/blazar-runtime/src/hf.rs:802` in `with_bases` |
 | workload_aware | true | runtime/gateway + cli | `blazar-core/src/routing_policy.rs` in `derive_policy` (evidence gate: false keeps the configured policy verbatim); `crates/blazar-runtime/src/supervisor.rs:6265` in `resolve_routed_engine` (spawn-time derivation from usage_workload rows, 60% dominance + 20-request floor over a 30-day window; supervisor and `blazar plan` share the same derivation so they can never disagree); `crates/blazar-cli/src/main.rs` in `canonical_plan_for` (plan-side derivation feeding serving_lane_typed + ExecutionPlanInputs.policy) |
 
 ## SemanticCacheConfig ([semantic_cache]) - 5 fields, 0 dead
