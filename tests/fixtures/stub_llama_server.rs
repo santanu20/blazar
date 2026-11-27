@@ -26,6 +26,13 @@
 //!                       which models a wedged child (parked, slot idle).
 //!   `STUB_HANG_ONCE_FILE` when set, only the FIRST child to claim this path hangs;
 //!                       respawned children serve the retry (evict-and-retry pins)
+//!   `STUB_DIE_ON`      answer chat/completions whose text contains this marker
+//!                      with a 501 error body, close the listener right after
+//!                      and stay alive for `STUB_DIE_LINGER_MS` (default 600)
+//!                      before exiting 1 - the shape of a real engine whose
+//!                      teardown outlives its socket (crash-window pins)
+//!   `STUB_DIE_ONCE_FILE` when set, only the FIRST child to claim the die
+//!                      marker dies; respawned children serve it
 //!   `STUB_THINK_PASS_FILE` when set, a request that asks the child to think
 //!                       (top-level `enable_thinking` or
 //!                       `chat_template_kwargs.enable_thinking`) is answered
@@ -415,7 +422,18 @@ async fn serve(host: String, port: Option<u16>, alias: String, api_key: Option<S
         .await
         .unwrap_or_else(|e| panic!("stub-llama-server: bind {addr}: {e}"));
     eprintln!("stub-llama-server: listening on {addr} (alias {alias})");
-    axum::serve(listener, app).await.expect("stub server error");
+    // The die marker closes the listener from inside a handler. A watch
+    // channel holds its state, so a signal that lands before serving
+    // starts is still seen. Graceful shutdown drops the listener at once
+    // and lets the in-flight response finish.
+    let mut closing = listener_close_signal().subscribe();
+    let shutdown = async move {
+        let _ = closing.wait_for(|closed| *closed).await;
+    };
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
+        .expect("stub server error");
 }
 
 type AppState = String;
@@ -494,15 +512,16 @@ fn count_tokens(s: &str) -> i64 {
     }
 }
 
-/// Marker matched and one-shot claimed (if configured)? Shared by both hang
-/// markers so the busy and wedged shapes claim identically.
-fn marker_claimed(marker: &str, text: &str) -> bool {
+/// Marker matched and one-shot claimed (if configured)? Shared by the
+/// hang markers and the die marker so every one-shot shape claims
+/// identically. `once_knob` names the env var holding the claim file.
+fn marker_claimed(marker: &str, text: &str, once_knob: &str) -> bool {
     if !text.contains(marker) {
         return false;
     }
     // Claim only when the marker actually hits: an unconditional claim
     // here would let an earlier marker-free request burn the one-shot.
-    let once = match std::env::var("STUB_HANG_ONCE_FILE") {
+    let once = match std::env::var(once_knob) {
         Ok(path) => std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -543,7 +562,7 @@ fn should_hang(text: &str) -> bool {
     let Ok(marker) = std::env::var("STUB_HANG_ON") else {
         return false;
     };
-    marker_claimed(&marker, text)
+    marker_claimed(&marker, text, "STUB_HANG_ONCE_FILE")
 }
 
 /// `STUB_HANG_BUSY_ON`: same park, but the child is healthy - the slot is
@@ -555,12 +574,48 @@ fn should_hang_busy(text: &str) -> bool {
     let Ok(marker) = std::env::var("STUB_HANG_BUSY_ON") else {
         return false;
     };
-    if marker_claimed(&marker, text) {
+    if marker_claimed(&marker, text, "STUB_HANG_ONCE_FILE") {
         SLOT_BUSY.store(true, std::sync::atomic::Ordering::Release);
         true
     } else {
         false
     }
+}
+
+/// Tells `serve` to stop accepting: the listener (and its socket) goes
+/// away while the process is still running.
+static CLOSE_LISTENER: std::sync::OnceLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::OnceLock::new();
+
+fn listener_close_signal() -> &'static tokio::sync::watch::Sender<bool> {
+    CLOSE_LISTENER.get_or_init(|| tokio::sync::watch::Sender::new(false))
+}
+
+/// `STUB_DIE_ON`: the marked request is the last one this child serves.
+/// The listener closes as soon as that response is on the wire, then the
+/// process lingers for `STUB_DIE_LINGER_MS` before exiting 1 - a real
+/// engine dying under GPU teardown closes its socket a good while before
+/// the process is gone, and a supervisor that trusts the last known
+/// state hands that dead endpoint to every request in the window.
+/// `STUB_DIE_ONCE_FILE` keeps the crash to the FIRST child that claims
+/// the marker, so the respawned child serves the retry.
+fn should_die(text: &str) -> bool {
+    let Ok(marker) = std::env::var("STUB_DIE_ON") else {
+        return false;
+    };
+    if !marker_claimed(&marker, text, "STUB_DIE_ONCE_FILE") {
+        return false;
+    }
+    let linger = std::env::var("STUB_DIE_LINGER_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(600);
+    let _ = listener_close_signal().send(true);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(linger));
+        std::process::exit(1);
+    });
+    true
 }
 
 /// Marker-relevant request text (messages joined).
@@ -784,6 +839,23 @@ async fn chat_completions(
         return (
             axum::http::StatusCode::BAD_REQUEST,
             format!("model '{model}' not found"),
+        )
+            .into_response();
+    }
+    // Die marker (crash-window pins): this child closes its listener
+    // after the answer and exits only after the linger - see
+    // `should_die`. The answer is a 501, not a 500: the gateway repairs
+    // engine 500s on the chat lane with a retry of its own, which would
+    // consume the crash window before the test gets to probe it.
+    if should_die(&req_text) {
+        return (
+            axum::http::StatusCode::NOT_IMPLEMENTED,
+            axum::Json(serde_json::json!({
+                "error": {
+                    "message": "stub die marker matched",
+                    "type": "server_error",
+                }
+            })),
         )
             .into_response();
     }

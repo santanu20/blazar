@@ -521,43 +521,49 @@ pub fn affinity_hash_bytes(body: &[u8]) -> Option<PrefixKey> {
     affinity_hash(&serde_json::from_slice::<serde_json::Value>(body).ok()?)
 }
 
+/// Typed fault for a supervision failure: the stable `blazar_code` (which
+/// also fixes the HTTP status) plus the operator-facing message that
+/// names the cause and the remedy. Single source for every lane -
+/// [`supervision_error`] renders it for the model-resolution paths, and
+/// the crash-window retry arms embed it when a lane cannot be revived.
 #[must_use]
-pub fn supervision_error(e: &SupervisionError) -> Response {
+pub fn supervision_fault(e: &SupervisionError) -> (crate::error_codes::BlazarCode, String) {
     use crate::error_codes::BlazarCode as C;
     match e {
-        SupervisionError::ModelNotFound(m) => {
-            openai_error_code(C::ModelNotFound, &format!("no such model: {m}"))
-        }
+        SupervisionError::ModelNotFound(m) => (C::ModelNotFound, format!("no such model: {m}")),
         // Wrong-lane model (safetensors dir on llama.cpp, GGUF on
         // sglang): the message carries the engine-kind remedy.
-        SupervisionError::UnsupportedModel(m) => openai_error_code(C::ModelUnsupportedEngine, m),
-        SupervisionError::ModelLoadTimeout(m) => openai_error_code(
+        SupervisionError::UnsupportedModel(m) => (C::ModelUnsupportedEngine, m.clone()),
+        SupervisionError::ModelLoadTimeout(m) => (
             C::ModelLoadTimeout,
-            &format!("model {m} failed to become healthy (model_load_timeout); check `blazar ps`"),
+            format!("model {m} failed to become healthy (model_load_timeout); check `blazar ps`"),
         ),
-        SupervisionError::CircuitOpen(m) => openai_error_code(
+        SupervisionError::CircuitOpen(m) => (
             C::EngineCircuitOpen,
-            &format!("circuit open for {m}: engine keeps crashing; run `blazar ps --reset`"),
+            format!("circuit open for {m}: engine keeps crashing; run `blazar ps --reset`"),
         ),
-        SupervisionError::AllSlotsBusy => openai_error_code(C::AllSlotsBusy, "all slots busy"),
+        SupervisionError::AllSlotsBusy => (C::AllSlotsBusy, "all slots busy".to_string()),
         // Physically unschedulable load: teaching refusal with numbers,
         // served immediately - queueing this could only burn the caller's
         // two-minute admission budget for a verdict known at entry.
-        SupervisionError::ModelTooLarge(m) => openai_error_code(C::ModelTooLarge, m),
+        SupervisionError::ModelTooLarge(m) => (C::ModelTooLarge, m.clone()),
         // J3 memory floor: the box is exhausted, not broken - 507 until
         // co-resident engines free their memory (the message names them).
-        SupervisionError::InsufficientMemory(m) => openai_error_code(C::InsufficientMemory, m),
-        SupervisionError::EngineCrashed(m) => {
-            openai_error_code(C::EngineCrashed, &format!("engine crashed: {m}"))
-        }
+        SupervisionError::InsufficientMemory(m) => (C::InsufficientMemory, m.clone()),
+        SupervisionError::EngineCrashed(m) => (C::EngineCrashed, format!("engine crashed: {m}")),
         // F1 preflight refusal: the fleet member named in rpc_servers is
         // down - infrastructure-unavailable (503) with a precise code,
         // the remedy stays in the message.
-        SupervisionError::RpcEndpointsUnreachable(m) => {
-            openai_error_code(C::RpcEndpointUnreachable, m)
-        }
-        SupervisionError::Internal(e) => openai_error_code(C::Internal, &format!("{e:#}")),
+        SupervisionError::RpcEndpointsUnreachable(m) => (C::RpcEndpointUnreachable, m.clone()),
+        SupervisionError::Internal(e) => (C::Internal, format!("{e:#}")),
     }
+}
+
+/// OpenAI-shaped rendering of [`supervision_fault`].
+#[must_use]
+pub fn supervision_error(e: &SupervisionError) -> Response {
+    let (code, message) = supervision_fault(e);
+    openai_error_code(code, &message)
 }
 
 /// OpenAI-shaped error body with a PRECISE stable code (typed choke
@@ -611,9 +617,9 @@ pub fn child_auth(rb: reqwest::RequestBuilder, engine: &EngineRef) -> reqwest::R
     clippy::items_after_statements
 )] // one cohesive forwarding path: headers -> sentinel/enforce -> stream
 /// Child-bound send with the crash-window retry the text-lane forward
-/// has: a transport failure means the child died between the health
-/// gate and this send (capacity eviction, warm-up crash under VRAM
-/// pressure). Reap, respawn the EXACT lane detached, retry ONCE
+/// has: a transport failure means the child stopped serving between the
+/// health gate and this send (capacity eviction, warm-up crash under
+/// VRAM pressure). Triage the lane, revive the EXACT lane, retry ONCE
 /// in-band (H16); the circuit breaker inside `ensure_key` bounds
 /// crash-looping. `build` receives the (possibly fresh) engine ref so
 /// bodied/multipart requests are rebuilt per attempt - reqwest
@@ -638,64 +644,107 @@ pub(crate) async fn send_with_child_retry(
     }
     tracing::warn!(
         model = %engine.key,
-        "child send failure ({first}); reaping and retrying once on a respawned lane"
+        "child send failure ({first}); retrying once on the revived lane"
     );
-    state.sup.reap_dead_children().await;
-    // A WEDGED child - process alive, HTTP listener dead (observed
-    // live: transport-refused while the reaper sees the process
-    // running) - survives the reap, and `ensure_key`'s fast path would
-    // hand the retry the SAME dead endpoint. Evict the key outright:
-    // state flips to Evicted, terminate_group (TERM, then KILL) cleans
-    // the process, the map entry drops. A header-stall child is
-    // already gone (`child_send` evicted it synchronously) - this is
-    // the idempotent no-op side of the same guard. An already-reaped
-    // key evicts as a no-op; a healthy replica that took the slot
-    // meanwhile is ptr-guarded and survives.
-    if let Err(e) = state.sup.evict(&engine.key).await {
-        tracing::warn!("failover cleanup evict failed for {}: {e}", engine.key);
-    }
-    match ensure_key_detached(&state.sup, &engine.key).await {
+    // A header-stall child is already gone (`child_send` evicted it
+    // synchronously), so the lane triage finds nothing to settle and
+    // goes straight to the respawn.
+    match respawn_lane(state, &engine.key, &engine.endpoint).await {
         Ok(fresh) => match child_send(state, &fresh, build(&fresh).send()).await {
             Ok(r) => Ok(r),
             Err(e2) => Err(format!(
                 "engine request failed: {first}; retry on respawned child: {e2}"
             )),
         },
-        Err(re) => Err(format!("engine request failed: {first}; respawn: {re:#}")),
+        Err(re) => Err(revive_failure(state, &engine.key, &first, &re).message),
     }
 }
 
-/// Reconnect after a failed child send: reap the dead, then respawn the
-/// exact instance lane. The failing child is already gone by the time
-/// this runs - `child_send` evicts header-stalls synchronously, and
-/// transport errors mean the process died - so this is purely
-/// re-establishment, shared by every in-band retry arm.
+/// Reconnect after a failed child send: triage the exact instance lane
+/// that answered with a transport failure, then hand back a lane that is
+/// known to serve - the same one when its listener still accepts, a
+/// fresh one otherwise. `failed_endpoint` identifies the instance the
+/// caller talked to, so a replica that replaced it meanwhile is never
+/// touched. Requesters that hit the same dead lane join the one triage
+/// and respawn instead of each repeating it. Shared by every in-band
+/// retry arm; detached, because the revival must survive a dropped
+/// request future.
 pub(crate) async fn respawn_lane(
     state: &AppState,
     key: &str,
+    failed_endpoint: &blazar_core::Endpoint,
 ) -> Result<EngineRef, SupervisionError> {
-    state.sup.reap_dead_children().await;
-    ensure_key_detached(&state.sup, key).await
-}
-
-/// Crash-window variant of [`ensure_detached`]: re-ensures the exact
-/// INSTANCE lane that died (`model`, replica `model#N`, projector
-/// `model@vision`) instead of re-resolving the model name, which
-/// auto-routing could hand to a sibling replica. Rides the same detach
-/// contract - the respawn must survive a dropped request future.
-pub(crate) async fn ensure_key_detached(
-    sup: &std::sync::Arc<blazar_runtime::Supervisor>,
-    key: &str,
-) -> Result<EngineRef, SupervisionError> {
-    let sup = std::sync::Arc::clone(sup);
+    let sup = std::sync::Arc::clone(&state.sup);
     let key = key.to_string();
-    tokio::spawn(async move { sup.ensure_key(&key).await })
+    let failed_endpoint = failed_endpoint.clone();
+    tokio::spawn(async move { sup.revive_lane(&key, &failed_endpoint).await })
         .await
         .unwrap_or_else(|e| {
             Err(SupervisionError::Internal(anyhow::anyhow!(
                 "respawn task panicked: {e}"
             )))
         })
+}
+
+/// Why a lane could not be revived after a failed child send: the typed
+/// supervision fault, prefixed with the failure that started the retry.
+/// The code fixes the HTTP status (an engine the host cannot bring back
+/// is unavailable, not a bad gateway). Rendered per API dialect -
+/// `OpenAI` bodies carry `blazar_code`, Ollama bodies carry the status
+/// and the message.
+#[must_use]
+pub(crate) struct ReviveFailure {
+    code: crate::error_codes::BlazarCode,
+    message: String,
+    /// Set only when the circuit breaker refused the respawn: the time
+    /// until it admits the lane again.
+    retry_after: Option<std::time::Duration>,
+}
+
+impl ReviveFailure {
+    #[must_use]
+    pub(crate) fn openai_response(&self) -> Response {
+        let mut response = openai_error_code(self.code, &self.message);
+        self.stamp_retry_after(response.headers_mut());
+        response
+    }
+
+    #[must_use]
+    pub(crate) fn ollama_response(&self) -> Response {
+        let mut response = crate::ollama::api_error(self.code.http(), &self.message);
+        self.stamp_retry_after(response.headers_mut());
+        response
+    }
+
+    fn stamp_retry_after(&self, headers: &mut HeaderMap) {
+        if let Some(wait) = self.retry_after {
+            // Whole seconds, rounded up: never shorter than the window.
+            let secs = wait.as_millis().div_ceil(1000);
+            let value = axum::http::HeaderValue::from_str(&secs.to_string())
+                .expect("a decimal count is a valid header value");
+            headers.insert(axum::http::header::RETRY_AFTER, value);
+        }
+    }
+}
+
+/// Build the fault for a child send (`first`) whose lane could not be
+/// revived (`revive`).
+pub(crate) fn revive_failure(
+    state: &AppState,
+    key: &str,
+    first: &ChildSendError,
+    revive: &SupervisionError,
+) -> ReviveFailure {
+    let (code, cause) = supervision_fault(revive);
+    let retry_after = match revive {
+        SupervisionError::CircuitOpen(_) => state.sup.circuit_remaining(key),
+        _ => None,
+    };
+    ReviveFailure {
+        code,
+        message: format!("engine request failed: {first}; the lane could not be revived: {cause}"),
+        retry_after,
+    }
 }
 
 /// Child-bound send failure classes: transport errors mean the child is
@@ -1544,8 +1593,10 @@ pub async fn proxy_request(
                 s.cancel(); // failed forward never samples
             }
             // Terminal status reflects the dominant failure: a wedged
-            // LIVE child is a gateway timeout (504); a dead child that
-            // could not be revived is a bad gateway (502).
+            // LIVE child is a gateway timeout (504); a child whose retry
+            // failed at the transport layer is a bad gateway (502). A
+            // lane that could not be revived carries its own typed
+            // status instead of this one.
             let terminal = match &e {
                 ChildSendError::HeaderTimeout { evicted: false, .. } => {
                     // Healthy child mid-generation (slot probe said so in
@@ -1571,21 +1622,25 @@ pub async fn proxy_request(
                     StatusCode::BAD_GATEWAY
                 }
             };
-            // The child died in the crash window between the health gate
-            // and this forward. Reap, respawn the exact lane detached,
-            // and retry ONCE in-band - single-shot clients (run
+            // The child stopped serving in the crash window between the
+            // health gate and this forward. Triage the exact lane,
+            // revive it, and retry ONCE in-band - single-shot clients (run
             // --verbose) otherwise eat a 502 for a child they never
-            // got to talk to. The circuit breaker inside `ensure_key`
-            // bounds crash-looping; exactly one retry (H16). A WEDGED
+            // got to talk to. The supervisor settles the lane first: an
+            // exited child is reaped, a child whose listener is gone is
+            // evicted, and requesters that hit the same dead lane join
+            // the one respawn instead of each repeating it. A WEDGED
             // child - process alive, HTTP listener silent - was already
             // evicted synchronously inside `child_send` before this
             // error surfaced; the respawn is guaranteed a fresh lane.
-            match respawn_lane(state, &engine.key).await {
+            // The circuit breaker inside `ensure_key` bounds
+            // crash-looping; exactly one retry (H16).
+            match respawn_lane(state, &engine.key, &engine.endpoint).await {
                 Ok(fresh) => {
                     let fresh_url = format!("{}{fwd_path}", child_base(&fresh.endpoint));
                     tracing::warn!(
                         model,
-                        "proxy {path_query}: child died mid-request; retrying once on respawned lane {}",
+                        "proxy {path_query}: child stopped serving mid-request; retrying once on lane {}",
                         fresh.key
                     );
                     let retry_stamp = sglang_variant_stamp(
@@ -1651,10 +1706,7 @@ pub async fn proxy_request(
                 }
                 Err(re) => {
                     drop(sf); // F31: Drop removes the singleflight entry
-                    return openai_error(
-                        terminal.as_u16(),
-                        &format!("engine request failed: {e}; respawn: {re:#}"),
-                    );
+                    return revive_failure(state, &engine.key, &e, &re).openai_response();
                 }
             }
         }

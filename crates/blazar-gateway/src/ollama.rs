@@ -2976,7 +2976,9 @@ async fn proxy_core_chat(
                             // respawn reaps the dead ones. Exactly one in-band
                             // retry so single-shot clients don't eat the 502/504
                             // for a child they never got to talk to.
-                            match crate::proxy::respawn_lane(state, &engine.key).await {
+                            match crate::proxy::respawn_lane(state, &engine.key, &engine.endpoint)
+                                .await
+                            {
                                 Ok(fresh) => {
                                     let fresh_url = if ollama_compat {
                                         format!("{}/v1/completions", child_base(&fresh.endpoint))
@@ -3016,10 +3018,13 @@ async fn proxy_core_chat(
                                     }
                                 }
                                 Err(re) => {
-                                    return api_error(
-                                        e.status_u16(),
-                                        &format!("engine request failed: {e}; respawn: {re:#}"),
-                                    );
+                                    return crate::proxy::revive_failure(
+                                        state,
+                                        &engine.key,
+                                        &e,
+                                        &re,
+                                    )
+                                    .ollama_response();
                                 }
                             }
                         }
@@ -3250,7 +3255,7 @@ async fn proxy_core_chat(
                 model,
                 "stream upstream failed: {e} - respawning lane, retrying once in-band"
             );
-            match crate::proxy::respawn_lane(state, &engine.key).await {
+            match crate::proxy::respawn_lane(state, &engine.key, &engine.endpoint).await {
                 Ok(fresh) => {
                     let fresh_url = if ollama_compat {
                         format!("{}/v1/completions", child_base(&fresh.endpoint))
@@ -3283,10 +3288,8 @@ async fn proxy_core_chat(
                     }
                 }
                 Err(re) => {
-                    return api_error(
-                        e.status_u16(),
-                        &format!("engine request failed: {e}; respawn: {re:#}"),
-                    );
+                    return crate::proxy::revive_failure(state, &engine.key, &e, &re)
+                        .ollama_response();
                 }
             }
         }

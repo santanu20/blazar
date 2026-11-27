@@ -2896,7 +2896,7 @@ async fn buffered_response_roundtrip(
                     model = %model_name,
                     "responses buffered upstream failed: {e} - respawning lane, retrying once in-band"
                 );
-                match crate::proxy::respawn_lane(state, &engine.key).await {
+                match crate::proxy::respawn_lane(state, &engine.key, &engine.endpoint).await {
                     Ok(fresh) => {
                         let fresh_url =
                             format!("{}/v1/responses", crate::proxy::child_base(&fresh.endpoint));
@@ -2923,10 +2923,8 @@ async fn buffered_response_roundtrip(
                         }
                     }
                     Err(re) => {
-                        return fail(
-                            e.status_u16(),
-                            &format!("engine request failed: {e}; respawn: {re:#}"),
-                        );
+                        return Err(crate::proxy::revive_failure(state, &engine.key, &e, &re)
+                            .openai_response());
                     }
                 }
             }

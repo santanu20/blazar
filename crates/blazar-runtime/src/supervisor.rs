@@ -8892,6 +8892,31 @@ drop them from rpc_servers in config.toml",
         entry.retain(|t| t.elapsed() < self.circuit_window);
     }
 
+    /// Time until the circuit breaker admits `name` again, while it is
+    /// open. The breaker counts the restarts younger than
+    /// `circuit_window`; it closes once all but the newest
+    /// `max_restarts` of them have aged out, so the closing moment is
+    /// set by the newest restart that has to leave the window.
+    /// `None` while the circuit is closed. The gateway turns this into
+    /// `Retry-After`, so a caller waits out the window instead of
+    /// re-hitting a lane that cannot come back yet.
+    #[must_use]
+    pub fn circuit_remaining(&self, name: &str) -> Option<Duration> {
+        let restarts = self.restarts.get(name)?;
+        let now = Instant::now();
+        let mut ages: Vec<Duration> = restarts
+            .iter()
+            .map(|t| now.saturating_duration_since(*t))
+            .filter(|age| *age < self.circuit_window)
+            .collect();
+        if ages.len() <= self.max_restarts {
+            return None;
+        }
+        ages.sort_unstable();
+        let closes_when_gone = ages.get(self.max_restarts)?;
+        Some(self.circuit_window.saturating_sub(*closes_when_gone))
+    }
+
     /// True when no name is mid-teardown - leaked marks would defer
     /// every future spawn of that name (starvation class).
     pub async fn evicting_is_empty(&self) -> bool {
@@ -13578,6 +13603,35 @@ mod routing_tests {
         assert!(sup.triage.get("m").is_none());
         assert!(outcome.is_err());
         kill_all(&[pid]);
+    }
+
+    #[test]
+    fn unit__circuit_remaining__set_by_the_newest_restart_that_must_age_out() {
+        let (sup, _root) = gpu_sup();
+        assert_eq!(sup.circuit_remaining("m"), None, "no restarts: closed");
+
+        let now = Instant::now();
+        let ago = |secs: u64| {
+            now.checked_sub(Duration::from_secs(secs))
+                .expect("a minute ago is representable")
+        };
+        // max_restarts is 3: three young restarts keep the circuit closed.
+        sup.restarts
+            .insert("m".to_string(), vec![ago(50), ago(20), ago(5)]);
+        assert_eq!(sup.circuit_remaining("m"), None);
+
+        // Five restarts open it. The two oldest have to leave the 60 s
+        // window; it closes when the younger of the two (40 s old) ages
+        // out, i.e. 20 s from now.
+        sup.restarts.insert(
+            "m".to_string(),
+            vec![ago(50), ago(40), ago(20), ago(10), ago(1)],
+        );
+        let remaining = sup.circuit_remaining("m").expect("circuit is open");
+        assert!(
+            remaining > Duration::from_secs(19) && remaining < Duration::from_secs(21),
+            "remaining {remaining:?}"
+        );
     }
 
     /// F3 observability: the ps row must carry the child's OWN slot shape
