@@ -402,6 +402,17 @@ async fn serve(host: String, port: Option<u16>, alias: String, api_key: Option<S
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .unwrap_or_else(|e| panic!("stub-llama-server: bind {addr}: {e}"));
+    // Port report for the test harness: with `--port 0` the OS picked
+    // the port, so the parent cannot know it. Writing the bound port
+    // to `$STUB_PORT_FILE` closes the pre-bind race where a harness
+    // drops its own ephemeral listener and another concurrent test
+    // steals the port in the gap. Written AFTER the bind succeeds, so
+    // a present file always means THIS child owns the port inside.
+    if let Ok(path) = std::env::var("STUB_PORT_FILE") {
+        let bound = listener.local_addr().expect("local addr").port();
+        std::fs::write(&path, bound.to_string())
+            .unwrap_or_else(|e| panic!("stub-llama-server: write {path}: {e}"));
+    }
     eprintln!("stub-llama-server: listening on {addr} (alias {alias})");
     axum::serve(listener, app).await.expect("stub server error");
 }

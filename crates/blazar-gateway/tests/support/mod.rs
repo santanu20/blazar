@@ -243,27 +243,56 @@ pub async fn spawn_remote_stub() -> RemoteStub {
 /// Same stub with a chosen `--alias` - lets one test run two stubs
 /// serving DIFFERENT model names (pool-member identity tests).
 pub async fn spawn_remote_stub_as(alias: &str) -> RemoteStub {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let child = tokio::process::Command::new(find_stub())
+    // Race-free port handoff: the stub binds `--port 0` (OS picks) and
+    // writes the bound port to $STUB_PORT_FILE only AFTER its listener
+    // exists, so a present report always means THIS child owns the
+    // port. The old dance (bind 0, read port, drop listener, spawn the
+    // child onto that port) left the port unowned for a window that
+    // other tests spawning stubs concurrently could steal: our child
+    // died of EADDRINUSE with its panic nulled, readiness polled the
+    // thief's /health, and the first forwarded post failed.
+    let port_dir = std::env::temp_dir().join(format!(
+        "blazar-stub-port-{}-{}",
+        std::process::id(),
+        alias.replace('/', "_")
+    ));
+    std::fs::create_dir_all(&port_dir).expect("stub port dir");
+    let port_path = port_dir.join("port");
+    let mut child = tokio::process::Command::new(find_stub())
         .args([
             "--host",
             "127.0.0.1",
             "--port",
-            &port.to_string(),
+            "0",
             "--alias",
             alias,
             "-m",
             "/dev/null",
         ])
+        .env("STUB_PORT_FILE", &port_path)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .expect("spawn remote stub");
+    // The port report lands after the bind succeeds; a child that dies
+    // first can never report - surface the exit instead of stalling.
+    let mut port = None;
+    for _ in 0..1000 {
+        if let Ok(text) = std::fs::read_to_string(&port_path)
+            && let Ok(p) = text.trim().parse::<u16>()
+        {
+            port = Some(p);
+            break;
+        }
+        if let Some(status) = child.try_wait().expect("stub child poll") {
+            panic!("remote stub exited before binding: {status}");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = std::fs::remove_file(&port_path);
+    let _ = std::fs::remove_dir(&port_dir);
+    let port = port.unwrap_or_else(|| panic!("remote stub never reported its port"));
     let base = format!("http://127.0.0.1:{port}");
     for _ in 0..100 {
         if {
@@ -277,6 +306,9 @@ pub async fn spawn_remote_stub_as(alias: &str) -> RemoteStub {
         .is_ok_and(|r| r.status().is_success())
         {
             return RemoteStub { base, child };
+        }
+        if let Some(status) = child.try_wait().expect("stub child poll") {
+            panic!("remote stub exited after binding: {status}");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
