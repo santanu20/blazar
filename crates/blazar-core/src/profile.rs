@@ -675,16 +675,51 @@ pub fn compile(input: &ProfileInput<'_>, tuning: &TuningOverrides) -> Result<Pro
                 ));
             }
         } else if demand > vram_bytes {
-            // Relocatable posture: the engine moves the over-subscribed
-            // pool slice to host instead of dying at context creation -
-            // keep the auto-fit ctx (host relocation, not an OOM bet).
-            tracing::info!(
-                model = input.model_name,
-                "profile: unified KV pool {} MiB exceeds the {} MiB VRAM - engine \
-                     relocates the overflow to host (--no-kv-offload available, not disabled)",
-                mib(demand),
-                mib(vram_bytes)
-            );
+            // Relocatable posture: the engine would move the
+            // over-subscribed pool slice to host instead of dying at
+            // context creation. Live 9B receipts (2026-11-27, 8 GiB
+            // 4070, sensenova-loop-9b + qwen3.5-9b campaign): a
+            // spawned shape that relocates decodes at 3.1 t/s where
+            // the resident-KV shape on the same box, seconds apart,
+            // held 22.6 - relocation buys capacity at ~7x per-token
+            // latency and loses at every concurrency. The b11202
+            // over-subscription receipt (+64% t/s) never entered this
+            // arm: its pool stayed on-device (+208 MiB over the
+            // half-shaped spawn). So the AUTO tier shrinks to the
+            // resident shape exactly like the non-relocatable lane;
+            // relocation stays reachable only by PINNING ctx (the
+            // sovereign path above judges it deliberately).
+            let per_ctx = kv / u64::from(rs.total_ctx);
+            let fit = (vram_bytes / 100 * 85).saturating_sub(input.model_bytes) / per_ctx.max(1);
+            let new_ctx = u32::try_from(fit).unwrap_or(u32::MAX) & !255;
+            if new_ctx >= AUTOFIT_CTX_FLOOR && new_ctx < rs.total_ctx {
+                let per_slot = (new_ctx / rs.slots).max(1);
+                warnings.push(format!(
+                    "unified KV pool fit: ctx {} -> {} - relocating the overflow to \
+                             host would collapse decode ~7x on a 9B-class model (live \
+                             receipt 2026-11-27: 3.1 t/s relocated vs 22.6 resident, same \
+                             8 GiB card); pin ctx to force host relocation",
+                    rs.total_ctx, new_ctx
+                ));
+                // Same (per_slot, slots) pair resolve_slots uses, so
+                // the SlotsCtxAutoFit event stays truthful.
+                rs.autofit = Some((per_slot, rs.slots));
+                rs.total_ctx = new_ctx;
+                rs.per_slot_ctx = per_slot;
+            } else {
+                // Even the ctx floor cannot host the pool - the spawn
+                // keeps the oversized shape and the engine relocates.
+                // Say so plainly: this is the one auto-tier shape
+                // whose decode will crawl, with the levers that move
+                // it (a smaller pool grade, or a smaller model).
+                warnings.push(format!(
+                    "unified KV pool cannot fit the {} MiB VRAM even at the ctx floor \
+                             {AUTOFIT_CTX_FLOOR}: the overflow relocates to host and decode \
+                             will slow - pull a smaller quant (blazar fit) or set \
+                             cache_type = \"q8_0\" (pin ctx to accept relocation)",
+                    mib(vram_bytes)
+                ));
+            }
         }
     }
     let slots = rs.slots;
@@ -15996,6 +16031,96 @@ mod tests {
             p4.argv.windows(2).any(|w| w == ["-np", "3"]),
             "{:?}",
             p4.argv
+        );
+    }
+
+    #[test]
+    fn unit__relocatable_pool__auto_tier_shrinks_to_the_resident_shape() {
+        // Same 8 GiB geometry as the host-budget receipt above, but with
+        // the KV grade PINNED to f16 so the capacity ladder cannot demote
+        // the pool out of the overflow: weights 5366 MiB + 8 slots x 448
+        // MiB = 8950 MiB demand against 8192 MiB. The relocatable posture
+        // used to keep that 65536-ctx shape and let the engine spill the
+        // pool to host - live 2026-11-27 9B receipts measured that spawn
+        // at 3.1 t/s against 22.6 for the resident shape. The auto tier
+        // now takes the walk-down its non-relocatable sibling always took.
+        let g = GgufMeta {
+            base_model_id: None,
+            file_type: None,
+            context_length: Some(262_144),
+            ..meta()
+        };
+        let hw = gpu_hw(8_192, 15_900, 8);
+        let cfg = Config {
+            default_ctx: 8_192,
+            cache_ram_mb: 4_608,
+            cache_type: "f16".into(),
+            ..Config::default()
+        };
+        let inp = ProfileInput {
+            model_bytes: 5_366 * MIB,
+            ..input(&g, &hw, &cfg, &ALL_FLAGS).clone()
+        };
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        // Slots are the host budget's call (unchanged); only the pool
+        // shrinks: (0.85 x 8192 - 5366) MiB over 57344 B/token, 256-aligned.
+        assert!(p.argv.windows(2).any(|w| w == ["-np", "8"]), "{:?}", p.argv);
+        assert!(
+            p.argv.windows(2).any(|w| w == ["--ctx-size", "29184"]),
+            "{:?}",
+            p.argv
+        );
+        assert!(
+            p.warnings
+                .iter()
+                .any(|w| w.contains("unified KV pool fit: ctx 65536 -> 29184")
+                    && w.contains("collapse decode")
+                    && w.contains("pin ctx to force host relocation")),
+            "{:?}",
+            p.warnings
+        );
+        // f16 stays pinned - the shrink, not a grade demotion, bought fit.
+        assert!(!p.argv.contains(&"--cache-type-k".to_string()));
+
+        // Weights so close to the card that even the 4096 ctx floor
+        // cannot host the pool: the shape is kept and the warning names
+        // the real levers instead of pretending the fit is fine.
+        let inp_heavy = ProfileInput {
+            model_bytes: 6_800 * MIB,
+            ..inp.clone()
+        };
+        let p2 = compile(&inp_heavy, &TuningOverrides::default()).unwrap();
+        assert!(
+            p2.argv.windows(2).any(|w| w == ["--ctx-size", "65536"]),
+            "{:?}",
+            p2.argv
+        );
+        assert!(
+            p2.warnings.iter().any(|w| w.contains(
+                "unified KV pool cannot fit the 8192 MiB VRAM even at the ctx floor 4096: \
+                 the overflow relocates to host and decode will slow"
+            ) && w.contains("blazar fit")),
+            "{:?}",
+            p2.warnings
+        );
+        assert!(
+            !p2.warnings
+                .iter()
+                .any(|w| w.contains("unified KV pool fit:")),
+            "{:?}",
+            p2.warnings
+        );
+
+        // A pinned ctx is sovereign: it is never silently shrunk, so the
+        // same overflow is a refusal that names its levers instead.
+        let pinned = TuningOverrides {
+            ctx: Some(65_536),
+            ..TuningOverrides::default()
+        };
+        let refused = compile(&inp, &pinned).expect_err("pinned ctx must refuse, not shrink");
+        assert!(
+            refused.contains("pinned num_ctx 65536 cannot fit the GPU"),
+            "{refused}"
         );
     }
 
