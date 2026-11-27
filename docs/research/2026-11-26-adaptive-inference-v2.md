@@ -71,11 +71,19 @@ Three principles drive the v2 design:
      self-correction analog: feedback from the same model reinforces its
      own bias). The vote now fires only while the answer is failing; a
      passing first answer is final at one call.
-   - *A non-answer retry re-asks with the reasoning mode off.* When the
-     failure is an objective non-answer, the repair round carries
-     `chat_template_kwargs.thinking = false` on thinking-capable models: the
-     ramble that ate the first budget must not eat the second too. A caller
-     who already stated a `thinking` preference is never overridden.
+    - *A non-answer retry re-asks with the reasoning mode off.* When the
+      failure is an objective non-answer, the repair round switches the
+      model's thinking off: the ramble that ate the first budget must not eat
+      the second too. The switch is a chat-template variable, and templates
+      name it differently (`enable_thinking` for Qwen 3, `thinking` elsewhere),
+      so the gateway states the variables the model's own template reads,
+      resolved from the model file under the existing template-verdict cache.
+      A caller who already stated a toggle is never overridden, a template
+      with no switch gets a plain re-ask, and a remote retry is a plain
+      re-ask (`chat_template_kwargs` is not an OpenAI field).
+    - *Only a stream that never answered is repaired.* Tokens the caller has
+      already received are rendered on their side; a stream that showed part
+      of an answer and then hit the cap is released byte-identical, unrepaired.
 - **Budget discipline:** sample count can be cut with early stopping at equal
   accuracy (arXiv 2401.10480); vote accuracy is not monotonic in the number of
   calls (arXiv 2403.02419); compute-optimal strategy choice depends on request

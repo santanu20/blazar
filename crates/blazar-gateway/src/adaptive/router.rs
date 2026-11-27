@@ -173,6 +173,9 @@ pub struct ModelCapabilities {
     pub can_call_tools: bool,
     /// Tokens one prompt may occupy, when known.
     pub usable_context_tokens: Option<u64>,
+    /// The toggle variables the model's own chat template reads to turn
+    /// thinking off, in the vocabulary the template defines.
+    pub thinking_toggles: &'static [&'static str],
 }
 
 /// Everything the router needs for one request.
@@ -433,6 +436,7 @@ mod tests {
                 can_think: true,
                 can_call_tools: true,
                 usable_context_tokens: Some(1_000),
+                thinking_toggles: &[],
             },
             headroom: idle_headroom(),
             learned: None,

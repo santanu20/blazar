@@ -90,6 +90,9 @@ pub(crate) struct RecoverArm {
     /// The Direct-only pre-answer plan: its budget bounds the repair
     /// round, its reasons and source ride the receipt.
     pub(crate) plan: RoutePlan,
+    /// The toggle variables the model's chat template reads to turn
+    /// thinking off; the retry of a non-answer states them.
+    pub(crate) toggles: &'static [&'static str],
 }
 
 /// Wrap a streaming response with tail recovery. Responses that are not
@@ -419,6 +422,15 @@ async fn judge_and_repair(
         forwarder.release().await;
         return TailOutcome::Passed;
     }
+    // Whatever already streamed is rendered on the caller's side. A
+    // truncated answer that showed content cannot be repaired without
+    // stitching two answers together, so it is delivered exactly as the
+    // lane produced it. Only a stream that never showed an answer token
+    // is recoverable.
+    if !forwarder.answer.content.is_empty() {
+        forwarder.release().await;
+        return TailOutcome::Passed;
+    }
     if !arm.state.cfg().adaptive.repair || arm.plan.budget.max_calls < 2 {
         forwarder.release().await;
         return TailOutcome::Unrepaired;
@@ -446,7 +458,7 @@ async fn judge_and_repair(
         &forwarder.answer.content,
         forwarder.answer.finish.as_deref(),
     ) {
-        controller::retry_without_thinking(&mut repair_request);
+        controller::retry_without_thinking(&mut repair_request, arm.toggles);
     }
 
     match repair_round(arm, &repair_request, started).await {

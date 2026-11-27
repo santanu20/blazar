@@ -53,6 +53,9 @@ fn local(state: &Arc<AppState>, model: &str) -> ModelCapabilities {
         can_think,
         can_call_tools,
         usable_context_tokens,
+        thinking_toggles: row
+            .as_ref()
+            .map_or(&[], crate::ollama::template_thinking_toggles_cached),
     }
 }
 
@@ -65,7 +68,10 @@ fn local(state: &Arc<AppState>, model: &str) -> ModelCapabilities {
 /// that the remote's models do call tools. The usable context is read
 /// only from an explicit per-model override: an unpinned remote's real
 /// window is unknowable, and the global default would be a guess the
-/// estimate path could decompose a servable request on.
+/// estimate path could decompose a servable request on. No template
+/// toggle is stated either: `chat_template_kwargs` is not an `OpenAI`
+/// field, and a strict provider would reject the whole request for it,
+/// so a remote retry is a plain re-ask.
 fn remote(config: &blazar_core::Config, model: &str) -> ModelCapabilities {
     let usable_context_tokens = config
         .model_overrides
@@ -76,6 +82,7 @@ fn remote(config: &blazar_core::Config, model: &str) -> ModelCapabilities {
         can_think: false,
         can_call_tools: true,
         usable_context_tokens,
+        thinking_toggles: &[],
     }
 }
 

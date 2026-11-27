@@ -988,6 +988,9 @@ pub async fn openai_proxy(
                         request,
                         budget_ceilings,
                     ),
+                    // chat_template_kwargs is not an OpenAI field: a remote
+                    // retry is a plain re-ask.
+                    toggles: &[],
                 };
                 let forwarded = crate::remotes::forward_with_health(
                     &state,
@@ -1441,6 +1444,8 @@ pub async fn openai_proxy(
                     v,
                     budget_ceilings,
                 ),
+                toggles: crate::adaptive::capabilities::resolve(&state, &model_name)
+                    .thinking_toggles,
             });
         }
         if adaptive_enters || sel.is_some() {

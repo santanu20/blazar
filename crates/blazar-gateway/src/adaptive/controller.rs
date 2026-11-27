@@ -1151,7 +1151,7 @@ pub(crate) async fn run(
                     .pointer("/choices/0/finish_reason")
                     .and_then(Value::as_str);
                 if checks::is_non_answer(failed_answer, failed_finish) {
-                    retry_without_thinking(&mut repair_request);
+                    retry_without_thinking(&mut repair_request, capabilities.thinking_toggles);
                 }
                 let revised = match round_within(transport, &repair_request, deadline).await {
                     Round::Response(response) => response,
@@ -2019,22 +2019,26 @@ pub(crate) fn append_revision_prompt(
 /// Qwen3-class thinking models can ramble through the whole completion
 /// budget and never reach an answer. A retry of that failure re-asks
 /// the question with the chat template's thinking mode off, so the
-/// budget goes to the answer instead. The flag is a template variable
-/// (models without a thinking mode ignore it) and an explicit
-/// `chat_template_kwargs.thinking` in the caller's request wins: the
+/// budget goes to the answer instead. The switch is a template variable
+/// and its name is the template's own (`enable_thinking` for Qwen3,
+/// `thinking` elsewhere): `toggles` lists the names the model's template
+/// reads, so nothing is stated for a template with no switch, and an
+/// explicit value the caller already stated for a toggle wins: the
 /// gateway never overrides a stated preference.
-pub(crate) fn retry_without_thinking(request: &mut Value) {
+pub(crate) fn retry_without_thinking(request: &mut Value, toggles: &'static [&'static str]) {
     let Some(body) = request.as_object_mut() else {
         return;
     };
-    let kwargs = body
-        .entry("chat_template_kwargs")
-        .or_insert_with(|| serde_json::json!({}));
-    if kwargs.get("thinking").is_some() {
-        return;
-    }
-    if let Some(object) = kwargs.as_object_mut() {
-        object.insert("thinking".into(), serde_json::json!(false));
+    for toggle in toggles {
+        let kwargs = body
+            .entry("chat_template_kwargs")
+            .or_insert_with(|| serde_json::json!({}));
+        if kwargs.get(*toggle).is_some() {
+            continue;
+        }
+        if let Some(object) = kwargs.as_object_mut() {
+            object.insert((*toggle).into(), serde_json::json!(false));
+        }
     }
 }
 
@@ -2528,24 +2532,48 @@ pub(crate) mod tests {
 
     #[test]
     fn unit__retry_without_thinking__re_asks_a_non_answer_with_the_reasoning_mode_off() {
+        // Only the toggle the template reads is stated, by the template's
+        // own name for it.
         let mut request = json!({"messages": [{"role": "user", "content": "hi"}]});
-        retry_without_thinking(&mut request);
+        retry_without_thinking(&mut request, &["enable_thinking"]);
         assert_eq!(
-            request.pointer("/chat_template_kwargs/thinking"),
+            request.pointer("/chat_template_kwargs/enable_thinking"),
+            Some(&json!(false))
+        );
+        assert_eq!(request.pointer("/chat_template_kwargs/thinking"), None);
+
+        // Every toggle the template reads is switched off.
+        let mut both = json!({"messages": []});
+        retry_without_thinking(&mut both, &["enable_thinking", "thinking"]);
+        assert_eq!(
+            both.pointer("/chat_template_kwargs/enable_thinking"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            both.pointer("/chat_template_kwargs/thinking"),
             Some(&json!(false))
         );
 
-        // A caller-stated preference is never overridden.
+        // A template with no switch states nothing: there is nothing to turn off.
+        let mut plain = json!({"messages": []});
+        retry_without_thinking(&mut plain, &[]);
+        assert_eq!(plain.get("chat_template_kwargs"), None);
+
+        // A caller-stated preference is never overridden, toggle by toggle.
         let mut explicit = json!({"chat_template_kwargs": {"thinking": true}});
-        retry_without_thinking(&mut explicit);
+        retry_without_thinking(&mut explicit, &["enable_thinking", "thinking"]);
         assert_eq!(
             explicit.pointer("/chat_template_kwargs/thinking"),
             Some(&json!(true))
         );
+        assert_eq!(
+            explicit.pointer("/chat_template_kwargs/enable_thinking"),
+            Some(&json!(false))
+        );
 
         // Sibling template arguments survive the insertion.
         let mut siblings = json!({"chat_template_kwargs": {"reasoning": "brief"}});
-        retry_without_thinking(&mut siblings);
+        retry_without_thinking(&mut siblings, &["thinking"]);
         assert_eq!(
             siblings.pointer("/chat_template_kwargs/reasoning"),
             Some(&json!("brief"))
@@ -2557,7 +2585,7 @@ pub(crate) mod tests {
 
         // A non-object kwargs block is left untouched rather than overwritten.
         let mut malformed = json!({"chat_template_kwargs": "enabled"});
-        retry_without_thinking(&mut malformed);
+        retry_without_thinking(&mut malformed, &["thinking"]);
         assert_eq!(malformed["chat_template_kwargs"], json!("enabled"));
     }
 
@@ -2778,6 +2806,7 @@ pub(crate) mod tests {
                 can_think: false,
                 can_call_tools: false,
                 usable_context_tokens: None,
+                thinking_toggles: &[],
             },
             headroom: super::router::headroom::Headroom {
                 slot_headroom: 4,

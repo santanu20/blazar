@@ -96,6 +96,28 @@ impl Reply {
             park: None,
         }
     }
+
+    /// A stream that showed part of an answer and then ran out of tokens:
+    /// what the caller saw is rendered, so the tail is not repairable.
+    fn truncated_stream(shown: &str) -> Self {
+        let frame = |delta: &str, finish: &str| {
+            format!(
+                "{{\"id\":\"chatcmpl-scripted\",\"object\":\"chat.completion.chunk\",\
+                 \"created\":1,\"model\":\"m1\",\"choices\":[{{\"index\":0,\
+                 \"delta\":{delta},\"finish_reason\":{finish}}}]}}"
+            )
+        };
+        Self {
+            status: "200 OK",
+            body: format!(
+                "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                frame("{\"role\":\"assistant\"}", "null"),
+                frame(&json!({"content": shown}).to_string(), "null"),
+                frame("{}", "\"length\""),
+            ),
+            park: None,
+        }
+    }
 }
 
 /// A scripted OpenAI-compatible (or evaluator) HTTP server: every POST
@@ -783,9 +805,9 @@ async fn e2e__deep_consensus_plurality_replaces_the_first_answer() {
         outcome.receipt
     );
     assert_eq!(
-        remote.request(1).pointer("/chat_template_kwargs/thinking"),
-        Some(&json!(false)),
-        "the buffered retry of a non-answer re-asks with the reasoning mode off"
+        remote.request(1).pointer("/chat_template_kwargs"),
+        None,
+        "a remote retry is a plain re-ask: no template toggle is invented"
     );
 }
 
@@ -1423,10 +1445,43 @@ async fn e2e__streaming_auto_repairs_a_rambling_first_attempt_in_the_tail() {
         "the repair quotes the failed check: {repair_prompt}"
     );
     assert_eq!(
-        repair_round.pointer("/chat_template_kwargs/thinking"),
-        Some(&json!(false)),
-        "the retry of a non-answer re-asks with the reasoning mode off"
+        repair_round.pointer("/chat_template_kwargs"),
+        None,
+        "a remote retry is a plain re-ask: no template toggle is invented"
     );
+}
+
+/// 14b. A stream that showed part of an answer before it ran out of tokens
+/// is the caller's to keep: the gateway releases the held tail untouched,
+/// spends nothing on a repair, and leaves no receipt behind.
+#[tokio::test]
+async fn e2e__streaming_auto_releases_a_partially_shown_answer_untouched() {
+    let remote = spawn_scripted(vec![Reply::truncated_stream("1"), Reply::completion("111")]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let mut request = plain_request("37 * 3 = ?");
+    request["stream"] = json!(true);
+    let out = chat_stream(&ts.base, &request, &[("x-blazar-adaptive", "auto")]).await;
+
+    assert_eq!(out.status, 200);
+    assert_eq!(out.content_type, "text/event-stream");
+    assert_eq!(
+        out.content(),
+        "1",
+        "the shown tokens are what the caller keeps"
+    );
+    assert!(
+        out.raw.contains("\"finish_reason\":\"length\""),
+        "the original terminal frame is released: {}",
+        out.raw
+    );
+    assert!(
+        !out.raw.contains("x-blazar-adaptive-result"),
+        "an untouched tail leaves no receipt: {}",
+        out.raw
+    );
+    assert_eq!(out.events.last().map(String::as_str), Some("[DONE]"));
+    assert_eq!(remote.calls(), 1, "a shown answer is never repaired");
 }
 
 /// 15. A streaming request that needs repair: two upstream calls, both

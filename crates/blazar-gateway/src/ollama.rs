@@ -2273,6 +2273,41 @@ pub(crate) struct TemplateVerdicts {
     pub(crate) thinks: bool,
     /// The template renders tool definitions and tool-call turns.
     pub(crate) calls_tools: bool,
+    /// The toggle variables the template itself reads to turn thinking
+    /// off, in the order the template mentions them. A template that
+    /// always thinks (bare `<think>` tags, no switch) has none.
+    pub(crate) toggles: &'static [&'static str],
+}
+
+/// The toggle variables `template` mentions as whole words, mapped onto
+/// the static tables so the verdict stays `Copy`. `enable_thinking`
+/// never counts as a mention of `thinking`: the boundary rule rejects
+/// the underscore that precedes the suffix.
+fn template_thinking_toggles(template: &str) -> &'static [&'static str] {
+    const NONE: &[&str] = &[];
+    const ENABLE_THINKING: &[&str] = &["enable_thinking"];
+    const THINKING: &[&str] = &["thinking"];
+    const BOTH: &[&str] = &["enable_thinking", "thinking"];
+    match (
+        mentions_variable(template, "enable_thinking"),
+        mentions_variable(template, "thinking"),
+    ) {
+        (true, true) => BOTH,
+        (true, false) => ENABLE_THINKING,
+        (false, true) => THINKING,
+        (false, false) => NONE,
+    }
+}
+
+/// Whether `template` mentions `name` as a whole identifier: every
+/// neighbour of the match must be outside `[A-Za-z0-9_]`.
+fn mentions_variable(template: &str, name: &str) -> bool {
+    template.match_indices(name).any(|(at, _)| {
+        let before = template[..at].chars().next_back();
+        let after = template[at + name.len()..].chars().next();
+        let word_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        !before.is_some_and(word_char) && !after.is_some_and(word_char)
+    })
 }
 
 /// Cached verdicts for a model row, `None` when the probe cannot be
@@ -2315,9 +2350,19 @@ fn template_verdicts_cached(row: &blazar_core::ModelRow) -> Option<TemplateVerdi
     let verdicts = TemplateVerdicts {
         thinks: template_supports_thinking(&template),
         calls_tools: crate::sentinel::template_has_tools(&template),
+        toggles: template_thinking_toggles(&template),
     };
     cache.insert(key, (meta.len(), mtime, verdicts));
     Some(verdicts)
+}
+
+/// The thinking toggles the model's own template reads, `None` when the
+/// probe cannot be read. A retry that must switch thinking off states
+/// these names; a template without a switch has nothing to state.
+pub(crate) fn template_thinking_toggles_cached(
+    row: &blazar_core::ModelRow,
+) -> &'static [&'static str] {
+    template_verdicts_cached(row).map_or(&[], |verdicts| verdicts.toggles)
 }
 
 /// Thinking-support gate (fail-open: an unreadable probe reads as
@@ -5578,6 +5623,28 @@ mod tests {
             "You are a helpful assistant.<|im_end|>"
         ));
         assert!(!template_supports_thinking(""));
+    }
+
+    #[test]
+    fn unit__template_thinking_toggles__names_the_variables_the_template_reads() {
+        assert_eq!(
+            template_thinking_toggles("{%- if enable_thinking -%}<think>"),
+            &["enable_thinking"]
+        );
+        assert_eq!(
+            template_thinking_toggles("{% if thinking %}<think>{% endif %}"),
+            &["thinking"]
+        );
+        assert_eq!(template_thinking_toggles("<think>"), &[] as &[&str]);
+        assert_eq!(
+            template_thinking_toggles("{% if enable_thinking %}{% if thinking %}"),
+            &["enable_thinking", "thinking"]
+        );
+        assert_eq!(
+            template_thinking_toggles("{{ enable_thinking_label }}"),
+            &[] as &[&str],
+            "a longer identifier is not a mention of the toggle"
+        );
     }
 
     #[test]
