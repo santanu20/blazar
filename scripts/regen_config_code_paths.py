@@ -14,7 +14,12 @@ to the current line of the cited function:
   is rewritten too;
 - non-resolvable anchors (generator artifacts such as `` the `` or
   `` ? ``, or deleted functions) are left untouched and reported, so
-  the output stays honest about what it could not prove.
+  the output stays honest about what it could not prove;
+- citations of test functions (`` unit__ `` / `` integration__ `` /
+  `` e2e__ `` prefixed names) are removed: a test exercises a key, it does not read
+  it at runtime, so it is not a consumption site. Rows whose every
+  citation was a test function are listed after the run - they are the
+  knobs with no proven runtime reader.
 
 Idempotent; front matter, prose, tables' field/lane columns, and any
 hand-written notes are preserved byte-for-byte. Exit code is 0 even
@@ -35,6 +40,12 @@ DOC = REPO / "docs" / "config-code-paths.md"
 CITE = re.compile(r"`(?P<path>[^`\s]+\.rs):(?P<line>\d+)` in `(?P<fn>[^`]+)`")
 FN = r"^\s*(?:pub(?:\(crate\))? )?(?:async )?(?:unsafe )?fn {name}\b"
 JUNK_ANCHORS = {"the", "?", "", "a", "it"}
+# A test function exercises a key, it does not read it at runtime: citing
+# one as a consumption site makes dead knobs look alive.
+TEST_FN = re.compile(r"^(?:unit|integration|e2e)__")
+TEST_CITE = re.compile(
+    r"(?:; )?`[^`\s]+\.rs:\d+` in `(?:unit|integration|e2e)_[^`]+`(?: \([^)]*\))?"
+)
 STAMP = re.compile(r"Generated \d{4}-\d{2}-\d{2} against working tree `[^`]+`")
 
 
@@ -93,7 +104,14 @@ def main() -> int:
 
     # (path-as-cited, fn) -> resolved (repo-relative path, line)
     cache: dict[tuple[str, str], tuple[str, int] | None] = {}
-    stats = {"updated": 0, "moved": 0, "junk": 0, "unresolved": 0, "unchanged": 0}
+    stats = {
+        "updated": 0,
+        "moved": 0,
+        "junk": 0,
+        "unresolved": 0,
+        "unchanged": 0,
+        "test_fn": 0,
+    }
 
     def resolve(cited_path: str, fn: str) -> tuple[str, int] | None:
         key = (cited_path, fn)
@@ -135,7 +153,38 @@ def main() -> int:
             stats["unchanged"] += 1
         return f"`{new_rel}:{new_line}` in `{fn}`"
 
+    def drop_test(m: re.Match) -> str:
+        stats["test_fn"] += 1
+        return ""
+
     new_text = CITE.sub(sub, text)
+    # Test-function citations are removed after the re-anchor pass so the
+    # counts above stay comparable with earlier runs; the removal itself
+    # needs the separator surgery below.
+    new_text = TEST_CITE.sub(drop_test, new_text)
+
+    def tidy_separators(m: re.Match) -> str:
+        cell = re.sub(r";\s*;", ";", m.group(0))
+        cell = re.sub(r"\|\s*;\s", "| ", cell)
+        cell = re.sub(r";\s*\|", " |", cell)
+        return cell
+
+    new_text = re.sub(r"^\|.*\|$", tidy_separators, new_text, flags=re.MULTILINE)
+
+    # Rows left without a single citation say so out loud: they are the
+    # knobs no runtime reader has been proven for.
+    test_only: list[str] = []
+    for line in new_text.splitlines():
+        if not line.startswith("|") or line.startswith("|---"):
+            continue
+        cells = line.split("|")
+        if len(cells) >= 5 and not cells[4].strip().strip("`"):
+            test_only.append(cells[1].strip())
+    if test_only:
+        print(
+            "fields with no runtime citation left "
+            f"({len(test_only)}): {', '.join(sorted(set(test_only)))}"
+        )
     import datetime
 
     stamp = f"Generated {datetime.date.today().isoformat()} against working tree `regen via scripts/regen_config_code_paths.py`"
