@@ -35,6 +35,10 @@ const TRUNCATION_MARKER: &str = "\n[truncated]";
 const EXTRACT_MAX_TOKENS: u64 = 512;
 const REDUCE_MAX_TOKENS: u64 = 512;
 const SUB_QUERY_MAX_TOKENS: u64 = 512;
+/// Output floor for the agent loop's own calls: a caller capping the whole
+/// run at a handful of tokens must not starve the orchestration or the
+/// answer it is waiting for into repetition.
+const AGENT_MAX_TOKENS: u64 = 512;
 /// Fallback chunk size when the usable context is unknown; the router only
 /// leads with decomposition when it is known, so this is a safety net.
 const DEFAULT_CHUNK_TOKENS: u32 = 512;
@@ -784,6 +788,8 @@ async fn agent(
             map.insert("messages".to_string(), Value::Array(messages.clone()));
             map.insert("tools".to_string(), context_tools());
             map.remove("tool_choice");
+            // An orchestrator round is a stage call, not the caller's reply.
+            map.insert("max_tokens".to_string(), json!(AGENT_MAX_TOKENS));
         }
         let response = bounded_round(transport, &round_request, deadline).await?;
         calls += 1;
@@ -852,6 +858,15 @@ async fn agent(
         map.insert("messages".to_string(), Value::Array(messages));
         map.remove("tools");
         map.remove("tool_choice");
+        // The answer the caller receives must be able to finish: keep the
+        // caller's cap when it is larger, floor it at the stage budget
+        // when it is smaller or absent.
+        let tokens = map
+            .get("max_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .max(AGENT_MAX_TOKENS);
+        map.insert("max_tokens".to_string(), json!(tokens));
     }
     let response = bounded_round(transport, &final_request, deadline).await?;
     calls += 1;

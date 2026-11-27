@@ -4215,7 +4215,11 @@ async fn e2e__agent_decompose_grounds_a_round_one_answer_that_skipped_the_tools(
     let ts = start(cfg).await;
     let outcome = chat(
         &ts.base,
-        &plain_request(&huge_prompt()),
+        &json!({
+            "model": "far:m1",
+            "max_tokens": 200,
+            "messages": [{"role": "user", "content": huge_prompt()}],
+        }),
         &[("x-blazar-adaptive", "auto")],
     )
     .await;
@@ -4237,6 +4241,14 @@ async fn e2e__agent_decompose_grounds_a_round_one_answer_that_skipped_the_tools(
         remote.request(1).get("tools").is_none(),
         "the grounded final call must not offer tools"
     );
+    for index in 0..2 {
+        assert_eq!(
+            remote.request(index)["max_tokens"],
+            json!(512),
+            "agent sub-call {index} keeps the stage output floor: {}",
+            remote.request(index)
+        );
+    }
     let final_turn = last_user_message(&remote.request(1));
     assert!(
         final_turn.contains("quota"),
