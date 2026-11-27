@@ -1797,6 +1797,7 @@ fn record_adaptive_outcome(
             think_used: false,
             decompose_used: false,
             extra_calls: calls.saturating_sub(1),
+            reasoning_chars: None,
         },
     );
 }

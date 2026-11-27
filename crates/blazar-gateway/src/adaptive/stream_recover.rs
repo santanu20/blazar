@@ -154,7 +154,9 @@ async fn recover_task<S>(
     }
     forwarder.flush_remainder().await;
     let outcome = judge_and_repair(&arm, &mut forwarder, started).await;
-    record_outcome(&arm, &arm.model, outcome);
+    let reasoning_chars = matches!(outcome, TailOutcome::Passed)
+        .then(|| characters_in(&forwarder.answer.reasoning_content));
+    record_outcome(&arm, &arm.model, outcome, reasoning_chars);
     // A passing tail is the legacy stream, byte for byte: no comment,
     // no synthesized framing. The receipt rides only on a tail the
     // recovery actually touched — an SSE comment line after [DONE],
@@ -553,8 +555,9 @@ async fn repair_round(
 
 /// Keep the learned-gate statistics the controller would have kept for
 /// the same turn: one request on the pair, rescued only when the
-/// repair round changed the delivered answer.
-fn record_outcome(arm: &RecoverArm, model: &str, outcome: TailOutcome) {
+/// repair round changed the delivered answer. A stream that passed on
+/// its own reports how long it reasoned, in characters.
+fn record_outcome(arm: &RecoverArm, model: &str, outcome: TailOutcome, reasoning_chars: Option<u32>) {
     let repair_ran = !matches!(outcome, TailOutcome::Passed);
     let rescued = matches!(outcome, TailOutcome::Repaired);
     arm.state.adaptive_runtime.record(
@@ -573,6 +576,13 @@ fn record_outcome(arm: &RecoverArm, model: &str, outcome: TailOutcome) {
             think_used: false,
             decompose_used: false,
             extra_calls: u32::from(repair_ran),
+            reasoning_chars,
         },
     );
+}
+
+/// Length of a piece of text in characters, saturating rather than
+/// wrapping on a stream that outran the `u32` the statistics carry.
+fn characters_in(text: &str) -> u32 {
+    u32::try_from(text.chars().count()).unwrap_or(u32::MAX)
 }

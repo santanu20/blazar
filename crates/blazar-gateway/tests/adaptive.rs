@@ -59,6 +59,56 @@ impl Reply {
         }
     }
 
+    /// A buffered completion from a thinking model: the message carries
+    /// its reasoning beside the answer.
+    fn thinking_completion(reasoning: &str, content: &str) -> Self {
+        Self {
+            status: "200 OK",
+            body: json!({
+                "id": "chatcmpl-scripted",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "m1",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": content,
+                        "reasoning_content": reasoning
+                    },
+                    "logprobs": null,
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+            })
+            .to_string(),
+            park: None,
+        }
+    }
+
+    /// A streamed completion from a thinking model that reasons, then
+    /// answers, then stops cleanly: a healthy first attempt.
+    fn thinking_stream(reasoning: &str, content: &str) -> Self {
+        let frame = |delta: &str, finish: &str| {
+            format!(
+                "{{\"id\":\"chatcmpl-scripted\",\"object\":\"chat.completion.chunk\",\
+                 \"created\":1,\"model\":\"m1\",\"choices\":[{{\"index\":0,\
+                 \"delta\":{delta},\"finish_reason\":{finish}}}]}}"
+            )
+        };
+        Self {
+            status: "200 OK",
+            body: format!(
+                "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                frame("{\"role\":\"assistant\"}", "null"),
+                frame(&json!({"reasoning_content": reasoning}).to_string(), "null"),
+                frame(&json!({"content": content}).to_string(), "null"),
+                frame("{}", "\"stop\""),
+            ),
+            park: None,
+        }
+    }
+
     /// An upstream that never answers: the connection parks far beyond
     /// any deadline the test sets.
     fn parked() -> Self {
@@ -1781,6 +1831,56 @@ async fn e2e__stats_endpoint_serves_pairs_and_breakers_under_the_key_policy() {
         .await
         .unwrap();
     assert_eq!(unauthenticated.status(), reqwest::StatusCode::UNAUTHORIZED);
+}
+
+/// 20a. The learned reasoning length is measured where the answer is
+/// delivered: a buffered first attempt reports the reasoning its message
+/// carries, a streamed one the reasoning its deltas showed, and the
+/// stats endpoint serves the averages for the pair.
+#[tokio::test]
+async fn e2e__stats_measure_the_reasoning_length_of_passing_first_attempts() {
+    let remote = spawn_scripted(vec![
+        Reply::thinking_completion("plan briefly", "42"),
+        Reply::thinking_stream("a longer plan", "42"),
+    ]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let buffered = chat(&ts.base, &plain_request(UNIT_PROMPT), &[]).await;
+    let mut streamed = plain_request(UNIT_PROMPT);
+    streamed["stream"] = json!(true);
+    let streamed = chat_stream(&ts.base, &streamed, &[("x-blazar-adaptive", "auto")]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(buffered.status, reqwest::StatusCode::OK);
+    assert_eq!(buffered.content(), "42");
+    assert_eq!(streamed.status, reqwest::StatusCode::OK);
+    assert_eq!(streamed.content(), "42");
+    assert!(
+        streamed.receipt.is_empty(),
+        "a passing stream keeps the legacy delivery: {}",
+        streamed.receipt
+    );
+
+    let stats: Value = client()
+        .get(format!("{}/api/adaptive/stats", ts.base))
+        .bearer_auth("plm_admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pairs = stats["pairs"].as_array().expect("pairs is a list");
+    assert_eq!(pairs.len(), 1, "both attempts belong to one pair: {stats}");
+    let pair = &pairs[0];
+    assert_eq!(pair["requests"], json!(2));
+    assert_eq!(pair["reasoning_samples"], json!(2));
+    assert_eq!(pair["first_pass"], json!(1.0));
+    // 12 characters seed the mean; 13 move it one step and open the
+    // variance, measured from the mean before the step.
+    let mean = pair["reasoning_chars"].as_f64().expect("a number");
+    assert!((mean - 12.02).abs() < 1e-9, "mean: {mean}");
+    let variance = pair["reasoning_variance"].as_f64().expect("a number");
+    assert!((variance - 0.0196).abs() < 1e-9, "variance: {variance}");
 }
 
 /// 21. The pass-B skip: `headroom::snapshot` reads live state off a

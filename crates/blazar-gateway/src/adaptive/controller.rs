@@ -861,6 +861,7 @@ pub(crate) async fn run(
                         true,
                         calls,
                         0,
+                        None,
                     );
                     return Err(super::error(
                         axum::http::StatusCode::BAD_GATEWAY,
@@ -883,6 +884,7 @@ pub(crate) async fn run(
                     true,
                     calls,
                     0,
+                    None,
                 );
                 return Err(response);
             }
@@ -900,6 +902,7 @@ pub(crate) async fn run(
                     true,
                     calls,
                     0,
+                    None,
                 );
                 return Err(super::error(
                     axum::http::StatusCode::GATEWAY_TIMEOUT,
@@ -925,6 +928,7 @@ pub(crate) async fn run(
                     false,
                     1,
                     0,
+                    None,
                 );
                 return Err(response);
             }
@@ -942,6 +946,7 @@ pub(crate) async fn run(
                     false,
                     1,
                     0,
+                    None,
                 );
                 return Err(super::error(
                     axum::http::StatusCode::GATEWAY_TIMEOUT,
@@ -973,6 +978,7 @@ pub(crate) async fn run(
             decompose_used,
             calls,
             0,
+            None,
         );
         return Ok(RunOutcome {
             response: first,
@@ -1448,6 +1454,7 @@ pub(crate) async fn run(
                         decompose_used,
                         outcome.calls,
                         extra_samples,
+                        None,
                     );
                     return Ok(settle_with_answer(
                         state,
@@ -1525,6 +1532,8 @@ fn top_key_of(keys: &[Option<u64>]) -> Option<u64> {
 /// recorded requests, so requests the controller could not save must
 /// count in the denominator. The family is derived from the request's
 /// shape, not its outcome, so one pair's numbers stay comparable.
+/// `reasoning_chars` is the first attempt's reasoning length when that
+/// attempt passed on its own, and `None` for every other stop.
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)] // one terminal recording; a struct would only relocate it, and the four flags are the run's own outcome shape
 fn record_terminal(
     state: &Arc<AppState>,
@@ -1539,6 +1548,7 @@ fn record_terminal(
     decompose_used: bool,
     calls: u32,
     samples_issued: u32,
+    reasoning_chars: Option<u32>,
 ) {
     let first_pass = stop == Stop::FirstPass;
     let agreement = match stop {
@@ -1562,8 +1572,27 @@ fn record_terminal(
             think_used,
             decompose_used,
             extra_calls: calls.saturating_sub(1),
+            reasoning_chars,
         },
     );
+}
+
+/// The first attempt's reasoning length, for the learned reasoning
+/// budget: measured only when that attempt passed on its own. A plain
+/// answer measures zero - a model that did not think still showed its
+/// length.
+fn first_attempt_reasoning(samples: &[Sample], stop: Stop) -> Option<u32> {
+    (stop == Stop::FirstPass).then(|| {
+        samples.first().map_or(0, |sample| {
+            sample
+                .body
+                .pointer("/choices/0/message/reasoning_content")
+                .and_then(Value::as_str)
+                .map_or(0, |reasoning| {
+                    u32::try_from(reasoning.chars().count()).unwrap_or(u32::MAX)
+                })
+        })
+    })
 }
 
 /// Gain derivation (v3 §5, documented on `FamilyStats::gain`): a stage
@@ -1613,6 +1642,7 @@ fn settle_and_record(
         decompose_used,
         calls,
         extra_samples,
+        first_attempt_reasoning(&samples, stop),
     );
     settle(
         state,

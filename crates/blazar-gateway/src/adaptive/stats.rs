@@ -55,6 +55,11 @@ pub struct RequestOutcome {
     pub decompose_used: bool,
     /// Model calls beyond the first attempt.
     pub extra_calls: u32,
+    /// Reasoning characters the first attempt showed when it passed on
+    /// its own; `None` for every other outcome. The learned reasoning
+    /// length must read what a healthy attempt thinks, never a ramble
+    /// or a cut stream.
+    pub reasoning_chars: Option<u32>,
 }
 
 /// Averages of one pair.
@@ -86,6 +91,13 @@ pub struct FamilyStats {
     pub decompose_used: f64,
     /// Extra model calls per request.
     pub extra_calls: f64,
+    /// Mean reasoning length of the pair's passing first attempts, in
+    /// characters; 0 until one is measured.
+    pub reasoning_chars: f64,
+    /// Variance of the same lengths, in characters squared.
+    pub reasoning_variance: f64,
+    /// First attempts the two reasoning averages rest on.
+    pub reasoning_samples: u64,
 }
 
 impl FamilyStats {
@@ -105,7 +117,11 @@ impl FamilyStats {
                 think_used: flag(outcome.think_used),
                 decompose_used: flag(outcome.decompose_used),
                 extra_calls: f64::from(outcome.extra_calls),
+                reasoning_chars: 0.0,
+                reasoning_variance: 0.0,
+                reasoning_samples: 0,
             };
+            self.observe_reasoning(outcome.reasoning_chars);
             return;
         }
         self.requests += 1;
@@ -124,6 +140,28 @@ impl FamilyStats {
         self.think_used = step(self.think_used, flag(outcome.think_used));
         self.decompose_used = step(self.decompose_used, flag(outcome.decompose_used));
         self.extra_calls = step(self.extra_calls, f64::from(outcome.extra_calls));
+        self.observe_reasoning(outcome.reasoning_chars);
+    }
+
+    /// Fold one measured reasoning length into its mean and variance
+    /// with West's weighted update: the mean takes its usual step toward
+    /// the new length, and the variance follows the same decay, measured
+    /// from where the mean stood before the step. The first length seeds
+    /// both, like every other average here.
+    fn observe_reasoning(&mut self, chars: Option<u32>) {
+        let Some(chars) = chars else {
+            return;
+        };
+        let sample = f64::from(chars);
+        self.reasoning_samples += 1;
+        if self.reasoning_samples == 1 {
+            self.reasoning_chars = sample;
+            self.reasoning_variance = 0.0;
+            return;
+        }
+        let drift = sample - self.reasoning_chars;
+        self.reasoning_chars += (1.0 - DECAY) * drift;
+        self.reasoning_variance = DECAY * (self.reasoning_variance + (1.0 - DECAY) * drift * drift);
     }
 }
 
@@ -358,10 +396,9 @@ mod tests {
         let kept = families(&stats);
         assert_eq!(kept.len(), MAX_ENTRIES);
         assert!(!kept.iter().any(|family| family == "2"));
-        assert!(
-            kept.iter()
-                .any(|family| family == &(MAX_ENTRIES + 1).to_string())
-        );
+        assert!(kept
+            .iter()
+            .any(|family| family == &(MAX_ENTRIES + 1).to_string()));
     }
 
     #[test]
@@ -428,6 +465,9 @@ mod tests {
                 "first_pass",
                 "gain",
                 "model",
+                "reasoning_chars",
+                "reasoning_samples",
+                "reasoning_variance",
                 "repair_gained",
                 "repairs",
                 "requests",
@@ -443,6 +483,69 @@ mod tests {
         assert_eq!(first["gain"], json!(0.0));
         assert_eq!(first["agreement"], serde_json::Value::Null);
         assert_eq!(stats.len(), 3);
+    }
+
+    #[test]
+    fn unit__record__reasoning_length_averages_over_passing_first_attempts_only() {
+        let thinking = |chars: u32| RequestOutcome {
+            reasoning_chars: Some(chars),
+            ..passed()
+        };
+        let mut stats = AdaptiveStats::default();
+        // A failed first attempt measures nothing: its reasoning is a
+        // ramble or a cut stream, not a healthy length.
+        stats.record(pair("m", "chat"), failed(1));
+        let unmeasured = stats.snapshot()[0].stats;
+        assert_eq!(unmeasured.reasoning_samples, 0);
+        assert!(nearly(unmeasured.reasoning_chars, 0.0));
+        assert!(nearly(unmeasured.reasoning_variance, 0.0));
+
+        // The first passing length seeds the mean with no spread.
+        stats.record(pair("m", "chat"), thinking(1_000));
+        let seeded = stats.snapshot()[0].stats;
+        assert_eq!(seeded.reasoning_samples, 1);
+        assert!(nearly(seeded.reasoning_chars, 1_000.0));
+        assert!(nearly(seeded.reasoning_variance, 0.0));
+        assert_eq!(seeded.requests, 2, "the request still counts once");
+
+        // A longer passing length moves the mean one step and opens the
+        // variance, measured from the mean before the step (West).
+        stats.record(pair("m", "chat"), thinking(3_000));
+        let spread = stats.snapshot()[0].stats;
+        assert!(
+            nearly(spread.reasoning_chars, 1_040.0),
+            "{}",
+            spread.reasoning_chars
+        );
+        let expected_variance = DECAY * (0.0 + (1.0 - DECAY) * 2_000.0 * 2_000.0);
+        assert!(
+            nearly(spread.reasoning_variance, expected_variance),
+            "{}",
+            spread.reasoning_variance
+        );
+
+        // A length exactly at the mean adds no spread, so the variance
+        // only decays.
+        stats.record(pair("m", "chat"), thinking(1_040));
+        let settled = stats.snapshot()[0].stats;
+        assert!(nearly(settled.reasoning_chars, 1_040.0));
+        assert!(
+            nearly(settled.reasoning_variance, DECAY * expected_variance),
+            "{}",
+            settled.reasoning_variance
+        );
+        assert_eq!(settled.reasoning_samples, 3);
+
+        // A plain answer that never reasoned is a real measurement of
+        // zero, not a missing one.
+        stats.record(pair("m", "chat"), thinking(0));
+        let zero = stats.snapshot()[0].stats;
+        assert_eq!(zero.reasoning_samples, 4);
+        assert!(
+            nearly(zero.reasoning_chars, DECAY * 1_040.0),
+            "{}",
+            zero.reasoning_chars
+        );
     }
 
     #[test]
