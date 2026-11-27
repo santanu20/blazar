@@ -893,7 +893,7 @@ async fn llamacpp_tts_lane(
     .await;
     let resp = match send {
         Ok(r) => r,
-        Err(e) => return openai_error(502, &e),
+        Err(fault) => return fault.openai_response(),
     };
     if !resp.status().is_success() {
         let status = resp.status().as_u16();

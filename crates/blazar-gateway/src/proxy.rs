@@ -630,7 +630,7 @@ pub(crate) async fn send_with_child_retry(
     state: &AppState,
     engine: &EngineRef,
     build: impl Fn(&EngineRef) -> reqwest::RequestBuilder,
-) -> Result<reqwest::Response, String> {
+) -> Result<reqwest::Response, ChildRetryFailure> {
     let first = match child_send(state, engine, build(engine).send()).await {
         Ok(r) => return Ok(r),
         Err(e) => e,
@@ -640,7 +640,7 @@ pub(crate) async fn send_with_child_retry(
     // and a retry would park for another full ceiling on the same busy
     // child. The teaching error reaches the caller unchanged.
     if matches!(&first, ChildSendError::HeaderTimeout { evicted: false, .. }) {
-        return Err(first.to_string());
+        return Err(ChildRetryFailure::Busy(first.to_string()));
     }
     tracing::warn!(
         model = %engine.key,
@@ -652,11 +652,61 @@ pub(crate) async fn send_with_child_retry(
     match respawn_lane(state, &engine.key, &engine.endpoint).await {
         Ok(fresh) => match child_send(state, &fresh, build(&fresh).send()).await {
             Ok(r) => Ok(r),
-            Err(e2) => Err(format!(
+            Err(e2) => Err(ChildRetryFailure::Retry(format!(
                 "engine request failed: {first}; retry on respawned child: {e2}"
-            )),
+            ))),
         },
-        Err(re) => Err(revive_failure(state, &engine.key, &first, &re).message),
+        Err(re) => Err(ChildRetryFailure::Revive(revive_failure(
+            state,
+            &engine.key,
+            &first,
+            &re,
+        ))),
+    }
+}
+
+/// Why a child-bound send gave up, in the shape the media callers must
+/// answer: a healthy-but-busy child stays a teaching gateway timeout,
+/// an unrevivable lane carries the typed supervision fault (with the
+/// `Retry-After` header while the circuit holds the lane), and a retry
+/// that failed on the fresh child is the 502 naming both causes. The
+/// text lanes take these paths through their own arms; this type is
+/// what the image, speech, and transcription lanes render.
+#[must_use]
+pub(crate) enum ChildRetryFailure {
+    /// The child is alive and mid-generation: the teaching timeout.
+    Busy(String),
+    /// The lane could not be revived: the typed fault.
+    Revive(ReviveFailure),
+    /// The retry on the respawned child failed too: both causes.
+    Retry(String),
+}
+
+impl ChildRetryFailure {
+    /// The prose form, for probe sites that wrap the failure in their
+    /// own sentence instead of answering the caller.
+    #[must_use]
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Busy(s) | Self::Retry(s) => s.clone(),
+            Self::Revive(re) => re.message.clone(),
+        }
+    }
+
+    /// The OpenAI-dialect answer a media caller returns verbatim.
+    #[must_use]
+    pub(crate) fn openai_response(&self) -> Response {
+        match self {
+            Self::Busy(msg) => openai_error(StatusCode::GATEWAY_TIMEOUT.as_u16(), msg),
+            Self::Revive(re) => re.openai_response(),
+            Self::Retry(msg) => openai_error(StatusCode::BAD_GATEWAY.as_u16(), msg),
+        }
+    }
+}
+
+impl std::fmt::Display for ChildRetryFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
     }
 }
 
@@ -5654,5 +5704,62 @@ mod header_probe_tests {
             slots_any_processing(&serde_json::json!([{"id": 0}])),
             Some(false) // slot object without is_processing reads as not busy
         );
+    }
+}
+
+#[cfg(test)]
+mod child_retry_failure_tests {
+    #![allow(non_snake_case)] // scenario-style test names
+    use super::*;
+
+    async fn body_string(resp: Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("rendered error body");
+        String::from_utf8(bytes.to_vec()).expect("utf-8 error body")
+    }
+
+    #[tokio::test]
+    async fn unit__child_retry_failure__busy_answers_a_gateway_timeout() {
+        let resp = ChildRetryFailure::Busy("the slot is busy".to_string()).openai_response();
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(body_string(resp).await.contains("the slot is busy"));
+    }
+
+    #[tokio::test]
+    async fn unit__child_retry_failure__revive_carries_the_typed_code_and_retry_after() {
+        let fault = ChildRetryFailure::Revive(ReviveFailure {
+            code: crate::error_codes::BlazarCode::EngineCircuitOpen,
+            message: "engine request failed: boom; the lane could not be revived".to_string(),
+            retry_after: Some(std::time::Duration::from_millis(2500)),
+        });
+        let resp = fault.openai_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let retry = resp
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .expect("retry-after while the circuit is open");
+        // 2.5 s rounded up: never shorter than the window.
+        assert_eq!(retry, "3");
+        let body = body_string(resp).await;
+        assert!(body.contains("ENGINE_CIRCUIT_OPEN"));
+        assert!(body.contains("could not be revived"));
+        assert_eq!(
+            fault.message(),
+            "engine request failed: boom; the lane could not be revived"
+        );
+    }
+
+    #[tokio::test]
+    async fn unit__child_retry_failure__retry_is_the_502_with_both_causes() {
+        let resp = ChildRetryFailure::Retry(
+            "engine request failed: first cause; retry on respawned child: second cause"
+                .to_string(),
+        )
+        .openai_response();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let body = body_string(resp).await;
+        assert!(body.contains("first cause"));
+        assert!(body.contains("second cause"));
     }
 }

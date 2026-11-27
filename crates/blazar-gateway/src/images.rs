@@ -606,7 +606,7 @@ async fn child_capabilities(
         rb
     })
     .await
-    .map_err(|msg| format!("engine capabilities unavailable: {msg}"))?;
+    .map_err(|fault| format!("engine capabilities unavailable: {}", fault.message()))?;
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
@@ -1078,7 +1078,7 @@ async fn forward_images(
     .await;
     let resp = match upstream {
         Ok(r) => r,
-        Err(msg) => return openai_error(502, &msg),
+        Err(fault) => return fault.openai_response(),
     };
     let status = resp.status().as_u16();
     if !resp.status().is_success() {
@@ -1821,7 +1821,7 @@ async fn submit_native_job(
     .await
     {
         Ok(r) => r,
-        Err(msg) => return Err(Box::new(openai_error(502, &msg))),
+        Err(fault) => return Err(Box::new(fault.openai_response())),
     };
     let status = resp.status().as_u16();
     let body_text = resp.text().await.unwrap_or_default();

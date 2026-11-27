@@ -28,7 +28,12 @@ Envelope shape (typed example):
 `code` remains the numeric HTTP status (unchanged); `blazar_code` is
 the stable classification. Typed choke points (supervision lifecycle,
 admission refusals, auth/key middleware, host guard) emit precise
-codes; every other gateway-rendered error derives a generic code
+codes; the image, speech, and transcription lanes ride the same
+supervision lifecycle, so a child that cannot be revived answers with
+the lane's typed fault (circuit refusals carry a `Retry-After` header)
+and a healthy-but-busy child answers the teaching 504, while only a
+retry that fails on the fresh child stays a plain 502; every other
+gateway-rendered error derives a generic code
 (`BAD_REQUEST`, `INTERNAL`, ...) from its status, so the field is
 present on every path. Errors forwarded verbatim from an engine child
 are untouched (they speak the child's own dialect). The Ollama-dialect
