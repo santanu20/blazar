@@ -652,9 +652,15 @@ fn gate_for(
 /// posture, learned gate and headroom inputs. Lanes that need only the
 /// budget (the mediated MCP tool loop) read their ceilings from here,
 /// so their bounds and the controller's can never diverge.
+///
+/// `model` is the resolved pair identity the caller already holds - the
+/// engine's name for a local lane, the remote key otherwise - never the
+/// request's own spelling, so every lane of one model feeds one learned
+/// pair however the caller spelled it.
 pub(crate) fn pre_answer_plan(
     state: &Arc<AppState>,
     mode: Mode,
+    model: &str,
     request: &Value,
     ceilings: Option<BudgetCeilings>,
     verifier_configured: bool,
@@ -672,7 +678,6 @@ pub(crate) fn pre_answer_plan(
     } else {
         CheckFamily::None
     };
-    let model = request.get("model").and_then(Value::as_str).unwrap_or("");
     let learned = gate_for(state, model, mode, check);
     let ctx = pending_context(
         &state.cfg(),
@@ -692,13 +697,15 @@ pub(crate) fn pre_answer_plan(
 /// is then delivered as a synthesized `OpenAI` SSE stream; a
 /// Direct-only plan keeps the lane's legacy streaming path untouched -
 /// same chunks, same timing, no receipt. Drawn from the same
-/// pre-answer plan the controller draws. The neutral headroom reading
+/// pre-answer plan the controller draws. `model` is the resolved pair
+/// identity, as for [`pre_answer_plan`]. The neutral headroom reading
 /// is enough here: the ladder's stages never depend on live capacity,
 /// only the burst size does, and the controller re-reads the real
 /// headroom when it runs.
 pub(crate) fn streaming_enters_controller(
     state: &Arc<AppState>,
     mode: Mode,
+    model: &str,
     request: &Value,
     ceilings: Option<BudgetCeilings>,
 ) -> bool {
@@ -712,20 +719,22 @@ pub(crate) fn streaming_enters_controller(
     // here: the ladder's stages never depend on live capacity, only
     // the burst size does, and the controller re-reads the real
     // headroom when it runs.
-    !direct_only_plan(state, mode, request, ceilings).is_direct_only()
+    !direct_only_plan(state, mode, model, request, ceilings).is_direct_only()
 }
 
 /// The pre-answer plan for a request whose first attempt still runs on
 /// the lane's own streaming path: Direct-only today, but carrying the
 /// budget and reasons a tail recovery may spend if the streamed first
 /// attempt turns out to be an objective non-answer (an empty ramble).
+/// `model` is the resolved pair identity, as for [`pre_answer_plan`].
 /// The neutral headroom reading is enough here for the same reason as
-/// [`streaming_enters_controller`]: the ladder's stages never depend on
-/// live capacity, and the burst size never applies to a single repair
-/// round.
+/// in [`streaming_enters_controller`]: the ladder's stages never depend
+/// on live capacity, and the burst size never applies to a single
+/// repair round.
 pub(crate) fn direct_only_plan(
     state: &Arc<AppState>,
     mode: Mode,
+    model: &str,
     request: &Value,
     ceilings: Option<BudgetCeilings>,
 ) -> RoutePlan {
@@ -737,6 +746,7 @@ pub(crate) fn direct_only_plan(
     pre_answer_plan(
         state,
         mode,
+        model,
         request,
         ceilings,
         verifier_configured,

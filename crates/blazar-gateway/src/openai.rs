@@ -959,6 +959,7 @@ pub async fn openai_proxy(
                 && !crate::adaptive::controller::streaming_enters_controller(
                     &state,
                     mode,
+                    &model,
                     request,
                     budget_ceilings,
                 )
@@ -970,6 +971,7 @@ pub async fn openai_proxy(
                 let plan = crate::adaptive::controller::direct_only_plan(
                     &state,
                     mode,
+                    &model,
                     request,
                     budget_ceilings,
                 );
@@ -1420,6 +1422,7 @@ pub async fn openai_proxy(
                 || crate::adaptive::controller::streaming_enters_controller(
                     &state,
                     mode,
+                    &model_name,
                     v,
                     budget_ceilings,
                 )

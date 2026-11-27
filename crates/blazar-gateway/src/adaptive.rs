@@ -287,11 +287,9 @@ pub(crate) async fn run_local_chat(
     key: Option<&crate::keys::KeyCtx>,
 ) -> Result<reqwest::Response, axum::response::Response> {
     let transport = transport::LocalRounds::new(state, engine, headers, key);
-    let model = openai_body
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or(&engine.name)
-        .to_string();
+    // The learned pair is keyed on the engine the request resolved to,
+    // not on how the caller spelled the model.
+    let model = engine.name.clone();
     let headroom = router::headroom::snapshot(state, &engine.name);
     let outcome = controller::run(
         state,
@@ -411,6 +409,7 @@ pub(crate) async fn execute_chat(
         let plan = controller::pre_answer_plan(
             state,
             mode,
+            &engine.name,
             openai_body,
             context.budget_ceilings,
             false,

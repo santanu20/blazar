@@ -2078,6 +2078,39 @@ async fn e2e__stats_measure_the_reasoning_length_of_passing_first_attempts() {
     assert!((variance - 0.0196).abs() < 1e-9, "variance: {variance}");
 }
 
+/// One model asked for under two spellings - the case-folded name and the
+/// `latest` tag both resolve to the same lane - feeds ONE learned pair,
+/// whether the answer arrived buffered or streamed. The pair is keyed on
+/// the model the gateway resolved, never on the spelling the caller
+/// happened to write; otherwise every learned gate (gain, reasoning
+/// budget, search, decomposition) would split by spelling and by lane.
+#[tokio::test]
+async fn e2e__one_model_under_two_spellings_feeds_one_learned_pair() {
+    let ts = start(auto_config()).await;
+    let buffered = json!({
+        "model": "M1",
+        "stream": false,
+        "messages": [{"role": "user", "content": "name the capital of France"}],
+    });
+    let outcome = chat(&ts.base, &buffered, &[]).await;
+    let streamed = json!({
+        "model": "m1:latest",
+        "stream": true,
+        "messages": [{"role": "user", "content": "name the capital of France"}],
+    });
+    let stream = chat_stream(&ts.base, &streamed, &[("x-blazar-adaptive", "auto")]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(stream.status, reqwest::StatusCode::OK);
+    assert!(!stream.content().is_empty(), "{}", stream.raw);
+
+    let pairs = stats_pairs(&ts.base).await;
+    assert_eq!(pairs.len(), 1, "one model, one pair: {pairs:?}");
+    assert_eq!(pairs[0]["model"], json!("m1"));
+    assert_eq!(pairs[0]["requests"], json!(2));
+    assert_eq!(pairs[0]["task_family"], json!("plain"));
+}
+
 /// The headers of a streaming `auto` request in the reasoning-cut tests.
 fn streaming_auto_headers() -> Vec<(&'static str, &'static str)> {
     vec![

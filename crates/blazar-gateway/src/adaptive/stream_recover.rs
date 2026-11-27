@@ -171,7 +171,7 @@ impl RecoverArm {
     ) -> (Option<Box<Self>>, bool) {
         let mut recover_request = request.clone();
         recover_request["stream"] = Value::Bool(false);
-        let plan = controller::direct_only_plan(state, mode, request, budget_ceilings);
+        let plan = controller::direct_only_plan(state, mode, model, request, budget_ceilings);
         let capabilities = super::capabilities::resolve(state, model);
         let control = super::reasoning_control::handle(state, engine, capabilities.can_think);
         if control.is_some() {

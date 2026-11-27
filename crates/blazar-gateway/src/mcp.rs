@@ -1488,6 +1488,7 @@ async fn chat_via_mcp_inner(
             if let Some(framing) = framing.as_ref() {
                 record_adaptive_outcome(
                     state,
+                    &engine.name,
                     openai_body,
                     framing,
                     rounds,
@@ -1586,6 +1587,7 @@ async fn chat_via_mcp_inner(
             if let Some(framing) = framing.as_ref() {
                 record_adaptive_outcome(
                     state,
+                    &engine.name,
                     openai_body,
                     framing,
                     rounds,
@@ -1629,6 +1631,7 @@ async fn chat_via_mcp_inner(
             if let Some(framing) = framing.as_ref() {
                 record_adaptive_outcome(
                     state,
+                    &engine.name,
                     openai_body,
                     framing,
                     rounds,
@@ -1759,20 +1762,18 @@ async fn chat_via_mcp_inner(
 /// File the mediated loop's outcome for one adaptive request (v3 §5):
 /// every adaptive request records exactly one `RequestOutcome`, so the
 /// loop's pair joins the same averages the controller's pairs live in.
-/// The family keys on the loop's own trusted check - the schema it
-/// verifies - never on the outcome.
+/// `model` is the resolved pair identity (the engine's name), never the
+/// request's spelling. The family keys on the loop's own trusted check
+/// - the schema it verifies - never on the outcome.
 fn record_adaptive_outcome(
     state: &Arc<AppState>,
+    model: &str,
     openai_body: &Value,
     framing: &AdaptiveFraming,
     rounds: usize,
     repairs: usize,
     schema_verified: Option<bool>,
 ) {
-    let model = openai_body
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
     let schema_requested = openai_body
         .pointer("/response_format/json_schema/schema")
         .is_some_and(Value::is_object);

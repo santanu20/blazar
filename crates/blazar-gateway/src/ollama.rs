@@ -2763,6 +2763,7 @@ async fn proxy_core_chat(
             crate::adaptive::controller::streaming_enters_controller(
                 state,
                 mode,
+                &engine.name,
                 &request,
                 budget_ceilings,
             )
