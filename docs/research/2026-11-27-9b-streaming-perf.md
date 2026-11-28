@@ -537,3 +537,30 @@ budgeted, but cannot claim a quality gain until it has a value signal. In order:
 2. A vote for decompose answers, and better lookup recall in the agent lane.
 3. Until then `reasoning_search` should stay `"off"` without a configured verifier or
    process reward model.
+
+## 10. Agreement values, grep-style context search, measured-gain gating (adaptive branch, 2026-11-28)
+
+Follow-up to section 9. Three commits, one concern each:
+
+| commit | change |
+|---|---|
+| `efcffa75` | `blazar__context_search` quotes the matching lines under each chunk hit (`L<n>: <line>`, at most six a chunk, 200 characters a line) instead of a 120-character head. The orchestrator reads the evidence itself instead of a whole 5k-token chunk: the tool shape the RLM paper uses, a search over a context that stays external. |
+| `2fc46c47` | `SearchTree::refresh_values()` values terminal answers on cross-branch agreement: a Beta(1,1) posterior over the distinct-parent members of each normalized answer, marked calibrated; internal nodes take the visit-weighted mean of their children. PUCT's value term ranks by agreement once two independent terminal answers exist, and the receipt reports `agreement_values=`. |
+| `3ade9246` | `reasoning_search = "auto"` (the default) no longer searches on the in-tree model alone. Without an external scorer it runs only once the pair's own learned record shows a gain (at least 30 samples, gain at least 0.1). |
+
+Verification: 3410/3410 in a detached worktree at `3ade9246` (baseline 3407 plus three
+pins), clippy and fmt clean.
+
+Not measured: the section 9 lanes were not re-run after these commits. The daemon under
+test refused every spawn with the designed `507 INSUFFICIENT_MEMORY` (MemAvailable
+1.3-2.5 GiB against the 3195 MiB floor) because another model was loaded and busy on the
+same card and host at the time. Re-run the three lanes (plain, deep with search off,
+deep with search on) on a free box before quoting lookup recall or search quality for
+these commits. Three lookup tasks are an indicative sample either way.
+
+Still open:
+- Decompose answers are not voted: a decompose spends four to six of the seven calls.
+- PUCT's value is agreement-only; a trained process reward model remains the way to
+  rank partial states.
+- Deep mode costs about 2.5x the wall clock and tokens for no accuracy gain on tasks the
+  model already solves, so it stays opt-in.
