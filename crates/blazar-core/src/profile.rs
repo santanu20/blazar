@@ -3918,7 +3918,7 @@ pub fn sglang_clamp_offload_to_live_ram(
 /// shapes without the projector, and CUDA builds with it, stay healthy.
 /// Bounds the true per-token cost to (21, 43) KiB; 24 KiB sits just
 /// above the np2 failure edge. See `auto_slots_capacity`.
-const UNIFIED_COMPUTE_PER_TOKEN_BYTES: u64 = 24 * 1024;
+pub const UNIFIED_COMPUTE_PER_TOKEN_BYTES: u64 = 24 * 1024;
 
 /// Raise an existing `<flag> <value>` argv pair to at least `floor`
 /// (late-chunking correctness: one doc must fit one ubatch). No-op when
@@ -9755,7 +9755,7 @@ struct ResolvedSlots {
 /// Per-slot ctx floor for auto-fit: ollama's own default context (and its
 /// VRAM-tier auto-fit never goes below it). Halving past 4096 would trade
 /// usable prompt room for slots the workload may not have.
-const AUTOFIT_CTX_FLOOR: u32 = 4096;
+pub const AUTOFIT_CTX_FLOOR: u32 = 4096;
 
 /// Resolve the slot count and the TOTAL ctx to emit. `slots = 0` (blazar
 /// auto, the default) sizes concurrency from capacity: upstream divides
