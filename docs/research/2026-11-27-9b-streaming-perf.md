@@ -224,12 +224,51 @@ Adaptive cells re-run on that build against `cells.before-phase2.jsonl`:
   under-counts about 190 MiB of non-KV buffers. A post-spawn check of measured against
   planned bytes, with a reshape on a persistent miss, is the open item.
 
-### Phase 3: measured shape receipts
+### Phase 3: the reshape lands at quiesce
 
-`(model, engine, hardware class) -> measured argmax over (slots, kv, spec, ctx)` under a
-quality-weighted objective; `blazar tune` fills it; the router consumes it with a safe
-fallback (one slot, resident KV, best fitting grade); `blazar explain` / `plan` show the
-choice and why. Also: `blazar fit` for store models that are not in the catalog.
+The plan was measured shape receipts. The live receipt after Phase 1 pointed at a smaller
+defect first: a burst on a demand-first spawn waited 28.5 s for its fourth stream, and 8 of
+those seconds were the gap between the last live stream ending and the next reaper tick
+picking up the queued reshape.
+
+Commit `7e27755a`. The stream that makes a lane idle nudges the reaper, which now drains
+the reshape queue between ticks instead of waiting for the next one. The busy arm of the
+drain had two defects of its own: every busy tick re-dated the parking episode, so the
+designed 90 s parking bound could never trip outside a test, and a cut-over was re-parked
+on the next busy tick. The first busy observation now dates the episode and a cut-over
+stays cut over, so the bound is reachable again: a stream longer than 90 s now reopens
+admissions into the old shape, as the bound was designed to do. The offline plan states
+the demand-first slot policy instead of a VRAM split.
+
+Live receipt, qwen3.5-9b, four concurrent 200-token streams against a warm single-slot
+lane:
+
+| | Before | After |
+|---|---|---|
+| Adoption to respawn | 10.2 s | 4.2 s |
+| Parked fourth stream TTFT | 28.49 s | 14.32 s |
+| Round wall | 33.2 s | 19.0 s |
+
+- The adapted shape (`--ctx-size 16384 -np 4 --kv-unified`, f16 KV) then served four
+  distinct concurrent streams at about 0.35 s TTFT each, over three rounds.
+- Four identical concurrent prompts are served one stream at a time, about 4.8 s apart,
+  on that same shape. Not investigated here; recorded below.
+
+### Deferred from this plan
+
+- Measured shape receipts: `(model, engine, hardware class)` to a measured argmax over
+  slots, KV grade, speculation and ctx under a quality-weighted objective, filled by
+  `blazar tune`, consumed by the router with a safe fallback. The plumbing exists
+  (`TuningOverrides`, `Tuner::slots_search`), the search and the router consumption do not.
+- Burst memory: the remaining first-burst warm-up is two saturated ticks (about 14 s) plus
+  the reload (about 4.5 s). A one-tick streak inside a recent-burst window would halve the
+  first term and needs a flap guard.
+- Post-spawn verification and a co-tenant margin: the predictor under-counts about 190 MiB
+  of non-KV buffers and a model with a lazy projector now plans against 90% of the free
+  share. A check of measured against planned bytes, with a reshape on a persistent miss,
+  is the open item.
+- `blazar fit` for models that are in the store but not in the catalog.
+- Identical concurrent prompts serialize on the adapted lane.
 
 ## 5. Reproduction
 
