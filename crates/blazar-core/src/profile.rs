@@ -3166,6 +3166,21 @@ pub fn spawn_overhead_bytes() -> u64 {
     UNIFIED_SPAWN_OVERHEAD_BYTES
 }
 
+/// Bytes a spawn of `meta` at `ctx` holds beyond its weights: the KV
+/// pool at that context (f16 - the largest grade the ladder leaves in
+/// place, so the figure never under-charges) plus
+/// [`spawn_overhead_bytes`]. The tune pre-flight budgets its probe
+/// children with the same terms the planner charges, so a probe is
+/// refused exactly when the spawn it mirrors would not fit. Live
+/// receipt 2026-11-28: a flat 1536 MiB allowance refused a 9B probe by
+/// 59 MiB on a card where the real child settles ~700 MiB over its
+/// weights.
+#[must_use]
+pub fn resident_overhead_bytes(meta: &GgufMeta, ctx: u32) -> Option<u64> {
+    meta.kv_f16_bytes(u64::from(ctx))
+        .map(|kv| kv.saturating_add(spawn_overhead_bytes()))
+}
+
 /// Admission floor of a spawn that carries a speculative draft next to
 /// the model: [`admission_floor_bytes`] plus the draft's device-side
 /// weights (a draft pinned off the GPU adds nothing - pass 0). One rule
@@ -15578,6 +15593,26 @@ mod tests {
     /// derivation of what rides the device: the live receipt is a 5.2 GiB
     /// model whose 5.5 GiB catalog draft and lazy projector were charged
     /// although the planner loaded neither.
+    #[test]
+    fn unit__resident_overhead_bytes__kv_at_the_context_plus_the_spawn_overhead() {
+        let meta = meta();
+        let kv = meta
+            .kv_f16_bytes(16_384)
+            .expect("fixture carries KV geometry");
+        assert_eq!(
+            resident_overhead_bytes(&meta, 16_384),
+            Some(kv + spawn_overhead_bytes())
+        );
+        // Double the context, double the KV pool - the fixed part stays.
+        let twice = meta
+            .kv_f16_bytes(32_768)
+            .expect("fixture carries KV geometry");
+        assert_eq!(
+            resident_overhead_bytes(&meta, 32_768),
+            Some(twice + spawn_overhead_bytes())
+        );
+    }
+
     #[test]
     fn unit__device_charge__one_derivation_for_the_gate_and_its_previews() {
         let mib = |m: u64| m * 1024 * 1024;

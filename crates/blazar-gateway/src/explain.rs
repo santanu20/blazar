@@ -234,10 +234,10 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
     // draft and projector predicates off them, so the preview does too.
     let capacity_lane = match &lane {
         Some((_, Ok(Some((tag, kind))), manifests)) => {
-            Some((*kind, manifest_json_for(manifests, tag)))
+            Some((*kind, manifest_json_for(manifests, tag), tag.clone()))
         }
-        Some((Some((_, g_kind, g_manifest)), Ok(None), _)) => {
-            Some((*g_kind, Some(g_manifest.clone())))
+        Some((Some((g_tag, g_kind, g_manifest)), Ok(None), _)) => {
+            Some((*g_kind, Some(g_manifest.clone()), g_tag.clone()))
         }
         _ => None,
     };
@@ -275,7 +275,7 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
     // say it before a turn pays for it. Live receipt 2026-11-27: this
     // card read "ok" for a 5.2 GiB model the gate refused as 12.7 GiB.
     let device = match &capacity_lane {
-        Some((kind, manifest)) => Some(
+        Some((kind, manifest, _)) => Some(
             device_admission_for_lane(
                 *kind,
                 manifest.as_deref(),
@@ -427,8 +427,37 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
         .iter()
         .filter_map(|r| r["in_flight"].as_i64())
         .sum();
+    // The slot shapes `blazar tune --slots` raced for this model on this
+    // engine, each tagged with whether it ran on this hardware - a
+    // receipt raced elsewhere is shown but never steers growth here.
+    let receipt: Value = match &capacity_lane {
+        Some((_, manifest, tag)) => state
+            .with_store(|s| s.list_shape_receipts(&resolved, tag).ok())
+            .flatten()
+            .map(|rows| {
+                let live = manifest
+                    .as_deref()
+                    .and_then(blazar_core::store::EvidenceAxes::hw_fingerprint_from_manifest);
+                rows.iter()
+                    .map(|r| {
+                        json!({
+                            "clients": r.clients,
+                            "slots": r.slots,
+                            "agg_tok_per_s": r.agg_tok_per_s,
+                            "per_stream_tok_per_s": r.per_stream_tok_per_s,
+                            "ctx": r.ctx,
+                            "measured_at": r.measured_at,
+                            "hw_match": live.as_deref() == Some(r.hw_fingerprint.as_str()),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .map_or(Value::Null, |rows| json!(rows)),
+        None => Value::Null,
+    };
     let slots = json!({
         "live": live,
+        "receipt": receipt,
         "live_in_flight": live_inflight,
         "adaptive_slots": state.cfg().adaptive_slots,
         "slots_policy": state.cfg().slots_policy,

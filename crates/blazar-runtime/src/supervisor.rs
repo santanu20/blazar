@@ -6796,6 +6796,40 @@ impl Supervisor {
     /// that re-earns it, so an evicted model does not re-learn its own
     /// burst stream by stream (live receipt 2026-11-28: every re-spawn
     /// after an idle unload paid the 2-tick growth plus reshape reload).
+    /// The slot count a `blazar tune --slots` race measured for this
+    /// much demand on this engine and hardware: the receipt with the
+    /// most streams that does not exceed the demand, on a fingerprint
+    /// equal to the live engine's. A shape raced on another machine is
+    /// not evidence here. Store trouble logs and reads as "no receipt"
+    /// - growth must never hang on bookkeeping.
+    fn measured_shape(&self, model: &str, engine_tag: &str, demand: i64) -> Option<u32> {
+        if demand <= 0 {
+            return None;
+        }
+        let store = Store::open(&self.dirs).ok()?;
+        let live = blazar_core::store::EvidenceAxes::hw_fingerprint_from_manifest(
+            &store.active_engine().ok()??.manifest,
+        )?;
+        let rows = match store.list_shape_receipts(model, engine_tag) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(
+                    model,
+                    "adaptive slots: slot receipts unreadable - growing by the computed step: {e}"
+                );
+                return None;
+            }
+        };
+        rows.iter()
+            .filter(|r| r.hw_fingerprint == live && r.clients <= demand && r.slots > 0)
+            .max_by(|a, b| {
+                a.clients
+                    .cmp(&b.clients)
+                    .then(a.agg_tok_per_s.total_cmp(&b.agg_tok_per_s))
+            })
+            .and_then(|r| u32::try_from(r.slots).ok())
+    }
+
     fn seed_slots_from_history(
         &self,
         name: &str,
@@ -9663,10 +9697,15 @@ drop them from rpc_servers in config.toml",
                 }
             }
         }
+        restores.sort_unstable();
+        // A child with N decode slots has no slot N+ to inject into: the
+        // bank of a wider shape keeps those files on disk (the next
+        // reshape back restores them) instead of posting restores the
+        // engine must refuse.
+        restores.retain(|(id, _)| *id < slots.max(1));
         if restores.is_empty() {
             return;
         }
-        restores.sort_unstable();
         // Identity gate (config + weights + engine unchanged since the
         // bank was written): a stale bank restores garbage prefixes.
         // Manifests are identical across the set (same live instance),
@@ -11570,7 +11609,37 @@ drop them from rpc_servers in config.toml",
                     // re-spends the same total-ctx budget across slots
                     // and the profile walk caps what the card hosts.
                     let step = peak.max(1);
-                    let to = (from + step).min(adopt_cap(&i.argv));
+                    let mut to = (from + step).min(adopt_cap(&i.argv));
+                    // A shape measured for this much demand on this
+                    // hardware replaces the climb: one reshape to the
+                    // receipt's slot count instead of a step per window.
+                    // When the race picked the shape already running,
+                    // that is the answer too - the streams are served
+                    // best without a reshape.
+                    if let Some(measured) = self
+                        .measured_shape(&model, &i.engine_tag, demand)
+                        .map(|slots| slots.min(adopt_cap(&i.argv)))
+                    {
+                        if measured <= from {
+                            tracing::info!(
+                                model = %model,
+                                from,
+                                demand,
+                                "adaptive slots: holding the current shape - a slot receipt raced for this many streams on this hardware picked it"
+                            );
+                            continue;
+                        }
+                        if measured > to {
+                            tracing::info!(
+                                model = %model,
+                                from,
+                                to = measured,
+                                demand,
+                                "adaptive slots: growing to the measured shape - a slot receipt raced for this many streams on this hardware picked it"
+                            );
+                        }
+                        to = measured;
+                    }
                     self.busy_streak.remove(&key);
                     // Hardware bounds on the growth itself: the context
                     // floor (every slot keeps the planner's autofit ctx)
@@ -13245,6 +13314,66 @@ mod routing_tests {
         async fn health_check(&self, _endpoint: &Endpoint, _timeout: Duration) -> Result<()> {
             Ok(())
         }
+    }
+
+    /// Growth follows a receipt only when it was raced on this hardware
+    /// and for no more streams than the demand attests.
+    #[test]
+    fn unit__measured_shape__follows_only_a_receipt_raced_here() {
+        let sup = routing_sup(1);
+        let store = Store::open(&sup.dirs).unwrap();
+        let manifest = serde_json::json!({
+            "devices": [{"name": "NVIDIA GeForce RTX 4070", "total_mib": 8_188}]
+        })
+        .to_string();
+        let here = blazar_core::store::EvidenceAxes::hw_fingerprint_from_manifest(&manifest)
+            .expect("fingerprint off the manifest");
+        store
+            .upsert_engine(&blazar_core::store::EngineRow {
+                tag: "b1".into(),
+                asset: "a".into(),
+                sha256: String::new(),
+                installed_at: 1,
+                active: true,
+                manifest,
+                kind: blazar_core::engine_kind::EngineKind::default(),
+            })
+            .unwrap();
+        let receipt =
+            |fingerprint: &str, clients: i64, slots: i64| blazar_core::store::ShapeReceiptRow {
+                model: "m".into(),
+                engine_tag: "b1".into(),
+                hw_fingerprint: fingerprint.into(),
+                clients,
+                slots,
+                agg_tok_per_s: 100.0,
+                per_stream_tok_per_s: 50.0,
+                ctx: 16_384,
+                measured_at: 1,
+            };
+        store.put_shape_receipt(&receipt(&here, 2, 2)).unwrap();
+        store.put_shape_receipt(&receipt(&here, 4, 4)).unwrap();
+        store
+            .put_shape_receipt(&receipt("gpu=Other|vram_mib=24576|cpu=x86_64", 2, 16))
+            .unwrap();
+        assert_eq!(sup.measured_shape("m", "b1", 2), Some(2));
+        assert_eq!(
+            sup.measured_shape("m", "b1", 5),
+            Some(4),
+            "the widest raced stream count the demand covers"
+        );
+        assert_eq!(
+            sup.measured_shape("m", "b1", 1),
+            None,
+            "single-stream demand matches no race"
+        );
+        assert_eq!(
+            sup.measured_shape("m", "b2", 4),
+            None,
+            "another engine lane holds no receipts"
+        );
+        assert_eq!(sup.measured_shape("other", "b1", 4), None);
+        drop(store);
     }
 
     fn routing_sup(replicas: u32) -> Supervisor {

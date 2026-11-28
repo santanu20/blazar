@@ -18328,6 +18328,32 @@ fn render_explain_card(v: &serde_json::Value) -> String {
         "in_flight",
         sl["live_in_flight"].as_i64().unwrap_or(0).to_string(),
     );
+    let raced: &[serde_json::Value] = sl["receipt"].as_array().map_or(&[], |rows| rows.as_slice());
+    if raced.is_empty() {
+        line(
+            &mut s,
+            "receipt",
+            "none - `blazar tune <model> --slots N` races one on this hardware".into(),
+        );
+    }
+    for r in raced {
+        let here = r["hw_match"].as_bool().unwrap_or(false);
+        line(
+            &mut s,
+            "receipt",
+            format!(
+                "{} streams -> {} slots: {:.0} tok/s aggregate ({})",
+                r["clients"],
+                r["slots"],
+                r["agg_tok_per_s"].as_f64().unwrap_or(0.0),
+                if here {
+                    "raced on this hardware"
+                } else {
+                    "raced on other hardware - does not steer growth here"
+                }
+            ),
+        );
+    }
     line(
         &mut s,
         "adaptive",
@@ -22112,7 +22138,7 @@ aborts on this family. Profile pins for it would measure nothing",
         // heavier fixed footprint than llama-server (Blazar's own dense
         // budget is 1750 MiB dynamic reserve + 256 MiB min-KV), so this
         // lane guards with the larger headroom.
-        tune_probe_vram_preflight(&row, 1, SGLANG_CHILD_HEADROOM_MIB)
+        tune_probe_vram_preflight(&row, 1, SGLANG_CHILD_HEADROOM_MIB, None)
             .map_err(|e| anyhow!("tune pre-flight: {e}"))?;
         return sglang_spec_race_lane(&d, &store, model, &row, slo_ms);
     }
@@ -22122,7 +22148,7 @@ aborts on this family. Profile pins for it would measure nothing",
     // later with no hint of why). Receipt-display flags (--ctx/--spec
     // alone) spawn nothing and skip the guard.
     if search || slots.is_some() || ngram || race || load || replicas || cache_reuse || moe_cache {
-        tune_probe_vram_preflight(&row, 1, TUNE_CHILD_HEADROOM_MIB)
+        tune_probe_vram_preflight(&row, 1, TUNE_CHILD_HEADROOM_MIB, tune_probe_ctx(&row))
             .map_err(|e| anyhow!("tune pre-flight: {e}"))?;
     }
     let mut cfg = config()?;
@@ -22260,48 +22286,95 @@ aborts on this family. Profile pins for it would measure nothing",
     if let Some(clients) = slots {
         // Live-concurrency slots axis: spawn real children per -np and
         // measure aggregate throughput under `clients` parallel streams.
-        let profile = store2
-            .get_profile(model, &engine_row.tag)?
-            .ok_or_else(|| anyhow!("no profile yet - run `blazar tune {model} --search` first"))?;
-        let argv: Vec<String> = serde_json::from_str::<serde_json::Value>(&profile.args_json)?
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let candidates = [1, 2, 4, 8];
+        // The base argv is the spawn the daemon would make: a stored
+        // profile when a tune adopted one, else the planner's own plan -
+        // racing slots must not require a grid search first.
+        let argv: Vec<String> = match store2.get_profile(model, &engine_row.tag)? {
+            Some(profile) => serde_json::from_str::<serde_json::Value>(&profile.args_json)?
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            None => {
+                blazar_core::profile::compile(
+                    &input,
+                    &blazar_core::profile::TuningOverrides::default(),
+                )
+                .map_err(|e| anyhow!("{e:#}"))?
+                .argv
+            }
+        };
+        // Candidates double from one slot up to both the stream count
+        // (more slots than streams measures nothing) and the per-slot
+        // ctx floor - the planner's own autofit never goes below it.
+        let ctx_total = argv
+            .windows(2)
+            .find(|w| w[0] == "--ctx-size" || w[0] == "-c")
+            .and_then(|w| w[1].parse::<u32>().ok())
+            .unwrap_or(cfg.default_ctx)
+            .max(1);
+        let candidates = slot_candidates(ctx_total, clients);
         println!(
-            "slots search: {clients} concurrent clients against -np {candidates:?} (live servers, ~1 min) ..."
+            "slots search: {clients} concurrent clients against -np {candidates:?} at ctx {ctx_total} (live servers, ~1 min) ..."
         );
         let rows = tuner.slots_search(&argv, clients, &candidates, 1)?;
         println!("{:<8} {:>14}", "-np", "agg tok/s");
         for (np, tps) in &rows {
             println!("{np:<8} {tps:>14.1}");
         }
-        let (best_np, best_tps) = rows
-            .iter()
-            .fold((0u32, 0.0), |acc, r| if r.1 > acc.1 { *r } else { acc });
-        let second = rows
-            .iter()
-            .filter(|r| r.0 != best_np)
-            .map(|r| r.1)
-            .fold(0.0_f64, f64::max);
-        if best_tps > second * 1.05 {
-            // Adopt: meaningful winner (>5% over the runner-up).
-            let mut cfg2 = config()?;
-            cfg2.slots = best_np;
-            blazar_core::persist_config(&d.config_file(), &cfg2.to_toml()?)?;
-            adopted_any = true;
+        // Rank by measured aggregate. A race inside the 5% noise band
+        // is a tie, and a tie keeps the SMALLER shape (idle slots buy
+        // nothing) - the receipt records the shape that stands.
+        let mut ranked = rows.clone();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let (best_np, best_tps) = ranked[0];
+        let second = ranked.get(1).map_or(0.0, |r| r.1);
+        let clear_win = best_tps > second * 1.05;
+        let (stands_np, stands_tps) = if clear_win {
+            (best_np, best_tps)
+        } else {
+            ranked[..2]
+                .iter()
+                .copied()
+                .min_by_key(|r| r.0)
+                .unwrap_or((best_np, best_tps))
+        };
+        // The race is evidence for exactly this machine. A receipt
+        // without a hardware axis could steer another box's growth, so
+        // an unreadable fingerprint records nothing.
+        let Some(fingerprint) =
+            blazar_core::store::EvidenceAxes::hw_fingerprint_from_manifest(&engine_row.manifest)
+        else {
+            anyhow::bail!(
+                "slots raced but the engine manifest carries no hardware fingerprint - nothing recorded; re-run after `blazar engine doctor`"
+            );
+        };
+        store2.put_shape_receipt(&blazar_core::store::ShapeReceiptRow {
+            model: model.to_string(),
+            engine_tag: engine_row.tag.clone(),
+            hw_fingerprint: fingerprint.clone(),
+            clients: i64::from(clients),
+            slots: i64::from(stands_np),
+            agg_tok_per_s: stands_tps,
+            per_stream_tok_per_s: stands_tps / f64::from(clients.max(1)),
+            ctx: i64::from(ctx_total),
+            measured_at: blazar_core::store::unix_now(),
+        })?;
+        if second <= 0.0 {
             println!(
-                "adopted slots = {best_np} ({best_tps:.1} tok/s, +{:.0}% over runner-up)",
+                "receipt saved: {clients} streams -> {stands_np} slots ({stands_tps:.1} tok/s, the only shape raced) on {fingerprint}"
+            );
+        } else if clear_win {
+            println!(
+                "receipt saved: {clients} streams -> {stands_np} slots ({stands_tps:.1} tok/s, +{:.0}% over the runner-up) on {fingerprint} - adaptive slots grow straight to it when {clients} streams queue on this hardware",
                 (best_tps / second - 1.0) * 100.0
             );
         } else {
             println!(
-                "no clear winner (best {best_tps:.1} vs {second:.1}) - slots stays {}; single-slot avoids ctx splitting",
-                cfg.slots
+                "receipt saved: {clients} streams -> {stands_np} slots ({stands_tps:.1} vs {best_tps:.1} tok/s at -np {best_np} - within noise, so the smaller shape stands) on {fingerprint}"
             );
         }
     }
@@ -22741,7 +22814,7 @@ aborts on this family. Profile pins for it would measure nothing",
             // that specific floor here, freshly measured at this point
             // in the run (earlier probes ran and exited since the entry
             // pre-flight).
-            tune_probe_vram_preflight(&row, 2, TUNE_CHILD_HEADROOM_MIB)
+            tune_probe_vram_preflight(&row, 2, TUNE_CHILD_HEADROOM_MIB, tune_probe_ctx(&row))
                 .map_err(|e| anyhow!("tune pre-flight: {e}"))?;
             let probe = tuner.replica_search(&base.argv, 1)?;
             let ratio = probe.r2_tps / probe.r1_tps.max(1e-6);
@@ -23281,6 +23354,58 @@ const TUNE_CHILD_HEADROOM_MIB: u64 = 1536;
 /// - rounded to 2 GiB for the race pre-flight.
 const SGLANG_CHILD_HEADROOM_MIB: u64 = 2048;
 
+/// Per-child overhead the tune pre-flight charges. A GGUF probe is
+/// budgeted with the planner's own terms - KV at the probe's context
+/// plus the fixed spawn overhead - so the pre-flight refuses exactly
+/// when the spawn it mirrors would not fit; anything else (safetensors
+/// dir, unreadable header, unknown context) keeps the static allowance
+/// its lane passed. Live receipt 2026-11-28: the flat 1536 MiB refused
+/// a 9B probe by 59 MiB on a card where the real child settles ~700 MiB
+/// over its weights.
+fn tune_child_headroom_mib(
+    row: &blazar_core::ModelRow,
+    lane_headroom_mib: u64,
+    probe_ctx: Option<u32>,
+) -> u64 {
+    let Some(ctx) = probe_ctx else {
+        return lane_headroom_mib;
+    };
+    if std::path::Path::new(&row.path).is_dir() {
+        return lane_headroom_mib;
+    }
+    let Ok(meta) = blazar_runtime::supervisor::read_model_meta(
+        &row.path,
+        blazar_core::engine_kind::EngineKind::LlamaCpp,
+    ) else {
+        return lane_headroom_mib;
+    };
+    let derived = match meta.borrow_meta() {
+        blazar_core::ModelMeta::Gguf(gguf) => {
+            blazar_core::profile::resident_overhead_bytes(gguf, ctx)
+        }
+        _ => None,
+    };
+    headroom_from_overhead(derived, lane_headroom_mib)
+}
+
+/// The derived allowance in MiB, or the lane's static one when the
+/// header could not size the KV pool.
+fn headroom_from_overhead(derived_bytes: Option<u64>, lane_headroom_mib: u64) -> u64 {
+    derived_bytes.map_or(lane_headroom_mib, |bytes| (bytes / (1024 * 1024)).max(1))
+}
+
+/// Context the tune probes run at: the model's pinned ctx, else the
+/// configured default; `None` when the config cannot be read.
+fn tune_probe_ctx(row: &blazar_core::ModelRow) -> Option<u32> {
+    let cfg = config().ok()?;
+    Some(
+        cfg.model_overrides
+            .get(&row.name)
+            .and_then(|overlay| overlay.ctx)
+            .unwrap_or(cfg.default_ctx),
+    )
+}
+
 /// Guard math for the tune live probes: do `children` co-resident loads
 /// of `weights_bytes` fit `free_mib` of measured VRAM? Same contract as
 /// [`gate_bench_fits`] above - `None` (no measurable GPU) never refuses,
@@ -23327,9 +23452,9 @@ fn tune_probe_vram_teaching(
     };
     Some(format!(
         "tune probe cannot fit: {model} spawns {copies} x (~{:.1} GiB weights + ~{headroom_mib} MiB \
-         overhead) = ~{need} MiB, but only {free} MiB VRAM is free - a resident model holds \
-         the card. Free it (`blazar ps` lists holders; `blazar stop` or wait for the idle \
-         evict), then re-run",
+         overhead) = ~{need} MiB, but only {free} MiB VRAM is free - something else holds \
+         the card (`blazar ps` lists blazar's holders - `blazar stop <model>` or the idle \
+         evict frees those; other processes show in nvidia-smi), then re-run",
         gib(weights_bytes),
     ))
 }
@@ -23348,11 +23473,17 @@ fn tune_probe_vram_teaching(
 /// file for GGUF models and from the store's shard-size total for
 /// safetensors dirs (a dir's own metadata is useless); unknown size
 /// fails open - the probe owns that error.
+///
+/// `probe_ctx` lets a GGUF probe be budgeted with the planner's own
+/// terms instead of the lane's static allowance (see
+/// [`tune_child_headroom_mib`]); `None` keeps the static one.
 fn tune_probe_vram_preflight(
     row: &blazar_core::ModelRow,
     children: u64,
     headroom_mib: u64,
+    probe_ctx: Option<u32>,
 ) -> Result<(), String> {
+    let headroom_mib = tune_child_headroom_mib(row, headroom_mib, probe_ctx);
     let weights_bytes = if std::path::Path::new(&row.path).is_dir() {
         u64::try_from(row.bytes.max(0)).unwrap_or(0)
     } else {
@@ -28113,6 +28244,20 @@ fn fit_sibling_sizes(
     out
 }
 
+/// Slot counts a `blazar tune --slots` race tries: 1, 2, 4, ... up to
+/// both the stream count and the per-slot ctx floor.
+#[must_use]
+fn slot_candidates(ctx_total: u32, clients: u32) -> Vec<u32> {
+    let ceiling = (ctx_total / blazar_core::profile::AUTOFIT_CTX_FLOOR).clamp(1, clients.max(1));
+    let mut out = Vec::new();
+    let mut np = 1u32;
+    while np <= ceiling {
+        out.push(np);
+        np = np.saturating_mul(2);
+    }
+    out
+}
+
 async fn fit(target: &str, json: bool) -> Result<()> {
     use blazar_runtime::storage;
     // A catalog short name or an owner/repo target. A name only the
@@ -28196,10 +28341,6 @@ async fn fit(target: &str, json: bool) -> Result<()> {
             row.name
         );
     }
-    println!(
-        "{:<10} {:>10} {:>8} {:>12} {:>12}  FILE",
-        "QUANT", "SIZE", "FITS", "REC_CTX", "CTX@KV_Q8"
-    );
     println!(
         "{:<10} {:>10} {:>8} {:>12} {:>12}  FILE",
         "QUANT", "SIZE", "FITS", "REC_CTX", "CTX@KV_Q8"
@@ -31618,6 +31759,17 @@ mod tests {
     }
 
     #[test]
+    fn unit__headroom_from_overhead__derived_allowance_replaces_the_static_one() {
+        // The planner's terms win when the header sized the KV pool;
+        // the lane's static allowance stands in otherwise.
+        assert_eq!(headroom_from_overhead(Some(1_334_528_000), 1536), 1272);
+        assert_eq!(headroom_from_overhead(None, 1536), 1536);
+        assert_eq!(headroom_from_overhead(None, 2048), 2048);
+        // A sub-MiB derivation still charges one MiB, never zero.
+        assert_eq!(headroom_from_overhead(Some(512), 1536), 1);
+    }
+
+    #[test]
     fn unit__connect_builders__codex_and_continue_shapes() {
         let toml = codex_provider_block("http://localhost:11435");
         assert!(toml.contains("[model_providers.blazar]"));
@@ -33683,6 +33835,17 @@ mod tests {
         assert_eq!(collapse_tokens(&two), "AWQ,8BIT");
         let four: Vec<String> = vec!["A".into(), "B".into(), "C".into(), "D".into()];
         assert_eq!(collapse_tokens(&four), "A,B,C,+1");
+    }
+
+    /// The race never tries more slots than streams, nor a per-slot ctx
+    /// below the planner's autofit floor.
+    #[test]
+    fn unit__slot_candidates__doubling_up_to_streams_and_the_ctx_floor() {
+        assert_eq!(slot_candidates(16_384, 4), vec![1, 2, 4]);
+        assert_eq!(slot_candidates(16_384, 8), vec![1, 2, 4]);
+        assert_eq!(slot_candidates(32_768, 8), vec![1, 2, 4, 8]);
+        assert_eq!(slot_candidates(65_536, 3), vec![1, 2]);
+        assert_eq!(slot_candidates(4_096, 1), vec![1]);
     }
 
     /// A pulled row sizes its own file from disk and survives the repo
