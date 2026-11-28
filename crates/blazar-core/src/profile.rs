@@ -472,6 +472,21 @@ pub fn compile(input: &ProfileInput<'_>, tuning: &TuningOverrides) -> Result<Pro
     // Profile.ctx reports the per-slot value so prompt preflight bounds a
     // single request correctly.
     let vram_bytes = capacity_bytes(input.hardware);
+    // Say which budget the capacity rules were judged against: under a
+    // co-tenant the plan is built on free VRAM, and a plan that reads
+    // wrong on paper is usually this number (live receipt 2026-11-27: a
+    // 64k unified pool planned against a card co-tenants had filled).
+    let (budget_free_mib, budget_total_mib) = (
+        input.hardware.free_vram_mib(),
+        input.hardware.total_vram_mib(),
+    );
+    if budget_free_mib > 0 && budget_free_mib < budget_total_mib {
+        tracing::info!(
+            model = input.model_name,
+            "profile: vram budget {budget_free_mib} MiB free of {budget_total_mib} MiB - co-tenants hold {} MiB; capacity rules judge the free share",
+            budget_total_mib - budget_free_mib
+        );
+    }
     // default_ctx is a CEILING auto-fit may divide; tuning (bench) and
     // overlay ctx are hard pins - never divided.
     let ctx_pinned = tuning.ctx.is_some() || overlay.ctx.is_some();
@@ -9471,13 +9486,15 @@ fn kv_quant_ladder(
     fa_off: bool,
     warnings: &mut Vec<String>,
 ) -> Option<(&'static str, &'static str)> {
-    // The multimodal projector is GPU-resident too - capacity math that
-    // ignores it OOMs at load on vision models (live incident).
-    let mmproj_bytes = input
-        .mmproj_path
-        .and_then(|p| std::fs::metadata(p).ok())
-        .map_or(0, |m| m.len());
-    let resident = input.model_bytes.saturating_add(mmproj_bytes);
+    // The projector is GPU-resident when it rides - capacity math that
+    // ignores a riding projector OOMs at load on vision models (live
+    // incident), and math that charges a held-back one demotes the KV
+    // grade for bytes that never load (live receipt 2026-11-28:
+    // qwen3.5-9b fell to a q4_0 KV cache over a lazy 879 MiB projector
+    // while f16 fit). Same derivation as the spawn gate.
+    let resident = input
+        .model_bytes
+        .saturating_add(riding_projector_bytes(input));
     let gpu_resident = input.hardware.has_gpu() && resident <= vram_bytes;
     if !gpu_resident {
         return None;
@@ -13552,6 +13569,50 @@ mod tests {
                 .any(|w| w[0] == "--cache-type-v" && w[1] == "q8_0")
         );
         assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    }
+
+    #[test]
+    fn unit__kv_quant_ladder__charges_only_the_projector_that_rides() {
+        // Live receipt 2026-11-28: a lazy-held 879 MiB projector pushed a
+        // 5.2 GiB model to the terminal q4_0 rung (plus a false
+        // over-budget warning) while its f16 KV fit. The ladder must
+        // charge the projector bytes the spawn charges: a riding one,
+        // never a held-back one.
+        let cfg = Config {
+            slots: 1,           // purpose-scoped: ladder grades, not slot sizing
+            spec: "off".into(), // purpose-scoped: not the auto spec lane
+            ..Config::default()
+        };
+        let g = meta();
+        let hw0 = gpu_hw(8_192, 32_000, 8);
+        let base = input(&g, &hw0, &cfg, &ALL_FLAGS);
+        let kv = kv_f16_bytes(&base, 16_384).unwrap();
+        // The 90% budget lands just above weights + f16 KV: f16 fits with
+        // no projector charge, and any projector charge demotes the grade.
+        let need_mib = (base.model_bytes + kv).div_ceil(1024 * 1024);
+        let hw = gpu_hw((need_mib * 10).div_ceil(9) + 2, 32_000, 8);
+        let projector = SparseFile::new("ladder-mmproj", kv / 2);
+        for (policy, rides) in [(MmprojPolicy::Lazy, false), (MmprojPolicy::Attach, true)] {
+            let overlay = ModelOverride {
+                mmproj: Some(policy),
+                ..ModelOverride::default()
+            };
+            let mut i = input(&g, &hw, &cfg, &ALL_FLAGS);
+            i.mmproj_path = Some(projector.0.as_str());
+            i.overlay = &overlay;
+            let p = compile(&i, &TuningOverrides::default()).unwrap();
+            let quantized = p.argv.windows(2).any(|w| w[0] == "--cache-type-k");
+            assert_eq!(quantized, rides, "{policy:?}: {:?}", p.argv);
+            if rides {
+                assert!(
+                    p.argv
+                        .windows(2)
+                        .any(|w| w[0] == "--cache-type-k" && w[1] == "q8_0"),
+                    "{:?}",
+                    p.argv
+                );
+            }
+        }
     }
 
     #[test]
