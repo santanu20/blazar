@@ -49,6 +49,10 @@ const QUESTION_HINT_CHARS: usize = 240;
 const NOTES_HEADROOM_TOKENS: u32 = 1_024;
 const SEARCH_DEFAULT_RESULTS: usize = 4;
 const SEARCH_MAX_RESULTS: usize = 8;
+/// Matching lines quoted under each chunk hit, and the characters a
+/// quoted line may show.
+const SEARCH_HITS_PER_CHUNK: usize = 6;
+const SEARCH_LINE_CHARS: usize = 200;
 
 const TOOL_PROBE: &str = "blazar__context_probe";
 const TOOL_SEARCH: &str = "blazar__context_search";
@@ -197,6 +201,7 @@ impl ContextStore {
         for (score, chunk) in scored.into_iter().take(take) {
             let head: String = chunk.text.chars().take(120).collect();
             let _ = writeln!(out, "chunk {} (score {}): {}", chunk.id, score, head.trim());
+            out.push_str(&matching_lines(&chunk.text, &words));
         }
         capped(&out)
     }
@@ -258,6 +263,33 @@ fn search_score(words: &[String], chunk: &str) -> u32 {
             count
         })
         .sum()
+}
+
+/// The lines a search hit actually matched, grep-style, so the
+/// orchestrator reads the evidence instead of the whole chunk. Lines
+/// matching more distinct query words come first; ties keep text order.
+/// Live receipt 2026-11-28: given only a chunk head, a 9B model read a
+/// wrong window out of a 5k-token chunk the line was sitting in.
+fn matching_lines(text: &str, words: &[String]) -> String {
+    let mut ranked: Vec<(usize, usize, &str)> = text
+        .lines()
+        .enumerate()
+        .filter_map(|(no, line)| {
+            let lower = line.to_lowercase();
+            let distinct = words
+                .iter()
+                .filter(|word| lower.contains(word.as_str()))
+                .count();
+            (distinct > 0).then_some((distinct, no, line))
+        })
+        .collect();
+    ranked.sort_by_key(|(distinct, no, _)| (usize::MAX - *distinct, *no));
+    let mut out = String::new();
+    for (_, no, line) in ranked.into_iter().take(SEARCH_HITS_PER_CHUNK) {
+        let shown: String = line.trim().chars().take(SEARCH_LINE_CHARS).collect();
+        let _ = writeln!(out, "  L{}: {shown}", no + 1);
+    }
+    out
 }
 
 fn query_words(query: &str) -> Vec<String> {
@@ -976,6 +1008,39 @@ mod tests {
     fn unit__search__no_match_reports_it() {
         let store = ContextStore::new("alpha\n\nbeta", 512);
         assert!(store.search("zzz", 8).contains("no chunk matched"));
+    }
+
+    /// A chunk hit quotes the lines that matched, so the orchestrator
+    /// reads the evidence itself instead of a whole chunk: a 9B model
+    /// with thinking off cannot find one line in five thousand tokens.
+    #[test]
+    fn unit__search__quotes_the_matching_lines_under_each_chunk() {
+        let mut text = String::new();
+        for n in 1..=30 {
+            let line = if n == 20 {
+                "observatory window Thursday 03:40 to 04:15"
+            } else {
+                "routine check ok"
+            };
+            let _ = writeln!(text, "line {n:02} {line}");
+        }
+        let store = ContextStore::new(&text, 4096);
+        let out = store.search("observatory window Thursday", 4);
+        assert!(out.contains("L20:"), "{out}");
+        assert!(
+            out.contains("observatory window Thursday 03:40 to 04:15"),
+            "{out}"
+        );
+        assert!(!out.contains("L19:"), "{out}");
+
+        let long = "needle word\n".repeat(4_000);
+        let store = ContextStore::new(&long, 1_000_000);
+        let out = store.search("needle", 8);
+        assert!(
+            out.len() <= TOOL_OUTPUT_CAP + TRUNCATION_MARKER.len(),
+            "{}",
+            out.len()
+        );
     }
 
     #[test]
