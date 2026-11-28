@@ -27844,6 +27844,112 @@ fn human_count(n: u64) -> String {
     }
 }
 
+/// What a search row's SIZE resolved to after the drill: the chosen
+/// variant (`Some(Q4_K_M)` - already the filter family default when
+/// `--quant` is active) and its exact summed download bytes. `bytes` =
+/// `None` means the row keeps the list aggregate (see
+/// [`resolve_row_sizes`]).
+struct RowSize {
+    quant: Option<String>,
+    bytes: Option<u64>,
+}
+
+/// The list endpoint carries no per-file sizes, so an accurate SIZE
+/// cell (ONE quant's download, never the sum of every variant) needs
+/// one `model_info` call per displayed GGUF row - its siblings carry
+/// exact LFS sizes. Bounded on every axis: only DISPLAYED rows
+/// (post-filter, post-limit), only rows with file-derived quant tokens
+/// (safetensors byte estimates are already single-model; marker-only
+/// MLX rows have no file a lookup could match), fetched in chunks of 8
+/// (the repo's `join_all` precedent) so the Hub stays polite. A sharded
+/// quant is still one download: every sibling carrying the chosen
+/// token is summed. Failures fall back to the aggregate and report ONE
+/// stderr notice with the count - a missing number never turns into a
+/// wrong one.
+async fn resolve_row_sizes(
+    client: &blazar_runtime::hf::HfClient,
+    results: &[blazar_runtime::hf::SearchEntry],
+    filters: &[String],
+) -> (std::collections::HashMap<String, RowSize>, usize) {
+    // Drill targets: (repo, chosen quant). The chosen variant follows
+    // the one rule both display modes share - the matched family when
+    // a filter is active, else the full token list - then the quality
+    // ladder picks inside it.
+    let mut targets: Vec<(String, String)> = Vec::new();
+    for r in results {
+        let file_tokens =
+            blazar_runtime::hf::quant_tokens(r.siblings.iter().map(|s| s.rfilename.as_str()));
+        if file_tokens.is_empty() {
+            continue;
+        }
+        let candidates = if filters.is_empty() {
+            file_tokens
+        } else {
+            matched_quant_tokens(file_tokens.as_slice(), filters)
+        };
+        if let Some(chosen) = blazar_runtime::hf::default_quant_token(&candidates) {
+            targets.push((r.id.clone(), chosen));
+        }
+    }
+    let mut resolved = std::collections::HashMap::new();
+    let mut failures = 0usize;
+    for chunk in targets.chunks(8) {
+        let fetched = futures::future::join_all(chunk.iter().map(|(repo, chosen)| {
+            let repo = repo.clone();
+            let chosen = chosen.clone();
+            async move {
+                let siblings = client.model_info(&repo).await.map(|i| i.siblings);
+                (repo, chosen, siblings)
+            }
+        }))
+        .await;
+        for (repo, chosen, siblings) in fetched {
+            let Ok(siblings) = siblings else {
+                failures += 1;
+                continue;
+            };
+            // Same-token files split into two shapes. True shards
+            // (`*-00001-of-00003.gguf`) are ONE logical download and
+            // sum. Same-token files without shard tails are variant
+            // revisions (repos ship v1/v2/v2.1/v3 side by side) or
+            // subfolder sidecars - the LARGEST is the file the row is
+            // about, never the sum. A match with no resolvable size is
+            // a fallback (0-byte marker files), not a failure.
+            let mut sum = 0u64;
+            let mut largest = 0u64;
+            let mut any_shard = false;
+            let mut any_size = false;
+            for s in &siblings {
+                let token = blazar_runtime::hf::quant_tokens([s.rfilename.as_str()])
+                    .into_iter()
+                    .next();
+                if token
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case(&chosen))
+                    && let Some(bytes) = sibling_file_size(s)
+                {
+                    if gguf_shard_tail(&s.rfilename) {
+                        any_shard = true;
+                    }
+                    sum = sum.saturating_add(bytes);
+                    largest = largest.max(bytes);
+                    any_size = true;
+                }
+            }
+            let picked = if any_shard { sum } else { largest };
+            let bytes = (any_size && picked > 0).then_some(picked);
+            resolved.insert(
+                repo,
+                RowSize {
+                    quant: Some(chosen),
+                    bytes,
+                },
+            );
+        }
+    }
+    (resolved, failures)
+}
+
 #[allow(clippy::too_many_lines)] // result table renderer: header, rows, footer
 async fn search(
     query: &str,
@@ -27926,12 +28032,26 @@ async fn search(
         }
         return Ok(());
     }
+    // Accurate SIZE per row: the drill resolves ONE quant's exact
+    // download (ladder default; the filter family when active) for
+    // every displayed GGUF row. Rows it cannot resolve keep the
+    // aggregate - a missing number never becomes a wrong one.
+    let (sizes, drill_failures) = resolve_row_sizes(&client, &results, &filters).await;
+    if drill_failures > 0 {
+        eprintln!(
+            "# {drill_failures} repo size lookups failed - those rows show the aggregate repo size"
+        );
+    }
     if json {
         // Same fields as the table, machine-typed: GGUF rows read the
         // free root metadata; safetensors rows carry a dtype-derived
         // byte estimate + config arch (ctx stays null - the Hub's search
         // expansion has no context field outside gguf); quants is the
         // FULL list (the table's `+N` collapse is display dressing).
+        // size_bytes is the drill-resolved single-quant download when
+        // it filled in (size_quant says which), else the aggregate;
+        // params is the parameter COUNT, a model property independent
+        // of any file.
         for r in &results {
             println!(
                 "{}",
@@ -27943,7 +28063,12 @@ async fn search(
                         "?" => serde_json::Value::Null,
                         f => serde_json::Value::String(f.to_string()),
                     },
-                    "size_bytes": entry_size_bytes(r),
+                    "size_bytes": sizes
+                        .get(&r.id)
+                        .and_then(|rs| rs.bytes)
+                        .or_else(|| entry_size_bytes(r)),
+                    "size_quant": sizes.get(&r.id).and_then(|rs| rs.quant.clone()),
+                    "params": entry_params(r),
                     "arch": entry_arch(r),
                     "ctx": r.gguf.as_ref().and_then(|g| g.context_length),
                     "quants": entry_quants(r),
@@ -27974,15 +28099,26 @@ async fn search(
                 matched.join(",")
             }
         };
+        // SIZE resolves through the drill first (single quant, exact
+        // bytes); the aggregate stays the honest fallback. PARAMS is
+        // the parameter count - a model property, "-" when the Hub
+        // indexed neither gguf nor safetensors metadata.
+        let size = sizes
+            .get(&r.id)
+            .and_then(|rs| rs.bytes)
+            .or_else(|| entry_size_bytes(&r))
+            .map_or_else(
+                || "-".to_string(),
+                |b| humansize(i64::try_from(b).unwrap_or(i64::MAX)),
+            );
+        let params = entry_params(&r).map_or_else(|| "-".to_string(), human_params);
         table.push(vec![
             id,
             human_count(r.downloads.unwrap_or(0)),
             r.likes.unwrap_or(0).to_string(),
             format_of_entry(&r),
-            entry_size_bytes(&r).map_or_else(
-                || "-".to_string(),
-                |b| humansize(i64::try_from(b).unwrap_or(i64::MAX)),
-            ),
+            size,
+            params,
             arch,
             r.gguf
                 .as_ref()
@@ -28000,12 +28136,13 @@ async fn search(
                 "LIKES",
                 "FORMAT",
                 "SIZE",
+                "PARAMS",
                 "ARCH",
                 "CTX",
                 "QUANTS"
             ],
             &table,
-            &[1, 2, 4, 6]
+            &[1, 2, 4, 5, 7]
         )
     );
     match format.as_str() {
@@ -28013,7 +28150,7 @@ async fn search(
             "\n# pull: blazar pull <REPO>[:quant] (GGUF -> llamacpp) or blazar pull <REPO> (safetensors/AWQ/GPTQ/FP8 -> sglang/mistralrs)\n# MLX quant dirs serve via the mlx lane (`blazar engine install --kind mlx`)"
         ),
         "gguf" => println!(
-            "\n# pull one: blazar pull <REPO>[:quant]   (size = all quants in repo; QUANTS lists the choices)"
+            "\n# pull one: blazar pull <REPO>[:quant]   (SIZE = the ladder-default quant's download; QUANTS lists the choices)"
         ),
         "safetensors" => println!(
             "\n# pull one: blazar pull <REPO>   (safetensors serve via the sglang/mistralrs lane - `blazar engine install --kind sglang`)"
@@ -28025,9 +28162,13 @@ async fn search(
             "\n# pull one: blazar pull <REPO>   (GGUF/safetensors/MLX dirs serve via their lanes)"
         ),
     }
-    // Depth teach: the table's QUANTS column collapses; the repo card
-    // and the fit preview are where the per-file sizes live.
-    println!("# all quants + sizes: blazar search --repo <REPO> (fit preview: blazar fit <REPO>)");
+    // Depth teach: SIZE is one quant's download (ladder default; a
+    // filter narrows to the family default) and the QUANTS column
+    // collapses - the repo card and the fit preview are where every
+    // per-file size lives.
+    println!(
+        "# SIZE = one quant's download (filter: family default) - all quants + sizes: blazar search --repo <REPO> (fit preview: blazar fit <REPO>)"
+    );
     Ok(())
 }
 
@@ -28040,6 +28181,34 @@ fn human_ctx(c: u64) -> String {
         format!("{}k", c / 1024)
     } else {
         c.to_string()
+    }
+}
+
+/// PARAMS display: round-half-up to one decimal (`26_070_390_272` ->
+/// `"26.1B"`), with carry promotion at unit boundaries
+/// (`999_950_000` -> `"1.0B"`). Integer-only - no float casts. Same
+/// rounding shape as [`human_count`] but a decimal ladder (k/M/B, x1000
+/// steps): parameter counts, not byte counts.
+fn human_params(n: u64) -> String {
+    if n >= 999_950_000 {
+        let t = (n + 50_000_000) / 100_000_000; // tenths of a billion, rounded
+        if t / 10 >= 100 {
+            format!("{}B", t / 10)
+        } else {
+            format!("{}.{}B", t / 10, t % 10)
+        }
+    } else if n >= 999_950 {
+        let t = (n + 50_000) / 100_000; // tenths of a million, rounded
+        if t / 10 >= 100 {
+            format!("{}M", t / 10)
+        } else {
+            format!("{}.{}M", t / 10, t % 10)
+        }
+    } else if n >= 995 {
+        let t = (n + 50) / 100; // tenths of a thousand, rounded
+        format!("{}.{}k", t / 10, t % 10)
+    } else {
+        n.to_string()
     }
 }
 
@@ -28091,12 +28260,10 @@ async fn search_repo_detail(target: &str, quant: Option<&str>, json: bool) -> Re
             .iter()
             .any(|e| lower.ends_with(e))
     };
-    let sibling_size =
-        |s: &blazar_runtime::hf::HfSibling| s.lfs.as_ref().and_then(|l| l.size).or(s.size);
     let missing_size = info
         .siblings
         .iter()
-        .any(|s| is_weight_file(&s.rfilename) && sibling_size(s).is_none());
+        .any(|s| is_weight_file(&s.rfilename) && sibling_file_size(s).is_none());
     if missing_size && let Ok(tree) = client.list_tree(&parsed.repo, "", true).await {
         let mapped: Vec<_> = tree.into_iter().filter_map(|e| e.as_sibling()).collect();
         if !mapped.is_empty() {
@@ -28132,7 +28299,7 @@ async fn search_repo_detail(target: &str, quant: Option<&str>, json: bool) -> Re
         }
         rows.push((
             effective.map(str::to_string),
-            sibling_size(s),
+            sibling_file_size(s),
             s.rfilename.clone(),
         ));
     }
@@ -28154,6 +28321,14 @@ async fn search_repo_detail(target: &str, quant: Option<&str>, json: bool) -> Re
                 .and_then(blazar_runtime::hf::HfConfigSummary::arch_hint)
         });
     let ctx = info.gguf.as_ref().and_then(|g| g.context_length);
+    // Parameter COUNT (26.1B): a model property - distinct from every
+    // file size on the card. GGUF carries it as gguf.total, the
+    // safetensors expansion as its element sum.
+    let params = info
+        .gguf
+        .as_ref()
+        .and_then(|g| g.total)
+        .or_else(|| info.safetensors.as_ref().and_then(|s| s.total));
     let license = info
         .card_data
         .as_ref()
@@ -28171,10 +28346,9 @@ async fn search_repo_detail(target: &str, quant: Option<&str>, json: bool) -> Re
             .iter()
             .map(|(q, bytes, file)| {
                 serde_json::json!({
-                    "quant": q
-                        .as_deref()
-                        .map(|q| serde_json::Value::String(q.to_string()))
-                        .unwrap_or(serde_json::Value::Null),
+                    "quant": q.as_deref().map_or(serde_json::Value::Null, |q| {
+                        serde_json::Value::String(q.to_string())
+                    }),
                     "file": file,
                     "size_bytes": bytes.map_or(serde_json::Value::Null, serde_json::Value::from),
                 })
@@ -28193,20 +28367,19 @@ async fn search_repo_detail(target: &str, quant: Option<&str>, json: bool) -> Re
                 },
                 "arch": arch
                     .as_deref()
-                    .map(|a| serde_json::Value::String(a.to_string()))
-                    .unwrap_or(serde_json::Value::Null),
+                    .map_or(serde_json::Value::Null, |a| serde_json::Value::String(a.to_string())),
                 "ctx": ctx,
+                "params": params,
                 "license": license
                     .as_deref()
-                    .map(|l| serde_json::Value::String(l.to_string()))
-                    .unwrap_or(serde_json::Value::Null),
-                "last_modified": info.last_modified
-                    .as_deref()
-                    .map(|m| serde_json::Value::String(m.to_string()))
-                    .unwrap_or(serde_json::Value::Null),
-                "used_storage_bytes": info.used_storage
-                    .map(serde_json::Value::from)
-                    .unwrap_or(serde_json::Value::Null),
+                    .map_or(serde_json::Value::Null, |l| serde_json::Value::String(l.to_string())),
+                "last_modified": info.last_modified.as_deref().map_or(
+                    serde_json::Value::Null,
+                    |m| serde_json::Value::String(m.to_string()),
+                ),
+                "used_storage_bytes": info
+                    .used_storage
+                    .map_or(serde_json::Value::Null, serde_json::Value::from),
                 "files": files,
             })
         );
@@ -28222,6 +28395,7 @@ async fn search_repo_detail(target: &str, quant: Option<&str>, json: bool) -> Re
     let identity = [
         (!format.eq("?")).then(|| format!("format {format}")),
         arch.as_deref().map(|a| format!("arch {a}")),
+        params.map(|p| format!("params {}", human_params(p))),
         repo_quant
             .as_deref()
             .map(|m| format!("quant {m} (repo name)")),
@@ -28454,6 +28628,43 @@ fn entry_size_bytes(r: &blazar_runtime::hf::SearchEntry) -> Option<u64> {
         r.safetensors
             .as_ref()
             .and_then(blazar_runtime::hf::HfSafetensorsInfo::byte_estimate)
+    })
+}
+
+/// PARAMS for a search row: parameter COUNT, zero extra requests - the
+/// list expansion already carries it (`gguf.total` for GGUF, the
+/// safetensors element sum). Distinct from every size field: 26.1B
+/// parameters is a property of the model, not of any one file.
+fn entry_params(r: &blazar_runtime::hf::SearchEntry) -> Option<u64> {
+    r.gguf
+        .as_ref()
+        .and_then(|g| g.total)
+        .or_else(|| r.safetensors.as_ref().and_then(|s| s.total))
+}
+
+/// Per-file byte size of a Hub sibling: LFS blobs carry the exact
+/// download size in `lfs.size`; plain files fall back to the sibling
+/// `size` (present with blobs=true). `None` = the API offered no size
+/// for this file. Shared by the `--repo` card and the size drill.
+fn sibling_file_size(s: &blazar_runtime::hf::HfSibling) -> Option<u64> {
+    s.lfs.as_ref().and_then(|l| l.size).or(s.size)
+}
+
+/// GGUF shard tail detector (`...-00001-of-00003.gguf`): the size drill
+/// sums shard siblings (one logical download) but never sums variant
+/// revisions or subfolder sidecars that merely share the quant token.
+/// Digit-digit-of triple inside the dash segments, last one carrying
+/// the `.gguf` suffix.
+fn gguf_shard_tail(fname: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let segments: Vec<&str> = fname.split('-').collect();
+    segments.windows(3).any(|w| {
+        w[1] == "of"
+            && digits(w[0])
+            && w[2]
+                .strip_suffix(".gguf")
+                .or(Some(w[2]))
+                .is_some_and(digits)
     })
 }
 
@@ -33336,6 +33547,95 @@ mod tests {
         assert_eq!(human_ctx(32_768), "32k");
         assert_eq!(human_ctx(1_048_576), "1M");
         assert_eq!(human_ctx(4_000_000), "3M");
+    }
+
+    /// PARAMS cell: decimal ladder (k/M/B) with human_count's
+    /// round-half-up and carry-promotion boundaries, scaled x1000.
+    #[test]
+    fn unit__human_params__b_m_k_tiers_and_carry_boundaries() {
+        assert_eq!(human_params(0), "0");
+        assert_eq!(human_params(994), "994");
+        assert_eq!(human_params(999), "1.0k");
+        assert_eq!(human_params(2_395), "2.4k");
+        assert_eq!(human_params(2_400_000), "2.4M");
+        assert_eq!(human_params(99_949_999), "99.9M");
+        assert_eq!(human_params(999_949_999), "999M"); // integer M at 100M+, like human_count
+        assert_eq!(human_params(999_950_000), "1.0B");
+        assert_eq!(human_params(26_070_390_272), "26.1B");
+        assert_eq!(human_params(100_000_000_000), "100B");
+    }
+
+    /// PARAMS source order: gguf.total beats the safetensors element
+    /// sum; either stands alone; neither -> honest None.
+    #[test]
+    fn unit__entry_params__gguf_total_then_safetensors_total() {
+        let entry =
+            |gguf_total: Option<u64>, st_total: Option<u64>| blazar_runtime::hf::SearchEntry {
+                id: "o/m".into(),
+                downloads: None,
+                likes: None,
+                siblings: Vec::new(),
+                gguf: gguf_total.map(|t| blazar_runtime::hf::HfGgufInfo {
+                    total: Some(t),
+                    total_file_size: None,
+                    architecture: None,
+                    context_length: None,
+                }),
+                safetensors: st_total.map(|t| blazar_runtime::hf::HfSafetensorsInfo {
+                    parameters: None,
+                    total: Some(t),
+                }),
+                config: None,
+                tags: Vec::new(),
+            };
+        assert_eq!(entry_params(&entry(Some(123), Some(456))), Some(123));
+        assert_eq!(entry_params(&entry(None, Some(456))), Some(456));
+        assert_eq!(entry_params(&entry(None, None)), None);
+    }
+
+    /// Shard tails sum; variant revisions (v2/v3 stems) and plain
+    /// single files never do.
+    #[test]
+    fn unit__gguf_shard_tail__shards_vs_revisions_and_plain_names() {
+        assert!(gguf_shard_tail("m-Q4_K_M-00001-of-00003.gguf"));
+        assert!(gguf_shard_tail("m-00001-of-00003.gguf"));
+        assert!(!gguf_shard_tail("m-v3-Q4_K_M.gguf"));
+        assert!(!gguf_shard_tail("m-Q4_K_M.gguf"));
+        assert!(!gguf_shard_tail("dspark/dspark-m-BF16.gguf"));
+        assert!(!gguf_shard_tail("mmproj-model-00001-of-00002.gguf.bin"));
+    }
+
+    /// LFS size wins over the plain sibling size; either alone works.
+    #[test]
+    fn unit__sibling_file_size__lfs_preferred_then_plain_fallback() {
+        let lfs = Some(blazar_runtime::hf::HfLfs {
+            sha256: "deadbeef".into(),
+            size: Some(2048),
+        });
+        let with_both = blazar_runtime::hf::HfSibling {
+            rfilename: "m.gguf".into(),
+            size: Some(1024),
+            lfs: lfs.clone(),
+        };
+        assert_eq!(sibling_file_size(&with_both), Some(2048));
+        let plain_only = blazar_runtime::hf::HfSibling {
+            rfilename: "m.gguf".into(),
+            size: Some(1024),
+            lfs: None,
+        };
+        assert_eq!(sibling_file_size(&plain_only), Some(1024));
+        let bare = blazar_runtime::hf::HfSibling {
+            rfilename: "m.gguf".into(),
+            size: None,
+            lfs,
+        };
+        assert_eq!(sibling_file_size(&bare), Some(2048));
+        let empty = blazar_runtime::hf::HfSibling {
+            rfilename: "m.gguf".into(),
+            size: None,
+            lfs: None,
+        };
+        assert_eq!(sibling_file_size(&empty), None);
     }
 
     #[test]

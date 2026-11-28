@@ -1391,7 +1391,8 @@ pub fn quant_tokens(names: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<Str
 
 /// `.gguf`-gated variant of [`quant_token_of`] for the search table:
 /// only real GGUF files contribute tokens, canonical uppercase.
-fn quant_token(filename: &str) -> Option<String> {
+#[must_use]
+pub fn quant_token(filename: &str) -> Option<String> {
     if !std::path::Path::new(filename)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
@@ -1399,6 +1400,29 @@ fn quant_token(filename: &str) -> Option<String> {
         return None;
     }
     quant_token_of(filename).map(|t| t.to_ascii_uppercase())
+}
+
+/// The quant a search row's SIZE should price: the community default
+/// (`Q4_K_M`) when the candidates carry it, else the nearest ladder
+/// rung, else the alphabetically-first candidate so exotic repos still
+/// resolve deterministically. The candidate set is the caller's
+/// business - unfiltered rows pass every advertised token, filtered
+/// rows pass only the `--quant`-matched family so the priced quant
+/// stays inside what the filter selected.
+#[must_use]
+pub fn default_quant_token(candidates: &[String]) -> Option<String> {
+    // Quality-first around the Q4_K_M default: K-quant siblings, the
+    // legacy quants, then coarser/finer grades, full-precision last.
+    const LADDER: [&str; 17] = [
+        "Q4_K_M", "Q4_K_S", "Q4_K_L", "Q4_0", "IQ4_XS", "Q5_K_M", "Q5_K_S", "Q5_0", "Q3_K_M",
+        "Q3_K_L", "Q3_K_XL", "Q3_K_S", "Q6_K", "Q8_0", "Q2_K", "F16", "BF16",
+    ];
+    for rung in LADDER {
+        if let Some(hit) = candidates.iter().find(|c| c.eq_ignore_ascii_case(rung)) {
+            return Some(hit.clone());
+        }
+    }
+    candidates.iter().min().cloned()
 }
 
 /// True when a bare search token IS a quant name (`q4`, `Q4_K_M`,
@@ -5967,6 +5991,37 @@ mod tests {
         );
         let bare: HfModelInfo = serde_json::from_str(r#"{"id":"o/m"}"#).unwrap();
         assert!(bare.card_data.is_none(), "absent cardData stays absent");
+    }
+
+    /// Ladder default for the search SIZE drill: Q4_K_M first among
+    /// all candidates; a filter family restricts inside itself; a
+    /// ladder miss falls back to the alphabetically-first candidate
+    /// (never None while candidates exist); the candidate's own casing
+    /// is what comes back.
+    #[test]
+    fn unit__default_quant_token__ladder_family_alpha_fallback_and_case() {
+        let toks = |s: &[&str]| s.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            default_quant_token(&toks(&["Q8_0", "Q4_K_M", "Q3_K_S"])),
+            Some("Q4_K_M".to_string())
+        );
+        assert_eq!(
+            default_quant_token(&toks(&["Q3_K_S", "Q3_K_M", "IQ3_XS"])),
+            Some("Q3_K_M".to_string())
+        );
+        assert_eq!(
+            default_quant_token(&toks(&["IQ3_XS", "Q3_K_L"])),
+            Some("Q3_K_L".to_string())
+        );
+        assert_eq!(
+            default_quant_token(&toks(&["TQ1_0", "IQ2_XXS"])),
+            Some("IQ2_XXS".to_string())
+        );
+        assert_eq!(
+            default_quant_token(&toks(&["q4_k_m"])),
+            Some("q4_k_m".to_string())
+        );
+        assert_eq!(default_quant_token(&Vec::<String>::new()), None);
     }
 
     /// The depth fields `search --repo` reads off the single-repo
