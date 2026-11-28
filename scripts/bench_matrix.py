@@ -7898,7 +7898,7 @@ def main() -> int:
         "--providers",
         nargs="*",
         default=["direct", "blazar", "ollama"],
-        choices=["direct", "blazar", "ollama", "blazar-matched"],
+        choices=["direct", "blazar", "blazar-fixed", "ollama", "blazar-matched"],
         help="blazar-matched: concurrency lane through the gateway with "
         "slots pinned to the stream count (mirrors the direct lane's "
         "-np sizing; the default blazar lane keeps the profile's own "
@@ -9204,6 +9204,45 @@ def main() -> int:
                     except Exception as exc:
                         rec = {"error": f"conc cell crashed: {exc}"}
                     emit(eng.tag, eng.kind, "conc-blazar", params, key, rec)
+            if "blazar-fixed" in args.providers:
+                # control arm of the adaptive on/off A/B: the demand
+                # policy with adaptive slots OFF - one slot that never
+                # grows, so every queued stream waits its turn. Compared
+                # against conc-blazar (adaptive ON) it isolates what the
+                # growth buys and what the warm-up costs.
+                for eng in text_engines:
+                    params = {
+                        "conc": level,
+                        "rounds": args.conc_rounds,
+                        "adaptive_slots": False,
+                    }
+                    key = cell_key(eng.tag, "conc-blazar-fixed", params, model.name)
+                    if key in done:
+                        continue
+                    log(f"[conc blazar-fixed {eng.tag} x{level} x{args.conc_rounds}r]")
+                    if not mem_guard(2048.0, f"pre-conc-blazar-fixed {eng.tag}"):
+                        emit(
+                            eng.tag,
+                            eng.kind,
+                            "conc-blazar-fixed",
+                            params,
+                            key,
+                            {"error": "GPU memory floor exceeded before cell"},
+                        )
+                        continue
+                    try:
+                        rec = run_blazar_conc_cell(
+                            eng,
+                            gw_model_name,
+                            level,
+                            cfg,
+                            rounds=args.conc_rounds,
+                            blazar_cfg={"adaptive_slots": False},
+                            expect_slots=1,
+                        )
+                    except Exception as exc:
+                        rec = {"error": f"conc cell crashed: {exc}"}
+                    emit(eng.tag, eng.kind, "conc-blazar-fixed", params, key, rec)
             if "blazar-matched" in args.providers:
                 # fairness twin of the direct lane: same slot count as
                 # the direct child's -np (adaptive slot adoption is
