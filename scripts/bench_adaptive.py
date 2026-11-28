@@ -7,8 +7,9 @@ latency, token and call-count deltas alongside the raw receipts.
 
 Design notes:
 - Every request is a streaming chat completion; TTFT is the time to the
-  first SSE data line, total is the time to [DONE]. The off mode uses the
-  plain legacy stream, the adaptive modes stream whatever the gateway's
+  first SSE data line, total is the time to [DONE]. The off mode pins
+  X-Blazar-Adaptive: off explicitly and uses the plain legacy stream, the
+  adaptive modes stream whatever the gateway's
   plan produces (legacy stream for direct-only plans, buffered-then-SSE
   once an adaptive stage ran), so the three modes are comparable on the
   same wire format.
@@ -199,8 +200,9 @@ def run_one(base_url: str, model: str, case: dict, mode: str, run: int) -> dict:
     """One streaming request; returns a result row."""
     body = request_body(model, case)
     headers = {"Content-Type": "application/json"}
-    if mode != "off":
-        headers[ADAPTIVE_HEADER] = mode
+    # Every mode pins the header explicitly: the server default arms auto on
+    # local lanes, so an unpinned "off" run would silently measure auto.
+    headers[ADAPTIVE_HEADER] = mode
     request = urllib.request.Request(
         f"{base_url}/v1/chat/completions",
         data=json.dumps(body).encode(),
