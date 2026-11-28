@@ -190,6 +190,11 @@ pub(crate) struct TurnState {
     pub(crate) resampled: bool,
     /// The one thinking re-ask already ran.
     pub(crate) think_used: bool,
+    /// In `deep` mode a PASSING answer still owes the vote when the turn
+    /// reads as reasoning-like and no trusted check can vouch for it: a
+    /// wrong answer that merely looks complete is the failure a
+    /// rescue-only vote never sees.
+    pub(crate) referee: bool,
     /// Wall clock left, in milliseconds. Zero means the deadline hit.
     pub(crate) remaining_ms: u64,
 }
@@ -204,6 +209,7 @@ impl TurnState {
             repaired: false,
             resampled: false,
             think_used: false,
+            referee: false,
             remaining_ms: u64::MAX,
         }
     }
@@ -233,6 +239,22 @@ pub(crate) fn think_request(request: &Value, allowance: u32) -> Value {
     raise(&mut out, "max_tokens");
     raise(&mut out, "max_completion_tokens");
     out
+}
+
+/// Whether a PASSING first answer still owes the consensus vote. Live
+/// receipt 2026-11-28: a wrong arrival time (`03:47`) left the `deep`
+/// ladder at the first attempt because it only looked complete. The
+/// vote is owed when the turn reads as reasoning-like, no schema or
+/// verifier can vouch for the answer, the ladder drew the consensus
+/// stage, and the budget leaves room for at least one more opinion.
+pub(crate) fn referee_due(trusted_check: bool, plan: &RoutePlan) -> bool {
+    !trusted_check
+        && plan.ladder.contains(&Stage::Parallel)
+        && plan
+            .reasons
+            .iter()
+            .any(|r| *r == super::router::reason::REASONING_LIKE)
+        && plan.budget.max_calls >= 3
 }
 
 /// The decision table: given the plan and where the run stands, what
@@ -273,11 +295,12 @@ pub(crate) fn next_move(plan: &RoutePlan, state: &TurnState) -> Move {
                 return Move::Repair;
             }
             Stage::Parallel => {
-                // The vote is a rescue, not a referee: a passing first
-                // answer is never replaced by a plurality. The same
-                // failing gate holds without a trusted check, where the
-                // burst is a consensus vote instead of a resample.
-                if !state.failing || state.resampled {
+                // The vote is a rescue while the answer is failing, and a
+                // referee for the passing answer nobody can vouch for
+                // (`referee`): a plurality may replace a wrong first
+                // answer that merely looked complete. A vote is terminal
+                // unless a drawn search takes over a split one.
+                if (!state.failing && !state.referee) || state.resampled {
                     continue;
                 }
                 if no_calls_left {
@@ -288,7 +311,9 @@ pub(crate) fn next_move(plan: &RoutePlan, state: &TurnState) -> Move {
                 };
             }
             Stage::Search => {
-                if !state.failing {
+                // A referee vote that split hands the still-passing
+                // answer to the search: the request is the uncertain one.
+                if !state.failing && !(state.referee && state.resampled) {
                     continue;
                 }
                 if no_calls_left {
@@ -1181,12 +1206,19 @@ pub(crate) async fn run(
     let mut agreement: Option<(u32, u32)> = None;
     let mut turn = TurnState::after_first(trusted_check, failing);
     let mut resampled = false;
+    // Live receipt 2026-11-28: a reasoning prompt was answered `03:47`
+    // (the right time is 03:45) at the first attempt and went out as
+    // `stop=first_pass` - nothing could vouch for it, so nothing voted.
+    // With no trusted check the drawn consensus stage therefore also
+    // judges a passing answer whenever the turn reads as reasoning-like.
+    let referee_due = referee_due(trusted_check, &plan);
     loop {
         turn.failing = failing;
         turn.calls = calls;
         turn.repaired = repairs > 0;
         turn.resampled = resampled;
         turn.think_used = think_used;
+        turn.referee = referee_due;
         turn.remaining_ms = remaining_ms(deadline);
         match next_move(&plan, &turn) {
             Move::Repair => {
@@ -1483,7 +1515,7 @@ pub(crate) async fn run(
                 };
                 if stop == Stop::NoConsensus
                     && search_reserve(&plan) > 0
-                    && !samples[0].checks_passed
+                    && (!samples[0].checks_passed || turn.referee)
                 {
                     // The vote settled nothing: exactly the request the
                     // search was drawn for. It keeps the vote's answer
@@ -2286,6 +2318,60 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn unit__next_move__a_passing_reasoning_answer_owes_the_vote_without_a_trusted_check() {
+        let plan = consensus_plan(7, 4);
+        let mut owed = turn(false, false, 1, false);
+        owed.referee = true;
+        assert_eq!(
+            next_move(&plan, &owed),
+            Move::Samples {
+                count: burst_size(&plan, 1)
+            }
+        );
+        assert_eq!(
+            next_move(&plan, &turn(false, false, 1, false)),
+            Move::Finish(Stop::FirstPass),
+            "without the referee a passing answer settles at once"
+        );
+    }
+
+    #[test]
+    fn unit__next_move__a_split_referee_vote_hands_the_passing_answer_to_the_search() {
+        let plan = search_plan(7);
+        let mut owed = turn(false, false, 4, true);
+        owed.referee = true;
+        owed.resampled = true;
+        assert_eq!(next_move(&plan, &owed), Move::Search);
+        assert!(
+            matches!(
+                next_move(&plan, &turn(false, false, 4, true)),
+                Move::Finish(_)
+            ),
+            "a passing answer the vote never judged is not searched"
+        );
+    }
+
+    #[test]
+    fn unit__referee_due__only_an_unvouched_reasoning_turn_owes_the_vote() {
+        let mut plan = consensus_plan(7, 4);
+        assert!(
+            !referee_due(false, &plan),
+            "a turn that does not read as reasoning owes nothing"
+        );
+        plan.reasons.push(router::reason::REASONING_LIKE);
+        assert!(referee_due(false, &plan));
+        assert!(
+            !referee_due(true, &plan),
+            "a passing schema or verifier verdict is the vouch"
+        );
+        let crowded = consensus_plan(2, 4);
+        assert!(
+            !referee_due(false, &crowded),
+            "no room for a second opinion after the first answer"
+        );
+    }
+
     fn turn(trusted_check: bool, failing: bool, calls: u32, repaired: bool) -> TurnState {
         TurnState {
             trusted_check,
@@ -2294,6 +2380,7 @@ pub(crate) mod tests {
             repaired,
             resampled: false,
             think_used: false,
+            referee: false,
             remaining_ms: 60_000,
         }
     }
@@ -2307,6 +2394,7 @@ pub(crate) mod tests {
             repaired: true,
             resampled: true,
             think_used: false,
+            referee: false,
             remaining_ms: 60_000,
         }
     }

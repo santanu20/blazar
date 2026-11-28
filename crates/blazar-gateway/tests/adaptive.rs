@@ -1494,6 +1494,88 @@ async fn e2e__independent_branches_with_the_same_answer_stop_the_search() {
     );
 }
 
+/// The referee: a passing answer to a reasoning-like prompt still gets
+/// one vote when nothing can vouch for it. Two agreeing samples
+/// corroborate it and the run settles on the first answer.
+#[tokio::test]
+async fn e2e__deep_referee_confirms_a_passing_reasoning_answer_with_one_sample() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("60 minutes"),
+        Reply::completion("60 minutes"),
+    ]);
+    let cfg = with_remote(deep_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request(UNIT_PROMPT),
+        &[(
+            "x-blazar-adaptive-budget",
+            "max_calls=4;max_parallel=3;deadline_ms=5000",
+        )],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(outcome.content(), "60 minutes", "the first answer stands");
+    assert_eq!(remote.calls(), 2, "the attempt and the one vote");
+    for expected in ["stop=consensus", "agreement=2/2"] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+}
+
+/// A referee vote that splits hands the still-passing answer to the
+/// search: the request is the uncertain one the search was drawn for.
+#[tokio::test]
+async fn e2e__deep_referee_split_hands_a_passing_answer_to_the_search() {
+    let expansion =
+        json!({"branches": [{"step": "sixty sixty-second minutes", "prior": 0.9, "final_answer": "60 minutes"}]})
+            .to_string();
+    let remote = spawn_scripted(vec![
+        Reply::completion("60 minutes"),
+        Reply::completion("1 hour"),
+        Reply::completion("3600 seconds"),
+        Reply::completion("1 hour"),
+        Reply::completion("3600 seconds"),
+        Reply::completion(&expansion),
+        Reply::completion(&expansion),
+    ]);
+    let mut cfg = deep_config();
+    cfg.adaptive.reasoning_search = blazar_core::SearchPolicy::On;
+    let cfg = with_remote(cfg, "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request(UNIT_PROMPT),
+        &[(
+            "x-blazar-adaptive-budget",
+            "max_calls=7;max_parallel=4;deadline_ms=5000",
+        )],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert!(
+        !outcome.search.is_empty(),
+        "the search must run after a split referee vote: {} | {}",
+        outcome.receipt,
+        outcome.search
+    );
+    assert!(
+        outcome.receipt.contains("parallel>search"),
+        "route must hand the vote to the search: {}",
+        outcome.receipt
+    );
+    assert_eq!(
+        remote.calls(),
+        6,
+        "five calls vote, the sixth expands a lone terminal branch and closes the frontier"
+    );
+}
+
 /// 11. Usage is the sum over calls.
 #[tokio::test]
 async fn e2e__usage_is_the_sum_over_every_call() {
