@@ -44,12 +44,23 @@ pub(crate) fn answer_text(content: &str) -> Option<String> {
         }
     }
 
-    trimmed
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(str::to_string)
+    let mut fence_open = false;
+    for line in trimmed.lines().rev() {
+        let line = line.trim();
+        if line.starts_with("```") {
+            fence_open = !fence_open;
+            continue;
+        }
+        if line.is_empty() || !line.chars().any(|ch| ch.is_alphanumeric()) {
+            continue;
+        }
+        // A fenced block keys nothing: code is never one answer.
+        if fence_open {
+            return None;
+        }
+        return Some(line.to_string());
+    }
+    None
 }
 
 pub(crate) fn answer_hash(content: &str) -> Option<u64> {
@@ -178,6 +189,22 @@ mod tests {
         assert_eq!(
             answer_hash("Final answer: 267."),
             answer_hash("\\boxed{267}")
+        );
+    }
+
+    #[test]
+    fn unit__answer_hash__a_derivation_ending_in_display_math_still_keys() {
+        assert_eq!(
+            answer_hash("The train arrives at 03:45.\n$$\n"),
+            answer_hash("The train arrives at 03:45.")
+        );
+    }
+
+    #[test]
+    fn unit__answer_hash__a_fenced_code_block_keys_nothing() {
+        assert_eq!(
+            answer_hash("Here it is:\n```python\ndef solve():\n    return 1\n```"),
+            None
         );
     }
 

@@ -14,6 +14,7 @@
 //! Receipts (v3 §4) are built once per request and rendered once; they
 //! never contain request content.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -195,6 +196,10 @@ pub(crate) struct TurnState {
     /// wrong answer that merely looks complete is the failure a
     /// rescue-only vote never sees.
     pub(crate) referee: bool,
+    /// The referee vote could not vouch for the passing answer:
+    /// the reasoning re-ask runs before the search budget is
+    /// spent on it.
+    pub(crate) contested: bool,
     /// Wall clock left, in milliseconds. Zero means the deadline hit.
     pub(crate) remaining_ms: u64,
 }
@@ -210,6 +215,7 @@ impl TurnState {
             resampled: false,
             think_used: false,
             referee: false,
+            contested: false,
             remaining_ms: u64::MAX,
         }
     }
@@ -277,7 +283,7 @@ pub(crate) fn next_move(plan: &RoutePlan, state: &TurnState) -> Move {
                 // (the router draws it after a contract failure under
                 // a trusted check, or for reasoning-like `deep` work
                 // without one; a settled consensus is terminal).
-                if state.think_used || !state.failing {
+                if state.think_used || (!state.failing && !state.contested) {
                     continue;
                 }
                 if no_calls_left {
@@ -392,6 +398,17 @@ impl ConsensusOutcome {
     }
 }
 
+/// The key the largest keyed share of a sample pool names, with its
+/// votes. Ties go to the lower key so the pick is deterministic.
+fn plurality_key(samples: &[Sample]) -> Option<(u64, u32)> {
+    let mut counts: HashMap<u64, u32> = HashMap::new();
+    for key in samples.iter().filter_map(|sample| sample.key) {
+        *counts.entry(key).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .max_by(|left, right| left.1.cmp(&right.1).then(right.0.cmp(&left.0)))
+}
 /// Vote over the normalized answers, in issue order (index 0 is the
 /// first attempt). `None` is a sample with no readable answer: it
 /// counts toward the total but votes for nothing. The earliest sample
@@ -1206,6 +1223,7 @@ pub(crate) async fn run(
     let mut agreement: Option<(u32, u32)> = None;
     let mut turn = TurnState::after_first(trusted_check, failing);
     let mut resampled = false;
+    let mut contested = false;
     // Live receipt 2026-11-28: a reasoning prompt was answered `03:47`
     // (the right time is 03:45) at the first attempt and went out as
     // `stop=first_pass` - nothing could vouch for it, so nothing voted.
@@ -1225,6 +1243,7 @@ pub(crate) async fn run(
         // plain lane lost it once its vote split 0/5 and the search took
         // over.
         turn.referee = referee_due && samples.first().is_some_and(|sample| sample.key.is_some());
+        turn.contested = contested;
         turn.remaining_ms = remaining_ms(deadline);
         match next_move(&plan, &turn) {
             Move::Repair => {
@@ -1353,6 +1372,24 @@ pub(crate) async fn run(
                     winner = index;
                     stop = Stop::ToolHandoff;
                     break;
+                }
+                if contested {
+                    // The plain vote and this reasoning re-ask settle a contested
+                    // answer only when they name the same one; otherwise the
+                    // re-ask joins the pool and the ladder moves on.
+                    let think_key = samples[index].key;
+                    if let Some((_, votes)) =
+                        plurality_key(&samples[..index]).filter(|(key, _)| Some(*key) == think_key)
+                    {
+                        winner = index;
+                        stop = Stop::Consensus;
+                        selection = Selection::Think;
+                        agreement = Some((
+                            votes.saturating_add(1),
+                            u32::try_from(samples.len()).unwrap_or(u32::MAX),
+                        ));
+                        break;
+                    }
                 }
                 if samples[index].checks_passed {
                     winner = index;
@@ -1519,7 +1556,17 @@ pub(crate) async fn run(
                     ConsensusOutcome::FirstKept { .. } => Stop::Consensus,
                     ConsensusOutcome::Split { .. } => Stop::NoConsensus,
                 };
-                if stop == Stop::NoConsensus
+                let can_think = !think_used && plan.ladder.contains(&Stage::Think);
+                if turn.referee && agreement.is_some_and(|(votes, total)| votes < total) {
+                    contested = true;
+                }
+                if contested && can_think {
+                    // The plain vote could not vouch for this passing answer:
+                    // ask once with reasoning before the search spends on it.
+                    resampled = true;
+                    continue;
+                }
+                if (stop == Stop::NoConsensus || contested)
                     && search_reserve(&plan) > 0
                     && (!samples[0].checks_passed || turn.referee)
                 {
@@ -2123,6 +2170,19 @@ async fn push_sample(
                 .unwrap_or_default(),
         )
     };
+    let content = body
+        .get("choices")
+        .and_then(|choices| choices.get(0))
+        .and_then(|choice| choice.get("message"))
+        .and_then(|message| message.get("content"));
+    let head: String = format!("{content:?}").chars().take(160).collect();
+    tracing::debug!(
+        target: "blazar::adaptive",
+        number,
+        key = ?key,
+        checks = checks_passed,
+        "adaptive sample: {head}"
+    );
     samples.push(Sample {
         response,
         body,
@@ -2343,6 +2403,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn unit__next_move__a_contested_passing_answer_asks_for_reasoning_first() {
+        let mut plan = search_plan(7);
+        let search = plan
+            .ladder
+            .iter()
+            .position(|stage| *stage == Stage::Search)
+            .expect("the plan draws the search");
+        plan.ladder.insert(search, Stage::Think);
+        let mut state = turn_resampled(false, false, 5);
+        state.referee = true;
+        assert_eq!(next_move(&plan, &state), Move::Search);
+        state.contested = true;
+        assert_eq!(next_move(&plan, &state), Move::Think);
+        state.think_used = true;
+        assert_eq!(next_move(&plan, &state), Move::Search);
+    }
+
+    #[test]
     fn unit__next_move__a_split_referee_vote_hands_the_passing_answer_to_the_search() {
         let plan = search_plan(7);
         let mut owed = turn(false, false, 4, true);
@@ -2387,6 +2465,7 @@ pub(crate) mod tests {
             resampled: false,
             think_used: false,
             referee: false,
+            contested: false,
             remaining_ms: 60_000,
         }
     }
@@ -2401,6 +2480,7 @@ pub(crate) mod tests {
             resampled: true,
             think_used: false,
             referee: false,
+            contested: false,
             remaining_ms: 60_000,
         }
     }
