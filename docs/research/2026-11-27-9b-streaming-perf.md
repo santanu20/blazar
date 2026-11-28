@@ -415,3 +415,75 @@ bare engine is 20/20 exact. Guidance: for simple tasks switch thinking off with
   than the deep-planning tool; the final full-workspace run on this tree was blocked by
   an unrelated in-progress edit in the shared working tree (gateway package 1051/1051,
   the preceding full run 3372/3373 with the new test's parsing fix landing after).
+
+## 8. Parallel PUCT and corroboration (adaptive branch, 2026-11-28)
+
+Recorded on `feat/adaptive-inference-v2` after merging main (`92760ca5`); commit `c643efd5`.
+
+### 8.1 What the branch already had
+
+The search stage (`adaptive/search.rs`) runs a budgeted PUCT tree
+(`reasoning_search.rs`) over partial reasoning states. PUCT selection, an uncertainty
+bonus, duplicate suppression, token-aware branching and a trusted-check ladder
+(requested schema, configured verifier) were in place. Two gaps limited quality and
+speed:
+
+- the loop was sequential and never consumed `Budget::max_parallel`, although that
+  budget is already derived from live slot headroom, the learned gate and the caller's
+  header;
+- without an external process-reward model every node value is neutralized by design
+  (`sanitize_estimate`), so the Q term was inert and the search could not stop before
+  a verifier, if one existed at all.
+
+### 8.2 What changed
+
+- `SearchTree::select_leaves(k)` claims up to k distinct open leaves per round and
+  books a pending visit along each path; a pending visit counts as a zero-valued visit
+  (pessimistic virtual loss), so the next claim is steered elsewhere. k = 1 is
+  call-for-call identical to the old `select_leaf`.
+- The stage issues one expansion round per leaf concurrently (`join_all`), sized by
+  `min(max_parallel, calls left)`, then expands every leaf.
+- Corroboration: two terminal nodes with the same normalized answer (whitespace, case,
+  wrapping quotes and code fences folded) under different parents back a reward of 1
+  up their paths once each. The search stops when the best answer is corroborated
+  (`stop=corroborated_answer`), a weaker signal than a verifier's `verified_answer`,
+  which still outranks it.
+- Receipt `x-blazar-adaptive-search` gained `parallel=<widest round>` and
+  `corroborated=<n>`.
+
+### 8.3 Verification
+
+- Suite on the branch: 3400/3400 (baseline 3394 + 6 pins; no pre-existing test
+  changed outcome), clippy and fmt clean.
+- Design note from the debug rounds: behind an all-empty ladder the controller's
+  `SEARCH_RESERVE = 2` leaves the search exactly two calls (root expansion + one
+  leaf), so a parallel round engages only on routes that reach the search with three
+  or more calls. Concurrency is pinned at tree level; the e2e pin covers the
+  corroboration early stop.
+
+### 8.4 Live receipts (branch binary, isolated home and port, qwen3.5-9b, temperature 0)
+
+| request | route | wall | result |
+|---|---|---|---|
+| thinking on, `max_tokens` 600, train 23:47 + 3 h 58 min | `direct>repair>parallel>think`, 6 calls | 129.4 s | correct derivation returned; the ladder repairs the empty-answer failure |
+| thinking off, `max_tokens` 400, same prompt | `direct`, 1 call | 11.2 s | `Answer: 03:47` - wrong (03:45); accepted at the first attempt |
+| thinking off, pens word problem | `direct`, 1 call | 2.1 s | `Answer: 58` - correct |
+
+The search stage was not reached in any live run: the prompt that failed the contract
+was repaired earlier in the ladder, and the wrong answer passed it.
+
+### 8.5 Open finding
+
+Deep mode settles on a confident wrong first attempt for free-form reasoning prompts:
+there is no trusted check for plain math, and the consensus burst and the search only
+engage after a contract failure, not after a plausible-but-wrong answer. Next steps,
+in order of expected value:
+
+1. Spend the parallel budget on consensus for reasoning-like prompts even when the
+   first attempt passes the contract; a corroborated majority wins, disagreement
+   escalates to the search (which now stops early on corroboration).
+2. An in-tree outcome-calibrated confidence model so `SearchPolicy::Auto` can engage
+   without an external PRM or verifier.
+3. Recursion beyond depth one stays out: the branch's decompose stage follows the
+   depth-1 reproduction (arXiv 2603.02615), which found deeper recursion degrades
+   quality while inflating cost. RLM source: arXiv 2512.24601.
