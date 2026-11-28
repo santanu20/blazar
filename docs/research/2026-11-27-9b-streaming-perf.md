@@ -564,3 +564,24 @@ Still open:
   rank partial states.
 - Deep mode costs about 2.5x the wall clock and tokens for no accuracy gain on tasks the
   model already solves, so it stays opt-in.
+
+## 11. Contested answers, keyed derivations, grounded decomposition (adaptive branch, 2026-11-28)
+
+- A passing answer that the referee vote could not vouch for used to go straight to the tree search. The vote now marks it contested and the ladder asks once with reasoning first; the reasoning answer is accepted only when it names the vote's plurality.
+- The answer key skips bare punctuation lines, so a derivation that ends in display math still keys, and it never keys a fenced code block. Every sample is logged at debug level.
+- Map-reduce extracted the first chunks the budget could pay for (4 of about 40 on a 20k-token prompt), so a needle past that prefix was never read and the reduce answered from notes that lacked it. Chunks are now chosen by how they speak to the question, each word weighted by how few chunks hold it.
+- The reduce and the agent's replies carry an `Answer:` and an `Evidence:` line copied from the notes or the tool results. The quote is checked deterministically (letters and digits, case and punctuation ignored); a quote that is not in the material asks once more inside the same budget. An answer that never quotes is still returned and the stage log marks `grounded=false`. The caller receives the `Answer:` text only.
+
+Live results, one run per cell, 9B model on one 8 GB GPU, 28-task runner (19 exact, 4 code, 2 JSON, 3 needle lookups in a 20k-token log). The needle tasks refuse on the plain lane with `PROMPT_TOO_LONG`, so 25 is its ceiling.
+
+| Lane | baseline | contested re-ask (b9610880) | grounded decomposition (f5bb2a8c) |
+|---|---|---|---|
+| Plain, adaptive off | 25/28, 96.3 s, 4,007 tok | 25/28, 97.2 s, 4,007 tok | not re-run |
+| Deep, search off | 27/28, 210.3 s, 7,394 tok | 27/28, 238.5 s, 8,365 tok | not run (lane aborted, daemon not serving) |
+| Deep, search on | 27/28, 215.6 s, 7,611 tok | 27/28, 229.0 s, 7,872 tok | 27/28, 360.2 s, 7,694 tok |
+
+- Receipts are identical between the baseline and b9610880 on every task, so the 6-13 % wall and token differences of that column are single-run variance.
+- The 360 s of the last cell was measured while another process shared the GPU. It is not attributable to the change.
+- The one deep-lane failure is the same needle lookup in every run. Before grounding it answered with two unrelated log timestamps; with grounding it answers that no maintenance window is present. The false answer is gone, the retrieval still misses: map-reduce had four extract slots out of about forty chunks and did not pick the needle's chunk.
+- Headroom probe, 12 lookups in one 500-line dump plus 6 free-form reasoning prompts: plain 6/18, deep 16/18; lookups plain 0/12, deep 10/12; reasoning 6/6 on both. The plain lane cannot take the dump at all, so lookups are what deep mode adds.
+- A free-form clock-arithmetic prompt is answered correctly on the first attempt and never voted (`calls=1 stop=first_pass`). Open: the reason is not pinned yet; the suspected cause is that the derivation takes no answer key.
