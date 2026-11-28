@@ -813,13 +813,6 @@ pub(crate) async fn send_with_child_retry(
         Ok(r) => return Ok(r),
         Err(e) => e,
     };
-    // Busy-child header timeout is TERMINAL: the child is healthy and
-    // still generating - evicting/respawning would kill sibling streams,
-    // and a retry would park for another full ceiling on the same busy
-    // child. The teaching error reaches the caller unchanged.
-    if matches!(&first, ChildSendError::HeaderTimeout { evicted: false, .. }) {
-        return Err(first.to_string());
-    }
     tracing::warn!(
         model = %engine.key,
         "child send failure ({first}); reaping and retrying once on a respawned lane"
@@ -885,20 +878,12 @@ pub(crate) async fn ensure_key_detached(
 /// Child-bound send failure classes: transport errors mean the child is
 /// gone (crash-window semantics, 502); a header-phase stall means the
 /// child is ALIVE but wedged (504) - [`child_send`] has already evicted
-/// it synchronously by the time this reaches a caller - UNLESS the
-/// post-timeout slot probe found the child mid-generation
-/// (`evicted: false`): then the child is healthy, kept serving, and the
-/// error body teaches the two real remedies instead.
+/// it synchronously by the time this reaches a caller. A child that is
+/// still generating never lands here: [`child_send`] keeps waiting on it.
 pub(crate) enum ChildSendError {
     Transport(reqwest::Error),
     HeaderTimeout {
         secs: u64,
-        /// Whether the wedged-child guard destroyed the child. `false`
-        /// = slot probe saw active generation: a buffered long request
-        /// outran the ceiling; evicting would also kill every sibling
-        /// in-flight stream, so the child stays and the request fails
-        /// alone with a teaching body.
-        evicted: bool,
         /// Config knob governing the ceiling, named in the error body
         /// so the remedy is actionable without doc lookup.
         knob: &'static str,
@@ -919,25 +904,9 @@ impl std::fmt::Display for ChildSendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Transport(e) => write!(f, "{e:#}"),
-            Self::HeaderTimeout {
-                secs,
-                evicted: true,
-                knob,
-            } => write!(
+            Self::HeaderTimeout { secs, knob } => write!(
                 f,
                 "no response headers from child within {secs}s - wedged child evicted ({knob})"
-            ),
-            Self::HeaderTimeout {
-                secs,
-                evicted: false,
-                knob,
-            } => write!(
-                f,
-                "no response headers from child within {secs}s but the child is healthy - \
-                 its slots are still generating, and a buffered (non-stream) response \
-                 emits headers only at completion. Send \"stream\": true for long \
-                 generations, or raise {knob} (0 disables the bound). The child was \
-                 kept alive and keeps serving other requests"
             ),
         }
     }
@@ -1233,53 +1202,54 @@ pub(crate) async fn child_send(
             .await
             .inspect(|_| crate::stage_timing::mark_child_dispatched())
             .map_err(ChildSendError::Transport),
-        secs => match tokio::time::timeout(std::time::Duration::from_secs(secs), send).await {
-            Ok(result) => result
-                .inspect(|_| crate::stage_timing::mark_child_dispatched())
-                .map_err(ChildSendError::Transport),
-            Err(_elapsed) => {
-                // Wedged or busy? A buffered (non-stream) long generation
-                // emits headers only at completion - byte-identical to a
-                // wedged child from this bound's point of view. Ask the
-                // child itself: slots mid-generation means healthy (keep
-                // it - eviction would also kill every sibling in-flight
-                // stream; vLLM and ollama cap no generation either);
-                // probe unknown or slots idle means the original
-                // wedged-child case, and the synchronous eviction stands.
-                match child_slots_generating(state, engine).await {
-                    Some(true) => {
-                        tracing::warn!(
-                            target: "blazar::proxy",
-                            model = %engine.key,
-                            "child silent for {secs}s but its slots are generating - \
-                             buffered long generation; child kept ({knob})"
-                        );
-                        Err(ChildSendError::HeaderTimeout {
-                            secs,
-                            evicted: false,
-                            knob,
-                        })
+        secs => {
+            // Wedged or busy? A buffered (non-stream) long generation
+            // emits headers only at completion - byte-identical to a
+            // wedged child from this bound's point of view. So the bound
+            // is a liveness CHECK, not a deadline: each time it elapses,
+            // ask the child itself. Slots mid-generation means healthy -
+            // keep waiting on the same request, because failing it would
+            // drop an answer the child is about to deliver (live receipt
+            // 2026-11-28: a 6000-token buffered completion on a 9B model
+            // was failed at 120 s while its slot was generating). Probe
+            // unknown or slots idle means a wedged child, and the
+            // synchronous eviction stands.
+            tokio::pin!(send);
+            loop {
+                tokio::select! {
+                    result = &mut send => {
+                        break result
+                            .inspect(|_| crate::stage_timing::mark_child_dispatched())
+                            .map_err(ChildSendError::Transport);
                     }
-                    slots => {
-                        tracing::warn!(
-                            target: "blazar::proxy",
-                            model = %engine.key,
-                            "child produced no response headers in {secs}s - evicting \
-                             synchronously ({knob}; slot probe: {:?})",
-                            slots.map_or("unavailable".to_string(), |b| b.to_string())
-                        );
-                        if let Err(e) = state.sup.evict(&engine.key).await {
-                            tracing::warn!("header-timeout evict failed for {}: {e}", engine.key);
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(secs)) => {
+                        match child_slots_generating(state, engine).await {
+                            Some(true) => {
+                                tracing::warn!(
+                                    target: "blazar::proxy",
+                                    model = %engine.key,
+                                    "child silent for {secs}s but its slots are generating - \
+                                     buffered long generation kept waiting ({knob})"
+                                );
+                            }
+                            slots => {
+                                tracing::warn!(
+                                    target: "blazar::proxy",
+                                    model = %engine.key,
+                                    "child produced no response headers in {secs}s - evicting \
+                                     synchronously ({knob}; slot probe: {:?})",
+                                    slots.map_or("unavailable".to_string(), |b| b.to_string())
+                                );
+                                if let Err(e) = state.sup.evict(&engine.key).await {
+                                    tracing::warn!("header-timeout evict failed for {}: {e}", engine.key);
+                                }
+                                break Err(ChildSendError::HeaderTimeout { secs, knob });
+                            }
                         }
-                        Err(ChildSendError::HeaderTimeout {
-                            secs,
-                            evicted: true,
-                            knob,
-                        })
                     }
                 }
             }
-        },
+        }
     }
 }
 
@@ -1871,16 +1841,6 @@ pub async fn proxy_request(
             // LIVE child is a gateway timeout (504); a dead child that
             // could not be revived is a bad gateway (502).
             let terminal = match &e {
-                ChildSendError::HeaderTimeout { evicted: false, .. } => {
-                    // Healthy child mid-generation (slot probe said so in
-                    // `child_send`): terminal teaching error - a respawn
-                    // would kill the very child that is still serving,
-                    // and the retry would ride the same busy lane for
-                    // another full ceiling. Drop the singleflight entry
-                    // and hand the caller the remedy.
-                    drop(sf); // F31: Drop removes the singleflight entry
-                    return openai_error(StatusCode::GATEWAY_TIMEOUT.as_u16(), &e.to_string());
-                }
                 ChildSendError::HeaderTimeout { secs, .. } => {
                     tracing::warn!(
                         target: "blazar::proxy",

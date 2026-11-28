@@ -821,7 +821,11 @@ pub struct Config {
     /// raced traffic and parked one request 300s+ while the child served
     /// every later request) - it gets evicted, the request retries once
     /// in-band on the respawned lane, and a second stall fails 504
-    /// instead of parking until the blanket transport ceiling. Sized
+    /// instead of parking until the blanket transport ceiling. A
+    /// buffered (non-stream) generation emits headers only at completion,
+    /// so expiry is a liveness check, not a deadline: slots still
+    /// generating means the gateway keeps waiting on the same request;
+    /// slots idle means the wedged case above. Sized
     /// above worst legitimate prefill (JIT-class first request ~30s;
     /// 32k-token prefills ~40s on consumer GPUs). 0 disables (blanket
     /// transport ceiling only).

@@ -20,8 +20,10 @@
 //!                       `is_processing: true` on `/slots` while no response
 //!                       byte is emitted (headers arrive only at completion).
 //!                       The header-timeout guard must probe, see a busy
-//!                       child, and keep it alive - unlike `STUB_HANG_ON`,
+//!                       child, keep it alive and keep waiting - unlike `STUB_HANG_ON`,
 //!                       which models a wedged child (parked, slot idle).
+//!   `STUB_HANG_BUSY_MS` let the busy generation complete after this many ms
+//!                       (unset: it never completes)
 //!   `STUB_HANG_ONCE_FILE` when set, only the FIRST child to claim this path hangs;
 //!                       respawned children serve the retry (evict-and-retry pins)
 //!   `STUB_HEADER_LOG`   with `STUB_HEADER_LOG_HEADERS` (comma-separated names): append the
@@ -562,6 +564,24 @@ fn should_hang_busy(text: &str) -> bool {
     }
 }
 
+/// How the buffered generation modeled by [`should_hang_busy`] ends.
+/// `STUB_HANG_BUSY_MS` completes it after that many milliseconds (the
+/// slot reports `is_processing: true` until then, as a real child does);
+/// unset parks forever - a child that never finishes must be waited on
+/// by the gateway, not failed or evicted.
+async fn park_busy() {
+    let park_ms = std::env::var("STUB_HANG_BUSY_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok());
+    match park_ms {
+        Some(ms) => {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            SLOT_BUSY.store(false, std::sync::atomic::Ordering::Release);
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// Marker-relevant request text (messages joined).
 fn request_text(req: &ChatRequest) -> String {
     req.messages
@@ -862,7 +882,7 @@ async fn chat_completions(
     // way but flips the slot busy, and must NOT be preceded by any other
     // marker handling.
     if should_hang_busy(&req_text) {
-        std::future::pending::<()>().await;
+        park_busy().await;
     }
     match marker_mode(&req_text) {
         Some(MarkerMode::HeaderStall) => std::future::pending::<()>().await,
@@ -1051,7 +1071,7 @@ async fn completions(
         .as_str()
         .map_or_else(|| req.prompt.to_string(), str::to_string);
     if should_hang_busy(&req_text) {
-        std::future::pending::<()>().await;
+        park_busy().await;
     }
     if should_hang(&req_text) {
         std::future::pending::<()>().await;
