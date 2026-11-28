@@ -16,6 +16,9 @@
 //!   `STUB_DELAY_MS`    extra latency before answering each request (default 0)
 //!   `STUB_FAIL_ON`     answer chat/completions whose text contains this marker
 //!                      with a 500 error body (upstream-failure exit for lane pins)
+//!   `STUB_FAIL_ONCE_FILE` when set, only the FIRST marked request fails;
+//!                      later rounds serve normally (transient-fault shape for
+//!                      stream-fault recovery pins)
 //!   `STUB_HANG_ON`     park chat/completions whose text contains this marker (header-stall pin)
 //!   `STUB_HANG_BUSY_ON` like `STUB_HANG_ON`, but the parked request models a
 //!                       buffered long generation: the slot reports
@@ -921,9 +924,13 @@ async fn chat_completions(
     // round of an adaptive ladder sees the same child, so unlike the
     // hang markers this shapes ALL marked rounds, which is exactly the
     // "upstream is down" posture the failure paths need.
+    // `STUB_FAIL_ONCE_FILE` narrows the fault to the FIRST marked
+    // request (atomic claim-file, same as the hang/die one-shot knobs):
+    // later rounds and re-issued copies serve normally - the transient
+    // engine fault shape a stream-fault recovery pin needs.
     if let Ok(marker) = std::env::var("STUB_FAIL_ON")
         && !marker.is_empty()
-        && req_text.contains(&marker)
+        && marker_claimed(&marker, &req_text, "STUB_FAIL_ONCE_FILE")
     {
         return (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,

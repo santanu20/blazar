@@ -39,6 +39,9 @@ async fn gateway__llamacpp_lora_variant__rides_dense_child_with_request_stamp() 
 
     // Variant request rides the SAME child: the stub reflects the
     // per-request lora stamp it received (id 0 = argv order, scale 1.0).
+    // The adaptive default arms this ask; its child rounds carry the
+    // variant spelling, so the stamp rides every round and the receipt
+    // proves which runtime answered.
     let r = c
         .post(format!("{}/v1/chat/completions", ts.base))
         .bearer_auth("plm_admin")
@@ -51,6 +54,10 @@ async fn gateway__llamacpp_lora_variant__rides_dense_child_with_request_stamp() 
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
+    assert!(
+        r.headers().contains_key("x-blazar-adaptive-result"),
+        "an armed variant ask must carry its adaptive receipt"
+    );
     let v: serde_json::Value = r.json().await.unwrap();
     let content = v["choices"][0]["message"]["content"]
         .as_str()
@@ -129,10 +136,10 @@ async fn gateway__llamacpp_lora_variant__ollama_lane_adaptive_ask_rides_the_stam
     assert_eq!(r.status(), 200);
     let _: serde_json::Value = r.json().await.unwrap();
 
-    // An EXPLICIT adaptive ask on a variant spelling still rides the
-    // stamp: the controller's child rounds cannot carry the per-request
-    // lora field, so the lane demotes the ask to the legacy proxy
-    // instead of silently answering from the base weights.
+    // An EXPLICIT adaptive ask on a variant spelling rides the stamp in
+    // the adaptive runtime too: the controller's child rounds carry the
+    // variant spelling to the proxy's LoRA stamp, so every round serves
+    // the adapters and the receipt proves which runtime answered.
     let r = c
         .post(format!("{}/api/chat", ts.base))
         .bearer_auth("plm_admin")
@@ -147,8 +154,8 @@ async fn gateway__llamacpp_lora_variant__ollama_lane_adaptive_ask_rides_the_stam
         .unwrap();
     assert_eq!(r.status(), 200);
     assert!(
-        !r.headers().contains_key("x-blazar-adaptive-result"),
-        "a demoted ask must not carry an adaptive receipt"
+        r.headers().contains_key("x-blazar-adaptive-result"),
+        "an armed variant ask must carry its adaptive receipt"
     );
     let v: serde_json::Value = r.json().await.unwrap();
     let content = v["message"]["content"].as_str().unwrap_or_default();

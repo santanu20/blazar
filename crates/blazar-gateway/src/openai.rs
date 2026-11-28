@@ -889,15 +889,6 @@ pub async fn openai_proxy(
             header_mode,
             crate::adaptive::configured_mode(state.cfg().adaptive.mode, remote_model),
         );
-        // A local `model+adapter` variant spelling rides the dense base
-        // child through a per-request LoRA stamp the legacy proxy path
-        // injects; the adaptive runtime's own child rounds do not carry
-        // it, so an armed request would silently answer from the base
-        // weights. Never arm adaptive for a variant ask (correctness,
-        // not preference); the remote lane forwards the raw spelling
-        // and is exempt.
-        let variant_lane =
-            !remote_model && blazar_core::catalog::split_lora_suffix(&model).1.is_some();
         // The unset default never arms the recipe-rendered completion
         // lane (ollama-compat spellings render a single child completion
         // the runtime cannot re-enter); demote before the routable and
@@ -906,12 +897,12 @@ pub async fn openai_proxy(
         // keys on the request spelling - the same fact the pre-admission
         // fit check below keys on; a pinned alias resolves to the
         // legacy fit refusal instead, and the execution gate still
-        // demotes it.
+        // demotes it. A local `model+adapter` variant spelling stays
+        // armed: the runtime's child rounds carry the spelling to the
+        // proxy's LoRA stamp, so every round rides the adapters.
         if resolved != blazar_core::AdaptiveMode::Off
-            && (state.cfg().effective_prompt_recipe(&model) == crate::prompt_recipe::OLLAMA_COMPAT
-                || variant_lane)
-            && (variant_lane
-                || crate::adaptive::default_armed(header_mode, state.cfg().adaptive.mode))
+            && state.cfg().effective_prompt_recipe(&model) == crate::prompt_recipe::OLLAMA_COMPAT
+            && crate::adaptive::default_armed(header_mode, state.cfg().adaptive.mode)
         {
             blazar_core::AdaptiveMode::Off
         } else {
@@ -1482,6 +1473,20 @@ pub async fn openai_proxy(
     // (`reasoning_control`): the forwarded bytes are then the parsed
     // body again, not the caller's raw bytes.
     let mut reasoning_armed = false;
+    // Stream-fault fallback: captured for an armed Direct-only stream.
+    // A raw child 500 on the live first attempt (a transient engine
+    // fault - a cancelled queued request, a spec-decode crash - not a
+    // typed gateway error) falls back into the buffered controller
+    // ladder, which re-renders the finished answer as the SSE stream
+    // the caller asked for; the receipt records the rescue. Unarmed
+    // (legacy) requests capture nothing and relay the fault verbatim.
+    let mut stream_fault_fallback: Option<(
+        crate::adaptive::Mode,
+        serde_json::Value,
+        bool,
+        Option<Extension<crate::keys::KeyCtx>>,
+        Option<crate::adaptive::budget::BudgetCeilings>,
+    )> = None;
     if uri.path().ends_with("/chat/completions")
         && let Some(v) = parsed_body.as_mut()
     {
@@ -1532,6 +1537,22 @@ pub async fn openai_proxy(
             );
             stream_recover_arm = arm;
             reasoning_armed = armed;
+            // The same ask as a buffered copy with its stream flag
+            // dropped: the fallback below re-enters the controller with
+            // exactly these facts if the live first attempt faults.
+            let mut fallback = v.clone();
+            fallback["stream"] = serde_json::Value::Bool(false);
+            let include_usage = v
+                .pointer("/stream_options/include_usage")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            stream_fault_fallback = Some((
+                mode,
+                fallback,
+                include_usage,
+                key_ext.clone(),
+                budget_ceilings,
+            ));
         }
         if adaptive_enters || sel.is_some() {
             if recipe_lane.is_some() {
@@ -1582,43 +1603,7 @@ pub async fn openai_proxy(
                     "adaptive dispatch reached without a mode or MCP selector",
                 );
             };
-            return match child {
-                Ok(child) => {
-                    let status = axum::http::StatusCode::from_u16(child.status().as_u16())
-                        .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
-                    let headers = child.headers().clone();
-                    let bytes = match child.bytes().await {
-                        Ok(bytes) => bytes,
-                        Err(error) => {
-                            return openai_error(
-                                502,
-                                &format!("adaptive/MCP response body read failed: {error}"),
-                            );
-                        }
-                    };
-                    let mut builder = axum::response::Response::builder().status(status);
-                    for (name, value) in &headers {
-                        if name != axum::http::header::CONTENT_LENGTH {
-                            builder = builder.header(name, value);
-                        }
-                    }
-                    let response =
-                        builder
-                            .body(axum::body::Body::from(bytes))
-                            .unwrap_or_else(|error| {
-                                openai_error(
-                                    502,
-                                    &format!("adaptive/MCP response rebuild failed: {error}"),
-                                )
-                            });
-                    if wants_stream {
-                        crate::adaptive::sse::as_stream(response, include_usage).await
-                    } else {
-                        response
-                    }
-                }
-                Err(response) => response,
-            };
+            return render_buffered_child(child, wants_stream, include_usage).await;
         }
     }
 
@@ -1723,6 +1708,49 @@ pub async fn openai_proxy(
         recipe,
     )
     .await;
+    // A raw child 500 on an armed Direct-only stream is a transient
+    // engine fault, not a typed gateway error (those are the
+    // 502/503/504 family) - relaying it verbatim would waste the ladder
+    // the ask armed. Re-enter the buffered controller path with the
+    // captured copy and render the finished answer as the stream; if
+    // the ladder fails too, its own typed error and receipt return.
+    // Legacy (unarmed) requests never capture the tuple and keep the
+    // verbatim relay.
+    if resp.status() == axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        && let Some((mode, mut fallback, include_usage, key, ceilings)) =
+            stream_fault_fallback.take()
+    {
+        tracing::warn!(
+            model = %model_name,
+            "adaptive stream first attempt answered a child 500; re-entering the buffered ladder"
+        );
+        return render_buffered_child(
+            crate::adaptive::execute_chat(
+                &state,
+                &engine,
+                &mut fallback,
+                mode,
+                crate::adaptive::ChatExecutionContext {
+                    mcp_selector: None,
+                    key: key.as_deref(),
+                    headers: &headers,
+                    // The live stream's own admission guard may still
+                    // hold the slot (its faulted body was never read):
+                    // re-acquiring here can deadlock the lane against
+                    // itself. The buffered branch takes its guard before
+                    // any forward exists; this fallback re-enters after
+                    // one, so it rides guard-free like the ollama lane's
+                    // re-entry.
+                    acquire_slo_guard: false,
+                    budget_ceilings: ceilings,
+                },
+            )
+            .await,
+            true,
+            include_usage,
+        )
+        .await;
+    }
     // F1: swap the engine's streaming body for the tail-recovery body.
     // Byte-faithful until the terminal frame; the held tail decides
     // between release and repair after the stream ends.
@@ -1815,6 +1843,54 @@ const CLOUD_BUILTIN_TOOL_TYPES: &[&str] = &[
     "mcp",
     "tool_search",
 ];
+
+/// Rebuild a buffered controller/MCP child answer as the chat response
+/// the caller asked for: the child's status and headers ride through
+/// (minus the stale content length), and a streaming ask is re-rendered
+/// as an SSE stream from the finished answer. A typed controller error
+/// returns verbatim.
+async fn render_buffered_child(
+    child: Result<reqwest::Response, axum::response::Response>,
+    wants_stream: bool,
+    include_usage: bool,
+) -> axum::response::Response {
+    match child {
+        Ok(child) => {
+            let status = axum::http::StatusCode::from_u16(child.status().as_u16())
+                .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+            let headers = child.headers().clone();
+            let bytes = match child.bytes().await {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return openai_error(
+                        502,
+                        &format!("adaptive/MCP response body read failed: {error}"),
+                    );
+                }
+            };
+            let mut builder = axum::response::Response::builder().status(status);
+            for (name, value) in &headers {
+                if name != axum::http::header::CONTENT_LENGTH {
+                    builder = builder.header(name, value);
+                }
+            }
+            let response = builder
+                .body(axum::body::Body::from(bytes))
+                .unwrap_or_else(|error| {
+                    openai_error(
+                        502,
+                        &format!("adaptive/MCP response rebuild failed: {error}"),
+                    )
+                });
+            if wants_stream {
+                crate::adaptive::sse::as_stream(response, include_usage).await
+            } else {
+                response
+            }
+        }
+        Err(response) => response,
+    }
+}
 
 /// Teaching gate for cloud builtin tool entries: a local gateway has no
 /// tool catalog to search and no cloud sandbox to drive. `None` = the

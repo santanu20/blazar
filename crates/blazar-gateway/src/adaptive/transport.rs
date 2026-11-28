@@ -76,7 +76,11 @@ impl ChatRound for LocalRounds<'_> {
             serde_json::to_vec(request).expect("a JSON value always serializes"),
         );
         // Intermediate drafts must not create completion metadata cards;
-        // the controller persists one card for the final answer.
+        // the controller persists one card for the final answer. The
+        // round body's pre-parse rides along so per-request model
+        // spellings (a `model+adapter` LoRA variant) reach the proxy's
+        // variant stamps, exactly as a legacy forward of the same body
+        // would; every other consumer keys on the resolved engine name.
         let response = crate::proxy::proxy_request(
             self.state,
             self.engine,
@@ -89,7 +93,7 @@ impl ChatRound for LocalRounds<'_> {
             None,
             None,
             self.key.cloned(),
-            None,
+            Some(request.clone()),
             crate::proxy::SfGate::AdaptiveDirect,
             None,
         )

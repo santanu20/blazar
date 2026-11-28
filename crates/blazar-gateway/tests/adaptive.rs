@@ -3656,6 +3656,218 @@ async fn e2e__ollama_upstream_500_error_path_carries_the_receipt_and_releases_th
     assert_eq!(second.content(), "stub:m1:plain follow-up");
 }
 
+/// 31b. Stream-fault fallback (OpenAI lane): a transient child 500 on
+/// the FIRST attempt of an armed Direct-only stream re-enters the
+/// buffered controller ladder - the finished answer streams back as SSE
+/// with its receipt, instead of relaying the raw fault. A tightened
+/// budget (`max_calls=1`) pins the Direct-only plan a live stream
+/// rides; the default (unset) config arms local lanes, so no mode
+/// header is needed; the stub's one-shot fail knob shapes the fault.
+#[tokio::test]
+async fn e2e__openai_stream_first_attempt_500_falls_back_to_the_buffered_ladder() {
+    let once = std::env::temp_dir().join(format!("adaptive-failonce-{}.once", std::process::id()));
+    let ts = start_env(
+        config_with_keys(),
+        &[
+            ("STUB_FAIL_ON", "fail-once-token"),
+            ("STUB_FAIL_ONCE_FILE", once.to_str().unwrap_or_default()),
+        ],
+    )
+    .await;
+    let outcome = chat_stream(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "stream": true,
+            "messages": [{"role": "user", "content": "fail-once-token then recover"}],
+        }),
+        &[(
+            "x-blazar-adaptive-budget",
+            "max_calls=1;max_parallel=1;deadline_ms=60000",
+        )],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(
+        outcome.status,
+        reqwest::StatusCode::OK,
+        "the fallback answered: {}",
+        outcome.raw
+    );
+    assert!(
+        outcome.content_type.starts_with("text/event-stream"),
+        "content type: {}",
+        outcome.content_type
+    );
+    assert_eq!(
+        outcome.content(),
+        "stub:m1:fail-once-token then recover",
+        "the fallback's buffered answer is the stream's content: {}",
+        outcome.raw
+    );
+    for expected in ["mode=auto", "stop=first_pass"] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+    assert_eq!(
+        outcome.events.last().map(String::as_str),
+        Some("[DONE]"),
+        "the stream terminates: {:?}",
+        outcome.events
+    );
+}
+
+/// 31c. The same fallback on the ollama lane: the finished answer
+/// arrives as a well-formed NDJSON stream with the final line's counts,
+/// and the receipt rides as a real header. The same tightened budget
+/// pins the Direct-only plan the live stream rides.
+#[tokio::test]
+async fn e2e__ollama_stream_first_attempt_500_falls_back_to_the_buffered_ladder() {
+    let once = std::env::temp_dir().join(format!(
+        "adaptive-failonce-ollama-{}.once",
+        std::process::id()
+    ));
+    let ts = start_env(
+        config_with_keys(),
+        &[
+            ("STUB_FAIL_ON", "fail-once-ollama"),
+            ("STUB_FAIL_ONCE_FILE", once.to_str().unwrap_or_default()),
+        ],
+    )
+    .await;
+    let outcome = ollama_chat(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "stream": true,
+            "messages": [{"role": "user", "content": "fail-once-ollama then recover"}],
+        }),
+        &[(
+            "x-blazar-adaptive-budget",
+            "max_calls=1;max_parallel=1;deadline_ms=60000",
+        )],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(
+        outcome.status,
+        reqwest::StatusCode::OK,
+        "the fallback answered: {}",
+        outcome.raw
+    );
+    assert!(
+        outcome.content_type.starts_with("application/x-ndjson"),
+        "content type: {}",
+        outcome.content_type
+    );
+    assert_eq!(
+        outcome.content(),
+        "stub:m1:fail-once-ollama then recover",
+        "the fallback's buffered answer is the stream's content: {}",
+        outcome.raw
+    );
+    assert!(
+        outcome.receipt.contains("mode=auto"),
+        "the receipt proves the ladder answered: {}",
+        outcome.receipt
+    );
+    let frames = outcome.frames();
+    let last = frames.last().expect("the stream closes with a final line");
+    assert_eq!(last["done"], json!(true), "final line: {last}");
+    assert_ne!(last["done_reason"], json!("error"), "final line: {last}");
+}
+
+/// 31d. The fallback loses honestly: a child that faults on EVERY round
+/// answers with the ladder's typed failure and its receipt - strictly
+/// more information than the bare relay a legacy stream gets.
+#[tokio::test]
+async fn e2e__openai_stream_persistent_child_500_answers_with_the_ladder_receipt() {
+    let ts = start_env(
+        config_with_keys(),
+        &[("STUB_FAIL_ON", "fail-always-stream")],
+    )
+    .await;
+    let outcome = chat_stream(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "stream": true,
+            "messages": [{"role": "user", "content": "fail-always-stream"}],
+        }),
+        &[(
+            "x-blazar-adaptive-budget",
+            "max_calls=1;max_parallel=1;deadline_ms=60000",
+        )],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(
+        outcome.status,
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        "the child's 500 is the lane's answer: {}",
+        outcome.raw
+    );
+    assert!(
+        outcome.raw.contains("stub failure marker matched"),
+        "the engine error text is honest: {}",
+        outcome.raw
+    );
+    assert!(
+        outcome.receipt.contains("stop=upstream_error"),
+        "the receipt rides the error path: {}",
+        outcome.receipt
+    );
+}
+
+/// 31e. The fallback never fires unarmed: an explicit `off` stream
+/// relays the child 500 verbatim with no adaptive receipt - the legacy
+/// contract, byte-for-byte.
+#[tokio::test]
+async fn e2e__openai_stream_legacy_off_relays_the_child_500_verbatim() {
+    let cfg = blazar_core::Config {
+        adaptive: blazar_core::AdaptiveConfig {
+            mode: Some(blazar_core::AdaptiveMode::Off),
+            ..blazar_core::AdaptiveConfig::default()
+        },
+        ..config_with_keys()
+    };
+    let ts = start_env(cfg, &[("STUB_FAIL_ON", "fail-legacy-stream")]).await;
+    let outcome = chat_stream(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "stream": true,
+            "messages": [{"role": "user", "content": "fail-legacy-stream"}],
+        }),
+        &[],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(
+        outcome.status,
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        "the bare relay: {}",
+        outcome.raw
+    );
+    assert!(
+        outcome.raw.contains("stub failure marker matched"),
+        "the engine error text rides verbatim: {}",
+        outcome.raw
+    );
+    assert!(
+        outcome.receipt.is_empty(),
+        "no adaptive receipt on a legacy relay: {}",
+        outcome.receipt
+    );
+}
+
 /// 32. The anthropic lane: the config switch drives adaptive with no
 /// header (v3 §1), the receipt lands on the translated anthropic body,
 /// the budget header is wired into the plan, and a malformed one is a

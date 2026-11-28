@@ -1392,31 +1392,19 @@ pub async fn chat(
         crate::adaptive::configured_mode(state.cfg().adaptive.mode, remote_model),
     );
     let adaptive_mode = crate::adaptive::lane_mode_of(effective_mode);
-    // Two asks demote here, for different reasons:
-    // - a pinned ollama-compat spelling renders a single child completion
-    //   the runtime cannot re-enter: the unset default demotes before the
-    //   budget parse so the whole path stays legacy - the recheck seam
-    //   below included. The lookup keys on the request spelling, the same
-    //   fact the pre-admission fit check keys on; the execution gate
-    //   inside proxy_core_chat demotes what the spelling alone hides (a
-    //   pinned alias, an mlx-tools body). An explicit ask keeps the honest
-    //   400.
-    // - a local `model+adapter` variant spelling rides the dense base
-    //   child through a per-request LoRA stamp the legacy proxy path
-    //   injects; the adaptive runtime's own child rounds do not carry it,
-    //   so an armed request would silently answer from the base weights.
-    //   Never arm adaptive for a variant ask, whatever armed it
-    //   (correctness, not preference); the remote lane forwards the raw
-    //   spelling and is exempt.
-    let variant_lane = !remote_model
-        && blazar_core::catalog::split_lora_suffix(&model_field)
-            .1
-            .is_some();
+    // A pinned ollama-compat spelling renders a single child completion
+    // the runtime cannot re-enter: the unset default demotes before the
+    // budget parse so the whole path stays legacy - the recheck seam
+    // below included. The lookup keys on the request spelling, the same
+    // fact the pre-admission fit check keys on; the execution gate
+    // inside proxy_core_chat demotes what the spelling alone hides (a
+    // pinned alias, an mlx-tools body). An explicit ask keeps the honest
+    // 400. A local `model+adapter` variant spelling stays armed: the
+    // runtime's child rounds carry the spelling to the proxy's LoRA
+    // stamp, so every round rides the adapters.
     let adaptive_mode = if adaptive_mode.is_some()
-        && (state.cfg().effective_prompt_recipe(&model_field)
-            == crate::prompt_recipe::OLLAMA_COMPAT
-            || variant_lane)
-        && (variant_lane || crate::adaptive::default_armed(header_mode, state.cfg().adaptive.mode))
+        && state.cfg().effective_prompt_recipe(&model_field) == crate::prompt_recipe::OLLAMA_COMPAT
+        && crate::adaptive::default_armed(header_mode, state.cfg().adaptive.mode)
     {
         None
     } else {
@@ -3455,6 +3443,56 @@ async fn proxy_core_chat(
     };
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
+        // A raw child 500 on an armed Direct-only stream is a transient
+        // engine fault, not a typed gateway error (those are the
+        // 502/503/504 family) - relaying it verbatim would waste the
+        // ladder the ask armed. Re-enter the buffered controller path
+        // with the same translated body and hand the finished answer
+        // back as the NDJSON stream the caller asked for; if the ladder
+        // fails too, its own typed error and receipt return. Legacy
+        // (unarmed) streams keep the verbatim relay below.
+        if status == 500
+            && stream_recover_arm.is_some()
+            && let Some(mode) = adaptive_mode
+        {
+            tracing::warn!(
+                model,
+                "adaptive stream first attempt answered a child 500; re-entering the buffered ladder"
+            );
+            let mut buffered = body_with_usage.clone();
+            buffered["stream"] = json!(false);
+            // The stream-only option above was forced for the live
+            // stream this lane was about to run, not for the caller; a
+            // buffered round must not carry it (same rule as the arm's
+            // repair copy).
+            if let Some(request) = buffered.as_object_mut() {
+                request.remove("stream_options");
+            }
+            let began = std::time::Instant::now();
+            match crate::adaptive::execute_chat(
+                state,
+                engine,
+                &mut buffered,
+                mode,
+                crate::adaptive::ChatExecutionContext {
+                    // The arm only exists when no MCP selector and no
+                    // best-of fan claimed this request.
+                    mcp_selector: None,
+                    key: mcp_key.as_ref(),
+                    headers: &adaptive_headers,
+                    acquire_slo_guard: false,
+                    budget_ceilings,
+                },
+            )
+            .await
+            {
+                Ok(child) => {
+                    state.ttft.observe_secs(began.elapsed().as_secs_f64());
+                    return crate::adaptive::ndjson::as_ndjson(child, model, began).await;
+                }
+                Err(resp) => return resp,
+            }
+        }
         let text = resp.text().await.unwrap_or_default();
         return api_error(status, &text);
     }
