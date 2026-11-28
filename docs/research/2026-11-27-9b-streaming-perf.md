@@ -1,0 +1,221 @@
+# 9B streaming performance: measurement, attribution, and the demand-first routing plan
+
+Date: 2026-11-27
+Scope: chat streaming on an 8 GiB discrete card (RTX 4070 Laptop, 8188 MiB), two 9B Q4_K_M
+models, `llama.cpp` lanes. Direct engine vs Blazar gateway vs Blazar adaptive profile.
+
+Method: `scripts/bench_matrix.py`, providers `direct blazar blazar-matched`, concurrency
+1/2/4, perf-only skips. Artifacts: `bench-artifacts/20261127-9b-streaming/` (one
+directory per model; `cells.jsonl` is append-only, last row per key wins, and every Blazar
+cell records the child's `child_argv`).
+
+## 1. Measurement
+
+Decode tokens/s at concurrency 1 unless stated. "sys" = summed decode rate.
+
+| Lane | qwen3.5-9b | sensenova-loop-9b |
+|---|---|---|
+| direct engine, `-np 1` | 41.0 | 22.8 |
+| Blazar, slots pinned to the stream count (matched) | 40.0 | 22.6 |
+| Blazar adaptive profile (default) | **23.7** | **3.1** |
+| ollama reference | 26.7 | not installed |
+
+Gateway overhead against direct, single stream: decode 2.4% (qwen), 0.9% (sensenova);
+TTFT +2 ms / -1 ms. Greedy parity 20/20 exact on every lane for both models.
+
+Concurrency sweep, summed decode:
+
+| Streams | qwen direct | qwen matched | qwen adaptive | sensenova direct | sensenova matched | sensenova adaptive |
+|---|---|---|---|---|---|---|
+| 1 | 122 | 126.5 | 73 | 22.8 | 21.6 | 3.2 |
+| 2 | 228 | 225.8 | 139 | 45 | 39.6 | 5.1 |
+| 4 | 418.8 | 391.4 | 242.5 | 192 | 180 | 29.8 |
+
+ITL p99 at 4 streams: qwen direct 55.5 ms, matched 73.8 ms, adaptive 122 ms.
+
+### Environment disclosures
+
+- 966 MiB of VRAM was held by an unrelated process for the whole campaign (free 6843 MiB).
+  Same for every lane, so the comparison holds; absolute numbers are not an empty-card figure.
+- `validate.py`'s host floor (model x 1.25 + 1024 MiB = 7731 MiB) exceeded this machine's
+  available RAM. `BLAZAR_VALIDATE_MEM_FLOOR_MIB` was set to 6800 then 5300 for the run;
+  recorded in each model directory's `mem-floor-receipt.txt`.
+- Another session ran `cargo check` on the same machine during the campaign (host RAM dips).
+- sensenova: the ollama reference lanes are not applicable (model not installed there); the
+  gateway greedy-parity cell was not re-run after the Phase 0 rebuild (it was CPU-bound on the
+  adaptive shape at 1275% CPU, GPU 1%); its first-pass receipt (20/20 exact) stands.
+
+## 2. Attribution
+
+The adaptive child's argv (qwen; sensenova is the same shape):
+
+```
+--ctx-size 65536 --cache-type-k q4_0 --cache-type-v q4_0 -np 4
+--spec-type ngram-simple --cache-ram 6388 --kv-unified --load-mode mlock
+```
+
+The matched child:
+
+```
+--ctx-size 16384 -np 1 --cache-ram 4102 --no-kv-unified --load-mode mlock
+```
+
+- At 4 streams both lanes run `-np 4` with n-gram speculation; the only deltas are unified
+  KV + 65536 ctx + cache-ram. Result 75.7 vs 120.4 t/s: the layout costs 37%.
+- At 1 stream the three idle slots cost the rest (23.9 vs 41.0).
+- n-gram speculation is on both lanes and is not the differentiator.
+- sensenova: GPU peak 6940 MiB against ~7222 MiB free, prefill 240 t/s vs 817, ITL 322 ms.
+  The engine spilled part of the 64k unified KV pool to host memory. Matched, seconds
+  later on the same card: 22.6 t/s.
+
+### Why the adaptive profile builds that shape
+
+| # | Rule | Location | Effect |
+|---|---|---|---|
+| 1 | `--kv-unified` is on by default when the engine supports it | `crates/blazar-core/src/profile.rs` section 12b | on |
+| 2 | unified pool => `kv_pool_relocatable` | `profile.rs` `kv_pool_relocatable` | disables rule 3's VRAM term |
+| 3 | `auto_slots_capacity` treats host relocation as free capacity | `profile.rs` `auto_slots_capacity` | VRAM term unbounded; slots = min(cap 8, train, host RAM) |
+| 4 | auto slots multiply ctx | `profile.rs` `resolve_slots` | total ctx = slots x per-slot = 4 x 16384 |
+| 5 | KV grade demotes to fit the chosen shape | `profile.rs` section 6 | q4_0 instead of q8_0 |
+| 6 | overflow pool kept with an info log | `profile.rs` section 2b | relocation accepted as benign |
+| 7 | adaptive slots growth is inert when spawn already emitted `-np 4` | `crates/blazar-runtime/src/supervisor.rs` `adaptive_slots_tick` | only grows, never shrinks the spawn |
+| 8 | planner budget vs engine budget | `profile.rs` `capacity_bytes` | free VRAM when known, total otherwise; no co-tenant margin |
+
+Both receipts cited in favour of relocation (rule 3) are small-model measurements. At 9B on
+a shared 8 GiB card, relocation collapses decode.
+
+### Phase 0 receipt
+
+Commit `ec68c535` makes section 2b shrink a relocating pool to the resident shape when
+demand exceeds the planner's budget. Re-running the four sensenova adaptive cells on that
+build: 3.09 -> 3.37 t/s, 3.24 -> 3.22, 5.14 -> 5.28, 8.96 -> 8.13. Noise; argv unchanged.
+The planner's demand was within its budget, so the new branch was never entered. The live
+cause is rule 8: the engine spilled at a size the planner considered safe. Phase 0 is correct
+for the demand > card case and does not fix sensenova on its own.
+
+## 3. Verdict
+
+- The gateway relay is not the bottleneck: 2.4% / 0.9% decode cost, TTFT within 2 ms.
+- The adaptive profile is: 40% (qwen) to 86% (sensenova) slower than the gateway's own
+  pinned shape, at every concurrency.
+- The cause is spawn-time slot pre-sizing plus unified-KV ctx multiplication, not orchestration.
+
+## 4. Plan
+
+Approved direction: spawn at the per-stream optimum and grow on measured demand. Each phase
+ships as its own commit with a before/after run of the adaptive cells on both models.
+
+### Phase 1: demand-first slots (default)
+
+`slots = 0` becomes "spawn at one slot, grow on sustained queueing".
+
+- `Config::slots_policy: SlotsPolicy { Demand (default), Capacity }`, serde lowercase,
+  `#[serde(default)]` so existing config files keep parsing. Beside `adaptive_slots`.
+- `resolve_slots`: after the explicit-slots return and before the capacity probe, when the
+  policy is `Demand`, return `ResolvedSlots { slots: 1, total_ctx: base_ctx,
+  per_slot_ctx: base_ctx, autofit: None }` with an info line naming the `capacity` opt-out.
+  `-np` is emitted unconditionally, so the child carries `-np 1`.
+- `adaptive_slots` (already default on) owns growth: an adopted count becomes an explicit
+  slots pin that re-spends the same total ctx (constant KV, fit-safe), which is the shape
+  the matched concurrency cells measured.
+- `Capacity` keeps today's behaviour byte for byte, including the relocation term.
+- Surfaces: `config.rs` enum + field + default + tests; `profile.rs` gate + tests;
+  `knob_registry.rs` if it mirrors Config; `docs/7.SETUP.md` config row; explain card
+  `slots.slots_policy` + policy-aware note.
+
+Tests: default -> `-np 1`, `--ctx-size` = base ctx; `Capacity` -> today's shape byte for
+byte; explicit `slots = N` and deterministic unchanged; TOML `slots_policy = "capacity"`;
+growth from a demand spawn. Existing tests that assume auto -> `np >= 2` under the default
+config set `slots_policy: SlotsPolicy::Capacity` explicitly.
+
+Expected: adaptive argv `-np 1` + ctx 16384; sensenova about 22 t/s, qwen about 40 t/s at
+one stream. At 4 streams growth needs sustained load; if the cell window is shorter than the
+adoption streak the cell still runs at one slot, and the report says so. The adaptive lane
+(one slot + unified KV) against matched (one slot + split KV) also isolates the cost of
+unified KV at one slot, which feeds Phase 2.
+
+Deferred from Phase 1 unless the bench shows the demand shape still relocating: an explicit
+co-tenant/compute safety margin on the planner's VRAM budget and a log line of the budget used.
+
+### Phase 1 receipt
+
+Commit `35f74aa1`. The adaptive cells were re-run on that build against the rows saved in
+`cells.before-phase1.jsonl` (same box, same warm co-tenant, same memory-floor disclosure).
+Adaptive argv before: `--ctx-size 65536 -np 4 --kv-unified` with q4_0 KV. After:
+`--ctx-size 16384 -np 1 --kv-unified` with q4_0 (qwen) / q8_0 (sensenova) KV; `ngram-simple`
+on both.
+
+| Cell | Before | After | Matched reference |
+|---|---|---|---|
+| qwen single-stream decode (t/s) | 23.7 | 40.2 | 40.0 (direct 41.0) |
+| qwen ITL p99 (ms) | 80.8 | 47.7 | 47.5 |
+| qwen TTFT p50 (ms) | 95 | 89 | 77 |
+| qwen RSS peak (MiB) | 2583 | 2077 | |
+| qwen C1 system (t/s) | 23.9 | 40.6 | 41.0 |
+| qwen C2 system (t/s), TTFT p99 | 43.8, 367 ms | 40.4, 3132 ms | 71.2 |
+| qwen C4 system (t/s), TTFT p99 | 75.7, 469 ms | 34.2, 23383 ms | 120.4, 74 ms |
+| sensenova single-stream decode (t/s) | 3.37 | 22.58 | 22.6 (direct 22.8) |
+| sensenova ITL p50 / p99 (ms) | 290 / 571 | 43 / 46.6 | |
+| sensenova TTFT p50 (ms) | 525 | 199 | 198 |
+| sensenova prefill cold (t/s) | 286 | 803 | 817 |
+| sensenova RSS peak (MiB) | 5775 | 2807 | |
+| sensenova C1 system (t/s) | 3.2 | 21.9 | 21.6 |
+| sensenova C2 system (t/s), TTFT p99 | 5.3, 3746 ms | 22.1, 5936 ms | 39.6 |
+| sensenova C4 system (t/s), TTFT p99 | 7.8, 7529 ms | 27.9, 27681 ms | 53.1 |
+
+- Single stream and one concurrent stream now match direct and matched on both models. The
+  demand shape no longer relocates KV at one slot, so the Phase 1 margin deferral stands.
+- Unified KV at one slot costs nothing measurable: adaptive (unified) 40.2 / 22.6 t/s against
+  matched (split) 40.0 / 22.6 t/s.
+- The first burst pays a warm-up. Growth needs two saturated 10 s ticks, then the reshape
+  drains live streams and reloads. Live trace on the daemon with four concurrent streams:
+  spawn `-np 1` (ctx 16384) -> +14 s adopted to 4 slots (fast path) -> admissions parked ->
+  pre-warm refused (two residents of a 9B model do not fit an 8 GiB card) -> drain-reshape ->
+  +28.5 s child up at `-np 4` (4096 per slot) -> 300 s quiet -> decayed back to `-np 1`.
+  First-round TTFTs were 0.10 / 4.90 / 9.68 / 28.49 s: three streams served one at a time,
+  the fourth parked for the reshape.
+- Inside a window shorter than that warm-up the cells read as sequential serving: C2 and C4
+  aggregate is below the capacity shape (qwen C4 34 against 76) and the TTFT tail is far worse
+  (p99 23-28 s), because the capacity shape started at four slots. Once growth lands the shape
+  equals the matched one. `slots_policy = "capacity"` or a per-model `slots = N` pin restores
+  the start-at-N shape for known bursty deployments.
+- The qwen grade is still q4_0: the KV ladder charges the lazy-held projector. That is the
+  first Phase 2 item.
+
+### Phase 2: quality floor in the KV ladder
+
+When ctx is unpinned, shrink ctx before demoting the KV grade; demote only when capacity
+requires it. Keeps f16 > q8_0 > q4_0 where it fits.
+
+### Phase 3: measured shape receipts
+
+`(model, engine, hardware class) -> measured argmax over (slots, kv, spec, ctx)` under a
+quality-weighted objective; `blazar tune` fills it; the router consumes it with a safe
+fallback (one slot, resident KV, best fitting grade); `blazar explain` / `plan` show the
+choice and why. Also: `blazar fit` for store models that are not in the catalog.
+
+## 5. Reproduction
+
+```
+uv run python scripts/bench_matrix.py --model qwen3.5-9b --engines b12816-cuda \
+  --providers direct blazar blazar-matched --conc-sweep 1,2,4 --skip-ppl --skip-tools \
+  --skip-quality --skip-media --skip-features --skip-ctxcurve --skip-reshape --skip-idle \
+  --skip-variants --blazar-bin ./target/release/blazar \
+  --artifacts-dir bench-artifacts/20261127-9b-streaming/qwen35-9b \
+  --md bench-artifacts/20261127-9b-streaming/qwen35-9b/report.md
+```
+
+For the sensenova fork lane pass the exact fork tag with `--all-engine-versions`; the tag
+alone does not override the latest-per-kind default. To re-run only the adaptive cells,
+remove their last rows from `cells.jsonl` first (successful rows are skipped on resume).
+
+## 6. Revisit conditions
+
+- A Phase 1 bench that still shows relocation at one slot => the margin and budget log
+  move into scope.
+- A 4-stream cell where growth did not engage inside the window => shorten the fast-path
+  streak or seed slots from a receipt (Phase 3). Observed in the Phase 1 bench: growth lands
+  at about 28 s, the cells are 9-53 s long.
+- Small-model burst throughput regressions under `Demand` => a per-size default or a
+  Phase 3 receipt, not a return to pre-sizing.
+- A co-tenant-free card or a 16 GiB+ card: re-measure before generalising any number here.
