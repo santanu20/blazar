@@ -51,7 +51,7 @@ pub(crate) fn answer_text(content: &str) -> Option<String> {
             fence_open = !fence_open;
             continue;
         }
-        if line.is_empty() || !line.chars().any(|ch| ch.is_alphanumeric()) {
+        if line.is_empty() || !line.chars().any(char::is_alphanumeric) {
             continue;
         }
         // A fenced block keys nothing: code is never one answer.

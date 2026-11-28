@@ -940,6 +940,7 @@ pub(crate) async fn run(
                     parallel = outcome.parallel,
                     tool_rounds = outcome.tool_rounds,
                     chunk_count = outcome.chunk_count,
+                    grounded = outcome.grounded,
                     "adaptive decomposition stage completed"
                 );
                 if let Some(response) = outcome.response {
@@ -987,7 +988,7 @@ pub(crate) async fn run(
                     false,
                     false,
                 );
-                return Err(response);
+                return Err(*response);
             }
             Err(super::decompose::DecomposeFailure::Deadline) => {
                 record_terminal(

@@ -30,6 +30,8 @@ struct Reply {
     body: String,
     park: Option<Duration>,
     hold_open: Option<Duration>,
+    /// An answer that quotes the tool result the model was just given.
+    quote_tool_result: Option<&'static str>,
 }
 
 impl Reply {
@@ -52,15 +54,26 @@ impl Reply {
             .to_string(),
             park: None,
             hold_open: None,
+            quote_tool_result: None,
         }
     }
 
+    /// A reply that answers `answer` and backs it with the first line of
+    /// the last tool result in the request, as a model that grounds its
+    /// answer does. The body is written when the request arrives.
+    fn quoting_tool_result(answer: &'static str) -> Self {
+        Self {
+            quote_tool_result: Some(answer),
+            ..Self::completion("")
+        }
+    }
     fn json(status: &'static str, body: String) -> Self {
         Self {
             status,
             body,
             park: None,
             hold_open: None,
+            quote_tool_result: None,
         }
     }
 
@@ -89,6 +102,7 @@ impl Reply {
             .to_string(),
             park: None,
             hold_open: None,
+            quote_tool_result: None,
         }
     }
 
@@ -112,6 +126,7 @@ impl Reply {
             .to_string(),
             park: None,
             hold_open: None,
+            quote_tool_result: None,
         }
     }
 
@@ -140,6 +155,7 @@ impl Reply {
             .to_string(),
             park: None,
             hold_open: None,
+            quote_tool_result: None,
         }
     }
 
@@ -164,6 +180,7 @@ impl Reply {
             ),
             park: None,
             hold_open: None,
+            quote_tool_result: None,
         }
     }
 
@@ -175,6 +192,7 @@ impl Reply {
             body: String::new(),
             park: Some(Duration::from_secs(3600)),
             hold_open: None,
+            quote_tool_result: None,
         }
     }
 
@@ -206,6 +224,7 @@ impl Reply {
             body,
             park: None,
             hold_open: hold,
+            quote_tool_result: None,
         }
     }
 
@@ -235,6 +254,7 @@ impl Reply {
             ),
             park: None,
             hold_open: None,
+            quote_tool_result: None,
         }
     }
 
@@ -258,6 +278,7 @@ impl Reply {
             ),
             park: None,
             hold_open: None,
+            quote_tool_result: None,
         }
     }
 }
@@ -407,11 +428,32 @@ fn route_scripted(
         record.push(parsed.clone());
         index
     };
-    script
+    let reply = script
         .get(index)
         .or_else(|| script.last())
         .cloned()
-        .unwrap_or_else(|| Reply::completion(""))
+        .unwrap_or_else(|| Reply::completion(""));
+    match reply.quote_tool_result {
+        Some(answer) => Reply::completion(&quoted_tool_result(answer, &parsed)),
+        None => reply,
+    }
+}
+
+/// `Answer:` and `Evidence:` lines for `answer`, the evidence being the
+/// first line of the last tool result in `request`.
+fn quoted_tool_result(answer: &str, request: &Value) -> String {
+    let quote = request["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "tool")
+                .and_then(|message| message["content"].as_str())
+        })
+        .and_then(|content| content.lines().find(|line| !line.trim().is_empty()))
+        .unwrap_or("the request carried no tool result");
+    format!("Answer: {answer}\nEvidence: {quote}")
 }
 
 fn write_reply(writer: &mut TcpStream, reply: &Reply) -> std::io::Result<()> {
@@ -4419,7 +4461,10 @@ async fn e2e__oversized_remote_prompt_decomposes_into_extracts_and_a_reduce_call
 /// tool round, and answers on the tool-free turn that follows.
 #[tokio::test]
 async fn e2e__agent_decompose_runs_tool_rounds_then_answers() {
-    let remote = spawn_scripted(vec![tool_call_reply(), Reply::completion("final answer")]);
+    let remote = spawn_scripted(vec![
+        tool_call_reply(),
+        Reply::quoting_tool_result("final answer"),
+    ]);
     let mut cfg = with_remote(auto_config(), "far", &remote.base);
     cfg.model_overrides.insert(
         "far:m1".to_string(),
@@ -4488,7 +4533,10 @@ async fn e2e__agent_decompose_runs_tool_rounds_then_answers() {
 /// reach every chunk; the receipt names the policy and the reason.
 #[tokio::test]
 async fn e2e__auto_decompose_hands_an_input_map_reduce_cannot_cover_to_the_agent_loop() {
-    let remote = spawn_scripted(vec![tool_call_reply(), Reply::completion("final answer")]);
+    let remote = spawn_scripted(vec![
+        tool_call_reply(),
+        Reply::quoting_tool_result("final answer"),
+    ]);
     let mut cfg = with_remote(auto_config(), "far", &remote.base);
     cfg.model_overrides.insert(
         "far:m1".to_string(),
@@ -4559,8 +4607,9 @@ async fn e2e__auto_decompose_explores_the_other_mode_every_fourth_request() {
 
     let remote = spawn_scripted(vec![
         Reply::completion("note one"),
-        Reply::completion("reduce answer"),
+        Reply::completion("Answer: reduce answer\nEvidence: note one"),
     ]);
+
     let ts = start(pin(&remote.base)).await;
     let fitted = chat(&ts.base, &overflow, &headers).await;
     ts.state.sup.shutdown_all().await.unwrap();
@@ -4590,7 +4639,7 @@ async fn e2e__auto_decompose_explores_the_other_mode_every_fourth_request() {
         Reply::completion("fine"),
         Reply::completion("fine"),
         tool_call_reply(),
-        Reply::completion("final answer"),
+        Reply::quoting_tool_result("final answer"),
     ]);
     let ts = start(pin(&remote.base)).await;
     for _ in 0..3 {

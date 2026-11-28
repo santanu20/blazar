@@ -61,8 +61,9 @@ const TOOL_QUERY: &str = "blazar__llm_query";
 
 /// Terminal failure of a decomposition run; the controller turns `Deadline`
 /// into its usual 504 and passes `Lane` through as the final response.
+/// `Lane` is boxed so the failure stays small in every stage result.
 pub(crate) enum DecomposeFailure {
-    Lane(axum::response::Response),
+    Lane(Box<axum::response::Response>),
     Deadline,
 }
 
@@ -87,6 +88,8 @@ pub(crate) struct DecomposeOutcome {
     pub(crate) selection: &'static str,
     pub(crate) tool_rounds: u32,
     pub(crate) chunk_count: u32,
+    /// Whether the answer quoted a line the model was shown in this stage.
+    pub(crate) grounded: bool,
 }
 
 /// Run one decomposition stage. `request` is the caller's chat request as the
@@ -507,12 +510,302 @@ async fn bounded_round(
     let remaining = deadline.saturating_duration_since(Instant::now());
     match tokio::time::timeout(remaining, transport.round(request)).await {
         Ok(Ok(response)) => Ok(response),
-        Ok(Err(response)) => Err(DecomposeFailure::Lane(response)),
+        Ok(Err(response)) => Err(DecomposeFailure::Lane(Box::new(response))),
         Err(_) => Err(DecomposeFailure::Deadline),
     }
 }
 
 #[allow(clippy::result_large_err)] // the lane error is the response the caller must return verbatim
+/// The shortest quote, counted in letters and digits, that can vouch for an
+/// answer.
+const MIN_EVIDENCE_CHARS: usize = 6;
+
+const GROUNDED_ANSWER_NOW: &str = "\n\nWrite the reply as exactly two lines:\nAnswer: <the answer, or unknown>\nEvidence: <one line copied word for word from the material above that supports it>";
+
+const GROUNDED_ANSWER_WHEN_READY: &str = "\n\nWhen you give the final answer, write it as exactly two lines:\nAnswer: <the answer, or unknown>\nEvidence: <one line copied word for word from the material above that supports it>";
+
+const UNVERIFIED_REPLY: &str = "That reply quoted nothing from the material you were shown. Answer again from it and copy the supporting line after Evidence:";
+
+/// The `limit` chunks most likely to answer `question`, in document order.
+///
+/// A budget that cannot cover the whole document used to keep its first
+/// chunks, which says nothing about where the answer sits. Every chunk is
+/// scored against the question's words instead, each word by how few chunks
+/// hold it: a word every chunk holds says nothing about where to look. A
+/// question that shares no word with any chunk leaves the document order
+/// untouched.
+fn chunks_by_relevance<'a>(chunks: &'a [Chunk], question: &str, limit: usize) -> Vec<&'a Chunk> {
+    let words = query_words(question);
+    let lowered: Vec<String> = chunks
+        .iter()
+        .map(|chunk| chunk.text.to_lowercase())
+        .collect();
+    let weights: Vec<usize> = words
+        .iter()
+        .map(|word| {
+            let holders = lowered
+                .iter()
+                .filter(|text| text.contains(word.as_str()))
+                .count();
+            chunks.len() - holders + 1
+        })
+        .collect();
+    let mut ranked: Vec<(usize, usize)> = lowered
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let score = words
+                .iter()
+                .zip(&weights)
+                .filter(|(word, _)| text.contains(word.as_str()))
+                .map(|(_, weight)| *weight)
+                .sum();
+            (score, index)
+        })
+        .collect();
+    ranked.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    ranked.truncate(limit);
+    ranked.sort_unstable_by_key(|(_, index)| *index);
+    ranked
+        .into_iter()
+        .map(|(_, index)| &chunks[index])
+        .collect()
+}
+
+/// A stage reply written as an `Answer:` line and an `Evidence:` line.
+struct GroundedReply {
+    answer: Option<String>,
+    evidence: Option<String>,
+}
+
+/// The value after `label:` on a line, ignoring bullets and bold markers
+/// around the label. A line that carries no such label gives `None`.
+fn labelled_value(line: &str, label: &str) -> Option<String> {
+    let text = line.trim().trim_start_matches(['-', '*', ' ']);
+    let head = text.get(..label.len())?;
+    if !head.eq_ignore_ascii_case(label) {
+        return None;
+    }
+    let value = text[label.len()..]
+        .trim_start_matches(['*', ' '])
+        .strip_prefix(':')?
+        .trim()
+        .trim_matches('*')
+        .trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// `text` reduced to its lowercase letters and digits, so spacing, case and
+/// punctuation cannot tell a quote apart from its source.
+fn letter_digits(text: &str) -> String {
+    text.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Whether `quote` copies a passage of `material`. A quote too short to be
+/// more than a label is never evidence.
+fn quote_is_in(quote: &str, material: &str) -> bool {
+    let quote = quote.trim();
+    let haystack = letter_digits(material);
+    let needle = letter_digits(quote);
+    if needle.chars().count() >= MIN_EVIDENCE_CHARS && haystack.contains(&needle) {
+        return true;
+    }
+    // A quote that carries a prefix of its own, such as a line number the
+    // model added, still matches without its first word.
+    let first_word = quote.split_whitespace().next();
+    match first_word {
+        Some(word) if quote.len() > word.len() => {
+            let tail = letter_digits(&quote[word.len()..]);
+            tail.chars().count() >= MIN_EVIDENCE_CHARS && haystack.contains(&tail)
+        }
+        _ => false,
+    }
+}
+
+/// The first `Answer:` and `Evidence:` lines of a stage reply.
+fn parse_grounded_reply(content: &str) -> GroundedReply {
+    let mut reply = GroundedReply {
+        answer: None,
+        evidence: None,
+    };
+    for line in content.lines() {
+        let answer = labelled_value(line, "Answer");
+        let evidence = labelled_value(line, "Evidence");
+        reply.answer = reply.answer.or(answer);
+        reply.evidence = reply.evidence.or(evidence);
+    }
+    reply
+}
+
+/// Whether the reply's evidence quotes a passage of the `material` it was
+/// written from.
+fn evidence_is_verified(reply: &GroundedReply, material: &str) -> bool {
+    reply
+        .evidence
+        .as_deref()
+        .is_some_and(|quote| quote_is_in(quote, material))
+}
+
+fn stage_content(response: &BufferedResponse) -> String {
+    let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    response_content(&body)
+}
+
+/// The stage reply reduced to its `Answer:` text, which is all the caller
+/// asked for. A reply without the label, or a body that is not a chat
+/// completion, is returned unchanged.
+fn answer_only(response: BufferedResponse, reply: &GroundedReply) -> BufferedResponse {
+    let Some(answer) = reply.answer.as_deref() else {
+        return response;
+    };
+    let Ok(mut body) = serde_json::from_slice::<Value>(&response.body) else {
+        return response;
+    };
+    let Some(content) = body.pointer_mut("/choices/0/message/content") else {
+        return response;
+    };
+    if !content.is_string() {
+        return response;
+    }
+    *content = Value::String(answer.to_string());
+    let Ok(bytes) = serde_json::to_vec(&body) else {
+        return response;
+    };
+    let mut response = response;
+    response.body = axum::body::Bytes::from(bytes);
+    response.headers.remove(reqwest::header::CONTENT_LENGTH);
+    response
+}
+/// Run the reduce and check that its reply quotes the notes. A reply that
+/// quotes nothing is asked once more while the budget allows; a retry that
+/// fails leaves the first reply, unverified. The reply comes back reduced
+/// to its answer, with whether that answer is grounded.
+async fn reduce_with_evidence(
+    transport: &dyn ChatRound,
+    reduce_request: &mut Value,
+    notes: &str,
+    budget: u32,
+    calls: &mut u32,
+    deadline: Instant,
+) -> Result<(BufferedResponse, bool), DecomposeFailure> {
+    let response = bounded_round(transport, reduce_request, deadline).await?;
+    *calls = calls.saturating_add(1);
+    let written = stage_content(&response);
+    let mut reply = parse_grounded_reply(&written);
+    let mut grounded = evidence_is_verified(&reply, notes);
+    let mut response = answer_only(response, &reply);
+    if grounded || *calls >= budget {
+        return Ok((response, grounded));
+    }
+    // The reply is replayed and the model is told that its quote was not in
+    // the notes.
+    if let Some(turns) = reduce_request
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+    {
+        turns.push(json!({"role": "assistant", "content": written}));
+        turns.push(json!({"role": "user", "content": UNVERIFIED_REPLY}));
+    }
+    *calls += 1;
+    match bounded_round(transport, reduce_request, deadline).await {
+        Ok(again) if again.status.is_success() => {
+            let again_reply = parse_grounded_reply(&stage_content(&again));
+            grounded = evidence_is_verified(&again_reply, notes);
+            if again_reply.answer.is_some() || grounded {
+                reply = again_reply;
+                response = answer_only(again, &reply);
+            }
+        }
+        Ok(again) => {
+            tracing::warn!(
+                status = %again.status,
+                "the unverified reduce retry was refused; the first reply stands"
+            );
+        }
+        Err(failure) => {
+            tracing::warn!(
+                error = ?failure,
+                "the unverified reduce retry failed; the first reply stands"
+            );
+        }
+    }
+    Ok((response, grounded))
+}
+
+/// The reply reduced to its answer, with whether that answer quotes a
+/// passage of `material`.
+fn checked_answer(response: BufferedResponse, material: &str) -> (BufferedResponse, bool) {
+    let reply = parse_grounded_reply(&stage_content(&response));
+    let grounded = evidence_is_verified(&reply, material);
+    (answer_only(response, &reply), grounded)
+}
+
+/// The reply as the caller's answer, when it quotes a line of `material`.
+fn verified_answer(response: BufferedResponse, material: &str) -> Option<BufferedResponse> {
+    let (answer, grounded) = checked_answer(response, material);
+    grounded.then_some(answer)
+}
+
+/// The caller's side of a decomposition run: what every stage call needs.
+#[derive(Clone, Copy)]
+struct RunContext<'a> {
+    transport: &'a dyn ChatRound,
+    request: &'a Value,
+    store: &'a ContextStore,
+    deadline: Instant,
+}
+
+impl RunContext<'_> {
+    /// Run the tools the reply calls and append their results to the
+    /// conversation and to `seen`, the material a later reply has to quote
+    /// from.
+    async fn run_tools(
+        &self,
+        body: &Value,
+        messages: &mut Vec<Value>,
+        seen: &mut String,
+        calls: &mut u32,
+    ) -> Result<(), DecomposeFailure> {
+        let Self {
+            transport,
+            request,
+            store,
+            deadline,
+        } = *self;
+        for tool_call in response_tool_calls(body) {
+            let id = tool_call
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("call");
+            let name = tool_call
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let arguments = tool_call
+                .pointer("/function/arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+            let content = if name == TOOL_QUERY {
+                sub_query(transport, request, &args, deadline, calls).await?
+            } else {
+                store.tool_result(name, &args)
+            };
+            seen.push_str(&content);
+            seen.push('\n');
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": id,
+                "content": content,
+            }));
+        }
+        Ok(())
+    }
+}
+
 async fn map_reduce(
     transport: &dyn ChatRound,
     request: &Value,
@@ -536,11 +829,12 @@ async fn map_reduce(
             parallel: 1,
             selection: Decomposition::MapReduce.as_str(),
             tool_rounds: 0,
+            grounded: false,
             chunk_count,
         });
     }
 
-    let usable_chunks: Vec<&Chunk> = store.chunks.iter().take((budget - 1) as usize).collect();
+    let usable_chunks = chunks_by_relevance(&store.chunks, &question, (budget - 1) as usize);
     let parallel = max_parallel.clamp(
         1,
         u32::try_from(usable_chunks.len())
@@ -596,7 +890,8 @@ async fn map_reduce(
     let mut calls = u32::try_from(usable_chunks.len()).unwrap_or(u32::MAX);
 
     let notes_cap = notes_char_cap(usable_context_tokens);
-    let joined = cap_notes(&all_notes, notes_cap);
+    let notes = cap_notes(&all_notes, notes_cap);
+    let joined = format!("{notes}\n{GROUNDED_ANSWER_NOW}");
 
     let mut reduce_request = json!({
         "messages": [
@@ -610,8 +905,15 @@ async fn map_reduce(
     // output cap so a small caller-side `max_tokens` cannot starve the
     // final answer into nothing.
     reduce_request["max_tokens"] = json!(REDUCE_MAX_TOKENS);
-    let response = bounded_round(transport, &reduce_request, deadline).await?;
-    calls = calls.saturating_add(1);
+    let (response, grounded) = reduce_with_evidence(
+        transport,
+        &mut reduce_request,
+        &notes,
+        budget,
+        &mut calls,
+        deadline,
+    )
+    .await?;
 
     Ok(DecomposeOutcome {
         response: Some(response),
@@ -620,6 +922,7 @@ async fn map_reduce(
         selection: Decomposition::MapReduce.as_str(),
         tool_rounds: 0,
         chunk_count,
+        grounded,
     })
 }
 
@@ -806,7 +1109,13 @@ async fn agent(
     let budget = remaining_calls.max(1);
 
     let mut messages = system_messages(request);
-    messages.push(json!({"role": "user", "content": stub_user_message(&question)}));
+    // Every line the tools return is kept as the material a reply has to
+    // quote from.
+    let mut seen = String::new();
+    messages.push(json!({
+        "role": "user",
+        "content": format!("{}{GROUNDED_ANSWER_WHEN_READY}", stub_user_message(&question)),
+    }));
 
     let mut calls = 0;
     let mut tool_rounds = 0;
@@ -829,16 +1138,24 @@ async fn agent(
 
         if !message_has_tool_calls(&body) {
             if tool_rounds > 0 {
-                // The model has gathered context through the tools; its
-                // direct reply is grounded, so it ends the run.
-                return Ok(DecomposeOutcome {
-                    response: Some(response),
-                    calls,
-                    parallel: 1,
-                    selection: Decomposition::Agent.as_str(),
-                    tool_rounds,
-                    chunk_count,
-                });
+                // The model has gathered context through the tools. Its
+                // reply ends the run only when it quotes a line the tools
+                // returned; otherwise it is replayed with a correction and
+                // the loop asks again inside the same budget.
+                if let Some(answer) = verified_answer(response, &seen) {
+                    return Ok(DecomposeOutcome {
+                        response: Some(answer),
+                        calls,
+                        parallel: 1,
+                        selection: Decomposition::Agent.as_str(),
+                        tool_rounds,
+                        chunk_count,
+                        grounded: true,
+                    });
+                }
+                replay_assistant(&body, &mut messages);
+                messages.push(json!({"role": "user", "content": UNVERIFIED_REPLY}));
+                continue;
             }
             // Round one answered without looking: the reply has seen none
             // of the stored context, so it can never become the answer.
@@ -852,39 +1169,24 @@ async fn agent(
         // The assistant turn must be replayed verbatim before its tool
         // results or the child engine rejects the history.
         replay_assistant(&body, &mut messages);
-        for tool_call in response_tool_calls(&body) {
-            let id = tool_call
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("call");
-            let name = tool_call
-                .pointer("/function/name")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let arguments = tool_call
-                .pointer("/function/arguments")
-                .and_then(Value::as_str)
-                .unwrap_or("{}");
-            let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
-            let content = if name == TOOL_QUERY {
-                sub_query(transport, request, &args, deadline, &mut calls).await?
-            } else {
-                store.tool_result(name, &args)
-            };
-            messages.push(json!({
-                "role": "tool",
-                "tool_call_id": id,
-                "content": content,
-            }));
+        RunContext {
+            transport,
+            request,
+            store,
+            deadline,
         }
+        .run_tools(&body, &mut messages, &mut seen, &mut calls)
+        .await?;
     }
 
     // Rounds or budget exhausted: ask for the final answer plainly,
     // grounded in the stored context either way.
-    messages.push(json!({
-        "role": "user",
-        "content": final_instruction(store, &question, tool_rounds),
-    }));
+    let instruction = format!(
+        "{}{GROUNDED_ANSWER_NOW}",
+        final_instruction(store, &question, tool_rounds)
+    );
+    let material = format!("{seen}\n{instruction}");
+    messages.push(json!({"role": "user", "content": instruction}));
     let mut final_request = request.clone();
     if let Some(map) = final_request.as_object_mut() {
         map.insert("messages".to_string(), Value::Array(messages));
@@ -902,6 +1204,7 @@ async fn agent(
     }
     let response = bounded_round(transport, &final_request, deadline).await?;
     calls += 1;
+    let (response, grounded) = checked_answer(response, &material);
 
     Ok(DecomposeOutcome {
         response: Some(response),
@@ -910,6 +1213,7 @@ async fn agent(
         selection: Decomposition::Agent.as_str(),
         tool_rounds,
         chunk_count,
+        grounded,
     })
 }
 
@@ -1230,7 +1534,7 @@ mod tests {
                 "finish_reason": "tool_calls"
             }]
         });
-        let final_reply = json!({"choices": [{"message": {"role": "assistant", "content": "42"}}]});
+        let final_reply = json!({"choices": [{"message": {"role": "assistant", "content": "Answer: 42\nEvidence: blob: find the value"}}]});
         let transport = MockRound::new(vec![tool_reply, final_reply]);
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
         let store = ContextStore::new("blob: find the value", 64);
@@ -1274,7 +1578,8 @@ mod tests {
                 "finish_reason": "tool_calls"
             }]
         });
-        let final_reply = json!({"choices": [{"message": {"content": "done"}}]});
+        let error = ContextStore::new("x", 64).tool_result("blazar__context_read", &Value::Null);
+        let final_reply = json!({"choices": [{"message": {"content": format!("Answer: done\nEvidence: {error}")}}]});
         let transport = MockRound::new(vec![tool_reply, final_reply]);
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
         let store = ContextStore::new("x", 64);
@@ -1349,5 +1654,238 @@ mod tests {
         let sent = transport.requests()[0].clone();
         assert_eq!(sent["messages"][0]["content"], "summarize");
         assert_eq!(sent["temperature"], json!(0.1));
+    }
+
+    fn reply_with(content: &str) -> Value {
+        json!({"choices": [{"message": {"role": "assistant", "content": content}}]})
+    }
+
+    fn content_of(outcome: &DecomposeOutcome) -> String {
+        let body: Value = serde_json::from_slice(&outcome.response.as_ref().unwrap().body).unwrap();
+        response_content(&body)
+    }
+
+    #[test]
+    fn unit__chunks_by_relevance__picks_the_chunks_that_speak_to_the_question() {
+        let ledger = |seed: &str| -> String {
+            let mut lines = Vec::with_capacity(40);
+            for line in 0..40 {
+                lines.push(format!("{seed} entry {line} of the shipping ledger"));
+            }
+            lines.join("\n")
+        };
+        let text = format!(
+            "{}\n{}\nthe mango ripens in autumn\n\n{}\n\n{}",
+            ledger("alpha"),
+            ledger("bravo"),
+            ledger("delta"),
+            ledger("echo")
+        );
+        let store = ContextStore::new(&text, 64);
+        let needle = store
+            .chunks
+            .iter()
+            .position(|chunk| chunk.text.contains("mango"))
+            .expect("the needle is stored");
+        assert!(needle >= 2, "the needle must sit beyond the first chunks");
+        let picked = chunks_by_relevance(&store.chunks, "where does the mango ripen", 2);
+        assert_eq!(picked.len(), 2);
+        assert!(picked.iter().any(|chunk| chunk.text.contains("mango")));
+        let order: Vec<usize> = picked
+            .iter()
+            .map(|chunk| {
+                store
+                    .chunks
+                    .iter()
+                    .position(|other| std::ptr::eq(other, *chunk))
+                    .unwrap()
+            })
+            .collect();
+        assert!(order.windows(2).all(|pair| pair[0] < pair[1]));
+
+        let untouched = chunks_by_relevance(&store.chunks, "zzz qqq", 3);
+        assert!(
+            untouched
+                .iter()
+                .enumerate()
+                .all(|(index, chunk)| chunk.text == store.chunks[index].text)
+        );
+    }
+
+    #[test]
+    fn unit__quote_is_in__ignores_case_spacing_and_punctuation_but_not_the_facts() {
+        let material = "chunk 3 (score 4)\n  L12: The train arrives at 03:45.\n  L13: platform two";
+        assert!(quote_is_in("The train arrives at 03:45.", material));
+        assert!(quote_is_in("**the TRAIN arrives at 03:45**", material));
+        assert!(quote_is_in("L12: the train arrives at 03:45", material));
+        assert!(!quote_is_in("the train arrives at 04:15", material));
+        assert!(!quote_is_in("03:45", material));
+    }
+
+    #[test]
+    fn unit__parse_grounded_reply__reads_labelled_lines_however_they_are_marked_up() {
+        let reply = parse_grounded_reply(
+            "Sure.\n**Answer:** 03:45\n- **Evidence:** L12: the train arrives at 03:45\nThanks",
+        );
+        assert_eq!(reply.answer.as_deref(), Some("03:45"));
+        assert_eq!(
+            reply.evidence.as_deref(),
+            Some("L12: the train arrives at 03:45")
+        );
+        let plain = parse_grounded_reply("The train arrives at 03:45.");
+        assert_eq!(plain.answer, None);
+        assert_eq!(plain.evidence, None);
+    }
+
+    #[test]
+    fn unit__answer_only__returns_the_answer_text_and_drops_the_stale_length() {
+        let written = "Answer: 03:45\nEvidence: L12: the train arrives at 03:45";
+        let completion = json!({
+            "choices": [{"message": {"role": "assistant", "content": written}}],
+            "usage": {"completion_tokens": 14}
+        });
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::CONTENT_LENGTH,
+            reqwest::header::HeaderValue::from_static("64"),
+        );
+        let response = BufferedResponse {
+            status: reqwest::StatusCode::OK,
+            headers,
+            body: axum::body::Bytes::from(completion.to_string()),
+        };
+        let rewritten = answer_only(response, &parse_grounded_reply(written));
+        assert!(
+            rewritten
+                .headers
+                .get(reqwest::header::CONTENT_LENGTH)
+                .is_none()
+        );
+        let body: Value = serde_json::from_slice(&rewritten.body).unwrap();
+        assert_eq!(
+            body.pointer("/choices/0/message/content")
+                .and_then(Value::as_str),
+            Some("03:45")
+        );
+        assert_eq!(
+            body.pointer("/usage/completion_tokens")
+                .and_then(Value::as_u64),
+            Some(14)
+        );
+
+        let unlabelled = BufferedResponse {
+            status: reqwest::StatusCode::OK,
+            headers: reqwest::header::HeaderMap::new(),
+            body: axum::body::Bytes::from("not json"),
+        };
+        let unchanged = answer_only(unlabelled, &parse_grounded_reply("plain"));
+        assert_eq!(&unchanged.body[..], b"not json");
+    }
+
+    fn lookup_store(question: &str) -> ContextStore {
+        let request = json!({"messages": [{"role": "user", "content": format!(
+            "{}\n\nQuestion: {question}", "para. ".repeat(120))}]});
+        ContextStore::new(&conversation_text(&request), 64)
+    }
+
+    #[tokio::test]
+    async fn unit__map_reduce__a_reduce_that_quotes_nothing_is_asked_once_again() {
+        let request = json!({"messages": [{"role": "user", "content": "para.\n\nQuestion: when does the train arrive?"}]});
+        let store = lookup_store("when does the train arrive?");
+        let extracts = store.chunks.len();
+        assert!(extracts < 29, "the retry needs budget left over");
+        let mut replies = vec![reply_with("the train arrives at 03:45"); extracts];
+        replies.push(reply_with(
+            "Answer: 03:45\nEvidence: the boat departs at noon",
+        ));
+        replies.push(reply_with(
+            "Answer: 03:45\nEvidence: the train arrives at 03:45",
+        ));
+        let transport = MockRound::new(replies);
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let outcome = map_reduce(&transport, &request, &store, 4096, 2, 30, deadline)
+            .await
+            .unwrap();
+        assert_eq!(outcome.calls as usize, extracts + 2);
+        assert!(outcome.grounded);
+        assert_eq!(content_of(&outcome), "03:45");
+        let requests = transport.requests();
+        assert_eq!(requests.len(), extracts + 2);
+        let turns = requests.last().unwrap()["messages"].as_array().unwrap();
+        assert_eq!(
+            turns[turns.len() - 2]["content"],
+            json!("Answer: 03:45\nEvidence: the boat departs at noon")
+        );
+        assert_eq!(turns[turns.len() - 1]["content"], json!(UNVERIFIED_REPLY));
+    }
+
+    #[tokio::test]
+    async fn unit__map_reduce__a_reduce_that_never_quotes_keeps_its_answer_unverified() {
+        let request = json!({"messages": [{"role": "user", "content": "para.\n\nQuestion: when does the train arrive?"}]});
+        let store = lookup_store("when does the train arrive?");
+        let extracts = store.chunks.len();
+        assert!(extracts < 29, "the retry needs budget left over");
+        let guess = reply_with("Answer: 03:45\nEvidence: the boat departs at noon");
+        let mut replies = vec![reply_with("the train arrives at 03:45"); extracts];
+        replies.push(guess.clone());
+        replies.push(guess);
+        let transport = MockRound::new(replies);
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let outcome = map_reduce(&transport, &request, &store, 4096, 2, 30, deadline)
+            .await
+            .unwrap();
+        assert!(!outcome.grounded);
+        assert_eq!(outcome.calls as usize, extracts + 2);
+        assert_eq!(content_of(&outcome), "03:45");
+
+        // A budget the extracts and the reduce already spent buys no retry.
+        let spent = u32::try_from(extracts).unwrap() + 1;
+        let mut replies = vec![reply_with("the train arrives at 03:45"); extracts];
+        replies.push(reply_with(
+            "Answer: 03:45\nEvidence: the boat departs at noon",
+        ));
+        let transport = MockRound::new(replies);
+        let outcome = map_reduce(&transport, &request, &store, 4096, 2, spent, deadline)
+            .await
+            .unwrap();
+        assert_eq!(outcome.calls, spent);
+        assert_eq!(transport.requests().len(), spent as usize);
+        assert!(!outcome.grounded);
+    }
+
+    #[tokio::test]
+    async fn unit__agent__a_reply_that_quotes_nothing_from_the_tools_does_not_end_the_run() {
+        let request = json!({"messages": [{"role": "user", "content": "blob: find the value"}]});
+        let tool_reply = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "blazar__context_read", "arguments": "{\"chunk_id\": 0}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let transport = MockRound::new(vec![
+            tool_reply,
+            reply_with("42"),
+            reply_with("Answer: 42\nEvidence: blob: find the value"),
+        ]);
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let store = ContextStore::new("blob: find the value", 64);
+        let outcome = agent(&transport, &request, &store, 8, deadline)
+            .await
+            .unwrap();
+        assert_eq!(outcome.calls, 3);
+        assert_eq!(outcome.tool_rounds, 1);
+        assert!(outcome.grounded);
+        assert_eq!(content_of(&outcome), "42");
+        let requests = transport.requests();
+        let third = requests[2]["messages"].as_array().unwrap();
+        assert_eq!(third.last().unwrap()["content"], json!(UNVERIFIED_REPLY));
     }
 }
