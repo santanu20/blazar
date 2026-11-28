@@ -295,3 +295,123 @@ remove their last rows from `cells.jsonl` first (successful rows are skipped on 
 - Small-model burst throughput regressions under `Demand` => a per-size default or a
   Phase 3 receipt, not a return to pre-sizing.
 - A co-tenant-free card or a 16 GiB+ card: re-measure before generalising any number here.
+
+## 7. Adaptive slots follow-up (2026-11-28)
+
+The routing work above left adaptive slots (LC4) growing only under heavy queueing,
+capped by a fixed constant, and forgetting their shape at every eviction. This section
+records the on/off measurement, the fixes, and a manual quality pass.
+
+### 7.1 Adaptive on vs off
+
+Phase 3 binary, `--conc-rounds 8`, 8 GiB RTX 4070 Laptop with the usual 1-1.5 GiB
+co-tenant. `on` = default adaptive slots; `off` = `adaptive_slots = false`; `fixed` =
+slots pinned to the stream count (split KV); `direct` = bare engine. System tok/s with
+TTFT p99 in parentheses.
+
+| model | streams | on | off | fixed | direct |
+|---|---|---|---|---|---|
+| qwen3.5-9b | 1 | 41.0 (36 ms) | 41.2 (39 ms) | 42.3 | 40.3 |
+| qwen3.5-9b | 2 | 40.5 (3.16 s) | 40.7 (3.07 s) | 71.8 (90 ms) | 73.7 |
+| qwen3.5-9b | 4 | 74.7 (13.0 s) | 40.6 (9.2 s) | 126.4 (184 ms) | 131.3 |
+| sensenova-loop-9b | 1 | 22.0 | 22.3 | 21.9 | 22.0 |
+| sensenova-loop-9b | 2 | 23.0 (9.9 s) | 22.1 (5.8 s) | 39.0 (247 ms) | 39.2 |
+| sensenova-loop-9b | 4 | 43.4 (19.8 s) | 19.9 (22.0 s) | 54.5 (563 ms) | 59.1 |
+
+Verdict: keep it on by default. One stream is free (identical to off and to direct),
+four sustained streams reach 1.8-2.2x off and equal the fixed shape per round once
+grown, and the price is one transition round. Two-stream demand never triggered fast
+growth: the fast path demanded two queued requests per slot, which at two streams means
+the 60 s standard window. Artifacts: `bench-artifacts/20261128-adaptive-ab/`.
+
+### 7.2 What landed
+
+| commit | change |
+|---|---|
+| `7f7e42a5` | Growth is hardware-aware: the fast path fires when in-flight + queued demand reaches twice the slots; growth is capped at `ctx / 4096` (the planner's autofit floor) instead of a fixed 16; a VRAM headroom guard reads the live census before adding slots; the spawn-settle line warns when the card take exceeds the planner's estimate by more than the ladder's 10 % reserve. |
+| `7169acb0` | Burst memory: an adopted shape is parked when its child is evicted and re-seeds a spawn inside the 300 s quiet window (clamped to the ctx floor). An adoption no longer outlives the child that earned it. |
+| `c4348bcb` | Measured shape receipts: `blazar tune <model> --slots N` races N real streams (it drove one client regardless of N), keeps the smaller shape inside the 5 % noise band, derives its candidates from the ctx floor, and writes a receipt keyed on (model, engine, hardware fingerprint, stream count) instead of pinning the global `slots`. Adaptive growth jumps straight to a receipt raced on this hardware; `blazar explain` shows it. The tune probe pre-flight budgets the child from the model header (KV at the ctx + spawn overhead) instead of a flat 1536 MiB. `blazar fit` sizes a pulled store model without a catalog entry and prints its header once. |
+| `f9b2e078` | Buffered non-stream generations are waited out instead of failing at the header ceiling (7.5). |
+| `5867cce7` | Bench matrix gained a `blazar-fixed` lane (adaptive slots off) for this A/B. |
+
+### 7.3 Before / after the growth fixes
+
+Same harness, per-round system tok/s at two streams, adaptive lane only.
+
+| model | before | after | fixed lane | TTFT p50 before -> after |
+|---|---|---|---|---|
+| qwen3.5-9b | 39-42, never grew | 40, 40, 41, 23 (reshape round), 70, 70, 71, 70 | 71.8 | 1484 -> 61 ms |
+| sensenova-loop-9b | 22, 22, 22, 22, 22, 16, 35, 40 | 22, 15 (reshape round), 38, 40, 38, 38, 37, 35 | 39.0 | 259 -> 219 ms |
+
+Cell aggregates moved 40.5 -> 45.7 (qwen) and 23.0 -> 29.8 (sensenova); a cell is eight
+rounds, so the warm-up round still weighs on it. One and four streams are unchanged
+(41.0 -> 41.2, 74.7 -> 74.4; 22.0 -> 21.9, 43.4 -> 43.6). TTFT p99 at two streams rose
+3.2 -> 7.1 s (qwen) because the reshape round now parks one request that previously was
+served in turn.
+
+### 7.4 Live growth receipts (qwen3.5-9b, ctx 16384, 8 GiB card)
+
+- Two streams on a cold one-slot lane: `adaptive slots adopted from=1 to=2
+  fast_path=true`; later rounds serve both streams at 0.14-0.23 s TTFT.
+- Four streams: `adopted from=2 to=4` through the standard six-tick window (the 300 s
+  fast cooldown was active), growth stops at 4 = 16384 / 4096, later rounds serve all
+  four at 0.20-0.34 s TTFT (round wall 7.9 -> 4.4 s).
+- Burst memory: unload + re-spawn inside 300 s logs `adaptive slots: starting at the
+  shape the last burst earned`, the child comes up at four slots and decays back to one
+  after the usual quiet window.
+- Receipts: `blazar tune qwen3.5-9b --slots 2` -> `-np 1` 41.6, `-np 2` 74.7 aggregate
+  tok/s, `receipt saved: 2 streams -> 2 slots (+80% over the runner-up) on
+  gpu=CUDA0|vram_mib=7807|cpu=x86_64`; `blazar explain` shows `receipt 2 streams -> 2
+  slots: 75 tok/s aggregate (raced on this hardware)`.
+
+### 7.5 Buffered generations and the header ceiling
+
+`child_header_timeout_secs` (120 s) bounded the wait for the child's response headers.
+A buffered (non-stream) generation emits headers only at completion, so every non-stream
+request longer than 120 s was failed with a 504 teaching error while the slot probe
+showed the child generating. The ceiling is now a liveness check: each time it elapses
+the gateway asks the child; generating slots keep the same request waiting, idle or
+unknown slots mean a wedged child and are evicted as before. Live: an essay prompt with
+thinking on, `max_tokens` 9000 -> HTTP 200, 8841 tokens, 214.5 s, with the daemon line
+`child silent for 120s but its slots are generating - buffered long generation kept
+waiting`. Pinned by `e2e__child_header_timeout_busy_child_is_waited_out`.
+
+### 7.6 Manual quality pass
+
+qwen3.5-9b through the gateway on an 8 GiB card; every answer below was read.
+
+| check | mode | result |
+|---|---|---|
+| Needle in a haystack: three planted facts in a 10,514-token log dump, five concurrent prompts, cold one-slot lane | thinking on | all three exact: `copper-otter-42`, `Thursday 03:40 to 04:15`, `dried mango` |
+| Ordering puzzle (Dan > Alice > Bob > Carol) | thinking on | `Answer: Alice` |
+| Train 23:47 + 3 h 58 min | thinking off | `Answer: 03:45`, 265 tokens |
+| Sum of the primes below 50 | thinking off | `Answer: 328`, 293 tokens |
+| LRU cache class | thinking off | correct OrderedDict LRU (recency refreshed on get/put, `popitem(last=False)` eviction, -1 on a miss), 157 tokens |
+| LRU cache class | thinking on | correct, 3676 tokens |
+| Train / primes | thinking on | runs to the token cap (4000 tokens, no answer) in most tries; 2102 tokens in one |
+
+The overthinking in the last row is the model, not the serving path: the same prompts
+on ollama with the same model and its recommended sampling (temperature 0.6, top_p
+0.95, top_k 20) took 2348 tokens for the train prompt and ran out at 2500 for the
+primes, and greedy loops on both stacks. Greedy parity between the gateway and the
+bare engine is 20/20 exact. Guidance: for simple tasks switch thinking off with
+`chat_template_kwargs.enable_thinking=false` (the Ollama-style `think:false` and
+`reasoning_effort` did not switch it off in these probes).
+
+### 7.7 Retraction, residual costs, disclosures
+
+- Retracted: "four identical concurrent prompts serialize". It was a cold-lane
+  artifact (the first round pays the single-slot warm-up); at a steady four-slot lane
+  identical prompts run in parallel like distinct ones, TTFT about 0.1 s each.
+- Residual costs, by design: the first burst on a cold lane waits two saturated 10 s
+  ticks plus one reshape (one parked request, 7-14 s); burst memory removes it for
+  repeat bursts inside 300 s. Fixed slots = streams remains the fastest shape for a
+  known steady load (`slots = N`).
+- The two-tick evidence window stays: making growth admission-time would turn LC4's
+  tick-counting into a time-based streak.
+- Batched greedy output is not bit-identical to solo output (3 of 4 prompts differed
+  by near-tie word choices at four streams); this is engine batch numerics.
+- Disclosures: these follow-ups were planned with compact step-6/7 reasoning rather
+  than the deep-planning tool; the final full-workspace run on this tree was blocked by
+  an unrelated in-progress edit in the shared working tree (gateway package 1051/1051,
+  the preceding full run 3372/3373 with the new test's parsing fix landing after).
