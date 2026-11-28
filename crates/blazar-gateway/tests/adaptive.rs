@@ -1419,6 +1419,81 @@ async fn e2e__on_policy_searches_without_any_value_signal() {
     );
 }
 
+/// 10d. Two branches that reach the same final answer through different
+/// parents corroborate each other: the search backs the reward, stops
+/// before the call budget runs out, and names the stop. Behind an
+/// all-empty ladder the vote always spends the budget less the search
+/// reserve of two calls, so the root expansion has to carry one of the
+/// two terminals and the next round's single leaf the other; the
+/// concurrent round is covered by the tree-level pins.
+#[tokio::test]
+async fn e2e__independent_branches_with_the_same_answer_stop_the_search() {
+    let branches = |steps: &[(&str, f64, Option<&str>)]| {
+        let text = json!({
+            "branches": steps
+                .iter()
+                .map(|(step, prior, answer)| json!({
+                    "step": step,
+                    "prior": prior,
+                    "final_answer": answer,
+                }))
+                .collect::<Vec<_>>(),
+        })
+        .to_string();
+        Reply::completion(&text)
+    };
+    let mut replies = vec![Reply::completion(""); 5];
+    replies.push(branches(&[
+        ("multiply by one thousand", 0.8, None),
+        ("convert and scale", 0.9, Some("3600")),
+    ]));
+    replies.push(branches(&[("scale by 1000", 0.9, Some("3600"))]));
+    let remote = spawn_scripted(replies);
+    let mut cfg = deep_config();
+    cfg.adaptive.reasoning_search = blazar_core::SearchPolicy::On;
+    let cfg = with_remote(cfg, "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request("A stick is 3 m long. How long is it in millimetres?"),
+        &[(
+            "x-blazar-adaptive-budget",
+            "max_calls=7;max_parallel=4;deadline_ms=5000",
+        )],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK, "{}", outcome.body);
+    assert_eq!(
+        outcome.content(),
+        "3600",
+        "receipt={} search={} calls={}",
+        outcome.receipt,
+        outcome.search,
+        remote.calls()
+    );
+    assert!(
+        outcome.receipt.contains("selection=search"),
+        "{}",
+        outcome.receipt
+    );
+    assert!(
+        outcome.search.contains("expansions=2")
+            && outcome.search.contains("parallel=1")
+            && outcome.search.contains("corroborated=2")
+            && outcome.search.contains("stop=corroborated_answer"),
+        "two independent branches settled the answer: {}",
+        outcome.search
+    );
+    assert_eq!(
+        remote.calls(),
+        7,
+        "the ladder spends five calls and the search stops after two: {}",
+        outcome.receipt
+    );
+}
+
 /// 11. Usage is the sum over calls.
 #[tokio::test]
 async fn e2e__usage_is_the_sum_over_every_call() {

@@ -296,6 +296,7 @@ impl Default for SearchConfig {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StopReason {
     VerifiedAnswer,
+    CorroboratedAnswer,
     ExpansionBudget,
     NodeBudget,
     TokenBudget,
@@ -309,6 +310,7 @@ impl StopReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::VerifiedAnswer => "verified_answer",
+            Self::CorroboratedAnswer => "corroborated_answer",
             Self::ExpansionBudget => "expansion_budget",
             Self::NodeBudget => "node_budget",
             Self::TokenBudget => "token_budget",
@@ -354,6 +356,8 @@ pub struct SearchStats {
     pub estimated_state_tokens: usize,
     pub max_depth_reached: usize,
     pub verified_terminals: usize,
+    /// Terminal answers a second, independent branch also reached.
+    pub corroborated_terminals: usize,
     pub rejected_nodes: usize,
     pub duplicate_states: usize,
     pub prm_evaluated_nodes: usize,
@@ -374,6 +378,12 @@ pub struct SearchTree {
     max_depth_reached: usize,
     duplicate_state_hits: usize,
     stop_reason: Option<StopReason>,
+    /// Virtual-loss bookings for the round in flight, one per node.
+    pending_visits: Vec<u32>,
+    /// Open leaves already claimed by the round in flight.
+    batch: Vec<usize>,
+    /// Terminal nodes whose answer an independent branch reproduced.
+    corroborated: Vec<bool>,
 }
 
 impl SearchTree {
@@ -414,6 +424,9 @@ impl SearchTree {
             max_depth_reached: 0,
             duplicate_state_hits: 0,
             stop_reason: None,
+            pending_visits: vec![0],
+            batch: Vec::new(),
+            corroborated: vec![false],
         }
     }
 
@@ -489,7 +502,9 @@ impl SearchTree {
             return false;
         };
         match node.status {
-            NodeStatus::Open => node.depth < self.config.max_depth,
+            NodeStatus::Open => {
+                node.depth < self.config.max_depth && !self.batch.contains(&node_id)
+            }
             NodeStatus::Expanded => node
                 .children
                 .iter()
@@ -506,16 +521,68 @@ impl SearchTree {
         if self.budget_stop_reason().is_some() {
             return None;
         }
+        self.choose_leaf()
+    }
+
+    /// Claim up to `k` distinct open leaves for one parallel round. Each
+    /// claim books a virtual visit along its path, so the next claim is
+    /// steered to another part of the tree exactly as a completed visit
+    /// would have steered it; the first claim is what `select_leaf`
+    /// returns. `clear_pending` releases the bookings once the round is
+    /// in and the real visits are backed up.
+    pub fn select_leaves(&mut self, k: usize) -> Vec<usize> {
+        let mut leaves = Vec::new();
+        if self.budget_stop_reason().is_some() {
+            return leaves;
+        }
+        while leaves.len() < k {
+            let Some(leaf) = self.choose_leaf() else {
+                break;
+            };
+            let mut cursor = Some(leaf);
+            while let Some(id) = cursor {
+                self.pending_visits[id] = self.pending_visits[id].saturating_add(1);
+                cursor = self.nodes[id].parent;
+            }
+            self.batch.push(leaf);
+            leaves.push(leaf);
+        }
+        leaves
+    }
+
+    /// Release the virtual-loss bookings of the round in flight.
+    pub fn clear_pending(&mut self) {
+        self.pending_visits
+            .iter_mut()
+            .for_each(|pending| *pending = 0);
+        self.batch.clear();
+    }
+
+    fn pending_of(&self, node_id: usize) -> u32 {
+        self.pending_visits.get(node_id).copied().unwrap_or(0)
+    }
+
+    /// The PUCT walk behind `select_leaf` and `select_leaves`: a claimed
+    /// leaf counts as visited while its round is in flight.
+    fn choose_leaf(&self) -> Option<usize> {
         let mut current = 0usize;
         loop {
             let node = self.nodes.get(current)?;
             let closed = match node.status {
-                NodeStatus::Open if node.depth < self.config.max_depth => return Some(current),
+                // A leaf already claimed by the round in flight is a dead
+                // end for the next claim, exactly like a closed one.
+                NodeStatus::Open
+                    if node.depth < self.config.max_depth && !self.batch.contains(&current) =>
+                {
+                    return Some(current);
+                }
                 // Open beyond the depth limit, closed and rejected nodes are
                 // all dead ends for selection.
                 NodeStatus::Open | NodeStatus::Terminal | NodeStatus::Rejected => true,
                 NodeStatus::Expanded => {
-                    let parent_visits = f64::from(node.visits.max(1)).sqrt();
+                    let parent_visits =
+                        f64::from(node.visits.saturating_add(self.pending_of(node.id)).max(1))
+                            .sqrt();
                     let exploration = self.current_exploration();
                     let selected = node
                         .children
@@ -626,6 +693,8 @@ impl SearchTree {
                 value_sum: 0.0,
             });
             self.state_index.insert(normalized_state, id);
+            self.pending_visits.push(0);
+            self.corroborated.push(false);
             self.nodes[parent_id].children.push(id);
             self.max_depth_reached = self.max_depth_reached.max(depth);
             if status == NodeStatus::Terminal && proposal.verification == Verification::Passed {
@@ -692,6 +761,7 @@ impl SearchTree {
             .iter()
             .filter(|node| node.value.calibrated)
             .count();
+        let corroborated_terminals = self.corroborated.iter().filter(|flag| **flag).count();
         let best = self.best_answer().and_then(|(id, _, _)| self.nodes.get(id));
         SearchStats {
             nodes: self.nodes.len(),
@@ -699,6 +769,7 @@ impl SearchTree {
             estimated_state_tokens: self.tokens,
             max_depth_reached: self.max_depth_reached,
             verified_terminals,
+            corroborated_terminals,
             rejected_nodes,
             duplicate_states: self.duplicate_state_hits,
             prm_evaluated_nodes,
@@ -715,6 +786,8 @@ impl SearchTree {
             node.status == NodeStatus::Terminal && node.verification == Verification::Passed
         }) {
             StopReason::VerifiedAnswer
+        } else if self.best_is_corroborated() {
+            StopReason::CorroboratedAnswer
         } else if let Some(budget) = self.budget_stop_reason() {
             budget
         } else if self.is_depth_limited() {
@@ -746,10 +819,17 @@ impl SearchTree {
         if node.status == NodeStatus::Rejected {
             return f64::NEG_INFINITY;
         }
-        let q = node.mean_value();
-        let u = exploration * node.prior * parent_visits / (1.0 + f64::from(node.visits));
+        // A claim from the round in flight counts as a visit that scored
+        // nothing yet: the pessimism is what keeps parallel claims apart.
+        let visits = node.visits.saturating_add(self.pending_of(node_id));
+        let q = if visits == 0 {
+            node.value.mean
+        } else {
+            finite_unit(node.value_sum / f64::from(visits), node.value.mean)
+        };
+        let u = exploration * node.prior * parent_visits / (1.0 + f64::from(visits));
         let uncertainty = self.config.uncertainty_bonus * node.value.uncertainty
-            / (1.0 + f64::from(node.visits)).sqrt();
+            / (1.0 + f64::from(visits)).sqrt();
         q + u + uncertainty
     }
 
@@ -764,6 +844,52 @@ impl SearchTree {
             node.value_sum += value;
             cursor = node.parent;
         }
+    }
+
+    /// Give every terminal whose answer a second, independent branch also
+    /// reached the reward a passing verifier gives. Two different parents
+    /// converging on one answer is self-consistency evidence: weaker than
+    /// a verifier verdict, which still outranks it in `best_answer`, and
+    /// the signal that lets a search without a verifier stop early
+    /// instead of spending its whole budget. Once per node.
+    /// Returns how many terminal nodes stand corroborated.
+    pub fn apply_corroboration(&mut self) -> usize {
+        let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+        for node in &self.nodes {
+            if node.status == NodeStatus::Terminal
+                && let Some(answer) = node.answer.as_deref()
+            {
+                groups
+                    .entry(normalize_answer(answer))
+                    .or_default()
+                    .push(node.id);
+            }
+        }
+        let mut to_back = Vec::new();
+        for ids in groups.into_values() {
+            let independent = ids.iter().any(|left| {
+                ids.iter().any(|right| {
+                    right != left && self.nodes[*right].parent != self.nodes[*left].parent
+                })
+            });
+            if independent {
+                to_back.extend(ids.into_iter().filter(|id| !self.corroborated[*id]));
+            }
+        }
+        for id in to_back {
+            self.corroborated[id] = true;
+            self.backpropagate(id, 1.0);
+        }
+        self.corroborated.iter().filter(|flag| **flag).count()
+    }
+
+    /// True when the answer `best_answer` would return was reached from
+    /// more than one parent: further search would spend budget without
+    /// adding independent evidence for or against it.
+    #[must_use]
+    pub fn best_is_corroborated(&self) -> bool {
+        self.best_answer()
+            .is_some_and(|(id, _, _)| self.corroborated.get(id).copied().unwrap_or(false))
     }
 
     fn budget_stop_reason(&self) -> Option<StopReason> {
@@ -830,6 +956,45 @@ fn finite_unit(value: f64, fallback: f64) -> f64 {
     }
 }
 
+/// Answer identity for corroboration: whitespace, letter case, wrapping
+/// quotes and a code fence (with its language tag) never distinguish two
+/// answers.
+fn normalize_answer(answer: &str) -> String {
+    let trimmed = answer.trim();
+    let unfenced = trimmed
+        .strip_prefix("```")
+        .and_then(|rest| rest.strip_suffix("```"))
+        .map_or(trimmed, |body| {
+            let body = body.trim();
+            let ungated = body
+                .split_once('\n')
+                .filter(|(tag, _)| {
+                    !tag.trim().is_empty() && tag.trim().chars().all(char::is_alphanumeric)
+                })
+                .map_or(body, |(_, rest)| rest);
+            ungated.trim()
+        });
+    let unquoted = unfenced
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(unfenced)
+        .trim();
+    let mut folded = String::with_capacity(unquoted.len());
+    let mut space = false;
+    for ch in unquoted.chars() {
+        if ch.is_whitespace() {
+            space = true;
+            continue;
+        }
+        if space && !folded.is_empty() {
+            folded.push(' ');
+        }
+        space = false;
+        folded.extend(ch.to_lowercase());
+    }
+    folded
+}
+
 fn normalize_state(state: &str) -> String {
     // Text normalization can change code, identifiers, string literals or
     // indentation-sensitive languages. Use exact state identity until a
@@ -888,6 +1053,164 @@ mod tests {
         assert_eq!(ids.len(), 3);
         assert!(tree.select_leaf().is_some());
         assert_eq!(tree.stats().nodes, 4);
+    }
+
+    /// A finished proposal: it carries the answer a branch ended on.
+    fn terminal(state: &str, answer: &str, prior: f64) -> SearchProposal {
+        SearchProposal {
+            state: state.to_string(),
+            answer: Some(answer.to_string()),
+            prior,
+            value: ValueEstimate::calibrated(0.5, 0.5),
+            verification: Verification::Unknown,
+            estimated_state_tokens: 4,
+        }
+    }
+
+    #[test]
+    fn unit__parallel_selection__books_distinct_leaves_and_clears_to_the_first_pick() {
+        let mut tree = SearchTree::new(
+            "root",
+            SearchConfig {
+                max_nodes: 16,
+                max_depth: 4,
+                max_expansions: 8,
+                max_tokens: 400,
+                branch_factor: 4,
+                ..SearchConfig::default()
+            },
+        );
+        tree.expand(
+            0,
+            vec![
+                proposal("a", 0.9, 0.1, 0.9),
+                proposal("b", 0.8, 0.1, 0.6),
+                proposal("c", 0.7, 0.1, 0.3),
+            ],
+        )
+        .unwrap();
+        let first = tree.select_leaf().expect("an open leaf");
+        let batch = tree.select_leaves(3);
+        assert_eq!(batch.len(), 3, "three open leaves, three claims");
+        let mut unique = batch.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 3, "a round never claims one leaf twice");
+        assert_eq!(
+            batch[0], first,
+            "the first claim of a round is the sequential pick"
+        );
+        assert!(
+            tree.select_leaves(3).is_empty(),
+            "every leaf is claimed by the round in flight"
+        );
+        tree.clear_pending();
+        assert_eq!(
+            tree.select_leaf(),
+            Some(first),
+            "clearing the round restores the sequential pick"
+        );
+    }
+
+    #[test]
+    fn unit__parallel_selection__a_lone_root_is_claimed_once_however_wide_the_round() {
+        let mut tree = SearchTree::new("root", SearchConfig::default());
+        let claimed = tree.select_leaves(4);
+        assert_eq!(
+            claimed,
+            vec![0],
+            "one open leaf feeds one expansion; a round never claims it twice"
+        );
+        tree.clear_pending();
+        assert_eq!(
+            tree.select_leaf(),
+            Some(0),
+            "the released booking hands the root back"
+        );
+    }
+
+    #[test]
+    fn unit__parallel_selection__a_leaf_in_flight_does_not_draw_a_second_round() {
+        let mut tree = SearchTree::new("root", SearchConfig::default());
+        tree.expand(
+            0,
+            vec![proposal("a", 0.9, 0.1, 0.9), proposal("b", 0.8, 0.1, 0.5)],
+        )
+        .unwrap();
+        assert_eq!(tree.select_leaves(1), vec![node_by_state(&tree, "a").id]);
+        assert_eq!(
+            tree.select_leaves(1),
+            vec![node_by_state(&tree, "b").id],
+            "the claimed leaf must not be claimed again while its round is in flight"
+        );
+    }
+
+    #[test]
+    fn unit__corroboration__independent_branches_back_a_reward_once() {
+        let mut tree = SearchTree::new("root", SearchConfig::default());
+        tree.expand(
+            0,
+            vec![
+                proposal("path-a", 0.8, 0.2, 0.6),
+                proposal("path-b", 0.7, 0.2, 0.4),
+            ],
+        )
+        .unwrap();
+        let a = node_by_state(&tree, "path-a").id;
+        let b = node_by_state(&tree, "path-b").id;
+        tree.expand(
+            a,
+            vec![
+                terminal("a-answer", "  Paris ", 0.9),
+                terminal("a-duplicate", "paris", 0.5),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            tree.apply_corroboration(),
+            0,
+            "two terminals of one parent are one witness, not two"
+        );
+        tree.expand(b, vec![terminal("b-answer", "\"PARIS\"", 0.9)])
+            .unwrap();
+        assert_eq!(
+            tree.apply_corroboration(),
+            3,
+            "every terminal of the agreeing group stands corroborated"
+        );
+        let visits = (
+            tree.nodes()[a].visits,
+            tree.nodes()[b].visits,
+            tree.nodes()[0].visits,
+        );
+        assert_eq!(
+            tree.apply_corroboration(),
+            3,
+            "a second pass still counts the group"
+        );
+        assert_eq!(
+            (
+                tree.nodes()[a].visits,
+                tree.nodes()[b].visits,
+                tree.nodes()[0].visits,
+            ),
+            visits,
+            "but never backs the reward up twice"
+        );
+        assert_eq!(tree.stats().corroborated_terminals, 3);
+        assert!(tree.best_is_corroborated());
+        assert_eq!(tree.finish(), StopReason::CorroboratedAnswer);
+    }
+
+    #[test]
+    fn unit__corroboration__normalization_folds_fences_quotes_case_and_whitespace() {
+        assert_eq!(normalize_answer("```json\n{\"a\": 1}\n```"), "{\"a\": 1}");
+        assert_eq!(
+            normalize_answer("  The   answer\n is 42. "),
+            "the answer is 42."
+        );
+        assert_eq!(normalize_answer("\"42\""), "42");
+        assert_ne!(normalize_answer("42"), normalize_answer("43"));
     }
 
     #[test]

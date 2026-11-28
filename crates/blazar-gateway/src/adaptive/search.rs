@@ -44,6 +44,9 @@ pub(crate) struct SearchStageOutcome {
 /// Run the search stage under the request's remaining budget and
 /// deadline. `calls_before` is what the earlier stages spent; every
 /// expansion counts against `max_calls` like any other model call.
+/// `max_parallel` is how many expansions one round may issue at once -
+/// the live headroom the budget resolved - so the same search is
+/// sequential on a one-slot lane and overlapping on a grown one.
 #[allow(clippy::too_many_arguments)] // one cohesive search loop; the parameters are its inputs
 #[allow(clippy::too_many_lines)] // one cohesive search loop; splitting would scatter its stop conditions
 #[allow(clippy::result_large_err)] // Axum Response is the gateway handler's error currency.
@@ -56,6 +59,7 @@ pub(crate) async fn search_stage(
     task: &str,
     deadline: Instant,
     max_calls: u32,
+    max_parallel: u32,
     calls_before: u32,
     usage_total: &mut Option<Value>,
 ) -> Result<SearchStageOutcome, axum::response::Response> {
@@ -86,79 +90,118 @@ pub(crate) async fn search_stage(
     let mut current: Option<BufferedResponse> = None;
     let mut stop: Option<Stop> = None;
     let mut expansions_run = 0_u32;
+    let mut widest_round = 0_usize;
+    // One round claims as many distinct leaves as the budget may issue at
+    // once and never more calls than remain: on a one-slot lane that is
+    // the sequential search, on a grown lane the rounds overlap.
+    let parallel = usize::try_from(max_parallel.max(1)).unwrap_or(1);
 
     while calls < max_calls {
         if deadline.saturating_duration_since(Instant::now()).is_zero() {
             stop = Some(Stop::Deadline);
             break;
         }
-        let Some(leaf) = tree.select_leaf() else {
+        let room = usize::try_from(max_calls - calls).unwrap_or(1);
+        let leaves = tree.select_leaves(parallel.min(room));
+        if leaves.is_empty() {
+            tree.clear_pending();
             stop = Some(Stop::Search(tree.finish()));
             break;
-        };
-        let parent_state = tree.nodes()[leaf].state.clone();
-        let branch_limit = tree.current_branch_limit();
-        let mut expansion_request = request.clone();
-        append_search_expansion_prompt(&mut expansion_request, &parent_state, branch_limit)
-            .map_err(|error| {
-                super::error(
+        }
+        widest_round = widest_round.max(leaves.len());
+        let mut round_requests = Vec::with_capacity(leaves.len());
+        for &leaf in &leaves {
+            let parent_state = tree.nodes()[leaf].state.clone();
+            let branch_limit = tree.current_branch_limit();
+            let mut expansion_request = request.clone();
+            let built =
+                append_search_expansion_prompt(&mut expansion_request, &parent_state, branch_limit);
+            if let Err(error) = built {
+                tree.clear_pending();
+                return Err(super::error(
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                     "the reasoning search expansion prompt could not be built",
                     &format!("stage=search: {error}"),
-                )
-            })?;
-        let response = match round_within(transport, &expansion_request, deadline).await {
-            Round::Response(response) => response,
-            Round::Lane | Round::Deadline => {
+                ));
+            }
+            round_requests.push((leaf, branch_limit, expansion_request));
+        }
+        let outcomes =
+            futures::future::join_all(round_requests.iter().map(|(_, _, expansion_request)| {
+                round_within(transport, expansion_request, deadline)
+            }))
+            .await;
+        tree.clear_pending();
+        expansions_run = expansions_run.saturating_add(1);
+        let mut answered = false;
+        let mut added = 0_usize;
+        for ((leaf, branch_limit, _), outcome) in round_requests.into_iter().zip(outcomes) {
+            let response = match outcome {
+                Round::Response(response) => response,
                 // A lost expansion is a dead branch, not a failed
                 // search: the tree keeps what it learned, the budget
                 // counts the attempt, and the loop continues.
+                Round::Lane | Round::Deadline => {
+                    let _ = tree.expand(leaf, Vec::new());
+                    calls = calls.saturating_add(1);
+                    continue;
+                }
+            };
+            calls = calls.saturating_add(1);
+            if !response.status.is_success() {
                 let _ = tree.expand(leaf, Vec::new());
-                calls = calls.saturating_add(1);
                 continue;
             }
-        };
-        calls = calls.saturating_add(1);
-        expansions_run = expansions_run.saturating_add(1);
-        if !response.status.is_success() {
-            let _ = tree.expand(leaf, Vec::new());
-            continue;
+            let Ok(expansion_body) = serde_json::from_slice::<Value>(&response.body) else {
+                let _ = tree.expand(leaf, Vec::new());
+                continue;
+            };
+            if !has_chat_response_envelope(&expansion_body) {
+                let _ = tree.expand(leaf, Vec::new());
+                continue;
+            }
+            answered = true;
+            merge_usage(usage_total, &expansion_body);
+            let parent_state = tree.nodes()[leaf].state.clone();
+            let proposals = parse_search_expansion(
+                state,
+                schema_request,
+                verifier,
+                value_model.as_ref(),
+                task,
+                &parent_state,
+                &expansion_body,
+                branch_limit,
+                deadline,
+            )
+            .await;
+            added = added.saturating_add(
+                tree.expand(leaf, proposals)
+                    .map_or(0, |created| created.len()),
+            );
+            current = Some(response);
         }
-        let Ok(expansion_body) = serde_json::from_slice::<Value>(&response.body) else {
-            let _ = tree.expand(leaf, Vec::new());
-            continue;
-        };
-        if !has_chat_response_envelope(&expansion_body) {
-            let _ = tree.expand(leaf, Vec::new());
-            continue;
-        }
-        merge_usage(usage_total, &expansion_body);
-        let proposals = parse_search_expansion(
-            state,
-            schema_request,
-            verifier,
-            value_model.as_ref(),
-            task,
-            &parent_state,
-            &expansion_body,
-            branch_limit,
-            deadline,
-        )
-        .await;
-        let added = tree.expand(leaf, proposals).unwrap_or_default();
-        current = Some(response);
         // A PRM with a pin that never calibrates aborts the search
         // after the first expansion and the run falls back to the
-        // ladder without the search stage (v2 §6).
-        if expansions_run == 1 && pin_configured && tree.stats().prm_calibrated_nodes == 0 {
+        // ladder without the search stage (v2 §6). Judged once the first
+        // round produced an expansion the tree could read.
+        if expansions_run == 1
+            && answered
+            && pin_configured
+            && tree.stats().prm_calibrated_nodes == 0
+        {
             stop = Some(Stop::SearchAborted);
             break;
         }
-        if tree.stats().verified_terminals > 0 {
+        tree.apply_corroboration();
+        // A verified answer, or one a second independent branch reached,
+        // is the point where more search only spends budget.
+        let frontier_closed = added == 0 && !tree.has_open_frontier();
+        if tree.stats().verified_terminals > 0 || tree.best_is_corroborated() {
             stop = Some(Stop::Search(tree.finish()));
             break;
         }
-        if added.is_empty() && !tree.has_open_frontier() {
+        if frontier_closed {
             stop = Some(Stop::Search(tree.finish()));
             break;
         }
@@ -201,7 +244,7 @@ pub(crate) async fn search_stage(
         "algorithm=prefix_puct value_source={} prior_source=generator_proposal_heuristic \
          verified={verified_answer} nodes={} expansions={} depth={} estimated_state_tokens={} \
          duplicate_states={} prm_evaluated_nodes={} prm_calibrated_nodes={} \
-         best_value={:.3} uncertainty={:.3} stop={}",
+         parallel={} corroborated={} best_value={:.3} uncertainty={:.3} stop={}",
         value_model.source(),
         tree_stats.nodes,
         tree_stats.expansions,
@@ -210,6 +253,8 @@ pub(crate) async fn search_stage(
         tree_stats.duplicate_states,
         tree_stats.prm_evaluated_nodes,
         tree_stats.prm_calibrated_nodes,
+        widest_round,
+        tree_stats.corroborated_terminals,
         tree_stats.best_value,
         tree_stats.best_uncertainty,
         stop.as_str(),

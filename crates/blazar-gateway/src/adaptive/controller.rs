@@ -1503,6 +1503,7 @@ pub(crate) async fn run(
                     &task,
                     deadline,
                     plan.budget.max_calls,
+                    plan.budget.max_parallel,
                     calls,
                     &mut usage_total,
                 )
