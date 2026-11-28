@@ -1509,8 +1509,12 @@ mod tests {
                      content-range: bytes 0-0/41943040\r\nconnection: close\r\n\r\n"
                         .to_string()
                 } else {
+                    // Retry-After: 1 paces the retry ladder to 1s per attempt
+                    // (the default 500ms*4^n table would stretch this test
+                    // past 70s of sleep); every attempt still burns and the
+                    // lane still fails, which is what the assertions pin.
                     "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\
-                     connection: close\r\n\r\n"
+                     retry-after: 1\r\nconnection: close\r\n\r\n"
                         .to_string()
                 };
                 let _ = sock.write_all(head.as_bytes()).await;
