@@ -63,3 +63,30 @@ in the run directory - kept local by the repo's bench-artifacts
 convention (only `bench-artifacts/INDEX.md` and this README are tracked);
 `report.md` carries the full per-concurrency tables and the pooled
 quality-gate detail.
+
+## Manual off-vs-auto A/B (same instance, hand-inspected)
+
+Follow-up spot-check on the same isolated instance: 12 prompt pairs
+(off header vs default auto, `temperature: 0`) hand-inspected, plus an
+order-balanced interleaved timing set (6 reps, alternating first-mover).
+
+- **Quality**: identical answers in both modes on every pair. The 4B
+  instruct answers all standard cases correctly first-attempt, and on
+  hard cases it is wrong the same way a bare engine is - e.g.
+  `847 * 396`: off answered 336412, auto 335312 (truth 335412) - a
+  confident wrong number has no trusted check to catch it, so auto
+  honestly rides direct (`calls=1 stop=first_pass`). Auto's ladder
+  rescues detectable failures (non-answers, schema/contract breaks);
+  silent wrongness is not detectable without a verifier. On this model
+  none occur naturally - the null quality delta is the model's ceiling,
+  not a harness artifact.
+- **Perf**: pooled p50 443 ms (off) vs 437 ms (auto) - parity within
+  noise once request order is balanced (identical prompts give the
+  second request a KV prefix-cache advantage; run interleaved to
+  compare fairly).
+- The detectable-failure rescue is visible on the thinking 0.6B (same
+  gateway): a tight-token request returns empty content with
+  `finish_reason=length` under `off`, while the auto default repairs it
+  in one round (`route=direct>repair calls=2 stop=repaired`) - see the
+  20261128-adaptive-default-flip campaign.
+
