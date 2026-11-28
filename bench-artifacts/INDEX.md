@@ -57,3 +57,4 @@
 | 20261027-uzu-wave | 20261027 | f1-speed-column,f2-cloud-catalog | 2 | 0.28.0 |
 | 20261030-sglang-0523-c-ladder | 20261030 | blazar,cold,conc,ollama | 12 | blazar 0.28.0 |
 | 20261128-adaptive-default-flip | 20261128 | adaptive,quality,default-flip,llamacpp | 84 | tree 0905c394 (0.34.3) |
+| 20261128-adaptive-fu-qwen3-4b | 20261128 | adaptive,quality,followups,llamacpp | 84 | 54b8df8c (0.34.3) |
