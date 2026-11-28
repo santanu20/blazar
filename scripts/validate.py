@@ -12949,6 +12949,14 @@ def phase_commands() -> None:
     reg("drafts", drafts_ok, detail)
 
     def _search():
+        def table_rows(out: str) -> list[str]:
+            # Data rows only: `owner/name` in column 1. Every footer
+            # line (`pull <REPO>`, `search --repo <REPO>`, `fit <REPO>`)
+            # carries slashes too but starts with `#`; the header row
+            # has no slash. Counting on `"/" in line` double-counts
+            # footers (broke the exact --limit row count).
+            return [ln for ln in out.splitlines() if re.match(r"^\S+/\S+\s", ln)]
+
         p = cli("search", "qwen", timeout=120)
         reg(
             "search",
@@ -12956,13 +12964,14 @@ def phase_commands() -> None:
             p.stdout.strip()[:100],
         )
         # multi-word query joins into one HF search; table carries the
-        # SIZE/ARCH/CTX columns and a pull-hint footer (phrase-agnostic:
-        # the any/gguf/safetensors footers all say `blazar pull <REPO>`).
+        # SIZE/PARAMS/ARCH/CTX columns and a pull-hint footer
+        # (phrase-agnostic: the any/gguf/safetensors footers all say
+        # `blazar pull <REPO>`).
         p2 = cli("search", "qwen", "0.5b", "gguf", timeout=120)
         reg(
             "search.multi-word-columns",
             p2.returncode == 0
-            and all(h in p2.stdout for h in ("SIZE", "ARCH", "CTX"))
+            and all(h in p2.stdout for h in ("SIZE", "PARAMS", "ARCH", "CTX"))
             and "blazar pull <REPO>" in p2.stdout,
             p2.stdout.strip().splitlines()[0][:100] if p2.stdout.strip() else "",
         )
@@ -12972,7 +12981,7 @@ def phase_commands() -> None:
         reg(
             "search.format",
             p3.returncode == 0 and "REPO" in p3.stdout and "FORMAT" in p3.stdout,
-            f"rc={p3.returncode} rows={len([line for line in p3.stdout.splitlines() if '/' in line])}",
+            f"rc={p3.returncode} rows={len(table_rows(p3.stdout))}",
         )
         # --quant post-filters rows on real file quants; bare q4 token is
         # lifted out of the text query (stderr carries the filter notice,
@@ -12984,7 +12993,7 @@ def phase_commands() -> None:
         if p4.returncode != 0:
             time.sleep(5)
             p4 = cli("search", "qwen", "0.5b", "q4", timeout=120)
-        rows4 = [line for line in p4.stdout.splitlines() if "/" in line]
+        rows4 = table_rows(p4.stdout)
         if p4.returncode == 0 and rows4:
             reg(
                 "search.quant",
@@ -13000,25 +13009,30 @@ def phase_commands() -> None:
         p5 = cli("search", "qwen", "0.5b", "--quant", "q4", "--json", timeout=120)
         jrows = [json.loads(line) for line in p5.stdout.splitlines() if line.strip()]
         # full per-row quants (the table's +N collapse can hide the Q4
-        # family), so family correctness is pinned here.
+        # family) and the size-drill fields (params = parameter count,
+        # size_quant = the variant the resolved size_bytes belongs to),
+        # so family correctness is pinned here.
         reg(
             "search.json",
             p5.returncode == 0
             and bool(jrows)
             and all("repo" in r and "quants" in r for r in jrows)
+            and all("params" in r and "size_quant" in r for r in jrows)
             and all(
                 any(q.startswith(("Q4", "IQ4")) for q in r["quants"]) for r in jrows
             ),
-            f"{len(jrows)} JSONL rows, every row carries a Q4-family quant",
+            f"{len(jrows)} JSONL rows, every row carries a Q4-family quant + params/size_quant",
         )
         # --repo detail card: one request to the single-repo endpoint
-        # renders the per-file quant/size table plus the fit teach footer.
+        # renders the per-file quant/size table plus the fit teach
+        # footer; params (parameter count) rides the identity line.
         p6 = cli("search", "--repo", "ggml-org/Qwen3-0.6B-GGUF", timeout=120)
         reg(
             "search.repo-card",
             p6.returncode == 0
             and "ggml-org/Qwen3-0.6B-GGUF" in p6.stdout
             and all(h in p6.stdout for h in ("QUANT", "SIZE", "FILE"))
+            and "params " in p6.stdout
             and "blazar fit ggml-org/Qwen3-0.6B-GGUF" in p6.stdout,
             p6.stdout.strip().splitlines()[0][:100] if p6.stdout.strip() else "",
         )
@@ -13030,14 +13044,15 @@ def phase_commands() -> None:
             and card.get("repo") == "ggml-org/Qwen3-0.6B-GGUF"
             and bool(card.get("files"))
             and all(set(f) == {"quant", "file", "size_bytes"} for f in card["files"])
-            and any(f["quant"].startswith(("Q4", "IQ4")) for f in card["files"]),
-            f"{len(card.get('files', []))} files, Q4-family quant present",
+            and any(f["quant"].startswith(("Q4", "IQ4")) for f in card["files"])
+            and "params" in card,
+            f"{len(card.get('files', []))} files, Q4-family quant present, params key present",
         )
         # --full disables the QUANTS-cell +N collapse; --limit bounds the
         # row count and clamps out-of-range values with a stderr notice
         # instead of silently changing behaviour for scripted callers.
         p8 = cli("search", "qwen", "0.5b", "--full", timeout=120)
-        full_rows = [line for line in p8.stdout.splitlines() if "/" in line]
+        full_rows = table_rows(p8.stdout)
         reg(
             "search.full",
             p8.returncode == 0
@@ -13046,7 +13061,7 @@ def phase_commands() -> None:
             f"rc={p8.returncode} rows={len(full_rows)} collapsed_cells=0",
         )
         p9 = cli("search", "qwen", "0.5b", "--limit", "4", timeout=120)
-        rows9 = [line for line in p9.stdout.splitlines() if "/" in line]
+        rows9 = table_rows(p9.stdout)
         reg(
             "search.limit",
             p9.returncode == 0 and len(rows9) == 4,
