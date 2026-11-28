@@ -1218,7 +1218,13 @@ pub(crate) async fn run(
         turn.repaired = repairs > 0;
         turn.resampled = resampled;
         turn.think_used = think_used;
-        turn.referee = referee_due;
+        // A vote needs something to agree on. An answer with no consensus
+        // key (code, a long write-up) can only split, so it settles at the
+        // first attempt like an unkeyed one always did. Live receipt
+        // 2026-11-28: a binary-search task that passed its test in the
+        // plain lane lost it once its vote split 0/5 and the search took
+        // over.
+        turn.referee = referee_due && samples.first().is_some_and(|sample| sample.key.is_some());
         turn.remaining_ms = remaining_ms(deadline);
         match next_move(&plan, &turn) {
             Move::Repair => {

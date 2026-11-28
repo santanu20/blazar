@@ -1576,6 +1576,42 @@ async fn e2e__deep_referee_split_hands_a_passing_answer_to_the_search() {
     );
 }
 
+/// A code answer has no consensus key, so the referee has nothing to
+/// agree with: it settles at the first attempt instead of splitting a
+/// vote over text that never matches line for line. Live receipt
+/// 2026-11-28: a binary-search task that passed its test in the plain
+/// lane lost it once its vote split 0/5 and the search took over.
+#[tokio::test]
+async fn e2e__deep_referee_skips_an_answer_without_a_consensus_key() {
+    let remote = spawn_scripted(vec![Reply::completion(
+        "```python\ndef solve():\n    return 1\n```",
+    )]);
+    let cfg = with_remote(deep_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request(UNIT_PROMPT),
+        &[(
+            "x-blazar-adaptive-budget",
+            "max_calls=7;max_parallel=4;deadline_ms=5000",
+        )],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(
+        remote.calls(),
+        1,
+        "no vote without a key: {}",
+        outcome.receipt
+    );
+    assert!(
+        outcome.receipt.contains("stop=first_pass"),
+        "{}",
+        outcome.receipt
+    );
+}
+
 /// 11. Usage is the sum over calls.
 #[tokio::test]
 async fn e2e__usage_is_the_sum_over_every_call() {
