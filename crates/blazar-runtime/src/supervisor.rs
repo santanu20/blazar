@@ -6817,9 +6817,14 @@ impl Supervisor {
             return;
         }
         let window = self.reaper_interval.saturating_mul(SLOTS_DECAY_TICKS);
+        // The remembered shape divides the ctx it was earned under: a
+        // ctx lowered since must not be split below the planner's own
+        // autofit floor just to re-seed it.
+        let spawn_ctx = overlay.ctx.unwrap_or(cfg.default_ctx);
         if let Some(entry) = self.burst_shape.get(name)
             && entry.value().0 > 1
             && entry.value().1.elapsed() < window
+            && spawn_ctx / entry.value().0 >= blazar_core::profile::AUTOFIT_CTX_FLOOR
         {
             let (shape, at) = *entry.value();
             overlay.slots = Some(shape);
@@ -9441,7 +9446,31 @@ drop them from rpc_servers in config.toml",
         let evicting = EvictingName::guard(self, name).await;
         let result = self.evict_teardown(name, &inst).await;
         evicting.release().await;
+        self.park_adopted_shape(name);
         result
+    }
+
+    /// An adopted shape must not outlive the child that earned it: a
+    /// cold spawn hours later would inherit a slot count no recent burst
+    /// asked for (live receipt 2026-11-28: an adoption survived an unload
+    /// and re-pinned the next spawn). Park it in the burst memory instead,
+    /// dated from the eviction, so the next spawn re-seeds it only while
+    /// the burst is still recent. A sibling that stays resident (pre-warm
+    /// cutover, replicas) keeps the adoption - that shape is still in
+    /// service. So does a reshape: it evicts its own model to respawn it
+    /// at the adopted count while the queue entry is still pending.
+    fn park_adopted_shape(&self, key: &str) {
+        let model = model_of_key(key).to_string();
+        let still_resident = self
+            .instances
+            .iter()
+            .any(|inst| model_of_key(inst.key()) == model);
+        if !still_resident
+            && !self.reshape_queue.contains_key(model.as_str())
+            && let Some(shape) = self.adopted_slots.remove(&model).map(|(_, shape)| shape)
+        {
+            self.burst_shape.insert(model, (shape, Instant::now()));
+        }
     }
 
     async fn evict_teardown(&self, name: &str, inst: &Arc<Instance>) -> Result<()> {
@@ -11588,7 +11617,6 @@ drop them from rpc_servers in config.toml",
                             self.fast_adopted_at.insert(model.clone(), Instant::now());
                         }
                         self.adopted_slots.insert(model.clone(), to);
-                        self.burst_shape.insert(model.clone(), (to, Instant::now()));
                         // Queue the respawn: the drain below performs it
                         // once live streams finish (in-flight = 0), so
                         // the reshape never kills an active stream.
@@ -17428,11 +17456,6 @@ mod routing_tests {
             Some(2),
             "the burst asks for 3 slots; the ctx floor caps the shape at 2"
         );
-        assert_eq!(
-            sup.burst_shape.get("m").map(|e| e.value().0),
-            Some(2),
-            "the earned shape is what the next spawn starts from"
-        );
         kill_all(&[ph]);
     }
 
@@ -17478,6 +17501,71 @@ mod routing_tests {
         }
         assert_eq!(sup.adopted_slots.get("m").map(|v| *v), Some(2));
         kill_all(&[ph]);
+    }
+
+    /// Unloading a model parks its adopted shape in the burst memory,
+    /// dated from the eviction, instead of leaving an adoption that a
+    /// cold spawn hours later would inherit. A sibling that stays
+    /// resident keeps the shape in service.
+    #[tokio::test]
+    async fn unit__evict__adopted_shape_parks_in_the_burst_memory() {
+        let sup = routing_sup(1);
+        let (mut inst, ph) = fake_instance("m", InstanceState::Ready, 0);
+        Arc::get_mut(&mut inst).expect("sole owner").argv =
+            vec!["llama-server".into(), "-np".into(), "4".into()];
+        sup.instances.insert("m".to_string(), inst);
+        sup.adopted_slots.insert("m".to_string(), 4);
+        sup.evict("m").await.expect("evict");
+        assert_eq!(
+            sup.adopted_slots.get("m").map(|v| *v),
+            None,
+            "the adoption does not outlive the child that earned it"
+        );
+        assert_eq!(
+            sup.burst_shape.get("m").map(|e| e.value().0),
+            Some(4),
+            "the eviction parks the shape, dated from now"
+        );
+        let mut overlay = ModelOverride::default();
+        sup.seed_slots_from_history("m", &mut overlay);
+        assert_eq!(overlay.slots, Some(4), "the next spawn re-seeds it");
+        kill_all(&[ph]);
+
+        let (sibling, ph_sibling) = fake_instance("m#1", InstanceState::Ready, 0);
+        sup.instances.insert("m#1".to_string(), sibling);
+        let (leaving, ph_leaving) = fake_instance("m", InstanceState::Ready, 0);
+        sup.instances.insert("m".to_string(), leaving);
+        sup.adopted_slots.insert("m".to_string(), 2);
+        sup.evict("m").await.expect("evict beside a sibling");
+        assert_eq!(
+            sup.adopted_slots.get("m").map(|v| *v),
+            Some(2),
+            "a shape still serving a sibling is not parked"
+        );
+        sup.burst_shape
+            .insert("narrowed".to_string(), (4, Instant::now()));
+        let mut narrowed = ModelOverride {
+            ctx: Some(8_192),
+            ..Default::default()
+        };
+        sup.seed_slots_from_history("narrowed", &mut narrowed);
+        assert_eq!(
+            narrowed.slots, None,
+            "a ctx lowered since would split below the planner's autofit floor"
+        );
+        kill_all(&[ph_sibling, ph_leaving]);
+
+        let (reshaping, ph_reshaping) = fake_instance("r", InstanceState::Ready, 0);
+        sup.instances.insert("r".to_string(), reshaping);
+        sup.adopted_slots.insert("r".to_string(), 3);
+        sup.reshape_queue.insert("r".to_string(), "r".to_string());
+        sup.evict("r").await.expect("evict inside a reshape");
+        assert_eq!(
+            sup.adopted_slots.get("r").map(|v| *v),
+            Some(3),
+            "a reshape evicts its own model to respawn it at the adopted count"
+        );
+        kill_all(&[ph_reshaping]);
     }
 
     /// A spawn inside the quiet-decay window starts at the shape the
