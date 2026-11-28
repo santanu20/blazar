@@ -90,6 +90,7 @@ pub(crate) async fn search_stage(
     let mut current: Option<BufferedResponse> = None;
     let mut stop: Option<Stop> = None;
     let mut expansions_run = 0_u32;
+    let mut agreement_values = 0usize;
     let mut widest_round = 0_usize;
     // One round claims as many distinct leaves as the budget may issue at
     // once and never more calls than remain: on a one-slot lane that is
@@ -194,6 +195,7 @@ pub(crate) async fn search_stage(
             break;
         }
         tree.apply_corroboration();
+        agreement_values = tree.refresh_values();
         // A verified answer, or one a second independent branch reached,
         // is the point where more search only spends budget.
         let frontier_closed = added == 0 && !tree.has_open_frontier();
@@ -244,7 +246,7 @@ pub(crate) async fn search_stage(
         "algorithm=prefix_puct value_source={} prior_source=generator_proposal_heuristic \
          verified={verified_answer} nodes={} expansions={} depth={} estimated_state_tokens={} \
          duplicate_states={} prm_evaluated_nodes={} prm_calibrated_nodes={} \
-         parallel={} corroborated={} best_value={:.3} uncertainty={:.3} stop={}",
+         parallel={} corroborated={} agreement_values={} best_value={:.3} uncertainty={:.3} stop={}",
         value_model.source(),
         tree_stats.nodes,
         tree_stats.expansions,
@@ -255,6 +257,7 @@ pub(crate) async fn search_stage(
         tree_stats.prm_calibrated_nodes,
         widest_round,
         tree_stats.corroborated_terminals,
+        agreement_values,
         tree_stats.best_value,
         tree_stats.best_uncertainty,
         stop.as_str(),

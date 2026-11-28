@@ -892,6 +892,88 @@ impl SearchTree {
             .is_some_and(|(id, _, _)| self.corroborated.get(id).copied().unwrap_or(false))
     }
 
+    /// Revalue the tree on agreement evidence: the share of independent
+    /// terminal answers that agree, as a Beta(1, 1) posterior mean.
+    /// Agreement across parents is an outcome - branches that never
+    /// shared a prefix reached the same answer - so it may rank where a
+    /// single generation's confidence may not. Nothing changes until two
+    /// independent terminal answers exist. Returns how many terminal
+    /// nodes were valued.
+    pub fn refresh_values(&mut self) -> usize {
+        let distinct_parents = |ids: &[usize]| -> usize {
+            let mut parents: Vec<usize> =
+                ids.iter().filter_map(|id| self.nodes[*id].parent).collect();
+            parents.sort_unstable();
+            parents.dedup();
+            parents.len()
+        };
+        // (members, agreeing parents) per answer group, plus the number
+        // of independent terminal answers overall; gathered before any
+        // node is written.
+        let estimates: Vec<(Vec<usize>, usize)> = {
+            let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+            for node in &self.nodes {
+                if node.status == NodeStatus::Terminal
+                    && let Some(answer) = node.answer.as_deref()
+                {
+                    groups
+                        .entry(normalize_answer(answer))
+                        .or_default()
+                        .push(node.id);
+                }
+            }
+            groups
+                .into_values()
+                .map(|ids| {
+                    let agree = distinct_parents(&ids);
+                    (ids, agree)
+                })
+                .collect()
+        };
+        let independent: usize = estimates.iter().map(|(_, agree)| agree).sum();
+        if independent < 2 {
+            return 0;
+        }
+        let mut valued = 0usize;
+        for (ids, agree) in &estimates {
+            let n = independent as f64;
+            let mean = (*agree as f64 + 1.0) / (n + 2.0);
+            let uncertainty = (2.0 * (mean * (1.0 - mean) / (n + 2.0)).sqrt()).min(1.0);
+            for id in ids {
+                let node = &mut self.nodes[*id];
+                node.value = ValueEstimate::calibrated(mean, uncertainty);
+                node.value_sum = mean * f64::from(node.visits);
+                valued += 1;
+            }
+        }
+        // Internal nodes take their children's visit-weighted agreement;
+        // children always carry higher ids, so one descending pass is a
+        // full bottom-up sweep.
+        for id in (0..self.nodes.len()).rev() {
+            let children = self.nodes[id].children.clone();
+            if children.is_empty() {
+                continue;
+            }
+            let (weight, total, spread) = children.iter().fold(
+                (0.0f64, 0.0f64, 0.0f64),
+                |(weight, total, spread), child| {
+                    let node = &self.nodes[*child];
+                    let visits = f64::from(node.visits.max(1));
+                    (
+                        weight + visits,
+                        total + visits * node.mean_value(),
+                        spread.max(node.value.uncertainty),
+                    )
+                },
+            );
+            let mean = finite_unit(total / weight, 0.5);
+            let node = &mut self.nodes[id];
+            node.value = ValueEstimate::calibrated(mean, spread);
+            node.value_sum = mean * f64::from(node.visits);
+        }
+        valued
+    }
+
     fn budget_stop_reason(&self) -> Option<StopReason> {
         if self.expansions >= self.config.max_expansions {
             Some(StopReason::ExpansionBudget)
@@ -1127,6 +1209,54 @@ mod tests {
             Some(0),
             "the released booking hands the root back"
         );
+    }
+
+    /// Cross-branch agreement is outcome evidence the tree owns: two
+    /// branches reaching one answer outrank a lone dissenter, and the
+    /// parent's Q follows its children.
+    #[test]
+    fn unit__refresh_values__agreement_ranks_terminal_answers() {
+        let mut tree = SearchTree::new("root", SearchConfig::default());
+        tree.expand(
+            0,
+            vec![
+                proposal("a", 0.5, 1.0, 0.5),
+                proposal("b", 0.5, 1.0, 0.5),
+                proposal("c", 0.5, 1.0, 0.5),
+            ],
+        )
+        .unwrap();
+        let a = node_by_state(&tree, "a").id;
+        let b = node_by_state(&tree, "b").id;
+        let c = node_by_state(&tree, "c").id;
+        tree.expand(a, vec![terminal("a1", "42", 0.9)]).unwrap();
+        tree.expand(b, vec![terminal("b1", "  42 ", 0.9)]).unwrap();
+        tree.expand(c, vec![terminal("c1", "7", 0.9)]).unwrap();
+
+        let valued = tree.refresh_values();
+        assert_eq!(valued, 3, "every terminal answer gets an estimate");
+        let agreed = node_by_state(&tree, "a1").value;
+        let dissenter = node_by_state(&tree, "c1").value;
+        assert!(agreed.calibrated, "agreement is measured, not assumed");
+        assert!(
+            agreed.mean > 0.5 && agreed.mean > dissenter.mean,
+            "agreed {:?} must outrank the dissenter {:?}",
+            agreed,
+            dissenter
+        );
+        assert!(
+            tree.nodes()[0].mean_value() > 0.5,
+            "the parent's value follows its branches"
+        );
+
+        let mut lone = SearchTree::new("root", SearchConfig::default());
+        lone.expand(0, vec![terminal("only", "42", 0.9)]).unwrap();
+        assert_eq!(
+            lone.refresh_values(),
+            0,
+            "one answer has nothing to agree with"
+        );
+        assert_eq!(node_by_state(&lone, "only").value.mean, 0.5);
     }
 
     #[test]
