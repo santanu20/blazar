@@ -216,7 +216,7 @@ impl HfTreeEntry {
 /// quants). `architecture`/`context_length` are read from the first
 /// GGUF's header metadata and may be absent when the Hub could not
 /// parse a file (live: leejet/* image GGUFs carry no architecture).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct HfGgufInfo {
     #[serde(default)]
     pub total: Option<u64>,
@@ -332,7 +332,7 @@ fn pipeline_class_to_arch(class: &str) -> Option<String> {
     Some(out)
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct HfModelInfo {
     #[serde(default)]
     pub id: String,
@@ -344,6 +344,29 @@ pub struct HfModelInfo {
     /// upstream licence when the card declares one.
     #[serde(default, rename = "cardData")]
     pub card_data: Option<HfCardData>,
+    // Everything below feeds the `search --repo` detail card. All are
+    // additive with `#[serde(default)]`: the single-repo endpoint
+    // already returns these keys (live-verified on
+    // unsloth/Inkling-2-Mini-GGUF, 2026-11-28) and older cached
+    // response shapes decode with them absent - pulls never read them.
+    /// Dtype-derived weight estimate for safetensors repos.
+    #[serde(default)]
+    pub safetensors: Option<HfSafetensorsInfo>,
+    /// Config summary (arch hint) - empty object on GGUF-only repos.
+    #[serde(default)]
+    pub config: Option<HfConfigSummary>,
+    #[serde(default)]
+    pub downloads: Option<u64>,
+    #[serde(default)]
+    pub likes: Option<u64>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// ISO timestamp of the last file push.
+    #[serde(default, rename = "lastModified")]
+    pub last_modified: Option<String>,
+    /// Total bytes the repo stores on the Hub, all revisions included.
+    #[serde(default, rename = "usedStorage")]
+    pub used_storage: Option<u64>,
 }
 
 /// `cardData` block of the Hub models API response. Unknown keys are
@@ -5944,6 +5967,59 @@ mod tests {
         );
         let bare: HfModelInfo = serde_json::from_str(r#"{"id":"o/m"}"#).unwrap();
         assert!(bare.card_data.is_none(), "absent cardData stays absent");
+    }
+
+    /// The depth fields `search --repo` reads off the single-repo
+    /// endpoint must decode alongside cardData - and stay optional so
+    /// the pull path keeps tolerating payloads without them.
+    #[test]
+    fn unit__hf_model_info__depth_fields_decode_and_default_when_absent() {
+        let json = r#"{
+            "id": "o/m",
+            "siblings": [{"rfilename": "m-q4_k_m.gguf"}],
+            "cardData": {"license": "apache-2.0"},
+            "downloads": 3621301,
+            "likes": 1630,
+            "tags": ["gguf", "moe"],
+            "lastModified": "2026-11-23T12:00:00Z",
+            "usedStorage": 268435456000,
+            "safetensors": {"parameters": {"F16": 1000}, "total": 1000},
+            "config": {"architectures": ["Inkling2ForCausalLM"], "model_type": "inkling2_loop"}
+        }"#;
+        let info: HfModelInfo = serde_json::from_str(json).unwrap();
+        assert_eq!(info.downloads, Some(3_621_301));
+        assert_eq!(info.likes, Some(1_630));
+        assert_eq!(info.tags, vec!["gguf".to_string(), "moe".to_string()]);
+        assert_eq!(
+            info.last_modified.as_deref(),
+            Some("2026-11-23T12:00:00Z"),
+            "lastModified decodes into last_modified"
+        );
+        assert_eq!(
+            info.used_storage,
+            Some(268_435_456_000),
+            "usedStorage decodes into used_storage"
+        );
+        assert_eq!(
+            info.safetensors.as_ref().and_then(|s| s.total),
+            Some(1000),
+            "safetensors parameter count rides along for safetensors repos"
+        );
+        assert_eq!(
+            info.config
+                .as_ref()
+                .and_then(super::HfConfigSummary::arch_hint),
+            Some("inkling2_loop".to_string()),
+            "model_type outranks architectures in the arch ladder"
+        );
+
+        // Pre-depth payloads (the shape pull has always consumed) must
+        // keep decoding with the new fields at their defaults.
+        let bare: HfModelInfo = serde_json::from_str(r#"{"id":"o/m"}"#).unwrap();
+        assert!(bare.downloads.is_none() && bare.likes.is_none());
+        assert_eq!(bare.tags, Vec::<String>::new());
+        assert!(bare.last_modified.is_none() && bare.used_storage.is_none());
+        assert!(bare.safetensors.is_none() && bare.config.is_none());
     }
 
     #[tokio::test]

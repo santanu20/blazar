@@ -269,6 +269,11 @@ pub fn default_bench_args() -> Vec<String> {
     ]
 }
 
+/// Sequential requests every client thread sends during one `-np` race
+/// candidate; three keeps a 64-token chat from making the aggregate a
+/// one-shot timing.
+const SLOT_RACE_ROUNDS: u32 = 3;
+
 impl Tuner<'_> {
     /// Run llama-bench once with the given grid args; returns parsed rows.
     pub fn run(&self, model: &Path, grid_args: &[String]) -> Result<Vec<BenchRow>> {
@@ -340,7 +345,9 @@ impl Tuner<'_> {
             let mut child = spawn_search_server(&server_bin, &argv, &err_log)?;
             let ok = wait_ready(&mut child, port, 120.0);
             let tps = if ok {
-                drive_concurrent(port, 1).ok()
+                drive_concurrent_multi(&[port], clients.max(1), SLOT_RACE_ROUNDS)
+                    .map(|report| report.tok_per_s)
+                    .ok()
             } else {
                 None
             };

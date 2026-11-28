@@ -472,6 +472,21 @@ pub fn compile(input: &ProfileInput<'_>, tuning: &TuningOverrides) -> Result<Pro
     // Profile.ctx reports the per-slot value so prompt preflight bounds a
     // single request correctly.
     let vram_bytes = capacity_bytes(input.hardware);
+    // Say which budget the capacity rules were judged against: under a
+    // co-tenant the plan is built on free VRAM, and a plan that reads
+    // wrong on paper is usually this number (live receipt 2026-11-27: a
+    // 64k unified pool planned against a card co-tenants had filled).
+    let (budget_free_mib, budget_total_mib) = (
+        input.hardware.free_vram_mib(),
+        input.hardware.total_vram_mib(),
+    );
+    if budget_free_mib > 0 && budget_free_mib < budget_total_mib {
+        tracing::info!(
+            model = input.model_name,
+            "profile: vram budget {budget_free_mib} MiB free of {budget_total_mib} MiB - co-tenants hold {} MiB; capacity rules judge the free share",
+            budget_total_mib - budget_free_mib
+        );
+    }
     // default_ctx is a CEILING auto-fit may divide; tuning (bench) and
     // overlay ctx are hard pins - never divided.
     let ctx_pinned = tuning.ctx.is_some() || overlay.ctx.is_some();
@@ -675,16 +690,51 @@ pub fn compile(input: &ProfileInput<'_>, tuning: &TuningOverrides) -> Result<Pro
                 ));
             }
         } else if demand > vram_bytes {
-            // Relocatable posture: the engine moves the over-subscribed
-            // pool slice to host instead of dying at context creation -
-            // keep the auto-fit ctx (host relocation, not an OOM bet).
-            tracing::info!(
-                model = input.model_name,
-                "profile: unified KV pool {} MiB exceeds the {} MiB VRAM - engine \
-                     relocates the overflow to host (--no-kv-offload available, not disabled)",
-                mib(demand),
-                mib(vram_bytes)
-            );
+            // Relocatable posture: the engine would move the
+            // over-subscribed pool slice to host instead of dying at
+            // context creation. Live 9B receipts (2026-11-27, 8 GiB
+            // 4070, sensenova-loop-9b + qwen3.5-9b campaign): a
+            // spawned shape that relocates decodes at 3.1 t/s where
+            // the resident-KV shape on the same box, seconds apart,
+            // held 22.6 - relocation buys capacity at ~7x per-token
+            // latency and loses at every concurrency. The b11202
+            // over-subscription receipt (+64% t/s) never entered this
+            // arm: its pool stayed on-device (+208 MiB over the
+            // half-shaped spawn). So the AUTO tier shrinks to the
+            // resident shape exactly like the non-relocatable lane;
+            // relocation stays reachable only by PINNING ctx (the
+            // sovereign path above judges it deliberately).
+            let per_ctx = kv / u64::from(rs.total_ctx);
+            let fit = (vram_bytes / 100 * 85).saturating_sub(input.model_bytes) / per_ctx.max(1);
+            let new_ctx = u32::try_from(fit).unwrap_or(u32::MAX) & !255;
+            if new_ctx >= AUTOFIT_CTX_FLOOR && new_ctx < rs.total_ctx {
+                let per_slot = (new_ctx / rs.slots).max(1);
+                warnings.push(format!(
+                    "unified KV pool fit: ctx {} -> {} - relocating the overflow to \
+                             host would collapse decode ~7x on a 9B-class model (live \
+                             receipt 2026-11-27: 3.1 t/s relocated vs 22.6 resident, same \
+                             8 GiB card); pin ctx to force host relocation",
+                    rs.total_ctx, new_ctx
+                ));
+                // Same (per_slot, slots) pair resolve_slots uses, so
+                // the SlotsCtxAutoFit event stays truthful.
+                rs.autofit = Some((per_slot, rs.slots));
+                rs.total_ctx = new_ctx;
+                rs.per_slot_ctx = per_slot;
+            } else {
+                // Even the ctx floor cannot host the pool - the spawn
+                // keeps the oversized shape and the engine relocates.
+                // Say so plainly: this is the one auto-tier shape
+                // whose decode will crawl, with the levers that move
+                // it (a smaller pool grade, or a smaller model).
+                warnings.push(format!(
+                    "unified KV pool cannot fit the {} MiB VRAM even at the ctx floor \
+                             {AUTOFIT_CTX_FLOOR}: the overflow relocates to host and decode \
+                             will slow - pull a smaller quant (blazar fit) or set \
+                             cache_type = \"q8_0\" (pin ctx to accept relocation)",
+                    mib(vram_bytes)
+                ));
+            }
         }
     }
     let slots = rs.slots;
@@ -3116,6 +3166,21 @@ pub fn spawn_overhead_bytes() -> u64 {
     UNIFIED_SPAWN_OVERHEAD_BYTES
 }
 
+/// Bytes a spawn of `meta` at `ctx` holds beyond its weights: the KV
+/// pool at that context (f16 - the largest grade the ladder leaves in
+/// place, so the figure never under-charges) plus
+/// [`spawn_overhead_bytes`]. The tune pre-flight budgets its probe
+/// children with the same terms the planner charges, so a probe is
+/// refused exactly when the spawn it mirrors would not fit. Live
+/// receipt 2026-11-28: a flat 1536 MiB allowance refused a 9B probe by
+/// 59 MiB on a card where the real child settles ~700 MiB over its
+/// weights.
+#[must_use]
+pub fn resident_overhead_bytes(meta: &GgufMeta, ctx: u32) -> Option<u64> {
+    meta.kv_f16_bytes(u64::from(ctx))
+        .map(|kv| kv.saturating_add(spawn_overhead_bytes()))
+}
+
 /// Admission floor of a spawn that carries a speculative draft next to
 /// the model: [`admission_floor_bytes`] plus the draft's device-side
 /// weights (a draft pinned off the GPU adds nothing - pass 0). One rule
@@ -3868,7 +3933,7 @@ pub fn sglang_clamp_offload_to_live_ram(
 /// shapes without the projector, and CUDA builds with it, stay healthy.
 /// Bounds the true per-token cost to (21, 43) KiB; 24 KiB sits just
 /// above the np2 failure edge. See `auto_slots_capacity`.
-const UNIFIED_COMPUTE_PER_TOKEN_BYTES: u64 = 24 * 1024;
+pub const UNIFIED_COMPUTE_PER_TOKEN_BYTES: u64 = 24 * 1024;
 
 /// Raise an existing `<flag> <value>` argv pair to at least `floor`
 /// (late-chunking correctness: one doc must fit one ubatch). No-op when
@@ -9436,13 +9501,15 @@ fn kv_quant_ladder(
     fa_off: bool,
     warnings: &mut Vec<String>,
 ) -> Option<(&'static str, &'static str)> {
-    // The multimodal projector is GPU-resident too - capacity math that
-    // ignores it OOMs at load on vision models (live incident).
-    let mmproj_bytes = input
-        .mmproj_path
-        .and_then(|p| std::fs::metadata(p).ok())
-        .map_or(0, |m| m.len());
-    let resident = input.model_bytes.saturating_add(mmproj_bytes);
+    // The projector is GPU-resident when it rides - capacity math that
+    // ignores a riding projector OOMs at load on vision models (live
+    // incident), and math that charges a held-back one demotes the KV
+    // grade for bytes that never load (live receipt 2026-11-28:
+    // qwen3.5-9b fell to a q4_0 KV cache over a lazy 879 MiB projector
+    // while f16 fit). Same derivation as the spawn gate.
+    let resident = input
+        .model_bytes
+        .saturating_add(riding_projector_bytes(input));
     let gpu_resident = input.hardware.has_gpu() && resident <= vram_bytes;
     if !gpu_resident {
         return None;
@@ -9703,7 +9770,7 @@ struct ResolvedSlots {
 /// Per-slot ctx floor for auto-fit: ollama's own default context (and its
 /// VRAM-tier auto-fit never goes below it). Halving past 4096 would trade
 /// usable prompt room for slots the workload may not have.
-const AUTOFIT_CTX_FLOOR: u32 = 4096;
+pub const AUTOFIT_CTX_FLOOR: u32 = 4096;
 
 /// Resolve the slot count and the TOTAL ctx to emit. `slots = 0` (blazar
 /// auto, the default) sizes concurrency from capacity: upstream divides
@@ -9795,6 +9862,24 @@ fn resolve_slots(
             slots,
             total_ctx: base_ctx,
             per_slot_ctx: base_ctx / slots.max(1),
+            autofit: None,
+        };
+    }
+    // --- demand-first: one slot owns the whole ctx budget, and adaptive
+    // slots grow it on sustained queueing (re-spending this same budget).
+    // Pre-sizing by capacity instead cost 40% per stream on an idle 9B
+    // spawn (live receipt 2026-11-27: -np 4 with a 4x ctx pool ran 23.7
+    // t/s where -np 1 ran 40.0 on the same card) and relocated the pool
+    // to host on a shared card (3.1 vs 22.6 t/s).
+    if input.config.slots_policy == crate::config::SlotsPolicy::Demand {
+        tracing::info!(
+            model = input.model_name,
+            "profile: slots demand-first -np 1 (ctx {base_ctx}) - slots grow on sustained queueing (adaptive slots, same ctx budget re-spent); set slots_policy = \"capacity\" for the throughput-first spawn"
+        );
+        return ResolvedSlots {
+            slots: 1,
+            total_ctx: base_ctx,
+            per_slot_ctx: base_ctx,
             autofit: None,
         };
     }
@@ -11270,7 +11355,7 @@ mod tests {
     fn unit__profile_base_rules__emitted_in_order() {
         let cfg = Config {
             spec: "off".into(), // purpose-scoped: base rules, not the spec lane
-            ..Config::default()
+            ..capacity_cfg()
         };
         let hw = gpu_hw(12_000, 32_000, 8);
         let g = meta();
@@ -13060,7 +13145,7 @@ mod tests {
     fn unit__ctx_clamped_to_train_context() {
         let cfg = Config {
             default_ctx: 131_072, // > ctx_train 40960
-            ..Config::default()
+            ..capacity_cfg()
         };
         let hw = gpu_hw(12_000, 32_000, 8);
         let g = meta();
@@ -13092,7 +13177,7 @@ mod tests {
         let cfg = Config {
             default_ctx: 131_072,
             ctx_extend: 2.0,
-            ..Config::default()
+            ..capacity_cfg()
         };
         let hw = gpu_hw(12_000, 32_000, 8);
         let g = meta();
@@ -13210,7 +13295,7 @@ mod tests {
         // refuses). Auto walks down and says so; the pin itself stays.
         let cfg = Config {
             default_ctx: 8_192,
-            ..Config::default()
+            ..capacity_cfg()
         };
         let hw = gpu_hw(1_600, 13_674, 8);
         let g = meta();
@@ -13406,7 +13491,7 @@ mod tests {
         // Regression guard: pools that already fit must keep resolve_slots'
         // own plan untouched (slots-auto np2, total ctx 32768) and get no
         // new warning from the unified-KV fit rule.
-        let cfg = Config::default();
+        let cfg = capacity_cfg();
         let hw = gpu_hw(12_000, 32_000, 8);
         let g = meta();
         let mut inp = input(&g, &hw, &cfg, &ALL_FLAGS);
@@ -13425,7 +13510,7 @@ mod tests {
         let cfg = Config {
             default_ctx: 131_072,
             ctx_extend: 1.5, // 40960 -> 61440
-            ..Config::default()
+            ..capacity_cfg()
         };
         let hw = gpu_hw(12_000, 32_000, 8);
         let g = meta();
@@ -13499,6 +13584,50 @@ mod tests {
                 .any(|w| w[0] == "--cache-type-v" && w[1] == "q8_0")
         );
         assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    }
+
+    #[test]
+    fn unit__kv_quant_ladder__charges_only_the_projector_that_rides() {
+        // Live receipt 2026-11-28: a lazy-held 879 MiB projector pushed a
+        // 5.2 GiB model to the terminal q4_0 rung (plus a false
+        // over-budget warning) while its f16 KV fit. The ladder must
+        // charge the projector bytes the spawn charges: a riding one,
+        // never a held-back one.
+        let cfg = Config {
+            slots: 1,           // purpose-scoped: ladder grades, not slot sizing
+            spec: "off".into(), // purpose-scoped: not the auto spec lane
+            ..Config::default()
+        };
+        let g = meta();
+        let hw0 = gpu_hw(8_192, 32_000, 8);
+        let base = input(&g, &hw0, &cfg, &ALL_FLAGS);
+        let kv = kv_f16_bytes(&base, 16_384).unwrap();
+        // The 90% budget lands just above weights + f16 KV: f16 fits with
+        // no projector charge, and any projector charge demotes the grade.
+        let need_mib = (base.model_bytes + kv).div_ceil(1024 * 1024);
+        let hw = gpu_hw((need_mib * 10).div_ceil(9) + 2, 32_000, 8);
+        let projector = SparseFile::new("ladder-mmproj", kv / 2);
+        for (policy, rides) in [(MmprojPolicy::Lazy, false), (MmprojPolicy::Attach, true)] {
+            let overlay = ModelOverride {
+                mmproj: Some(policy),
+                ..ModelOverride::default()
+            };
+            let mut i = input(&g, &hw, &cfg, &ALL_FLAGS);
+            i.mmproj_path = Some(projector.0.as_str());
+            i.overlay = &overlay;
+            let p = compile(&i, &TuningOverrides::default()).unwrap();
+            let quantized = p.argv.windows(2).any(|w| w[0] == "--cache-type-k");
+            assert_eq!(quantized, rides, "{policy:?}: {:?}", p.argv);
+            if rides {
+                assert!(
+                    p.argv
+                        .windows(2)
+                        .any(|w| w[0] == "--cache-type-k" && w[1] == "q8_0"),
+                    "{:?}",
+                    p.argv
+                );
+            }
+        }
     }
 
     #[test]
@@ -15469,6 +15598,26 @@ mod tests {
     /// model whose 5.5 GiB catalog draft and lazy projector were charged
     /// although the planner loaded neither.
     #[test]
+    fn unit__resident_overhead_bytes__kv_at_the_context_plus_the_spawn_overhead() {
+        let meta = meta();
+        let kv = meta
+            .kv_f16_bytes(16_384)
+            .expect("fixture carries KV geometry");
+        assert_eq!(
+            resident_overhead_bytes(&meta, 16_384),
+            Some(kv + spawn_overhead_bytes())
+        );
+        // Double the context, double the KV pool - the fixed part stays.
+        let twice = meta
+            .kv_f16_bytes(32_768)
+            .expect("fixture carries KV geometry");
+        assert_eq!(
+            resident_overhead_bytes(&meta, 32_768),
+            Some(twice + spawn_overhead_bytes())
+        );
+    }
+
+    #[test]
     fn unit__device_charge__one_derivation_for_the_gate_and_its_previews() {
         let mib = |m: u64| m * 1024 * 1024;
         let draft = SparseFile::new("device-charge-draft", mib(5_596));
@@ -15766,6 +15915,75 @@ mod tests {
         assert!(!p.argv.windows(2).any(|w| w == ["--device", "Vulkan1"]));
     }
 
+    /// The legacy throughput-first spawn: `slots = 0` pre-sized by device
+    /// capacity. Auto-slot tests build on it explicitly, so the demand-first
+    /// default cannot silently change the shape they pin.
+    fn capacity_cfg() -> Config {
+        Config {
+            slots_policy: crate::config::SlotsPolicy::Capacity,
+            ..Config::default()
+        }
+    }
+
+    /// Demand-first is the default: `slots = 0` spawns at one slot holding
+    /// the whole ctx budget, and adaptive slots grow it on real queueing.
+    /// The fixture below earns np=2 with the ctx doubled under the capacity
+    /// policy, so the policy is the only difference between the two shapes.
+    #[test]
+    fn unit__slots_policy__demand_default_spawns_one_slot_with_full_ctx() {
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let g = meta();
+        let p = compile(
+            &input(&g, &hw, &Config::default(), &ALL_FLAGS),
+            &TuningOverrides::default(),
+        )
+        .unwrap();
+        assert!(
+            p.argv.windows(2).any(|w| w == ["-np", "1"]),
+            "one slot at spawn: {:?}",
+            p.argv
+        );
+        assert!(
+            p.argv.windows(2).any(|w| w == ["--ctx-size", "16384"]),
+            "the per-slot ctx is not multiplied: {:?}",
+            p.argv
+        );
+        assert_eq!(p.ctx, 16_384, "Profile.ctx stays per-slot");
+        let p = compile(
+            &input(&g, &hw, &capacity_cfg(), &ALL_FLAGS),
+            &TuningOverrides::default(),
+        )
+        .unwrap();
+        assert!(p.argv.windows(2).any(|w| w == ["-np", "2"]));
+        assert!(
+            p.argv.windows(2).any(|w| w == ["--ctx-size", "32768"]),
+            "capacity still pre-sizes: {:?}",
+            p.argv
+        );
+    }
+
+    /// An explicit `slots = N` is the user's decision under either policy:
+    /// the spawn keeps the total ctx at the per-slot budget and divides it.
+    #[test]
+    fn unit__slots_policy__explicit_slots_pin_is_sovereign_under_demand() {
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let g = meta();
+        let ov = ModelOverride {
+            slots: Some(3),
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let mut i = input(&g, &hw, &cfg, &ALL_FLAGS);
+        i.overlay = &ov;
+        let p = compile(&i, &TuningOverrides::default()).unwrap();
+        assert!(p.argv.windows(2).any(|w| w == ["-np", "3"]), "{:?}", p.argv);
+        assert!(
+            p.argv.windows(2).any(|w| w == ["--ctx-size", "16384"]),
+            "a pin divides the ctx instead of scaling it: {:?}",
+            p.argv
+        );
+    }
+
     #[test]
     fn unit__slots__overlay_shadows_global() {
         let hw = gpu_hw(12_000, 32_000, 8);
@@ -15774,7 +15992,7 @@ mod tests {
             slots: Some(3),
             ..Default::default()
         };
-        let cfg0 = Config::default();
+        let cfg0 = capacity_cfg();
         let mut i = input(&g, &hw, &cfg0, &ALL_FLAGS);
         i.overlay = &ov;
         let p = compile(&i, &TuningOverrides::default()).unwrap();
@@ -15783,7 +16001,7 @@ mod tests {
         // decides - this fixture (train 40960, base 16384, unified KV,
         // comfortable RAM/VRAM) earns np=2 with the total ctx scaled.
         let p = compile(
-            &input(&g, &hw, &Config::default(), &ALL_FLAGS),
+            &input(&g, &hw, &capacity_cfg(), &ALL_FLAGS),
             &TuningOverrides::default(),
         )
         .unwrap();
@@ -15801,14 +16019,14 @@ mod tests {
     #[test]
     fn unit__auto_slots__matrix_train_ram_vram_and_pins() {
         let g = meta(); // kv/slot @16384 = 896 MiB, train 40960
-        let cfg = Config::default();
+        let cfg = capacity_cfg();
         let cfg_tight = Config {
             cache_ram_mb: 1024,
-            ..Config::default()
+            ..capacity_cfg()
         };
         let cfg_pin = Config {
             slots: 3,
-            ..Config::default()
+            ..capacity_cfg()
         };
         let g_default = GgufMeta::default();
         let ov1 = ModelOverride {
@@ -15899,7 +16117,7 @@ mod tests {
             context_length: Some(131_072),
             ..meta()
         };
-        let cfg = Config::default();
+        let cfg = capacity_cfg();
         let mut classic = full_flags();
         classic.remove("--kv-unified");
         let hw = gpu_hw(24_000, 64_000, 8);
@@ -15942,7 +16160,7 @@ mod tests {
         let cfg = Config {
             default_ctx: 8_192,
             cache_ram_mb: 4_608,
-            ..Config::default()
+            ..capacity_cfg()
         };
         // cap 8, train 32, ram 4608/448 = 10, vram NON-binding -> np 8
         // at the full 8x8192 total (old device-side math vetoed at 3).
@@ -15967,7 +16185,7 @@ mod tests {
             default_ctx: 8_192,
             cache_ram_mb: 4_608,
             no_kv_offload: true,
-            ..Config::default()
+            ..capacity_cfg()
         };
         inp.config = &cfg_guard;
         let p2 = compile(&inp, &TuningOverrides::default()).unwrap();
@@ -16004,12 +16222,102 @@ mod tests {
     }
 
     #[test]
+    fn unit__relocatable_pool__auto_tier_shrinks_to_the_resident_shape() {
+        // Same 8 GiB geometry as the host-budget receipt above, but with
+        // the KV grade PINNED to f16 so the capacity ladder cannot demote
+        // the pool out of the overflow: weights 5366 MiB + 8 slots x 448
+        // MiB = 8950 MiB demand against 8192 MiB. The relocatable posture
+        // used to keep that 65536-ctx shape and let the engine spill the
+        // pool to host - live 2026-11-27 9B receipts measured that spawn
+        // at 3.1 t/s against 22.6 for the resident shape. The auto tier
+        // now takes the walk-down its non-relocatable sibling always took.
+        let g = GgufMeta {
+            base_model_id: None,
+            file_type: None,
+            context_length: Some(262_144),
+            ..meta()
+        };
+        let hw = gpu_hw(8_192, 15_900, 8);
+        let cfg = Config {
+            default_ctx: 8_192,
+            cache_ram_mb: 4_608,
+            cache_type: "f16".into(),
+            ..capacity_cfg()
+        };
+        let inp = ProfileInput {
+            model_bytes: 5_366 * MIB,
+            ..input(&g, &hw, &cfg, &ALL_FLAGS).clone()
+        };
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        // Slots are the host budget's call (unchanged); only the pool
+        // shrinks: (0.85 x 8192 - 5366) MiB over 57344 B/token, 256-aligned.
+        assert!(p.argv.windows(2).any(|w| w == ["-np", "8"]), "{:?}", p.argv);
+        assert!(
+            p.argv.windows(2).any(|w| w == ["--ctx-size", "29184"]),
+            "{:?}",
+            p.argv
+        );
+        assert!(
+            p.warnings
+                .iter()
+                .any(|w| w.contains("unified KV pool fit: ctx 65536 -> 29184")
+                    && w.contains("collapse decode")
+                    && w.contains("pin ctx to force host relocation")),
+            "{:?}",
+            p.warnings
+        );
+        // f16 stays pinned - the shrink, not a grade demotion, bought fit.
+        assert!(!p.argv.contains(&"--cache-type-k".to_string()));
+
+        // Weights so close to the card that even the 4096 ctx floor
+        // cannot host the pool: the shape is kept and the warning names
+        // the real levers instead of pretending the fit is fine.
+        let inp_heavy = ProfileInput {
+            model_bytes: 6_800 * MIB,
+            ..inp.clone()
+        };
+        let p2 = compile(&inp_heavy, &TuningOverrides::default()).unwrap();
+        assert!(
+            p2.argv.windows(2).any(|w| w == ["--ctx-size", "65536"]),
+            "{:?}",
+            p2.argv
+        );
+        assert!(
+            p2.warnings.iter().any(|w| w.contains(
+                "unified KV pool cannot fit the 8192 MiB VRAM even at the ctx floor 4096: \
+                 the overflow relocates to host and decode will slow"
+            ) && w.contains("blazar fit")),
+            "{:?}",
+            p2.warnings
+        );
+        assert!(
+            !p2.warnings
+                .iter()
+                .any(|w| w.contains("unified KV pool fit:")),
+            "{:?}",
+            p2.warnings
+        );
+
+        // A pinned ctx is sovereign: it is never silently shrunk, so the
+        // same overflow is a refusal that names its levers instead.
+        let pinned = TuningOverrides {
+            ctx: Some(65_536),
+            ..TuningOverrides::default()
+        };
+        let refused = compile(&inp, &pinned).expect_err("pinned ctx must refuse, not shrink");
+        assert!(
+            refused.contains("pinned num_ctx 65536 cannot fit the GPU"),
+            "{refused}"
+        );
+    }
+
+    #[test]
     fn unit__deterministic__pins_slots_one_llama_lane() {
         let g = meta();
         let hw = gpu_hw(24_000, 64_000, 8); // auto would pick np 2 (train cap)
         let cfg = Config {
             deterministic: true,
-            ..Config::default()
+            ..capacity_cfg()
         };
         let p = compile(
             &input(&g, &hw, &cfg, &ALL_FLAGS),
@@ -16028,7 +16336,7 @@ mod tests {
         let cfg_pin = Config {
             deterministic: true,
             slots: 3,
-            ..Config::default()
+            ..capacity_cfg()
         };
         let p2 = compile(
             &input(&g, &hw, &cfg_pin, &ALL_FLAGS),
@@ -16060,7 +16368,7 @@ mod tests {
         let cfg1 = Config {
             deterministic: true,
             slots: 1,
-            ..Config::default()
+            ..capacity_cfg()
         };
         let p4 = compile(
             &input(&g, &hw, &cfg1, &ALL_FLAGS),
@@ -17331,7 +17639,7 @@ mod tests {
     #[test]
     fn unit__auto_slots__vulkan_class_with_projector_caps_conservatively() {
         let g = meta();
-        let cfg = Config::default();
+        let cfg = capacity_cfg();
         // Mixed census - integrated iGPU alongside the discrete card -
         // is the vulkan-class signature (a CUDA census lists CUDA
         // devices only). 5900 MiB vram: headroom 688 MiB admits exactly
@@ -17409,7 +17717,7 @@ mod tests {
         // (measured live: scoped census spawned np4/65536 and rode the
         // VRAM cliff that the mixed-census cap was built to avoid).
         let g = meta();
-        let cfg = Config::default();
+        let cfg = capacity_cfg();
         let mixed_census = vec![
             GpuInfo {
                 name: "iGPU".into(),
@@ -17455,7 +17763,7 @@ mod tests {
         // full ctx, but the halved ctx earns capacity - 4x4096 wins.
         let cfg_tight = Config {
             cache_ram_mb: 1024,
-            ..Config::default()
+            ..capacity_cfg()
         };
         let p = compile(
             &input(&g, &hw, &cfg_tight, &ALL_FLAGS),
@@ -17496,7 +17804,7 @@ mod tests {
         // Default ctx already at the floor: nothing to divide.
         let cfg_floor = Config {
             default_ctx: 4_096,
-            ..Config::default()
+            ..capacity_cfg()
         };
         let p4 = compile(
             &input(&g, &hw, &cfg_floor, &ALL_FLAGS),
@@ -17512,7 +17820,7 @@ mod tests {
         // ctx, no autofit trade.
         let cfg_shallow = Config {
             default_ctx: 8_192,
-            ..Config::default()
+            ..capacity_cfg()
         };
         let p5 = compile(
             &input(&g, &hw, &cfg_shallow, &ALL_FLAGS),

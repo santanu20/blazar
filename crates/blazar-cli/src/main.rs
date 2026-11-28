@@ -54,7 +54,6 @@ struct Cli {
     /// When to emit ANSI accents: `auto` colors only interactive
     /// terminals (honoring `NO_COLOR` and `TERM=dumb`), `always` forces
     /// color on, `never` forces plain bytes for scripted consumption
-    /// [default: auto]
     #[arg(long, value_enum, default_value_t = ColorWhen::Auto, global = true)]
     color: ColorWhen,
 }
@@ -602,8 +601,25 @@ enum Cmd {
             value_parser = clap::builder::NonEmptyStringValueParser::new()
         )]
         quant: Option<String>,
+        /// Show the full quant list in the QUANTS column (no `+N`
+        /// collapse) - the table's default caps at 3 tokens.
+        #[arg(long)]
+        full: bool,
+        /// Max rows to fetch and show (1..=100; out-of-range values
+        /// clamp with a notice on stderr). Default 20.
+        #[arg(long, value_name = "N", default_value_t = 20)]
+        limit: u32,
+        /// Repo detail card instead of a search: every weight file with
+        /// its quant, size and license/context header. Accepts
+        /// `OWNER/REPO`, `OWNER/REPO:QUANT` (rows filtered to that
+        /// quant family) and catalog short names (resolved, with the
+        /// resolved id shown). `--quant` filters card rows the same
+        /// way; `--full`/`--limit`/`--format` apply to searches only.
+        #[arg(long, value_name = "REPO", conflicts_with = "query")]
+        repo: Option<String>,
         /// One JSON object per row (JSONL, like `doctor --json`) for
-        /// scripting; suppresses the table, footers and hints.
+        /// scripting; suppresses the table, footers and hints. With
+        /// `--repo`, a single object with a `files` array instead.
         #[arg(long)]
         json: bool,
     },
@@ -2752,8 +2768,25 @@ blazar mmproj <model> <mmproj.gguf path>"
             query,
             format,
             quant,
+            full,
+            limit,
+            repo,
             json,
-        } => search(&query.join(" "), &format, quant.as_deref(), json).await,
+        } => {
+            if let Some(repo) = repo.as_deref() {
+                search_repo_detail(repo, quant.as_deref(), json).await
+            } else {
+                search(
+                    &query.join(" "),
+                    &format,
+                    quant.as_deref(),
+                    full,
+                    limit,
+                    json,
+                )
+                .await
+            }
+        }
         Cmd::Fit { target, json } => fit(&target, json).await,
         Cmd::Storage { json } => storage_cmd(json).await,
         Cmd::Connect {
@@ -14483,6 +14516,7 @@ fn canonical_plan_for(
         hardware,
         config_ctx: overlay.ctx.unwrap_or(cfg.default_ctx),
         config_slots: overlay.slots.unwrap_or(cfg.slots),
+        slots_policy: cfg.slots_policy,
         spec_mode: spec_mode.as_str(),
         cache_type: cache_type.as_str(),
         has_bench_receipt,
@@ -18327,6 +18361,32 @@ fn render_explain_card(v: &serde_json::Value) -> String {
         "in_flight",
         sl["live_in_flight"].as_i64().unwrap_or(0).to_string(),
     );
+    let raced: &[serde_json::Value] = sl["receipt"].as_array().map_or(&[], |rows| rows.as_slice());
+    if raced.is_empty() {
+        line(
+            &mut s,
+            "receipt",
+            "none - `blazar tune <model> --slots N` races one on this hardware".into(),
+        );
+    }
+    for r in raced {
+        let here = r["hw_match"].as_bool().unwrap_or(false);
+        line(
+            &mut s,
+            "receipt",
+            format!(
+                "{} streams -> {} slots: {:.0} tok/s aggregate ({})",
+                r["clients"],
+                r["slots"],
+                r["agg_tok_per_s"].as_f64().unwrap_or(0.0),
+                if here {
+                    "raced on this hardware"
+                } else {
+                    "raced on other hardware - does not steer growth here"
+                }
+            ),
+        );
+    }
     line(
         &mut s,
         "adaptive",
@@ -22111,7 +22171,7 @@ aborts on this family. Profile pins for it would measure nothing",
         // heavier fixed footprint than llama-server (Blazar's own dense
         // budget is 1750 MiB dynamic reserve + 256 MiB min-KV), so this
         // lane guards with the larger headroom.
-        tune_probe_vram_preflight(&row, 1, SGLANG_CHILD_HEADROOM_MIB)
+        tune_probe_vram_preflight(&row, 1, SGLANG_CHILD_HEADROOM_MIB, None)
             .map_err(|e| anyhow!("tune pre-flight: {e}"))?;
         return sglang_spec_race_lane(&d, &store, model, &row, slo_ms);
     }
@@ -22121,7 +22181,7 @@ aborts on this family. Profile pins for it would measure nothing",
     // later with no hint of why). Receipt-display flags (--ctx/--spec
     // alone) spawn nothing and skip the guard.
     if search || slots.is_some() || ngram || race || load || replicas || cache_reuse || moe_cache {
-        tune_probe_vram_preflight(&row, 1, TUNE_CHILD_HEADROOM_MIB)
+        tune_probe_vram_preflight(&row, 1, TUNE_CHILD_HEADROOM_MIB, tune_probe_ctx(&row))
             .map_err(|e| anyhow!("tune pre-flight: {e}"))?;
     }
     let mut cfg = config()?;
@@ -22259,48 +22319,95 @@ aborts on this family. Profile pins for it would measure nothing",
     if let Some(clients) = slots {
         // Live-concurrency slots axis: spawn real children per -np and
         // measure aggregate throughput under `clients` parallel streams.
-        let profile = store2
-            .get_profile(model, &engine_row.tag)?
-            .ok_or_else(|| anyhow!("no profile yet - run `blazar tune {model} --search` first"))?;
-        let argv: Vec<String> = serde_json::from_str::<serde_json::Value>(&profile.args_json)?
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let candidates = [1, 2, 4, 8];
+        // The base argv is the spawn the daemon would make: a stored
+        // profile when a tune adopted one, else the planner's own plan -
+        // racing slots must not require a grid search first.
+        let argv: Vec<String> = match store2.get_profile(model, &engine_row.tag)? {
+            Some(profile) => serde_json::from_str::<serde_json::Value>(&profile.args_json)?
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            None => {
+                blazar_core::profile::compile(
+                    &input,
+                    &blazar_core::profile::TuningOverrides::default(),
+                )
+                .map_err(|e| anyhow!("{e:#}"))?
+                .argv
+            }
+        };
+        // Candidates double from one slot up to both the stream count
+        // (more slots than streams measures nothing) and the per-slot
+        // ctx floor - the planner's own autofit never goes below it.
+        let ctx_total = argv
+            .windows(2)
+            .find(|w| w[0] == "--ctx-size" || w[0] == "-c")
+            .and_then(|w| w[1].parse::<u32>().ok())
+            .unwrap_or(cfg.default_ctx)
+            .max(1);
+        let candidates = slot_candidates(ctx_total, clients);
         println!(
-            "slots search: {clients} concurrent clients against -np {candidates:?} (live servers, ~1 min) ..."
+            "slots search: {clients} concurrent clients against -np {candidates:?} at ctx {ctx_total} (live servers, ~1 min) ..."
         );
         let rows = tuner.slots_search(&argv, clients, &candidates, 1)?;
         println!("{:<8} {:>14}", "-np", "agg tok/s");
         for (np, tps) in &rows {
             println!("{np:<8} {tps:>14.1}");
         }
-        let (best_np, best_tps) = rows
-            .iter()
-            .fold((0u32, 0.0), |acc, r| if r.1 > acc.1 { *r } else { acc });
-        let second = rows
-            .iter()
-            .filter(|r| r.0 != best_np)
-            .map(|r| r.1)
-            .fold(0.0_f64, f64::max);
-        if best_tps > second * 1.05 {
-            // Adopt: meaningful winner (>5% over the runner-up).
-            let mut cfg2 = config()?;
-            cfg2.slots = best_np;
-            blazar_core::persist_config(&d.config_file(), &cfg2.to_toml()?)?;
-            adopted_any = true;
+        // Rank by measured aggregate. A race inside the 5% noise band
+        // is a tie, and a tie keeps the SMALLER shape (idle slots buy
+        // nothing) - the receipt records the shape that stands.
+        let mut ranked = rows.clone();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let (best_np, best_tps) = ranked[0];
+        let second = ranked.get(1).map_or(0.0, |r| r.1);
+        let clear_win = best_tps > second * 1.05;
+        let (stands_np, stands_tps) = if clear_win {
+            (best_np, best_tps)
+        } else {
+            ranked[..2]
+                .iter()
+                .copied()
+                .min_by_key(|r| r.0)
+                .unwrap_or((best_np, best_tps))
+        };
+        // The race is evidence for exactly this machine. A receipt
+        // without a hardware axis could steer another box's growth, so
+        // an unreadable fingerprint records nothing.
+        let Some(fingerprint) =
+            blazar_core::store::EvidenceAxes::hw_fingerprint_from_manifest(&engine_row.manifest)
+        else {
+            anyhow::bail!(
+                "slots raced but the engine manifest carries no hardware fingerprint - nothing recorded; re-run after `blazar engine doctor`"
+            );
+        };
+        store2.put_shape_receipt(&blazar_core::store::ShapeReceiptRow {
+            model: model.to_string(),
+            engine_tag: engine_row.tag.clone(),
+            hw_fingerprint: fingerprint.clone(),
+            clients: i64::from(clients),
+            slots: i64::from(stands_np),
+            agg_tok_per_s: stands_tps,
+            per_stream_tok_per_s: stands_tps / f64::from(clients.max(1)),
+            ctx: i64::from(ctx_total),
+            measured_at: blazar_core::store::unix_now(),
+        })?;
+        if second <= 0.0 {
             println!(
-                "adopted slots = {best_np} ({best_tps:.1} tok/s, +{:.0}% over runner-up)",
+                "receipt saved: {clients} streams -> {stands_np} slots ({stands_tps:.1} tok/s, the only shape raced) on {fingerprint}"
+            );
+        } else if clear_win {
+            println!(
+                "receipt saved: {clients} streams -> {stands_np} slots ({stands_tps:.1} tok/s, +{:.0}% over the runner-up) on {fingerprint} - adaptive slots grow straight to it when {clients} streams queue on this hardware",
                 (best_tps / second - 1.0) * 100.0
             );
         } else {
             println!(
-                "no clear winner (best {best_tps:.1} vs {second:.1}) - slots stays {}; single-slot avoids ctx splitting",
-                cfg.slots
+                "receipt saved: {clients} streams -> {stands_np} slots ({stands_tps:.1} vs {best_tps:.1} tok/s at -np {best_np} - within noise, so the smaller shape stands) on {fingerprint}"
             );
         }
     }
@@ -22740,7 +22847,7 @@ aborts on this family. Profile pins for it would measure nothing",
             // that specific floor here, freshly measured at this point
             // in the run (earlier probes ran and exited since the entry
             // pre-flight).
-            tune_probe_vram_preflight(&row, 2, TUNE_CHILD_HEADROOM_MIB)
+            tune_probe_vram_preflight(&row, 2, TUNE_CHILD_HEADROOM_MIB, tune_probe_ctx(&row))
                 .map_err(|e| anyhow!("tune pre-flight: {e}"))?;
             let probe = tuner.replica_search(&base.argv, 1)?;
             let ratio = probe.r2_tps / probe.r1_tps.max(1e-6);
@@ -23280,6 +23387,58 @@ const TUNE_CHILD_HEADROOM_MIB: u64 = 1536;
 /// - rounded to 2 GiB for the race pre-flight.
 const SGLANG_CHILD_HEADROOM_MIB: u64 = 2048;
 
+/// Per-child overhead the tune pre-flight charges. A GGUF probe is
+/// budgeted with the planner's own terms - KV at the probe's context
+/// plus the fixed spawn overhead - so the pre-flight refuses exactly
+/// when the spawn it mirrors would not fit; anything else (safetensors
+/// dir, unreadable header, unknown context) keeps the static allowance
+/// its lane passed. Live receipt 2026-11-28: the flat 1536 MiB refused
+/// a 9B probe by 59 MiB on a card where the real child settles ~700 MiB
+/// over its weights.
+fn tune_child_headroom_mib(
+    row: &blazar_core::ModelRow,
+    lane_headroom_mib: u64,
+    probe_ctx: Option<u32>,
+) -> u64 {
+    let Some(ctx) = probe_ctx else {
+        return lane_headroom_mib;
+    };
+    if std::path::Path::new(&row.path).is_dir() {
+        return lane_headroom_mib;
+    }
+    let Ok(meta) = blazar_runtime::supervisor::read_model_meta(
+        &row.path,
+        blazar_core::engine_kind::EngineKind::LlamaCpp,
+    ) else {
+        return lane_headroom_mib;
+    };
+    let derived = match meta.borrow_meta() {
+        blazar_core::ModelMeta::Gguf(gguf) => {
+            blazar_core::profile::resident_overhead_bytes(gguf, ctx)
+        }
+        _ => None,
+    };
+    headroom_from_overhead(derived, lane_headroom_mib)
+}
+
+/// The derived allowance in MiB, or the lane's static one when the
+/// header could not size the KV pool.
+fn headroom_from_overhead(derived_bytes: Option<u64>, lane_headroom_mib: u64) -> u64 {
+    derived_bytes.map_or(lane_headroom_mib, |bytes| (bytes / (1024 * 1024)).max(1))
+}
+
+/// Context the tune probes run at: the model's pinned ctx, else the
+/// configured default; `None` when the config cannot be read.
+fn tune_probe_ctx(row: &blazar_core::ModelRow) -> Option<u32> {
+    let cfg = config().ok()?;
+    Some(
+        cfg.model_overrides
+            .get(&row.name)
+            .and_then(|overlay| overlay.ctx)
+            .unwrap_or(cfg.default_ctx),
+    )
+}
+
 /// Guard math for the tune live probes: do `children` co-resident loads
 /// of `weights_bytes` fit `free_mib` of measured VRAM? Same contract as
 /// [`gate_bench_fits`] above - `None` (no measurable GPU) never refuses,
@@ -23326,9 +23485,9 @@ fn tune_probe_vram_teaching(
     };
     Some(format!(
         "tune probe cannot fit: {model} spawns {copies} x (~{:.1} GiB weights + ~{headroom_mib} MiB \
-         overhead) = ~{need} MiB, but only {free} MiB VRAM is free - a resident model holds \
-         the card. Free it (`blazar ps` lists holders; `blazar stop` or wait for the idle \
-         evict), then re-run",
+         overhead) = ~{need} MiB, but only {free} MiB VRAM is free - something else holds \
+         the card (`blazar ps` lists blazar's holders - `blazar stop <model>` or the idle \
+         evict frees those; other processes show in nvidia-smi), then re-run",
         gib(weights_bytes),
     ))
 }
@@ -23347,11 +23506,17 @@ fn tune_probe_vram_teaching(
 /// file for GGUF models and from the store's shard-size total for
 /// safetensors dirs (a dir's own metadata is useless); unknown size
 /// fails open - the probe owns that error.
+///
+/// `probe_ctx` lets a GGUF probe be budgeted with the planner's own
+/// terms instead of the lane's static allowance (see
+/// [`tune_child_headroom_mib`]); `None` keeps the static one.
 fn tune_probe_vram_preflight(
     row: &blazar_core::ModelRow,
     children: u64,
     headroom_mib: u64,
+    probe_ctx: Option<u32>,
 ) -> Result<(), String> {
+    let headroom_mib = tune_child_headroom_mib(row, headroom_mib, probe_ctx);
     let weights_bytes = if std::path::Path::new(&row.path).is_dir() {
         u64::try_from(row.bytes.max(0)).unwrap_or(0)
     } else {
@@ -27680,7 +27845,14 @@ fn human_count(n: u64) -> String {
 }
 
 #[allow(clippy::too_many_lines)] // result table renderer: header, rows, footer
-async fn search(query: &str, format: &str, quant: Option<&str>, json: bool) -> Result<()> {
+async fn search(
+    query: &str,
+    format: &str,
+    quant: Option<&str>,
+    full: bool,
+    limit: u32,
+    json: bool,
+) -> Result<()> {
     // Table-only cap on the ARCH column: long architecture ids
     // (xlm-roberta, nomic_bert) once bled into CTX under a fixed width;
     // 18 keeps every known arch whole and ellipsizes runaways.
@@ -27707,7 +27879,15 @@ async fn search(query: &str, format: &str, quant: Option<&str>, json: bool) -> R
     }
     let token = std::env::var("HF_TOKEN").ok();
     let client = blazar_runtime::hf::HfClient::new(token)?;
-    let mut results = client.search(&query, format, 20).await?;
+    // Clamp once at the CLI edge with a notice - a silent 500 -> 100
+    // would be a hidden behavior change to a scripted caller.
+    let limit = if (1..=100).contains(&limit) {
+        limit
+    } else {
+        eprintln!("# limit {limit} out of range 1..=100 - clamped");
+        limit.clamp(1, 100)
+    };
+    let mut results = client.search(&query, format, limit).await?;
     if !filters.is_empty() {
         let candidates = results.len();
         results.retain(|r| quant_filter_matches(&entry_quants(r), &filters));
@@ -27776,19 +27956,24 @@ async fn search(query: &str, format: &str, quant: Option<&str>, json: bool) -> R
     // pull discriminator - fully visible; column widths adapt inside
     // render_table.
     let cap = 64usize;
-    let human_ctx = |c: u64| {
-        if c >= 1024 * 1024 {
-            format!("{}M", c / (1024 * 1024))
-        } else if c >= 1024 {
-            format!("{}k", c / 1024)
-        } else {
-            c.to_string()
-        }
-    };
     let mut table: Vec<Vec<String>> = Vec::new();
     for r in results {
         let id = truncate_repo_id(&r.id, cap);
         let arch = entry_arch(&r).map_or_else(|| "-".to_string(), |a| trunc_ellipsis(&a, ARCH_CAP));
+        // Filter mode renders WHAT matched, not the collapsed head: the
+        // user asked `--quant q3` to find q3 variants, so hiding which
+        // ones a repo carries defeats the filter. Uncapped - matched
+        // families are short by nature (`q3_k_s` not 24 tokens).
+        let quants = if filters.is_empty() {
+            collapse_tokens(&entry_quants(&r), full)
+        } else {
+            let matched = matched_quant_tokens(&entry_quants(&r), &filters);
+            if matched.is_empty() {
+                "-".to_string()
+            } else {
+                matched.join(",")
+            }
+        };
         table.push(vec![
             id,
             human_count(r.downloads.unwrap_or(0)),
@@ -27803,7 +27988,7 @@ async fn search(query: &str, format: &str, quant: Option<&str>, json: bool) -> R
                 .as_ref()
                 .and_then(|g| g.context_length)
                 .map_or_else(|| "-".to_string(), human_ctx),
-            collapse_tokens(&entry_quants(&r)),
+            quants,
         ]);
     }
     print!(
@@ -27840,6 +28025,276 @@ async fn search(query: &str, format: &str, quant: Option<&str>, json: bool) -> R
             "\n# pull one: blazar pull <REPO>   (GGUF/safetensors/MLX dirs serve via their lanes)"
         ),
     }
+    // Depth teach: the table's QUANTS column collapses; the repo card
+    // and the fit preview are where the per-file sizes live.
+    println!("# all quants + sizes: blazar search --repo <REPO> (fit preview: blazar fit <REPO>)");
+    Ok(())
+}
+
+/// CTX cell / card line: `1048576` -> `1M`, `32768` -> `32k`, bare
+/// below 1024. Shared by the search table and the `--repo` card.
+fn human_ctx(c: u64) -> String {
+    if c >= 1024 * 1024 {
+        format!("{}M", c / (1024 * 1024))
+    } else if c >= 1024 {
+        format!("{}k", c / 1024)
+    } else {
+        c.to_string()
+    }
+}
+
+/// `blazar search --repo OWNER/NAME[:quant]` - the depth view behind the
+/// search table: one request to the single-repo endpoint (blobs=true,
+/// the same call `pull` trusts) yields the card header (downloads,
+/// likes, format, arch, ctx, licence, last push, stored bytes) plus one
+/// row per weight file with its quant and exact size. Catalog short
+/// names resolve through the same parser `pull` uses, and the resolved
+/// id is shown so the card never masquerades as a different repo than
+/// the user typed.
+async fn search_repo_detail(target: &str, quant: Option<&str>, json: bool) -> Result<()> {
+    let parsed = blazar_runtime::hf::parse_pull_target(target)?;
+    // Filter set: the `REPO:QUANT` slot and `--quant` both narrow the
+    // card's file rows (OR-merged, like search's filters).
+    let mut filters: Vec<String> = parsed
+        .quant
+        .map(|q| q.to_ascii_lowercase())
+        .into_iter()
+        .collect();
+    if let Some(raw) = quant {
+        for f in parse_quant_filters(raw) {
+            if !filters.contains(&f) {
+                filters.push(f);
+            }
+        }
+    }
+    if !filters.is_empty() {
+        eprintln!(
+            "# quant filter: {} (card rows filtered to the matching files)",
+            filters.join(", ")
+        );
+    }
+    let token = std::env::var("HF_TOKEN").ok();
+    let client = blazar_runtime::hf::HfClient::new(token)?;
+    let mut info = client.model_info(&parsed.repo).await?;
+    // Size completion: the models endpoint lists every file but only
+    // LFS blobs carry sizes. When a WEIGHT file lacks one (index lag on
+    // freshly pushed repos), the tree API's expand=true walk fills them
+    // in - same fallback shape revision pulls use. Fired only on the
+    // miss; READMEs without sizes never trigger it.
+    let is_weight_file = |name: &str| {
+        let lower = name.to_ascii_lowercase();
+        [".gguf", ".safetensors", ".npz", ".bin"]
+            .iter()
+            .any(|e| lower.ends_with(e))
+    };
+    let sibling_size =
+        |s: &blazar_runtime::hf::HfSibling| s.lfs.as_ref().and_then(|l| l.size).or(s.size);
+    let missing_size = info
+        .siblings
+        .iter()
+        .any(|s| is_weight_file(&s.rfilename) && sibling_size(s).is_none());
+    if missing_size {
+        if let Ok(tree) = client.list_tree(&parsed.repo, "", true).await {
+            let mapped: Vec<_> = tree.into_iter().filter_map(|e| e.as_sibling()).collect();
+            if !mapped.is_empty() {
+                info.siblings = mapped;
+            }
+        }
+    }
+    // Rows: one per weight file, quant from the shared grammar (GGUF
+    // files only - safetensors/mlx shards show `-`), size from the LFS
+    // blob. mmproj projectors are weight payload too (multimodal pulls
+    // fetch them), so they stay listed with quant `-`.
+    let mut rows: Vec<(Option<String>, Option<u64>, String)> = Vec::new();
+    for s in &info.siblings {
+        if !is_weight_file(&s.rfilename) {
+            continue;
+        }
+        // quant_tokens is the .gguf-gated grammar (dedup is irrelevant
+        // for a single name); reuse beats re-deriving the rules here.
+        let q = blazar_runtime::hf::quant_tokens([s.rfilename.as_str()])
+            .into_iter()
+            .next();
+        if !filters.is_empty()
+            && !q
+                .as_deref()
+                .is_some_and(|q| quant_token_matches(q, &filters))
+        {
+            continue;
+        }
+        rows.push((q, sibling_size(s), s.rfilename.clone()));
+    }
+    // Grouped scan order: quant first (every Q3 variant adjacent),
+    // unquantized payload (mmproj, safetensors shards) last.
+    rows.sort_by(|a, b| match (a.0.as_deref(), b.0.as_deref()) {
+        (Some(x), Some(y)) => x.cmp(y).then_with(|| a.2.cmp(&b.2)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.2.cmp(&b.2),
+    });
+    let arch = info
+        .gguf
+        .as_ref()
+        .and_then(|g| g.architecture.clone())
+        .or_else(|| {
+            info.config
+                .as_ref()
+                .and_then(blazar_runtime::hf::HfConfigSummary::arch_hint)
+        });
+    let ctx = info.gguf.as_ref().and_then(|g| g.context_length);
+    let license = info
+        .card_data
+        .as_ref()
+        .and_then(|card| card.license.clone());
+    let format = format_of_repo(&info.id, &info.tags, &info.siblings);
+    if json {
+        // Single object with a files array (jq '.files[]' drills in);
+        // fields mirror the search JSONL shapes where they overlap.
+        let resolved_from = if target.trim() == parsed.repo {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::String(target.trim().to_string())
+        };
+        let files: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|(q, bytes, file)| {
+                serde_json::json!({
+                    "quant": q
+                        .as_deref()
+                        .map(|q| serde_json::Value::String(q.to_string()))
+                        .unwrap_or(serde_json::Value::Null),
+                    "file": file,
+                    "size_bytes": bytes.map_or(serde_json::Value::Null, serde_json::Value::from),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "repo": info.id,
+                "resolved_from": resolved_from,
+                "downloads": info.downloads.unwrap_or(0),
+                "likes": info.likes.unwrap_or(0),
+                "format": match format.as_str() {
+                    "?" => serde_json::Value::Null,
+                    f => serde_json::Value::String(f.to_string()),
+                },
+                "arch": arch
+                    .as_deref()
+                    .map(|a| serde_json::Value::String(a.to_string()))
+                    .unwrap_or(serde_json::Value::Null),
+                "ctx": ctx,
+                "license": license
+                    .as_deref()
+                    .map(|l| serde_json::Value::String(l.to_string()))
+                    .unwrap_or(serde_json::Value::Null),
+                "last_modified": info.last_modified
+                    .as_deref()
+                    .map(|m| serde_json::Value::String(m.to_string()))
+                    .unwrap_or(serde_json::Value::Null),
+                "used_storage_bytes": info.used_storage
+                    .map(serde_json::Value::from)
+                    .unwrap_or(serde_json::Value::Null),
+                "files": files,
+            })
+        );
+        return Ok(());
+    }
+    // Header: repo identity line, stats line, storage line - compact
+    // labelled card, every missing fact drops its segment (never a
+    // dangling `-` in prose).
+    println!("{}", info.id);
+    if target.trim() != parsed.repo {
+        println!("  resolved from catalog name: {}", target.trim());
+    }
+    let identity = [
+        (!format.eq("?")).then(|| format!("format {format}")),
+        arch.as_deref().map(|a| format!("arch {a}")),
+        ctx.map(|c| format!("ctx {}", human_ctx(c))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("  ·  ");
+    if !identity.is_empty() {
+        println!("  {identity}");
+    }
+    let stats = [
+        Some(format!(
+            "downloads {}",
+            human_count(info.downloads.unwrap_or(0))
+        )),
+        Some(format!("likes {}", human_count(info.likes.unwrap_or(0)))),
+        license.as_deref().map(|l| format!("license {l}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("  ·  ");
+    if !stats.is_empty() {
+        println!("  {stats}");
+    }
+    let storage = [
+        info.last_modified
+            .as_deref()
+            .and_then(|m| m.split('T').next())
+            .map(|d| format!("last push {d}")),
+        info.used_storage.map(|b| {
+            format!(
+                "stored {} (all revisions)",
+                humansize(i64::try_from(b).unwrap_or(i64::MAX))
+            )
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("  ·  ");
+    if !storage.is_empty() {
+        println!("  {storage}");
+    }
+    println!();
+    if rows.is_empty() {
+        if filters.is_empty() {
+            println!("no weight files (gguf/safetensors/mlx) in this repo");
+        } else {
+            println!(
+                "no files match quant(s) {} in this repo",
+                filters.join(", ")
+            );
+        }
+    } else {
+        let table: Vec<Vec<String>> = rows
+            .iter()
+            .map(|(q, bytes, file)| {
+                vec![
+                    q.clone().unwrap_or_else(|| "-".to_string()),
+                    bytes.map_or_else(
+                        || "-".to_string(),
+                        |b| humansize(i64::try_from(b).unwrap_or(i64::MAX)),
+                    ),
+                    file.clone(),
+                ]
+            })
+            .collect();
+        print!("{}", render_table(&["QUANT", "SIZE", "FILE"], &table, &[1]));
+    }
+    let any_quant = rows.iter().any(|(q, _, _)| q.is_some());
+    if any_quant {
+        println!(
+            "\n# pull one: blazar pull {}[:quant]   (quant from the rows above; safetensors repos pull whole)",
+            info.id
+        );
+    } else {
+        println!(
+            "\n# pull whole repo (no per-file quants): blazar pull {}",
+            info.id
+        );
+    }
+    println!(
+        "# fit preview (VRAM/RAM split per quant): blazar fit {}",
+        info.id
+    );
     Ok(())
 }
 
@@ -27874,21 +28329,7 @@ fn parse_quant_filters(raw: &str) -> Vec<String> {
 /// i-quant twin is folded in only for `q`-filters - `q4` also covers
 /// `iq4_xs`, but `iq4` never matches plain `q4_k_m`.
 fn quant_filter_matches(tokens: &[String], filters: &[String]) -> bool {
-    let hit = |tok: &str, f: &str| {
-        tok.strip_prefix(f)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
-    };
-    tokens.iter().any(|t| {
-        let t = t.to_ascii_lowercase();
-        filters.iter().any(|raw| {
-            let f = raw.to_ascii_lowercase();
-            hit(&t, &f)
-                || (!f.starts_with('i')
-                    && t.strip_prefix("iq")
-                        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
-                        .is_some_and(|rest| hit(&format!("q{rest}"), &f)))
-        })
-    })
+    tokens.iter().any(|t| quant_token_matches(t, filters))
 }
 
 /// Split a text query into (query, quant filters): bare tokens that ARE
@@ -27943,18 +28384,29 @@ fn format_of(tags: &[String]) -> String {
 /// Untagged repos (live: `ComfyUI` `diffusion-single-file` mirrors carry
 /// no format tag at all) fall back to their sibling file extensions.
 fn format_of_entry(r: &blazar_runtime::hf::SearchEntry) -> String {
-    let model = r.id.rsplit('/').next().unwrap_or(&r.id);
+    format_of_repo(&r.id, &r.tags, &r.siblings)
+}
+
+/// FORMAT for one repo from its id, tags and file list - the shape both
+/// search rows and the `--repo` detail card share (search rows read the
+/// Hub search expansion; the card reads the single-repo endpoint).
+fn format_of_repo(
+    repo_id: &str,
+    tags: &[String],
+    siblings: &[blazar_runtime::hf::HfSibling],
+) -> String {
+    let model = repo_id.rsplit('/').next().unwrap_or(repo_id);
     if model
         .split(['-', '.', '_'])
         .any(|seg| seg.eq_ignore_ascii_case("mlx"))
     {
         return "mlx".to_string();
     }
-    let tagged = format_of(&r.tags);
+    let tagged = format_of(tags);
     if tagged != "?" {
         return tagged;
     }
-    format_of_siblings(&r.siblings)
+    format_of_siblings(siblings)
 }
 
 /// FORMAT when tags carry none: first match over sibling extensions,
@@ -28057,22 +28509,130 @@ fn quant_markers(repo_id: &str) -> Vec<String> {
 }
 
 /// QUANTS cell: up to three tokens, then `+N` overflow; `-` when empty.
-fn collapse_tokens(tokens: &[String]) -> String {
+/// `full` shows every token (the `--full` flag) - the collapse is display
+/// dressing, never a data limit.
+fn collapse_tokens(tokens: &[String], full: bool) -> String {
     if tokens.is_empty() {
         "-".to_string()
-    } else if tokens.len() <= 3 {
+    } else if full || tokens.len() <= 3 {
         tokens.join(",")
     } else {
         format!("{},+{}", tokens[..3].join(","), tokens.len() - 3)
     }
 }
 
+/// The tokens that satisfy a quant filter, in their canonical case -
+/// powers the filter-mode QUANTS cell so a retained row shows WHICH
+/// variants matched. Same predicate as [`quant_filter_matches`]:
+/// exact token or family prefix, i-quant twins folded in for
+/// `q`-filters only.
+fn matched_quant_tokens(tokens: &[String], filters: &[String]) -> Vec<String> {
+    tokens
+        .iter()
+        .filter(|t| quant_token_matches(t, filters))
+        .cloned()
+        .collect()
+}
+
+/// Per-token half of the quant filter: true when this single quant
+/// satisfies any filter (exact or family prefix, iq-twin fold). Shared
+/// by row retention (`quant_filter_matches`) and the matched-list
+/// rendering so filter and display can never disagree.
+fn quant_token_matches(token: &str, filters: &[String]) -> bool {
+    let t = token.to_ascii_lowercase();
+    filters.iter().any(|raw| {
+        let f = raw.to_ascii_lowercase();
+        let hit = |tok: &str, f: &str| {
+            tok.strip_prefix(f)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
+        };
+        hit(&t, &f)
+            || (!f.starts_with('i')
+                && t.strip_prefix("iq")
+                    .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+                    .is_some_and(|rest| hit(&format!("q{rest}"), &f)))
+    })
+}
+
+/// A pulled model's store row, when `target` names one. The catalog is
+/// not the list of what this machine can fit: a hand-pulled repo has a
+/// store row and no catalog entry, and the bytes on disk are a
+/// measurement where the Hub only predicts.
+fn fit_store_row(target: &str) -> Option<blazar_core::store::ModelRow> {
+    let store = Store::open(&dirs()).ok()?;
+    blazar_core::store::row_or_warn("models.fit", store.get_model(target)).flatten()
+}
+
+/// The Hub file name of a pulled row (its path may sit in a store
+/// subdirectory the repo listing does not repeat).
+fn pulled_file_name(row: &blazar_core::store::ModelRow) -> &str {
+    std::path::Path::new(&row.path)
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or(row.path.as_str())
+}
+
+/// The repo's file list with the pulled file's on-disk size in place of
+/// the Hub's prediction, and the pulled file appended when the repo no
+/// longer lists it (a renamed or hand-placed file still fits or not).
+fn fit_sibling_sizes(
+    siblings: &[blazar_runtime::hf::HfSibling],
+    pulled: &blazar_core::store::ModelRow,
+) -> Vec<blazar_runtime::hf::HfSibling> {
+    let pulled_file = pulled_file_name(pulled);
+    let on_disk = u64::try_from(pulled.bytes.max(0)).unwrap_or(0);
+    let mut out = siblings.to_vec();
+    if let Some(hit) = out.iter_mut().find(|s| {
+        std::path::Path::new(&s.rfilename)
+            .file_name()
+            .and_then(|f| f.to_str())
+            == Some(pulled_file)
+    }) {
+        hit.size = Some(on_disk);
+    } else {
+        out.push(blazar_runtime::hf::HfSibling {
+            rfilename: pulled_file.to_string(),
+            size: Some(on_disk),
+            lfs: None,
+        });
+    }
+    out
+}
+
+/// Slot counts a `blazar tune --slots` race tries: 1, 2, 4, ... up to
+/// both the stream count and the per-slot ctx floor.
+#[must_use]
+fn slot_candidates(ctx_total: u32, clients: u32) -> Vec<u32> {
+    let ceiling = (ctx_total / blazar_core::profile::AUTOFIT_CTX_FLOOR).clamp(1, clients.max(1));
+    let mut out = Vec::new();
+    let mut np = 1u32;
+    while np <= ceiling {
+        out.push(np);
+        np = np.saturating_mul(2);
+    }
+    out
+}
+
 async fn fit(target: &str, json: bool) -> Result<()> {
     use blazar_runtime::storage;
-    let parsed = blazar_runtime::parse_pull_target(target)?;
+    // A catalog short name or an owner/repo target. A name only the
+    // store knows resolves through its row: same table, sized from the
+    // repo the row was pulled from.
+    let (parsed, pulled) = match blazar_runtime::parse_pull_target(target) {
+        Ok(parsed) => (parsed, None),
+        Err(catalog_miss) => {
+            let row = fit_store_row(target).ok_or_else(|| anyhow!("{catalog_miss}"))?;
+            (
+                blazar_runtime::PullTarget {
+                    repo: row.repo.clone(),
+                    quant: None,
+                },
+                Some(row),
+            )
+        }
+    };
     let token = std::env::var("HF_TOKEN").ok();
     let client = blazar_runtime::hf::HfClient::new(token)?;
-    let info = client.model_info(&parsed.repo).await?;
     let cfg = config()?;
     // Local hardware: probe needs an engine; fall back to store manifest.
     let vram = {
@@ -28087,7 +28647,16 @@ async fn fit(target: &str, json: bool) -> Result<()> {
             })
     };
     let vram_bytes = blazar_core::Hardware::bytes(vram);
-    let rows = blazar_runtime::hf::fit_rows(&info.siblings, vram_bytes, cfg.default_ctx);
+    // Offline, a pulled model still gets its own row from the bytes on
+    // disk; only the other quants of the repo need the Hub.
+    let (siblings, hub_unreachable) = match (client.model_info(&parsed.repo).await, pulled.as_ref())
+    {
+        (Ok(info), Some(row)) => (fit_sibling_sizes(&info.siblings, row), None),
+        (Ok(info), None) => (info.siblings.clone(), None),
+        (Err(e), Some(row)) => (fit_sibling_sizes(&[], row), Some(format!("{e:#}"))),
+        (Err(e), None) => return Err(e),
+    };
+    let rows = blazar_runtime::hf::fit_rows(&siblings, vram_bytes, cfg.default_ctx);
     let models_path = dirs().models_dir();
     let disk_free = storage::disk_free_bytes(&models_path);
     if json {
@@ -28104,16 +28673,29 @@ async fn fit(target: &str, json: bool) -> Result<()> {
                 r.bytes + storage::REQUIRED_SLACK_BYTES,
                 disk_free,
             ));
-            v["evidence"] = serde_json::json!("predicted");
+            let measured = pulled.as_ref().is_some_and(|row| {
+                std::path::Path::new(&r.file)
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    == Some(pulled_file_name(row))
+            });
+            v["evidence"] = serde_json::json!(if measured { "measured" } else { "predicted" });
             println!("{v}");
         }
         return Ok(());
     }
+
     println!(
         "fit preview for {} (local VRAM: {}) - predicted, analytic estimates, not measured",
         parsed.repo,
         humansize(i64::try_from(vram_bytes).unwrap_or(i64::MAX))
     );
+    if let Some(row) = &pulled {
+        println!(
+            "# pulled here as {} - its SIZE is the file on disk (measured)",
+            row.name
+        );
+    }
     println!(
         "{:<10} {:>10} {:>8} {:>12} {:>12}  FILE",
         "QUANT", "SIZE", "FITS", "REC_CTX", "CTX@KV_Q8"
@@ -28155,6 +28737,11 @@ async fn fit(target: &str, json: bool) -> Result<()> {
             }
             None => println!("  available:        unknown ({})", models_path.display()),
         }
+    }
+    if let Some(reason) = hub_unreachable {
+        println!(
+            "\n# Hub unreachable ({reason}) - only the pulled file is shown, sized from disk; the repo's other quants need the network"
+        );
     }
     if rows.first().is_some_and(|r| r.quant == "safetensors") {
         println!(
@@ -31527,6 +32114,17 @@ mod tests {
     }
 
     #[test]
+    fn unit__headroom_from_overhead__derived_allowance_replaces_the_static_one() {
+        // The planner's terms win when the header sized the KV pool;
+        // the lane's static allowance stands in otherwise.
+        assert_eq!(headroom_from_overhead(Some(1_334_528_000), 1536), 1272);
+        assert_eq!(headroom_from_overhead(None, 1536), 1536);
+        assert_eq!(headroom_from_overhead(None, 2048), 2048);
+        // A sub-MiB derivation still charges one MiB, never zero.
+        assert_eq!(headroom_from_overhead(Some(512), 1536), 1);
+    }
+
+    #[test]
     fn unit__connect_builders__codex_and_continue_shapes() {
         let toml = codex_provider_block("http://localhost:11435");
         assert!(toml.contains("[model_providers.blazar]"));
@@ -32666,6 +33264,55 @@ mod tests {
         assert!(!quant_filter_matches(&[], &["q4".to_string()]));
     }
 
+    /// The filter-mode QUANTS cell shows exactly the variants that
+    /// matched, canonical case preserved - the cell and row retention
+    /// share one predicate, so they can never disagree.
+    #[test]
+    fn unit__matched_quant_tokens__matched_variants_only_canonical_case() {
+        let toks: Vec<String> = ["BF16", "Q3_K_S", "Q4_K_M", "IQ4_XS", "IQ3_XXS"]
+            .iter()
+            .map(|t| (*t).to_string())
+            .collect();
+        assert_eq!(
+            matched_quant_tokens(&toks, &["q3".to_string()]),
+            vec!["Q3_K_S".to_string(), "IQ3_XXS".to_string()],
+            "q3 family: plain and i-quant variants, original case"
+        );
+        assert_eq!(
+            matched_quant_tokens(&toks, &["q4_k_m".to_string()]),
+            vec!["Q4_K_M".to_string()],
+            "exact filter picks exactly that variant"
+        );
+        assert!(
+            matched_quant_tokens(&toks, &["q2".to_string()]).is_empty(),
+            "no matching variant yields an empty cell"
+        );
+    }
+
+    /// Prefix boundaries: a filter is a family prefix, not a substring -
+    /// `Q4K_M` (no underscore) and `Q40` stay out, and the iq-twin only
+    /// fires when the rest after `iq` starts with a digit.
+    #[test]
+    fn unit__quant_token_matches__prefix_boundary_and_twin_digit_gate() {
+        assert!(!quant_token_matches("Q4K_M", &["q4".to_string()]));
+        assert!(!quant_token_matches("Q40", &["q4".to_string()]));
+        assert!(quant_token_matches("IQ4_XS", &["q4".to_string()]));
+        assert!(!quant_token_matches("IQLORA", &["q4".to_string()]));
+        assert!(quant_token_matches("BF16", &["bf16".to_string()]));
+        assert!(quant_token_matches("Q4_0", &["Q4".to_string()]));
+    }
+
+    /// Shared CTX cell: binary k/M, bare below 1024.
+    #[test]
+    fn unit__human_ctx__binary_k_and_m_with_bare_small() {
+        assert_eq!(human_ctx(0), "0");
+        assert_eq!(human_ctx(999), "999");
+        assert_eq!(human_ctx(1024), "1k");
+        assert_eq!(human_ctx(32_768), "32k");
+        assert_eq!(human_ctx(1_048_576), "1M");
+        assert_eq!(human_ctx(4_000_000), "3M");
+    }
+
     #[test]
     fn unit__parse_quant_filters__comma_trim_case_dedupe() {
         assert_eq!(parse_quant_filters(" Q4, q5 ,q4 "), ["q4", "q5"]);
@@ -33586,12 +34233,78 @@ mod tests {
     }
 
     #[test]
-    fn unit__collapse_tokens__dash_three_and_overflow() {
-        assert_eq!(collapse_tokens(&[]), "-");
+    fn unit__collapse_tokens__dash_three_overflow_and_full() {
+        assert_eq!(collapse_tokens(&[], false), "-");
         let two: Vec<String> = vec!["AWQ".into(), "8BIT".into()];
-        assert_eq!(collapse_tokens(&two), "AWQ,8BIT");
+        assert_eq!(collapse_tokens(&two, false), "AWQ,8BIT");
         let four: Vec<String> = vec!["A".into(), "B".into(), "C".into(), "D".into()];
-        assert_eq!(collapse_tokens(&four), "A,B,C,+1");
+        assert_eq!(collapse_tokens(&four, false), "A,B,C,+1");
+        // --full disables the collapse entirely.
+        assert_eq!(collapse_tokens(&four, true), "A,B,C,D");
+    }
+
+    /// The race never tries more slots than streams, nor a per-slot ctx
+    /// below the planner's autofit floor.
+    #[test]
+    fn unit__slot_candidates__doubling_up_to_streams_and_the_ctx_floor() {
+        assert_eq!(slot_candidates(16_384, 4), vec![1, 2, 4]);
+        assert_eq!(slot_candidates(16_384, 8), vec![1, 2, 4]);
+        assert_eq!(slot_candidates(32_768, 8), vec![1, 2, 4, 8]);
+        assert_eq!(slot_candidates(65_536, 3), vec![1, 2]);
+        assert_eq!(slot_candidates(4_096, 1), vec![1]);
+    }
+
+    /// A pulled row sizes its own file from disk and survives the repo
+    /// renaming it; the other quants keep the Hub's predictions.
+    #[test]
+    fn unit__fit_sibling_sizes__pulled_file_is_sized_from_disk() {
+        use blazar_runtime::hf::HfSibling;
+        let hub = vec![
+            HfSibling {
+                rfilename: "Loop-9B-Q8_0.gguf".into(),
+                size: Some(9_000),
+                lfs: None,
+            },
+            HfSibling {
+                rfilename: "sub/Loop-9B-Q4_K_M.gguf".into(),
+                size: Some(6_000),
+                lfs: None,
+            },
+        ];
+        let row = blazar_core::store::ModelRow {
+            name: "loop".into(),
+            repo: "org/Loop-9B-GGUF".into(),
+            quant: "Q4_K_M".into(),
+            path: "/store/models/loop/Loop-9B-Q4_K_M.gguf".into(),
+            bytes: 5_400,
+            sha256: None,
+            mmproj_path: None,
+            components: vec![],
+            shards: 1,
+            arch: None,
+            params: None,
+            ctx_train: None,
+            pulled_at: 0,
+            last_used_at: 0,
+            license: None,
+        };
+        let sized = fit_sibling_sizes(&hub, &row);
+        assert_eq!(sized.len(), 2);
+        assert_eq!(sized[0].size, Some(9_000), "other quants stay predicted");
+        assert_eq!(sized[1].size, Some(5_400), "pulled file sized from disk");
+        assert_eq!(pulled_file_name(&row), "Loop-9B-Q4_K_M.gguf");
+        let hand_placed = blazar_core::store::ModelRow {
+            path: "/store/models/loop/hand-placed.gguf".into(),
+            ..row
+        };
+        let sized = fit_sibling_sizes(&hub, &hand_placed);
+        assert_eq!(
+            sized.len(),
+            3,
+            "a file the repo no longer lists is appended"
+        );
+        assert_eq!(sized[2].rfilename, "hand-placed.gguf");
+        assert_eq!(sized[2].size, Some(5_400));
     }
 
     /// `config edit <model>` hint blocks must stay in lockstep with the

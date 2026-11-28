@@ -4466,24 +4466,28 @@ async fn e2e__child_header_stall_bounded_evicted_and_504() {
 
 #[tokio::test]
 #[allow(non_snake_case)]
-async fn e2e__child_header_timeout_busy_child_kept_teaching_504() {
-    // Pin (live evidence, 2026-10-05): a buffered (non-stream) think-mode
-    // generation ran past child_header_timeout_secs and drew a 504 while
-    // the child was healthy mid-generation - the synchronous eviction
-    // then killed the child (and would kill sibling streams on a
-    // multi-slot instance). vLLM and ollama cap no generation. The guard
-    // now probes /slots on expiry: slots busy -> child KEPT, request
-    // fails alone with a teaching body naming the two remedies.
+async fn e2e__child_header_timeout_busy_child_is_waited_out() {
+    // Pin (live evidence, 2026-11-28): a buffered (non-stream) think-mode
+    // generation ran past child_header_timeout_secs while the child was
+    // healthy mid-generation, and the caller drew a 504 for an answer the
+    // child was about to deliver. vLLM and ollama cap no generation. The
+    // guard probes /slots each time the ceiling elapses: slots busy means
+    // the SAME request keeps waiting and completes; a generating child is
+    // never evicted and never fails its caller.
     let cfg = Config {
         child_header_timeout_secs: 1,
         ..Config::default()
     };
     let ts = start_with(
         cfg,
-        vec![("STUB_HANG_BUSY_ON".into(), "busy-token-7".into())],
+        vec![
+            ("STUB_HANG_BUSY_ON".into(), "busy-token-7".into()),
+            ("STUB_HANG_BUSY_MS".into(), "2500".into()),
+        ],
     )
     .await;
     let c = client();
+    let begun = std::time::Instant::now();
     let resp = c
         .post(format!("{}/api/chat", ts.base))
         .json(&serde_json::json!({
@@ -4492,42 +4496,35 @@ async fn e2e__child_header_timeout_busy_child_kept_teaching_504() {
         }))
         .send()
         .await
-        .expect("bounded: the request must return, never park to the blanket ceiling");
-    assert_eq!(resp.status().as_u16(), 504);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    let msg = body["error"]["message"]
-        .as_str()
-        .or_else(|| body["error"].as_str())
-        .unwrap_or_default();
-    assert!(
-        msg.contains("still generating"),
-        "busy-child 504 must say the child is healthy, got: {msg}"
-    );
-    assert!(
-        msg.contains("\"stream\": true"),
-        "busy-child 504 must teach the streaming remedy, got: {msg}"
-    );
-    assert!(
-        msg.contains("child_header_timeout_secs"),
-        "busy-child 504 must name the knob, got: {msg}"
-    );
-    assert!(
-        !msg.contains("wedged child evicted"),
-        "busy-child 504 must NOT claim an eviction, got: {msg}"
-    );
-    assert!(
-        !msg.contains("retry on respawned child"),
-        "busy-child 504 must NOT retry onto a respawned lane (the retry would \
-         re-run the same oversized generation into the same ceiling), got: {msg}"
-    );
+        .expect("the buffered generation completes and the request returns");
     assert_eq!(
-        msg.matches("still generating").count(),
-        1,
-        "teaching message must appear exactly once (no duplicated retry text), got: {msg}"
+        resp.status().as_u16(),
+        200,
+        "a generating child is waited out, never failed"
     );
-    // The child was NOT evicted: ps still shows m1 resident and ready
-    // (nothing respawns it without traffic), and a follow-up request
-    // serves from the same live child.
+    assert!(
+        begun.elapsed() >= std::time::Duration::from_secs(2),
+        "the answer only exists after the stub's 2.5 s generation - a return inside \
+         the 1 s ceiling means the guard stopped waiting: {:?}",
+        begun.elapsed()
+    );
+    // /api/chat answers in JSON lines (the final message plus a trailing
+    // metrics line): the answer is the first line.
+    let text = resp.text().await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(
+        text.lines()
+            .find(|line| !line.trim().is_empty())
+            .expect("the buffered answer is not empty"),
+    )
+    .unwrap();
+    assert!(
+        body["message"]["content"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()),
+        "the completed buffered generation must carry its answer, got: {text}"
+    );
+    // The child was NOT evicted: ps still shows m1 resident and ready,
+    // and a follow-up request serves from the same live child.
     let ps: serde_json::Value = c
         .get(format!("{}/api/ps", ts.base))
         .send()
@@ -4538,11 +4535,11 @@ async fn e2e__child_header_timeout_busy_child_kept_teaching_504() {
         .unwrap();
     assert_eq!(
         ps["models"][0]["name"], "m1",
-        "child must stay resident after the busy-child teaching 504"
+        "child must stay resident while it generates past the ceiling"
     );
     assert_eq!(
         ps["models"][0]["blazar_state"], "ready",
-        "child must stay ready after the busy-child teaching 504"
+        "child must stay ready while it generates past the ceiling"
     );
     let follow_up = c
         .post(format!("{}/api/chat", ts.base))

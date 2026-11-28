@@ -67,7 +67,10 @@ pub struct Store {
 /// v25 adds `models.license` (licence text captured at pull time from
 /// the registry licence layer or the HF model card; NULL = no licence
 /// on record - imported/adopted models have no upstream licence).
-const SCHEMA_VERSION: i32 = 25;
+/// v26 adds `shape_receipts` (the slot shape `blazar tune --slots`
+/// measured per (model, engine, hardware, stream count) - adaptive
+/// slots grow straight to it on matching hardware).
+const SCHEMA_VERSION: i32 = 26;
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS engines (
@@ -154,6 +157,18 @@ CREATE TABLE IF NOT EXISTS spec_receipts (
     tuned         INTEGER NOT NULL DEFAULT 0, -- knobs deliberately configured vs engine defaults
     reps          INTEGER NOT NULL DEFAULT 1, -- race repetitions behind the number
     PRIMARY KEY (model, engine_tag, mode)
+);
+CREATE TABLE IF NOT EXISTS shape_receipts (
+    model          TEXT NOT NULL,       -- models.name the slot race measured
+    engine_tag     TEXT NOT NULL,       -- engine lane that hosted the race
+    hw_fingerprint TEXT NOT NULL,       -- canonical hw string: a shape is a property of this hardware
+    clients        INTEGER NOT NULL,    -- concurrent streams the race ran
+    slots          INTEGER NOT NULL,    -- slot count that won the race
+    agg_tok_per_s  REAL NOT NULL,       -- aggregate wall tok/s of the winning shape
+    per_stream_tok_per_s REAL NOT NULL, -- agg / clients
+    ctx            INTEGER NOT NULL,    -- total ctx the race ran at
+    measured_at    INTEGER NOT NULL,    -- unix secs
+    PRIMARY KEY (model, engine_tag, hw_fingerprint, clients)
 );
 CREATE TABLE IF NOT EXISTS pools_ops (
     key           TEXT PRIMARY KEY,  -- '{pool}:{member effective}'
@@ -696,6 +711,24 @@ pub struct SpecReceiptRow {
     /// Repetitions behind the measured number.
     #[serde(default = "default_spec_reps")]
     pub reps: i64,
+}
+
+/// The slot shape a `blazar tune --slots` race measured: for this many
+/// concurrent streams, on this engine and hardware, this many slots
+/// carried the most aggregate tok/s. Adaptive slots consults it when
+/// they grow - one reshape to the measured shape instead of a climb.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ShapeReceiptRow {
+    pub model: String,
+    pub engine_tag: String,
+    /// Canonical hardware string of the machine that raced.
+    pub hw_fingerprint: String,
+    pub clients: i64,
+    pub slots: i64,
+    pub agg_tok_per_s: f64,
+    pub per_stream_tok_per_s: f64,
+    pub ctx: i64,
+    pub measured_at: i64,
 }
 
 fn default_spec_reps() -> i64 {
@@ -2754,6 +2787,66 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
     }
 
+    /// Record the winning slot shape of a `blazar tune --slots` race.
+    /// One row per (model, engine, hardware, stream count): a re-race
+    /// on the same axes replaces the number.
+    pub fn put_shape_receipt(&self, row: &ShapeReceiptRow) -> CoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO shape_receipts
+                 (model, engine_tag, hw_fingerprint, clients, slots,
+                  agg_tok_per_s, per_stream_tok_per_s, ctx, measured_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT (model, engine_tag, hw_fingerprint, clients) DO UPDATE SET
+                 slots = excluded.slots,
+                 agg_tok_per_s = excluded.agg_tok_per_s,
+                 per_stream_tok_per_s = excluded.per_stream_tok_per_s,
+                 ctx = excluded.ctx,
+                 measured_at = excluded.measured_at",
+            params![
+                row.model,
+                row.engine_tag,
+                row.hw_fingerprint,
+                row.clients,
+                row.slots,
+                row.agg_tok_per_s,
+                row.per_stream_tok_per_s,
+                row.ctx,
+                row.measured_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every slot-shape receipt a model holds on an engine lane, most
+    /// streams first. Callers match `hw_fingerprint` against the live
+    /// hardware themselves - a shape measured elsewhere is not evidence.
+    pub fn list_shape_receipts(
+        &self,
+        model: &str,
+        engine_tag: &str,
+    ) -> CoreResult<Vec<ShapeReceiptRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT model, engine_tag, hw_fingerprint, clients, slots,
+                    agg_tok_per_s, per_stream_tok_per_s, ctx, measured_at
+             FROM shape_receipts WHERE model = ?1 AND engine_tag = ?2
+             ORDER BY clients DESC, agg_tok_per_s DESC",
+        )?;
+        let rows = stmt.query_map(params![model, engine_tag], |r| {
+            Ok(ShapeReceiptRow {
+                model: r.get(0)?,
+                engine_tag: r.get(1)?,
+                hw_fingerprint: r.get(2)?,
+                clients: r.get(3)?,
+                slots: r.get(4)?,
+                agg_tok_per_s: r.get(5)?,
+                per_stream_tok_per_s: r.get(6)?,
+                ctx: r.get(7)?,
+                measured_at: r.get(8)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
     /// Add one per-model usage delta into the daily rollup (upsert
     /// accumulates: the gateway flushes in-memory buckets here).
     pub fn add_usage_delta(&self, day: i64, model: &str, delta: &UsageDelta) -> CoreResult<()> {
@@ -4074,6 +4167,49 @@ mod tests {
     }
 
     #[test]
+    /// One receipt per (model, engine, hardware, streams): a re-race on
+    /// the same axes replaces the number, another machine's race is a
+    /// separate row - a shape is a property of the hardware it ran on.
+    #[test]
+    fn unit__shape_receipts__upsert_per_hardware_and_stream_count() {
+        let (_t, s) = tmp_store();
+        let row = |fingerprint: &str, clients: i64, slots: i64, agg: f64| ShapeReceiptRow {
+            model: "m".into(),
+            engine_tag: "e".into(),
+            hw_fingerprint: fingerprint.into(),
+            clients,
+            slots,
+            agg_tok_per_s: agg,
+            per_stream_tok_per_s: agg / clients as f64,
+            ctx: 16_384,
+            measured_at: 100,
+        };
+        s.put_shape_receipt(&row("gpu=A|vram=8192", 2, 2, 70.0))
+            .unwrap();
+        s.put_shape_receipt(&row("gpu=A|vram=8192", 2, 4, 75.0))
+            .unwrap();
+        s.put_shape_receipt(&row("gpu=A|vram=8192", 4, 4, 126.0))
+            .unwrap();
+        s.put_shape_receipt(&row("gpu=B|vram=24576", 4, 8, 400.0))
+            .unwrap();
+        let rows = s.list_shape_receipts("m", "e").unwrap();
+        assert_eq!(
+            rows.len(),
+            3,
+            "same axes re-race upserts, other axes add rows"
+        );
+        let mine: Vec<_> = rows
+            .iter()
+            .filter(|r| r.hw_fingerprint == "gpu=A|vram=8192")
+            .collect();
+        assert_eq!(mine[0].clients, 4, "most streams first");
+        assert_eq!(
+            (mine[1].clients, mine[1].slots, mine[1].agg_tok_per_s),
+            (2, 4, 75.0)
+        );
+        assert!(s.list_shape_receipts("m", "other").unwrap().is_empty());
+    }
+
     fn unit__spec_receipts__upsert_latest_wins_and_orders_by_ratio() {
         let tmp = tempfile::tempdir().unwrap();
         let dirs = BlazarDirs {

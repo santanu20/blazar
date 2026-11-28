@@ -44,6 +44,18 @@ fn merge_user_over_defaults(base: &mut toml::Table, user: &toml::Table) {
     }
 }
 
+/// How `slots = 0` sizes a spawn's parallel slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SlotsPolicy {
+    /// Spawn at one slot with the full ctx budget; adaptive slots grow it
+    /// on sustained queueing, re-spending that same budget.
+    #[default]
+    Demand,
+    /// Pre-size by capacity at spawn (the throughput-first shape).
+    Capacity,
+}
+
 /// Tunables exposed in config.toml. One file, one surface: every Blazar
 /// knob lives here or in a per-model overlay; the documented `BLAZAR_*`
 /// env vars override file values. Secrets (`HF_TOKEN` / `GH_TOKEN`) are env-only
@@ -809,7 +821,11 @@ pub struct Config {
     /// raced traffic and parked one request 300s+ while the child served
     /// every later request) - it gets evicted, the request retries once
     /// in-band on the respawned lane, and a second stall fails 504
-    /// instead of parking until the blanket transport ceiling. Sized
+    /// instead of parking until the blanket transport ceiling. A
+    /// buffered (non-stream) generation emits headers only at completion,
+    /// so expiry is a liveness check, not a deadline: slots still
+    /// generating means the gateway keeps waiting on the same request;
+    /// slots idle means the wedged case above. Sized
     /// above worst legitimate prefill (JIT-class first request ~30s;
     /// 32k-token prefills ~40s on consumer GPUs). 0 disables (blanket
     /// transport ceiling only).
@@ -1459,6 +1475,13 @@ pub struct Config {
     /// `tune --slots` remains the permanent path). On by default.
     #[serde(default)]
     pub adaptive_slots: bool,
+    /// How `slots = 0` sizes a spawn: `demand` (default) spawns at one
+    /// slot with the full ctx budget and lets adaptive slots grow it on
+    /// sustained queueing; `capacity` pre-sizes by VRAM/RAM headroom at
+    /// spawn (throughput-first, multiplies the ctx budget by the slot
+    /// count). An explicit `slots = N` is honored under both.
+    #[serde(default)]
+    pub slots_policy: SlotsPolicy,
     /// D5 decode-scaling gate on adaptive slots: suppress the slot
     /// adoption when fresh solo + loaded throughput evidence says the
     /// model's aggregate decode barely scales with concurrency
@@ -4706,6 +4729,7 @@ impl Default for Config {
             warm_on_pull: false,
             idle_ram_warm: true,
             adaptive_slots: true,
+            slots_policy: SlotsPolicy::Demand,
             adaptive_decode_gate: true,
             no_host: false,
             op_offload: None,
@@ -7870,8 +7894,26 @@ mod tests {
         let cfg = Config::from_toml("port = 1234").expect("minimal config parses");
         assert_eq!(cfg.port, 1234);
         assert!(cfg.adaptive_slots, "adaptive_slots must default ON");
+        assert_eq!(
+            cfg.slots_policy,
+            SlotsPolicy::Demand,
+            "slots must default to the demand-first policy"
+        );
         assert!(cfg.warmup);
         assert_eq!(cfg.raw_lane_max_tokens, 2048);
+    }
+
+    /// `slots_policy` is a closed lowercase enum: the documented values
+    /// parse, anything else fails fast instead of falling back silently.
+    #[test]
+    fn unit__from_toml__slots_policy_parses_lowercase_and_rejects_unknown() {
+        let cfg = Config::from_toml("slots_policy = \"capacity\"").expect("capacity policy parses");
+        assert_eq!(cfg.slots_policy, SlotsPolicy::Capacity);
+        let cfg = Config::from_toml("slots_policy = \"demand\"").expect("demand policy parses");
+        assert_eq!(cfg.slots_policy, SlotsPolicy::Demand);
+        let err = Config::from_toml("slots_policy = \"throughput\"")
+            .expect_err("an unknown policy must not parse");
+        assert!(err.to_string().contains("throughput"), "{err}");
     }
 
     #[test]
@@ -9629,6 +9671,7 @@ seed = 42
         // Docs-drift pins: these two defaults were wrongly documented from a stale
         // code reading and only caught by diffing the live `config defaults` dump.
         assert!(raw.contains("adaptive_slots = true"));
+        assert!(raw.contains("slots_policy = \"demand\""));
         assert!(raw.contains("engine_check_secs = 86400"));
         assert!(raw.contains("keep_tags = 2"));
     }

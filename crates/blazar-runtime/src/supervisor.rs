@@ -652,6 +652,60 @@ fn argv_slots(argv: &[String], fallback: u32) -> u32 {
         .max(1)
 }
 
+/// The context budget a live child divides across its slots (`--ctx-size`
+/// / `-c` in its argv): the number an adopted shape re-spends, so it
+/// also bounds how many slots that shape may carry.
+fn argv_ctx(argv: &[String]) -> Option<u32> {
+    argv.windows(2)
+        .find(|w| w[0] == "--ctx-size" || w[0] == "-c")
+        .and_then(|w| w[1].parse::<u32>().ok())
+        .filter(|ctx| *ctx > 0)
+}
+
+/// Most slots an adopted shape of this child may carry: the absolute
+/// adoption cap, or what the child's context budget leaves every slot
+/// once divided (never below the planner's own autofit floor). Live
+/// receipt 2026-11-28: a 16k ctx split 8 ways leaves 2k per stream, so
+/// a 7.5k-token prompt would no longer fit any one slot.
+fn adopt_cap(argv: &[String]) -> u32 {
+    argv_ctx(argv).map_or(SLOTS_ADOPT_CAP, |ctx| {
+        (ctx / blazar_core::profile::AUTOFIT_CTX_FLOOR).clamp(1, SLOTS_ADOPT_CAP)
+    })
+}
+
+/// VRAM the planner charges the slots a growth adds: the per-token
+/// compute term `auto_slots_capacity` budgets, applied to the per-slot
+/// ctx. The KV pool itself is re-spent, not added. 0 when the child's
+/// argv carries no context flag (nothing to size the growth by).
+fn growth_mib(argv: &[String], from: u32, to: u32) -> u64 {
+    let Some(ctx) = argv_ctx(argv) else {
+        return 0;
+    };
+    let per_slot = u64::from(ctx / to.max(1));
+    blazar_core::Hardware::mib(
+        u64::from(to.saturating_sub(from))
+            * per_slot
+            * blazar_core::profile::UNIFIED_COMPUTE_PER_TOKEN_BYTES,
+    )
+}
+
+/// Free VRAM of the roomiest discrete card in a census (MiB) - the card
+/// a respawn lands on. `None` when no card reports a reading.
+fn roomiest_free_mib(hw: &blazar_core::Hardware) -> Option<u64> {
+    let discrete: Vec<&blazar_core::GpuInfo> =
+        hw.gpus.iter().filter(|g| !g.is_integrated()).collect();
+    let cards: Vec<&blazar_core::GpuInfo> = if discrete.is_empty() {
+        hw.gpus.iter().collect()
+    } else {
+        discrete
+    };
+    cards
+        .iter()
+        .map(|g| g.free_mib)
+        .max()
+        .filter(|free| *free > 0)
+}
+
 /// Instance display name: like [`model_of_key`] but KEEPS the `+lora`
 /// marker so `ps` distinguishes an adapted child from the dense one.
 /// `@vision` and `#N` stay hidden - those are the same weights serving
@@ -2863,12 +2917,23 @@ pub struct Supervisor {
     /// In-memory slots bumps adopted by LC4 (restart resets; `tune
     /// --slots` is the permanent path).
     adopted_slots: DashMap<String, u32>,
+    /// The slot shape the last burst earned per model, with the moment
+    /// it was adopted: a spawn inside the quiet-decay window starts
+    /// there instead of re-earning it stream by stream.
+    burst_shape: DashMap<String, (u32, std::time::Instant)>,
+    /// Per-model moment of the last "growth refused for want of VRAM"
+    /// teach, so a full card explains itself once per window.
+    growth_bound_warned_at: DashMap<String, std::time::Instant>,
     /// LC4 respawn queue: model -> instance key adopted this pass. The
     /// reaper drain respawns each entry once its streams drain
     /// (in-flight = 0), so a slot-heavy reshape never kills live
     /// streams; under 24/7 saturation it defers to the natural
     /// idle-evict respawn instead.
     reshape_queue: DashMap<String, String>,
+    /// Wakes the reaper between ticks when the last live stream of a
+    /// model with a queued reshape ends, so the drain runs at quiesce
+    /// instead of waiting for the next tick.
+    reshape_nudge: Notify,
     /// Admission-pressure events per model since the last reaper tick:
     /// every gateway request that hit `AllSlotsBusy` and queued (the
     /// demand signal for adaptive slots - engine `in_flight` can never
@@ -3200,7 +3265,10 @@ impl Supervisor {
             decode_bound_warned_at: DashMap::new(),
             idle_streak: DashMap::new(),
             adopted_slots: DashMap::new(),
+            burst_shape: DashMap::new(),
+            growth_bound_warned_at: DashMap::new(),
             reshape_queue: DashMap::new(),
+            reshape_nudge: Notify::new(),
             slot_pressure: DashMap::new(),
             slot_pressure_seen: DashMap::new(),
             fast_adopted_at: DashMap::new(),
@@ -6966,6 +7034,95 @@ impl Supervisor {
             .collect())
     }
 
+    /// LC4 seed for a spawn: in-memory adaptive slots fill in where the
+    /// user left slots unset (manual overlay always wins; `tune --slots`
+    /// writes the overlay, which then shadows any adoption). A pin with
+    /// `adaptive_override` on is the one exception: the user delegated
+    /// shape authority to adaptation, so the pin serves as the seed
+    /// shape only and the adopted value supersedes it at spawn.
+    ///
+    /// A model with no live adoption but a burst earned inside the
+    /// quiet-decay window starts at that shape: the window that would
+    /// have kept it had the child stayed resident is the same window
+    /// that re-earns it, so an evicted model does not re-learn its own
+    /// burst stream by stream (live receipt 2026-11-28: every re-spawn
+    /// after an idle unload paid the 2-tick growth plus reshape reload).
+    /// The slot count a `blazar tune --slots` race measured for this
+    /// much demand on this engine and hardware: the receipt with the
+    /// most streams that does not exceed the demand, on a fingerprint
+    /// equal to the live engine's. A shape raced on another machine is
+    /// not evidence here. Store trouble logs and reads as "no receipt"
+    /// - growth must never hang on bookkeeping.
+    fn measured_shape(&self, model: &str, engine_tag: &str, demand: i64) -> Option<u32> {
+        if demand <= 0 {
+            return None;
+        }
+        let store = Store::open(&self.dirs).ok()?;
+        let live = blazar_core::store::EvidenceAxes::hw_fingerprint_from_manifest(
+            &store.active_engine().ok()??.manifest,
+        )?;
+        let rows = match store.list_shape_receipts(model, engine_tag) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(
+                    model,
+                    "adaptive slots: slot receipts unreadable - growing by the computed step: {e}"
+                );
+                return None;
+            }
+        };
+        rows.iter()
+            .filter(|r| r.hw_fingerprint == live && r.clients <= demand && r.slots > 0)
+            .max_by(|a, b| {
+                a.clients
+                    .cmp(&b.clients)
+                    .then(a.agg_tok_per_s.total_cmp(&b.agg_tok_per_s))
+            })
+            .and_then(|r| u32::try_from(r.slots).ok())
+    }
+
+    fn seed_slots_from_history(
+        &self,
+        name: &str,
+        overlay: &mut blazar_core::config::ModelOverride,
+    ) {
+        if overlay.slots.is_some() && !overlay.adaptive_override.unwrap_or(false) {
+            return;
+        }
+        if let Some(adopted) = self.adopted_slots.get(name) {
+            overlay.slots = Some(*adopted);
+            return;
+        }
+        let cfg = self.cfg();
+        let shape_allowed = cfg.adaptive_slots
+            && cfg.slots_policy == blazar_core::config::SlotsPolicy::Demand
+            && !overlay.deterministic.unwrap_or(cfg.deterministic)
+            && overlay.replicas.unwrap_or(1) <= 1;
+        if !shape_allowed {
+            return;
+        }
+        let window = self.reaper_interval.saturating_mul(SLOTS_DECAY_TICKS);
+        // The remembered shape divides the ctx it was earned under: a
+        // ctx lowered since must not be split below the planner's own
+        // autofit floor just to re-seed it.
+        let spawn_ctx = overlay.ctx.unwrap_or(cfg.default_ctx);
+        if let Some(entry) = self.burst_shape.get(name)
+            && entry.value().0 > 1
+            && entry.value().1.elapsed() < window
+            && spawn_ctx / entry.value().0 >= blazar_core::profile::AUTOFIT_CTX_FLOOR
+        {
+            let (shape, at) = *entry.value();
+            overlay.slots = Some(shape);
+            self.adopted_slots.insert(name.to_string(), shape);
+            tracing::info!(
+                model = %name,
+                slots = shape,
+                earned_secs_ago = at.elapsed().as_secs(),
+                "adaptive slots: starting at the shape the last burst earned - it decays back to the natural shape after the usual quiet window"
+            );
+        }
+    }
+
     // Full child lifecycle in one pass: argv build, spawn, settle, health
     // gate, registration. Splitting it would scatter the invariants.
     async fn spawn_instance(&self, key: &str) -> Result<EngineRef, SupervisionError> {
@@ -7026,11 +7183,7 @@ impl Supervisor {
         // `adaptive_override` on is the one exception: the user delegated
         // shape authority to adaptation, so the pin serves as the seed
         // shape only and the adopted value supersedes it at spawn.
-        if (overlay.slots.is_none() || overlay.adaptive_override.unwrap_or(false))
-            && let Some(adopted) = self.adopted_slots.get(name)
-        {
-            overlay.slots = Some(*adopted);
-        }
+        self.seed_slots_from_history(name, &mut overlay);
         // Engine routing v1: per-model pin (overlay `engine`, tag or
         // kind) > auto-format route (mode = "auto") > the daemon's
         // global engine (manual, byte-identical to no routing). A
@@ -8829,6 +8982,15 @@ impl Supervisor {
                                     used_pct,
                                     "spawn settle: card free-VRAM delta after load (predicted = weights+KV estimate)"
                                 );
+                                if taken_mib > predicted_mib.saturating_add(predicted_mib / 10) {
+                                    tracing::warn!(
+                                        model = %model_name,
+                                        card = %card,
+                                        measured_mib = taken_mib,
+                                        predicted_mib,
+                                        "spawn settle: the card take exceeds the planner's estimate by more than the ladder's 10% reserve - admission charges the measured take from here; the gap is non-KV compute buffers the GGUF header does not size"
+                                    );
+                                }
                                 if used_pct > 95 {
                                     tracing::warn!(
                                         model = %model_name,
@@ -9423,6 +9585,10 @@ drop them from rpc_servers in config.toml",
         // to the last-known-good shape instead of crash-looping on it.
         if self.adopted_slots.remove(model).is_some() {
             self.reshape_queue.remove(model);
+            // The burst that earned the shape is void with it: a shape
+            // that failed to load must not be re-seeded into the next
+            // spawn (that would crash-loop on the same growth).
+            self.burst_shape.remove(model);
             // The D1 cooldown belongs to the rolled-back adoption - a
             // failed reshape must not rate-limit the retry burst.
             self.fast_adopted_at.remove(model);
@@ -9590,7 +9756,31 @@ drop them from rpc_servers in config.toml",
         let evicting = EvictingName::guard(self, name).await;
         let result = self.evict_teardown(name, &inst).await;
         evicting.release().await;
+        self.park_adopted_shape(name);
         result
+    }
+
+    /// An adopted shape must not outlive the child that earned it: a
+    /// cold spawn hours later would inherit a slot count no recent burst
+    /// asked for (live receipt 2026-11-28: an adoption survived an unload
+    /// and re-pinned the next spawn). Park it in the burst memory instead,
+    /// dated from the eviction, so the next spawn re-seeds it only while
+    /// the burst is still recent. A sibling that stays resident (pre-warm
+    /// cutover, replicas) keeps the adoption - that shape is still in
+    /// service. So does a reshape: it evicts its own model to respawn it
+    /// at the adopted count while the queue entry is still pending.
+    fn park_adopted_shape(&self, key: &str) {
+        let model = model_of_key(key).to_string();
+        let still_resident = self
+            .instances
+            .iter()
+            .any(|inst| model_of_key(inst.key()) == model);
+        if !still_resident
+            && !self.reshape_queue.contains_key(model.as_str())
+            && let Some(shape) = self.adopted_slots.remove(&model).map(|(_, shape)| shape)
+        {
+            self.burst_shape.insert(model, (shape, Instant::now()));
+        }
     }
 
     async fn evict_teardown(&self, name: &str, inst: &Arc<Instance>) -> Result<()> {
@@ -9783,10 +9973,15 @@ drop them from rpc_servers in config.toml",
                 }
             }
         }
+        restores.sort_unstable();
+        // A child with N decode slots has no slot N+ to inject into: the
+        // bank of a wider shape keeps those files on disk (the next
+        // reshape back restores them) instead of posting restores the
+        // engine must refuse.
+        restores.retain(|(id, _)| *id < slots.max(1));
         if restores.is_empty() {
             return;
         }
-        restores.sort_unstable();
         // Identity gate (config + weights + engine unchanged since the
         // bank was written): a stale bank restores garbage prefixes.
         // Manifests are identical across the set (same live instance),
@@ -10154,25 +10349,35 @@ drop them from rpc_servers in config.toml",
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut heartbeat_at = Instant::now();
             loop {
-                ticker.tick().await;
-                mgr.reap_dead_children().await;
-                mgr.reap_once().await;
-                mgr.reap_lmcache_daemon().await;
-                mgr.autotune_schedule_tick();
-                if heartbeat_at.elapsed() >= Self::DAEMON_HEARTBEAT_INTERVAL {
-                    heartbeat_at = Instant::now();
-                    let resident = mgr.instances.len();
-                    let inflight = mgr
-                        .instances
-                        .iter()
-                        .map(|entry| entry.value().in_flight.load(Ordering::SeqCst))
-                        .sum::<i64>();
-                    tracing::info!(
-                        target: "blazar::heartbeat",
-                        resident,
-                        inflight,
-                        "daemon heartbeat"
-                    );
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        mgr.reap_dead_children().await;
+                        mgr.reap_once().await;
+                        mgr.reap_lmcache_daemon().await;
+                        mgr.autotune_schedule_tick();
+                        if heartbeat_at.elapsed() >= Self::DAEMON_HEARTBEAT_INTERVAL {
+                            heartbeat_at = Instant::now();
+                            let resident = mgr.instances.len();
+                            let inflight = mgr
+                                .instances
+                                .iter()
+                                .map(|entry| entry.value().in_flight.load(Ordering::SeqCst))
+                                .sum::<i64>();
+                            tracing::info!(
+                                target: "blazar::heartbeat",
+                                resident,
+                                inflight,
+                                "daemon heartbeat"
+                            );
+                        }
+                    }
+                    // A model with a queued reshape went idle between
+                    // ticks: drain now so the reshape lands at quiesce
+                    // instead of up to a full tick later. Same task as
+                    // the tick body, so the two drains never overlap.
+                    _ = mgr.reshape_nudge.notified() => {
+                        mgr.drain_reshape_queue().await;
+                    }
                 }
             }
         })
@@ -11533,6 +11738,7 @@ drop them from rpc_servers in config.toml",
                 // value (e.g. recorded before the pin landed) must not
                 // keep shadowing spawns and `slot_cap` displays.
                 self.adopted_slots.remove(&model);
+                self.burst_shape.remove(&model);
                 self.fast_adopted_at.remove(&model);
                 // D2: a pin is policy, but a sustained queueing floor
                 // behind it must not stay silent.
@@ -11634,17 +11840,23 @@ drop them from rpc_servers in config.toml",
                     continue;
                 }
                 self.decode_bound_warned_at.remove(&model);
-                // D1 burst fast-path: a window peak of >= 2x the
-                // effective slots is demand-attested (every queued
-                // arrival climbed through each gauge level), so 2 ticks
-                // prove what the standard window re-proves for 6.
+                // D1 burst fast-path: total attested demand - streams
+                // in flight plus the window's peak of queued arrivals
+                // (every queued arrival climbed through each gauge
+                // level) - at >= 2x the effective slots, so 2 ticks
+                // prove what the standard window re-proves for 6. Live
+                // receipt 2026-11-28: judging the queued peak alone
+                // never fired for two streams on one slot (one queued,
+                // not two), so a 2-stream load rode the 60 s window
+                // while a fixed 2-slot lane served it in parallel.
                 // Rate-limited per model: right after an adoption the
                 // reshape has not landed yet, so a fresh burst reads as
                 // "cooldown" and takes the standard path instead of
                 // stacking a second bump before the first is testable.
                 let peak = latched_max.max(pressure);
+                let demand = i64::from(peak).saturating_add(in_flight);
                 let fast_eligible = effective > 0
-                    && i64::from(peak) >= 2 * i64::from(effective)
+                    && demand >= 2 * i64::from(effective)
                     && self
                         .fast_adopted_at
                         .get(&model)
@@ -11673,8 +11885,78 @@ drop them from rpc_servers in config.toml",
                     // re-spends the same total-ctx budget across slots
                     // and the profile walk caps what the card hosts.
                     let step = peak.max(1);
-                    let to = (from + step).min(SLOTS_ADOPT_CAP);
+                    let mut to = (from + step).min(adopt_cap(&i.argv));
+                    // A shape measured for this much demand on this
+                    // hardware replaces the climb: one reshape to the
+                    // receipt's slot count instead of a step per window.
+                    // When the race picked the shape already running,
+                    // that is the answer too - the streams are served
+                    // best without a reshape.
+                    if let Some(measured) = self
+                        .measured_shape(&model, &i.engine_tag, demand)
+                        .map(|slots| slots.min(adopt_cap(&i.argv)))
+                    {
+                        if measured <= from {
+                            tracing::info!(
+                                model = %model,
+                                from,
+                                demand,
+                                "adaptive slots: holding the current shape - a slot receipt raced for this many streams on this hardware picked it"
+                            );
+                            continue;
+                        }
+                        if measured > to {
+                            tracing::info!(
+                                model = %model,
+                                from,
+                                to = measured,
+                                demand,
+                                "adaptive slots: growing to the measured shape - a slot receipt raced for this many streams on this hardware picked it"
+                            );
+                        }
+                        to = measured;
+                    }
                     self.busy_streak.remove(&key);
+                    // Hardware bounds on the growth itself: the context
+                    // floor (every slot keeps the planner's autofit ctx)
+                    // and the card's free VRAM (the per-slot compute the
+                    // planner charges for the added slots). A refused
+                    // growth teaches once per window instead of paying a
+                    // failed respawn for the same answer.
+                    let wanted_mib = growth_mib(&i.argv, from, to);
+                    let free_mib = (to > from && wanted_mib > 0)
+                        .then(|| self.live_hardware())
+                        .and_then(|hw| roomiest_free_mib(&hw));
+                    let teachable = self
+                        .growth_bound_warned_at
+                        .get(&model)
+                        .is_none_or(|t| t.elapsed() >= DECODE_BOUND_TEACH_DEDUP);
+                    if let Some(free) = free_mib.filter(|free| *free < wanted_mib) {
+                        if teachable {
+                            self.growth_bound_warned_at
+                                .insert(model.clone(), Instant::now());
+                            tracing::warn!(
+                                model = %model,
+                                from,
+                                to,
+                                free_mib = free,
+                                wanted_mib,
+                                "adaptive slots: not growing - the roomiest card holds less free VRAM than the planner charges the extra slots - free VRAM (blazar ps) or set slots explicitly"
+                            );
+                        }
+                        continue;
+                    }
+                    if from + step > to && teachable {
+                        self.growth_bound_warned_at
+                            .insert(model.clone(), Instant::now());
+                        tracing::info!(
+                            model = %model,
+                            from,
+                            asked = from + step,
+                            to,
+                            "adaptive slots: growth capped - every slot keeps the planner's autofit ctx floor; a larger ctx raises the cap"
+                        );
+                    }
                     if to > from {
                         if fast_eligible {
                             self.fast_adopted_at.insert(model.clone(), Instant::now());
@@ -11726,6 +12008,7 @@ drop them from rpc_servers in config.toml",
                     self.idle_streak.remove(&key);
                     self.busy_streak.remove(&key);
                     self.adopted_slots.remove(&model);
+                    self.burst_shape.remove(&model);
                     // Full quiet reset clears the D1 cooldown too: the
                     // burst that earned the (now decayed) adoption is
                     // ancient history at this point. The D5 teach dedup
@@ -11733,6 +12016,7 @@ drop them from rpc_servers in config.toml",
                     // fresh verdict.
                     self.fast_adopted_at.remove(&model);
                     self.decode_bound_warned_at.remove(&model);
+                    self.growth_bound_warned_at.remove(&model);
                     self.reshape_queue.insert(model.clone(), key.clone());
                     tracing::info!(
                         model = %model,
@@ -11860,37 +12144,40 @@ drop them from rpc_servers in config.toml",
                 .get(&key)
                 .is_some_and(|i| i.in_flight.load(Ordering::SeqCst) > 0);
             if busy {
-                // Capture the PREVIOUS phase before the insert overwrites
-                // it - reading the age after the write would always see a
-                // fresh timestamp and the bound could never trip.
-                let prev = self.reshape_draining.insert(
-                    model.clone(),
-                    ReshapeDrain::Parking(std::time::Instant::now()),
-                );
-                match prev {
-                    None => {
+                // The FIRST busy observation dates the parking episode.
+                // Replacing the entry every tick would hand the bound a
+                // fresh instant each time, so it could never trip, and
+                // would re-park an episode that had already cut over.
+                match self.reshape_draining.entry(model.clone()) {
+                    dashmap::mapref::entry::Entry::Vacant(entry) => {
+                        entry.insert(ReshapeDrain::Parking(std::time::Instant::now()));
                         tracing::info!(
                             model = %model,
                             "adaptive slots: holding admissions to drain live streams for the reshape"
                         );
                     }
-                    // Cutover phase: admissions are open by decision -
-                    // never re-park this episode; the reshape lands at
-                    // the next natural quiesce the not-busy arm below
-                    // catches.
-                    Some(ReshapeDrain::Cutover) => {}
-                    Some(ReshapeDrain::Parking(since)) => {
-                        let age = since.elapsed();
-                        if age >= SLOTS_DRAIN_BOUND {
-                            // D3 starvation bound: the reshape is a
-                            // latency optimization - a parking floor
-                            // longer than the budget costs more tail
-                            // latency than the reshape recovers.
-                            // Reopen admissions into the old shape;
-                            // the reshape waits for the next natural
-                            // quiesce instead of holding waiters.
-                            self.reshape_draining
-                                .insert(model.clone(), ReshapeDrain::Cutover);
+                    dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                        // Cutover phase: admissions are open by decision -
+                        // never re-park this episode; the reshape lands at
+                        // the next natural quiesce the not-busy arm below
+                        // catches.
+                        //
+                        // D3 starvation bound: the reshape is a latency
+                        // optimization - a parking floor longer than the
+                        // budget costs more tail latency than the reshape
+                        // recovers. Reopen admissions into the old shape;
+                        // the reshape waits for the next natural quiesce
+                        // instead of holding waiters.
+                        let elapsed = match *entry.get() {
+                            ReshapeDrain::Cutover => None,
+                            ReshapeDrain::Parking(since) => {
+                                let age = since.elapsed();
+                                (age >= SLOTS_DRAIN_BOUND).then_some(age)
+                            }
+                        };
+                        if let Some(age) = elapsed {
+                            entry.insert(ReshapeDrain::Cutover);
+                            drop(entry);
                             tracing::warn!(
                                 model = %model,
                                 waited_secs = age.as_secs(),
@@ -12359,6 +12646,15 @@ drop them from rpc_servers in config.toml",
                 Ok(_) => break,
                 Err(now) => cur = now,
             }
+        }
+        // The last live stream of a model with a queued reshape just
+        // ended: wake the reaper now instead of at the next tick, so the
+        // reshape lands at quiesce and parked admissions reopen seconds
+        // earlier (live receipt 2026-11-28: 8 of the 28 s a parked
+        // request waited were the idle gap before the next 10 s tick).
+        // Coarse by design - the drain re-checks busy state per entry.
+        if cur <= 1 && !self.reshape_queue.is_empty() {
+            self.reshape_nudge.notify_one();
         }
         *i.last_used.write().expect("idle lock") = Instant::now();
         // F3: a completed request may have changed slot KV - arm the
@@ -13299,6 +13595,66 @@ mod routing_tests {
         async fn health_check(&self, _endpoint: &Endpoint, _timeout: Duration) -> Result<()> {
             Ok(())
         }
+    }
+
+    /// Growth follows a receipt only when it was raced on this hardware
+    /// and for no more streams than the demand attests.
+    #[test]
+    fn unit__measured_shape__follows_only_a_receipt_raced_here() {
+        let sup = routing_sup(1);
+        let store = Store::open(&sup.dirs).unwrap();
+        let manifest = serde_json::json!({
+            "devices": [{"name": "NVIDIA GeForce RTX 4070", "total_mib": 8_188}]
+        })
+        .to_string();
+        let here = blazar_core::store::EvidenceAxes::hw_fingerprint_from_manifest(&manifest)
+            .expect("fingerprint off the manifest");
+        store
+            .upsert_engine(&blazar_core::store::EngineRow {
+                tag: "b1".into(),
+                asset: "a".into(),
+                sha256: String::new(),
+                installed_at: 1,
+                active: true,
+                manifest,
+                kind: blazar_core::engine_kind::EngineKind::default(),
+            })
+            .unwrap();
+        let receipt =
+            |fingerprint: &str, clients: i64, slots: i64| blazar_core::store::ShapeReceiptRow {
+                model: "m".into(),
+                engine_tag: "b1".into(),
+                hw_fingerprint: fingerprint.into(),
+                clients,
+                slots,
+                agg_tok_per_s: 100.0,
+                per_stream_tok_per_s: 50.0,
+                ctx: 16_384,
+                measured_at: 1,
+            };
+        store.put_shape_receipt(&receipt(&here, 2, 2)).unwrap();
+        store.put_shape_receipt(&receipt(&here, 4, 4)).unwrap();
+        store
+            .put_shape_receipt(&receipt("gpu=Other|vram_mib=24576|cpu=x86_64", 2, 16))
+            .unwrap();
+        assert_eq!(sup.measured_shape("m", "b1", 2), Some(2));
+        assert_eq!(
+            sup.measured_shape("m", "b1", 5),
+            Some(4),
+            "the widest raced stream count the demand covers"
+        );
+        assert_eq!(
+            sup.measured_shape("m", "b1", 1),
+            None,
+            "single-stream demand matches no race"
+        );
+        assert_eq!(
+            sup.measured_shape("m", "b2", 4),
+            None,
+            "another engine lane holds no receipts"
+        );
+        assert_eq!(sup.measured_shape("other", "b1", 4), None);
+        drop(store);
     }
 
     fn routing_sup(replicas: u32) -> Supervisor {
@@ -17626,15 +17982,36 @@ mod routing_tests {
         sup.mut_config(|c| c.slots = 1);
         let (inst, ph) = fake_instance("m", InstanceState::Ready, 2);
         sup.instances.insert("m".into(), inst);
+        // Two streams on one slot is demand at 2x capacity (one running,
+        // one queued): the burst fast path, not the 60 s window.
+        for _ in 0..(SLOTS_FAST_STREAK_TICKS - 1) {
+            sup.adaptive_slots_tick();
+        }
+        assert!(
+            sup.adopted_slots.get("m").is_none(),
+            "one tick short of the fast threshold"
+        );
+        sup.adaptive_slots_tick();
+        assert_eq!(sup.adopted_slots.get("m").map(|v| *v), Some(2));
+        kill_all(&[ph]);
+
+        // Three streams on two slots is demand under 2x capacity: the
+        // standard window still applies.
+        let sup = routing_sup(1);
+        sup.mut_config(|c| c.adaptive_slots = true);
+        let (mut inst, ph) = fake_instance("m", InstanceState::Ready, 3);
+        Arc::get_mut(&mut inst).expect("sole owner").argv =
+            vec!["llama-server".into(), "-np".into(), "2".into()];
+        sup.instances.insert("m".into(), inst);
         for _ in 0..(SLOTS_STREAK_TICKS - 1) {
             sup.adaptive_slots_tick();
         }
         assert!(
             sup.adopted_slots.get("m").is_none(),
-            "one tick short of the threshold"
+            "sub-double demand waits for the standard window"
         );
         sup.adaptive_slots_tick();
-        assert_eq!(sup.adopted_slots.get("m").map(|v| *v), Some(2));
+        assert_eq!(sup.adopted_slots.get("m").map(|v| *v), Some(3));
         kill_all(&[ph]);
 
         // Manual overlay slots exclude the model entirely.
@@ -17657,6 +18034,191 @@ mod routing_tests {
         }
         assert!(sup.adopted_slots.get("m").is_none());
         kill_all(&[ph]);
+    }
+
+    /// The adopted shape may not split the child's context below the
+    /// planner's autofit floor: an 8k ctx caps growth at 2 slots however
+    /// large the queued burst is.
+    #[tokio::test]
+    async fn unit__adaptive_slots__growth_stops_at_the_context_floor() {
+        let sup = routing_sup(1);
+        sup.mut_config(|c| c.adaptive_slots = true);
+        let (mut inst, ph) = fake_instance("m", InstanceState::Ready, 4);
+        Arc::get_mut(&mut inst).expect("sole owner").argv = vec![
+            "llama-server".into(),
+            "--ctx-size".into(),
+            "8192".into(),
+            "-np".into(),
+            "1".into(),
+        ];
+        sup.instances.insert("m".into(), inst);
+        sup.note_slot_pressure("m");
+        sup.note_slot_pressure("m");
+        for _ in 0..SLOTS_FAST_STREAK_TICKS {
+            sup.adaptive_slots_tick();
+        }
+        assert_eq!(
+            sup.adopted_slots.get("m").map(|v| *v),
+            Some(2),
+            "the burst asks for 3 slots; the ctx floor caps the shape at 2"
+        );
+        kill_all(&[ph]);
+    }
+
+    /// Growth is hardware-aware: the added slots cost the per-slot
+    /// compute the planner charges, and a card without that much free
+    /// VRAM refuses the growth (and teaches) instead of paying a failed
+    /// respawn for the same answer.
+    #[tokio::test]
+    async fn unit__adaptive_slots__growth_needs_the_vram_headroom() {
+        let sup = routing_sup(1);
+        sup.mut_config(|c| c.adaptive_slots = true);
+        let (mut inst, ph) = fake_instance("m", InstanceState::Ready, 4);
+        Arc::get_mut(&mut inst).expect("sole owner").argv = vec![
+            "llama-server".into(),
+            "--ctx-size".into(),
+            "32768".into(),
+            "-np".into(),
+            "1".into(),
+        ];
+        sup.instances.insert("m".into(), inst);
+        // 32k ctx: one extra slot is charged 16k x 24 KiB = 384 MiB.
+        assert_eq!(
+            growth_mib(&["--ctx-size".to_string(), "32768".to_string()], 1, 2),
+            384
+        );
+        *sup.census_cache.lock().expect("census cache lock") = Some((
+            Instant::now(),
+            hw_of(vec![gpu("dg", "NVIDIA GeForce RTX 4070", 8_188, 100)]),
+        ));
+        for _ in 0..(SLOTS_FAST_STREAK_TICKS * 2) {
+            sup.adaptive_slots_tick();
+        }
+        assert!(
+            sup.adopted_slots.get("m").is_none(),
+            "100 MiB free cannot host the growth"
+        );
+        *sup.census_cache.lock().expect("census cache lock") = Some((
+            Instant::now(),
+            hw_of(vec![gpu("dg", "NVIDIA GeForce RTX 4070", 8_188, 6_000)]),
+        ));
+        for _ in 0..SLOTS_FAST_STREAK_TICKS {
+            sup.adaptive_slots_tick();
+        }
+        assert_eq!(sup.adopted_slots.get("m").map(|v| *v), Some(2));
+        kill_all(&[ph]);
+    }
+
+    /// Unloading a model parks its adopted shape in the burst memory,
+    /// dated from the eviction, instead of leaving an adoption that a
+    /// cold spawn hours later would inherit. A sibling that stays
+    /// resident keeps the shape in service.
+    #[tokio::test]
+    async fn unit__evict__adopted_shape_parks_in_the_burst_memory() {
+        let sup = routing_sup(1);
+        let (mut inst, ph) = fake_instance("m", InstanceState::Ready, 0);
+        Arc::get_mut(&mut inst).expect("sole owner").argv =
+            vec!["llama-server".into(), "-np".into(), "4".into()];
+        sup.instances.insert("m".to_string(), inst);
+        sup.adopted_slots.insert("m".to_string(), 4);
+        sup.evict("m").await.expect("evict");
+        assert_eq!(
+            sup.adopted_slots.get("m").map(|v| *v),
+            None,
+            "the adoption does not outlive the child that earned it"
+        );
+        assert_eq!(
+            sup.burst_shape.get("m").map(|e| e.value().0),
+            Some(4),
+            "the eviction parks the shape, dated from now"
+        );
+        let mut overlay = ModelOverride::default();
+        sup.seed_slots_from_history("m", &mut overlay);
+        assert_eq!(overlay.slots, Some(4), "the next spawn re-seeds it");
+        kill_all(&[ph]);
+
+        let (sibling, ph_sibling) = fake_instance("m#1", InstanceState::Ready, 0);
+        sup.instances.insert("m#1".to_string(), sibling);
+        let (leaving, ph_leaving) = fake_instance("m", InstanceState::Ready, 0);
+        sup.instances.insert("m".to_string(), leaving);
+        sup.adopted_slots.insert("m".to_string(), 2);
+        sup.evict("m").await.expect("evict beside a sibling");
+        assert_eq!(
+            sup.adopted_slots.get("m").map(|v| *v),
+            Some(2),
+            "a shape still serving a sibling is not parked"
+        );
+        sup.burst_shape
+            .insert("narrowed".to_string(), (4, Instant::now()));
+        let mut narrowed = ModelOverride {
+            ctx: Some(8_192),
+            ..Default::default()
+        };
+        sup.seed_slots_from_history("narrowed", &mut narrowed);
+        assert_eq!(
+            narrowed.slots, None,
+            "a ctx lowered since would split below the planner's autofit floor"
+        );
+        kill_all(&[ph_sibling, ph_leaving]);
+
+        let (reshaping, ph_reshaping) = fake_instance("r", InstanceState::Ready, 0);
+        sup.instances.insert("r".to_string(), reshaping);
+        sup.adopted_slots.insert("r".to_string(), 3);
+        sup.reshape_queue.insert("r".to_string(), "r".to_string());
+        sup.evict("r").await.expect("evict inside a reshape");
+        assert_eq!(
+            sup.adopted_slots.get("r").map(|v| *v),
+            Some(3),
+            "a reshape evicts its own model to respawn it at the adopted count"
+        );
+        kill_all(&[ph_reshaping]);
+    }
+
+    /// A spawn inside the quiet-decay window starts at the shape the
+    /// last burst earned; outside it, or where the user or the policy
+    /// owns the shape, history stays out of the way.
+    #[tokio::test]
+    async fn unit__seed_slots_from_history__starts_at_the_last_burst_shape() {
+        let sup = routing_sup(1);
+        let window = sup.reaper_interval.saturating_mul(SLOTS_DECAY_TICKS);
+        sup.burst_shape
+            .insert("fresh".to_string(), (4, Instant::now()));
+        let mut fresh = ModelOverride::default();
+        sup.seed_slots_from_history("fresh", &mut fresh);
+        assert_eq!(fresh.slots, Some(4));
+        assert_eq!(
+            sup.adopted_slots.get("fresh").map(|v| *v),
+            Some(4),
+            "a seeded spawn is an adoption: quiet decay owns the way back"
+        );
+        let mut stale = ModelOverride::default();
+        sup.burst_shape.insert(
+            "stale".to_string(),
+            (4, Instant::now() - window - Duration::from_secs(1)),
+        );
+        sup.seed_slots_from_history("stale", &mut stale);
+        assert_eq!(
+            stale.slots, None,
+            "a burst older than the decay window is history"
+        );
+        sup.burst_shape
+            .insert("other".to_string(), (4, Instant::now()));
+        sup.mut_config(|c| c.slots_policy = blazar_core::config::SlotsPolicy::Capacity);
+        let mut capacity = ModelOverride::default();
+        sup.seed_slots_from_history("other", &mut capacity);
+        assert_eq!(capacity.slots, None);
+        sup.mut_config(|c| c.slots_policy = blazar_core::config::SlotsPolicy::Demand);
+        sup.mut_config(|c| c.adaptive_slots = false);
+        let mut off = ModelOverride::default();
+        sup.seed_slots_from_history("other", &mut off);
+        assert_eq!(off.slots, None);
+        sup.mut_config(|c| c.adaptive_slots = true);
+        let mut pinned = ModelOverride {
+            slots: Some(2),
+            ..Default::default()
+        };
+        sup.seed_slots_from_history("other", &mut pinned);
+        assert_eq!(pinned.slots, Some(2), "a manual pin is sovereign");
     }
 
     /// Default-on must stay inert without sustained pressure: an idle
@@ -17824,6 +18386,161 @@ mod routing_tests {
     /// at C=8 for the whole campaign because the drain skipped every
     /// tick). Busy tick sets the draining mark (the admission gate then
     /// parks new requests); once in-flight reaches 0 the drain reshapes,
+    /// 2026-11-28 drain-bound fix: every busy drain used to overwrite
+    /// the parking mark with a fresh instant, so the 90 s starvation
+    /// bound could never trip outside a test. The first busy observation
+    /// must date the episode.
+    #[tokio::test]
+    async fn unit__adaptive_slots__busy_drains_keep_the_first_parking_instant() {
+        let sup = routing_sup(1);
+        let (inst, ph) = fake_instance("m", InstanceState::Ready, 1);
+        sup.instances.insert("m".into(), inst);
+        sup.reshape_queue.insert("m".to_string(), "m".to_string());
+        sup.drain_reshape_queue().await;
+        let ReshapeDrain::Parking(first) = *sup.reshape_draining.get("m").expect("parking") else {
+            panic!("a busy lane parks");
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        sup.drain_reshape_queue().await;
+        let ReshapeDrain::Parking(again) = *sup.reshape_draining.get("m").expect("parking") else {
+            panic!("a busy lane stays parked");
+        };
+        assert_eq!(
+            again, first,
+            "a busy drain must not restart the parking clock"
+        );
+        kill_all(&[ph]);
+    }
+
+    /// 2026-11-28 drain-phase fix: once an episode cut over, admissions
+    /// are open by decision - a later busy drain must not re-park them.
+    #[tokio::test]
+    async fn unit__adaptive_slots__cutover_is_never_re_parked() {
+        let sup = routing_sup(1);
+        let (inst, ph) = fake_instance("m", InstanceState::Ready, 1);
+        sup.instances.insert("m".into(), inst);
+        sup.reshape_queue.insert("m".to_string(), "m".to_string());
+        sup.reshape_draining
+            .insert("m".to_string(), ReshapeDrain::Cutover);
+        sup.drain_reshape_queue().await;
+        assert!(
+            matches!(
+                *sup.reshape_draining.get("m").expect("drain mark"),
+                ReshapeDrain::Cutover
+            ),
+            "a cut-over episode must stay cut over"
+        );
+        kill_all(&[ph]);
+    }
+
+    /// 2026-11-28 quiesce trigger: the stream that makes a lane idle
+    /// nudges the reaper only when a reshape is queued for it.
+    #[tokio::test]
+    async fn unit__end_request__idle_lane_with_a_queued_reshape_nudges_the_reaper() {
+        let quiet = routing_sup(1);
+        let (inst, ph) = fake_instance("m", InstanceState::Ready, 1);
+        quiet.instances.insert("m".into(), inst);
+        quiet.end_request("m");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), quiet.reshape_nudge.notified())
+                .await
+                .is_err(),
+            "nothing is queued, so there is nothing to drain"
+        );
+        let sup = routing_sup(1);
+        let (inst, ph2) = fake_instance("m", InstanceState::Ready, 1);
+        sup.instances.insert("m".into(), inst);
+        sup.reshape_queue.insert("m".to_string(), "m".to_string());
+        sup.end_request("m");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), sup.reshape_nudge.notified())
+                .await
+                .is_ok(),
+            "the lane went idle with a queued reshape: the reaper must wake"
+        );
+        kill_all(&[ph, ph2]);
+    }
+
+    /// 2026-11-28 quiesce timing: with the reaper running, the last live
+    /// stream of a model with a queued reshape lands the reshape within
+    /// the drain pass instead of waiting for the next 10 s tick. Live
+    /// receipt: 8 of the 28 s a parked request waited were that gap.
+    #[tokio::test]
+    async fn unit__adaptive_slots__idle_stream_nudges_the_reaper_to_reshape_at_quiesce() {
+        let sup = Arc::new(routing_sup(1));
+        sup.mut_config(|c| c.adaptive_slots = true);
+        let model_path = sup.dirs.data_dir.join("models").join("m-q4_0.gguf");
+        std::fs::create_dir_all(model_path.parent().unwrap()).unwrap();
+        write_minimal_qwen3_gguf(&model_path);
+        blazar_core::Store::open(&sup.dirs)
+            .unwrap()
+            .upsert_model(&blazar_core::ModelRow {
+                name: "m".into(),
+                repo: "m".into(),
+                quant: "Q4_0".into(),
+                path: model_path.to_string_lossy().into_owned(),
+                bytes: 1,
+                sha256: None,
+                mmproj_path: None,
+                components: vec![],
+                shards: 1,
+                arch: None,
+                params: None,
+                ctx_train: None,
+                pulled_at: 0,
+                last_used_at: 0,
+                license: None,
+            })
+            .unwrap();
+        let (mut inst, ph) = fake_instance("m", InstanceState::Ready, 2);
+        Arc::get_mut(&mut inst).expect("sole owner").argv =
+            vec!["llama-server".into(), "-np".into(), "1".into()];
+        sup.instances.insert("m".into(), inst);
+        sup.adopted_slots.insert("m".to_string(), 4);
+        sup.reshape_queue.insert("m".to_string(), "m".to_string());
+        let mut rx = sup.bus.subscribe();
+        sup.drain_reshape_queue().await;
+        assert!(sup.is_reshaping("m"));
+        let reaper = sup.clone().spawn_reaper();
+        // Two live streams end back to back; only the second one makes
+        // the lane idle.
+        sup.end_request("m");
+        assert!(
+            sup.is_reshaping("m"),
+            "a live stream keeps the drain parked"
+        );
+        sup.end_request("m");
+        let reshaped = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx.try_recv() {
+                    Ok(BlazarEvent::SlotsReshaped { .. }) => break,
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(e) => panic!("event bus: {e}"),
+                }
+            }
+        })
+        .await;
+        reaper.abort();
+        assert!(
+            reshaped.is_ok(),
+            "the reshape must land at quiesce, well before the 10 s tick"
+        );
+        assert!(sup.reshape_queue.get("m").is_none());
+        sup.instances
+            .get("m")
+            .expect("respawned instance")
+            .child
+            .lock()
+            .await
+            .kill()
+            .await
+            .expect("kill respawned child");
+        kill_all(&[ph]);
+    }
+
     /// clears the mark, and publishes `SlotsReshaped`.
     #[tokio::test]
     async fn unit__adaptive_slots__drain_holds_while_busy_then_reshapes_at_idle() {
