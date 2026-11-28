@@ -28051,6 +28051,10 @@ fn human_ctx(c: u64) -> String {
 /// names resolve through the same parser `pull` uses, and the resolved
 /// id is shown so the card never masquerades as a different repo than
 /// the user typed.
+// One render-once card: header lines, file table and footer share the
+// fetched model_info and row set; slicing it per-section would hand 6+
+// structs a single use each.
+#[allow(clippy::too_many_lines)]
 async fn search_repo_detail(target: &str, quant: Option<&str>, json: bool) -> Result<()> {
     let parsed = blazar_runtime::hf::parse_pull_target(target)?;
     // Filter set: the `REPO:QUANT` slot and `--quant` both narrow the
@@ -28093,19 +28097,25 @@ async fn search_repo_detail(target: &str, quant: Option<&str>, json: bool) -> Re
         .siblings
         .iter()
         .any(|s| is_weight_file(&s.rfilename) && sibling_size(s).is_none());
-    if missing_size {
-        if let Ok(tree) = client.list_tree(&parsed.repo, "", true).await {
-            let mapped: Vec<_> = tree.into_iter().filter_map(|e| e.as_sibling()).collect();
-            if !mapped.is_empty() {
-                info.siblings = mapped;
-            }
+    if missing_size && let Ok(tree) = client.list_tree(&parsed.repo, "", true).await {
+        let mapped: Vec<_> = tree.into_iter().filter_map(|e| e.as_sibling()).collect();
+        if !mapped.is_empty() {
+            info.siblings = mapped;
         }
     }
     // Rows: one per weight file, quant from the shared grammar (GGUF
-    // files only - safetensors/mlx shards show `-`), size from the LFS
-    // blob. mmproj projectors are weight payload too (multimodal pulls
-    // fetch them), so they stay listed with quant `-`.
+    // files only) with a repo-level fallback: quant names spelled into
+    // the repo id (`mlx-...-4bit`, `...-nvfp4`) apply to every shard,
+    // so token-less rows show that marker instead of `-` - the same
+    // rule the search list uses via entry_quants. Multiple markers
+    // mean a mixed repo; only an unambiguous single one fills rows
+    // (a token-less mmproj projector pairs with it too).
+    let repo_quant = repo_level_quant(&quant_markers(&info.id));
     let mut rows: Vec<(Option<String>, Option<u64>, String)> = Vec::new();
+    // Pull-ability footer keys on FILE quants only: the repo-level
+    // fill dresses the display, but `blazar pull repo:4BIT` has no
+    // file to resolve for an MLX/safetensors repo - it pulls whole.
+    let mut any_file_quant = false;
     for s in &info.siblings {
         if !is_weight_file(&s.rfilename) {
             continue;
@@ -28115,14 +28125,16 @@ async fn search_repo_detail(target: &str, quant: Option<&str>, json: bool) -> Re
         let q = blazar_runtime::hf::quant_tokens([s.rfilename.as_str()])
             .into_iter()
             .next();
-        if !filters.is_empty()
-            && !q
-                .as_deref()
-                .is_some_and(|q| quant_token_matches(q, &filters))
-        {
+        any_file_quant |= q.is_some();
+        let effective = q.as_deref().or(repo_quant.as_deref());
+        if !filters.is_empty() && !effective.is_some_and(|q| quant_token_matches(q, &filters)) {
             continue;
         }
-        rows.push((q, sibling_size(s), s.rfilename.clone()));
+        rows.push((
+            effective.map(str::to_string),
+            sibling_size(s),
+            s.rfilename.clone(),
+        ));
     }
     // Grouped scan order: quant first (every Q3 variant adjacent),
     // unquantized payload (mmproj, safetensors shards) last.
@@ -28210,6 +28222,9 @@ async fn search_repo_detail(target: &str, quant: Option<&str>, json: bool) -> Re
     let identity = [
         (!format.eq("?")).then(|| format!("format {format}")),
         arch.as_deref().map(|a| format!("arch {a}")),
+        repo_quant
+            .as_deref()
+            .map(|m| format!("quant {m} (repo name)")),
         ctx.map(|c| format!("ctx {}", human_ctx(c))),
     ]
     .into_iter()
@@ -28279,8 +28294,7 @@ async fn search_repo_detail(target: &str, quant: Option<&str>, json: bool) -> Re
             .collect();
         print!("{}", render_table(&["QUANT", "SIZE", "FILE"], &table, &[1]));
     }
-    let any_quant = rows.iter().any(|(q, _, _)| q.is_some());
-    if any_quant {
+    if any_file_quant {
         println!(
             "\n# pull one: blazar pull {}[:quant]   (quant from the rows above; safetensors repos pull whole)",
             info.id
@@ -28518,6 +28532,17 @@ fn collapse_tokens(tokens: &[String], full: bool) -> String {
         tokens.join(",")
     } else {
         format!("{},+{}", tokens[..3].join(","), tokens.len() - 3)
+    }
+}
+
+/// Repo-id quant markers that unambiguously name ONE quant (`4bit`,
+/// `nvfp4`) stand in for token-less shard rows on the detail card.
+/// Two or more markers mean a mixed repo - too vague to attribute to
+/// every file, so nothing fills.
+fn repo_level_quant(markers: &[String]) -> Option<String> {
+    match markers {
+        [single] => Some(single.clone()),
+        _ => None,
     }
 }
 
@@ -34241,6 +34266,17 @@ mod tests {
         assert_eq!(collapse_tokens(&four, false), "A,B,C,+1");
         // --full disables the collapse entirely.
         assert_eq!(collapse_tokens(&four, true), "A,B,C,D");
+    }
+
+    /// A single repo-id marker fills token-less shard rows; ambiguity
+    /// (zero or 2+ markers) fills nothing - never attribute a mix.
+    #[test]
+    fn unit__repo_level_quant__single_marker_only_never_a_mix() {
+        assert_eq!(repo_level_quant(&[]), None);
+        let one: Vec<String> = vec!["4BIT".into()];
+        assert_eq!(repo_level_quant(&one), Some("4BIT".into()));
+        let two: Vec<String> = vec!["4BIT".into(), "NVFP4".into()];
+        assert_eq!(repo_level_quant(&two), None);
     }
 
     /// The race never tries more slots than streams, nor a per-slot ctx
