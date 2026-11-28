@@ -100,3 +100,64 @@ async fn gateway__llamacpp_lora_variant__missing_adapter_teaches_not_silent_base
         "teaching lost the remedy: {msg}"
     );
 }
+
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn gateway__llamacpp_lora_variant__ollama_lane_adaptive_ask_rides_the_stamp_too() {
+    let ts = support::start(support::config_with_keys()).await;
+    // Same setup as the OpenAI-lane ride: adapter row before first spawn,
+    // one dense resident, then the variant spelling rides it.
+    let adapter = ts.dirs.data_dir.join("anonymizer.gguf");
+    std::fs::write(&adapter, b"gguf").unwrap();
+    let store = blazar_core::Store::open(&ts.dirs).unwrap();
+    store
+        .add_lora("m1", &adapter.display().to_string(), 1.0, None)
+        .unwrap();
+
+    let c = support::client();
+    let r = c
+        .post(format!("{}/api/chat", ts.base))
+        .bearer_auth("plm_admin")
+        .json(&serde_json::json!({
+            "model": "m1",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let _: serde_json::Value = r.json().await.unwrap();
+
+    // An EXPLICIT adaptive ask on a variant spelling still rides the
+    // stamp: the controller's child rounds cannot carry the per-request
+    // lora field, so the lane demotes the ask to the legacy proxy
+    // instead of silently answering from the base weights.
+    let r = c
+        .post(format!("{}/api/chat", ts.base))
+        .bearer_auth("plm_admin")
+        .header("x-blazar-adaptive", "deep")
+        .json(&serde_json::json!({
+            "model": "m1+anonymizer",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(
+        !r.headers().contains_key("x-blazar-adaptive-result"),
+        "a demoted ask must not carry an adaptive receipt"
+    );
+    let v: serde_json::Value = r.json().await.unwrap();
+    let content = v["message"]["content"].as_str().unwrap_or_default();
+    assert!(
+        content.contains("[lora-reflect 0@1]"),
+        "the per-request lora stamp must reach the child: {content}"
+    );
+
+    let ps = ts.state.sup.ps();
+    assert_eq!(ps.len(), 1, "variant must ride the dense child: {ps:?}");
+    assert_eq!(ps[0].name, "m1");
+}

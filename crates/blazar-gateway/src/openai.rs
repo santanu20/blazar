@@ -880,7 +880,43 @@ pub async fn openai_proxy(
         return openai_error(400, "adaptive request body must be JSON");
     }
     let effective_mode = if chat_path {
-        crate::adaptive::router::effective_mode(header_mode, state.cfg().adaptive.mode)
+        // An unset `[adaptive]` switch follows the lane: local chat runs
+        // `auto`, the remote lane stays off (its extra calls are paid
+        // tokens). The header still wins over whichever default this
+        // resolved to.
+        let remote_model = crate::remotes::split_remote(&model, &state.cfg()).is_some();
+        let resolved = crate::adaptive::router::effective_mode(
+            header_mode,
+            crate::adaptive::configured_mode(state.cfg().adaptive.mode, remote_model),
+        );
+        // A local `model+adapter` variant spelling rides the dense base
+        // child through a per-request LoRA stamp the legacy proxy path
+        // injects; the adaptive runtime's own child rounds do not carry
+        // it, so an armed request would silently answer from the base
+        // weights. Never arm adaptive for a variant ask (correctness,
+        // not preference); the remote lane forwards the raw spelling
+        // and is exempt.
+        let variant_lane =
+            !remote_model && blazar_core::catalog::split_lora_suffix(&model).1.is_some();
+        // The unset default never arms the recipe-rendered completion
+        // lane (ollama-compat spellings render a single child completion
+        // the runtime cannot re-enter); demote before the routable and
+        // budget stages so the whole path stays legacy. An explicit ask
+        // keeps the honest 400 at the execution gate. The recipe lookup
+        // keys on the request spelling - the same fact the pre-admission
+        // fit check below keys on; a pinned alias resolves to the
+        // legacy fit refusal instead, and the execution gate still
+        // demotes it.
+        if resolved != blazar_core::AdaptiveMode::Off
+            && (state.cfg().effective_prompt_recipe(&model) == crate::prompt_recipe::OLLAMA_COMPAT
+                || variant_lane)
+            && (variant_lane
+                || crate::adaptive::default_armed(header_mode, state.cfg().adaptive.mode))
+        {
+            blazar_core::AdaptiveMode::Off
+        } else {
+            resolved
+        }
     } else {
         blazar_core::AdaptiveMode::Off
     };
@@ -1287,7 +1323,12 @@ pub async fn openai_proxy(
     // body rewrites and per-key admission above already ran; the pair
     // lane bypasses queue/single-flight in v1 (documented boundary).
     if uri.path().ends_with("/chat/completions") && crate::pd::pd_pair_requested(&state, &model) {
-        if adaptive_mode.is_some() {
+        // The unset default never arms the PD lane either (pd_two_phase
+        // runs no adaptive runtime); demote and let the pair path run
+        // legacy. An explicit ask keeps the honest 400.
+        if adaptive_mode.is_some()
+            && !crate::adaptive::default_armed(header_mode, state.cfg().adaptive.mode)
+        {
             return openai_error(
                 400,
                 "X-Blazar-Adaptive is not available on the PD disaggregation lane; clear the header or disable disagg_pair",
@@ -1415,6 +1456,20 @@ pub async fn openai_proxy(
             "recipe lane serves one choice per request - n>1 is unsupported with a pinned prompt_recipe",
         );
     }
+
+    // Second-stage demotion: the recipe lane detection above can differ
+    // from the request-spelling lookup at mode resolution (a pinned
+    // alias, or an mlx-tools body whose recipe the spelling alone does
+    // not reveal). An unset default stays off the recipe lane; an
+    // explicit ask keeps the honest 400 at the execution gate.
+    let adaptive_mode = if recipe_lane.is_some()
+        && adaptive_mode.is_some()
+        && crate::adaptive::default_armed(header_mode, state.cfg().adaptive.mode)
+    {
+        None
+    } else {
+        adaptive_mode
+    };
 
     // MCP is optional: the adaptive controller also runs for ordinary
     // chat requests with no gateway-side tool catalog.

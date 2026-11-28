@@ -194,9 +194,26 @@ pub async fn messages(
         Ok(mode) => mode,
         Err(msg) => return anthropic_error(400, "invalid_request_error", &msg),
     };
-    let effective_mode =
-        crate::adaptive::router::effective_mode(header_mode, state.cfg().adaptive.mode);
-    let adaptive_mode = crate::adaptive::lane_mode_of(effective_mode);
+    let effective_mode = crate::adaptive::router::effective_mode(
+        header_mode,
+        // This lane serves local engines only (remote-prefixed asks are
+        // refused before this point), so an unset `[adaptive]` switch
+        // resolves to the local default: `auto`.
+        crate::adaptive::configured_mode(state.cfg().adaptive.mode, false),
+    );
+    let mut adaptive_mode = crate::adaptive::lane_mode_of(effective_mode);
+    // The unset default never arms a lane that structurally cannot serve
+    // it: this lane's adaptive runtime is buffered-only and cannot share
+    // a request with `best_of`. Demote to the legacy path; an explicit
+    // ask keeps the honest 400s below.
+    adaptive_mode = if adaptive_mode.is_some()
+        && (stream || best_of.is_some())
+        && crate::adaptive::default_armed(header_mode, state.cfg().adaptive.mode)
+    {
+        None
+    } else {
+        adaptive_mode
+    };
     // The caller's budget ceilings may only tighten the server's; a
     // malformed header is a 400 before any admission is spent (the
     // admission below deliberately runs after validation).

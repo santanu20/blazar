@@ -271,8 +271,15 @@ async fn integration__sentinel__engine_child_degrade_stamps_requests_and_why() {
 async fn integration__sentinel__truncation_and_near_limit() {
     // Contract 1 (default): prompt_preflight refuses the over-ctx prompt
     // pre-hoc with a teaching 400 - the engine never truncates silently.
+    // Pinned to the legacy lane: under the unset `auto` default the
+    // adaptive decomposition stage absorbs the overflow instead (that
+    // side is pinned on the adaptive suite).
     let cfg = Config {
         default_ctx: 8,
+        adaptive: blazar_core::AdaptiveConfig {
+            mode: Some(blazar_core::AdaptiveMode::Off),
+            ..Default::default()
+        },
         ..Config::default()
     };
     let ts = start(cfg, &[("STUB_FINISH", "length")], false).await;
@@ -301,9 +308,16 @@ async fn integration__sentinel__truncation_and_near_limit() {
 
     // Contract 2 (preflight off): the sentinel catches the engine's
     // silent truncation post-hoc - the safety net stays pinned.
+    // Same legacy-lane pin as Contract 1: the sentinel observation
+    // contract belongs to the path whose bytes reach the caller
+    // unmediated.
     let cfg = Config {
         default_ctx: 8,
         prompt_preflight: false,
+        adaptive: blazar_core::AdaptiveConfig {
+            mode: Some(blazar_core::AdaptiveMode::Off),
+            ..Default::default()
+        },
         ..Config::default()
     };
     let ts = start(cfg, &[("STUB_FINISH", "length")], false).await;
@@ -421,7 +435,17 @@ async fn integration__sentinel__precheck_header_on_bare_template() {
 #[tokio::test]
 #[allow(non_snake_case)]
 async fn integration__sentinel__empty_and_schema_violation() {
-    let ts = start(Config::default(), &[("STUB_EMPTY", "1")], false).await;
+    // Pinned to the legacy lane: the empty answer rides through
+    // untouched for the sentinel to flag (the adaptive runtime repairs
+    // it and changes the response shape - pinned on the adaptive suite).
+    let cfg = Config {
+        adaptive: blazar_core::AdaptiveConfig {
+            mode: Some(blazar_core::AdaptiveMode::Off),
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+    let ts = start(cfg, &[("STUB_EMPTY", "1")], false).await;
     let c = client();
     let r: serde_json::Value = c
         .post(format!("{}/v1/chat/completions", ts.base))
@@ -463,8 +487,15 @@ async fn integration__sentinel__empty_and_schema_violation() {
 #[tokio::test]
 #[allow(non_snake_case)]
 async fn integration__sentinel__stalled_stream_detected_and_stream_survives() {
+    // Pinned to the legacy lane: the stall detector watches live stream
+    // chunks, and the adaptive runtime's buffered rounds never produce
+    // them on this request shape.
     let cfg = Config {
         sentinel_stall_secs: 5,
+        adaptive: blazar_core::AdaptiveConfig {
+            mode: Some(blazar_core::AdaptiveMode::Off),
+            ..Default::default()
+        },
         ..Config::default()
     }; // validation floor
     let ts = start(cfg, &[("STUB_DELAY_CHUNK_MS", "5500")], false).await;

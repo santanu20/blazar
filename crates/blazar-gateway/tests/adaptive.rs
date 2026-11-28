@@ -717,21 +717,23 @@ fn last_user_message(request: &Value) -> String {
 
 fn auto_config() -> blazar_core::Config {
     let mut cfg = config_with_keys();
-    cfg.adaptive.mode = blazar_core::AdaptiveMode::Auto;
+    cfg.adaptive.mode = Some(blazar_core::AdaptiveMode::Auto);
     cfg
 }
 
 fn deep_config() -> blazar_core::Config {
     let mut cfg = config_with_keys();
-    cfg.adaptive.mode = blazar_core::AdaptiveMode::Deep;
+    cfg.adaptive.mode = Some(blazar_core::AdaptiveMode::Deep);
     cfg
 }
 
 const UNIT_PROMPT: &str = "What is 60 * 60 seconds in minutes?";
 
-/// 1. Config off and no header: one upstream call, no receipt headers.
+/// 1. Default (unset) config and no header on a remote lane: the unset
+/// switch resolves to off for remotes, so one upstream call, no receipt
+/// headers - the legacy path, byte for byte.
 #[tokio::test]
-async fn e2e__adaptive_off_config_without_header_is_byte_identical_legacy() {
+async fn e2e__adaptive_unset_config_remote_lane_without_header_is_byte_identical_legacy() {
     let remote = spawn_scripted(vec![Reply::completion("60 minutes")]);
     let cfg = with_remote(config_with_keys(), "far", &remote.base);
     let ts = start(cfg).await;
@@ -746,6 +748,74 @@ async fn e2e__adaptive_off_config_without_header_is_byte_identical_legacy() {
         outcome.receipt
     );
     assert_eq!(outcome.search, String::new());
+}
+
+/// 1b. The local lane default: an unset config and no header resolve to
+/// `auto`, so the controller runs, a passing stub answer costs exactly
+/// one call, and the receipt names the mode it ran under.
+#[tokio::test]
+async fn e2e__adaptive_unset_config_local_lane_defaults_to_auto() {
+    let ts = start(config_with_keys()).await;
+    let request = json!({
+        "model": "m1",
+        "stream": false,
+        "messages": [{"role": "user", "content": UNIT_PROMPT}]
+    });
+    let outcome = chat(&ts.base, &request, &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(outcome.content(), format!("stub:m1:{UNIT_PROMPT}"));
+    for expected in ["mode=auto", "calls=1", "stop=first_pass"] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+}
+
+/// 1c. An explicit `off` opts the local lane back out of the default:
+/// one call, no receipt - the legacy path, byte for byte.
+#[tokio::test]
+async fn e2e__adaptive_explicit_off_config_local_lane_stays_legacy() {
+    let mut cfg = config_with_keys();
+    cfg.adaptive.mode = Some(blazar_core::AdaptiveMode::Off);
+    let ts = start(cfg).await;
+    let request = json!({
+        "model": "m1",
+        "stream": false,
+        "messages": [{"role": "user", "content": UNIT_PROMPT}]
+    });
+    let outcome = chat(&ts.base, &request, &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(outcome.content(), format!("stub:m1:{UNIT_PROMPT}"));
+    assert!(
+        outcome.receipt.is_empty(),
+        "an explicit off keeps the legacy path receiptless: {}",
+        outcome.receipt
+    );
+}
+
+/// 1d. The header still wins over the resolved default: header `off` on
+/// a local lane (whose unset default is `auto`) keeps the legacy path.
+#[tokio::test]
+async fn e2e__adaptive_header_off_wins_over_the_local_auto_default() {
+    let ts = start(config_with_keys()).await;
+    let request = json!({
+        "model": "m1",
+        "stream": false,
+        "messages": [{"role": "user", "content": UNIT_PROMPT}]
+    });
+    let outcome = chat(&ts.base, &request, &[("x-blazar-adaptive", "off")]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(outcome.content(), format!("stub:m1:{UNIT_PROMPT}"));
+    assert!(
+        outcome.receipt.is_empty(),
+        "header off must override the local auto default: {}",
+        outcome.receipt
+    );
 }
 
 /// Precedence (v3 §1): the header overrides the config switch in both
@@ -1667,7 +1737,7 @@ async fn e2e__deadline_504s_a_hanging_upstream_and_the_next_request_succeeds() {
     let cfg = blazar_core::Config {
         child_header_timeout_secs: 1,
         adaptive: blazar_core::AdaptiveConfig {
-            mode: blazar_core::AdaptiveMode::Auto,
+            mode: Some(blazar_core::AdaptiveMode::Auto),
             deadline_secs: 1,
             ..blazar_core::AdaptiveConfig::default()
         },
@@ -2732,11 +2802,15 @@ async fn e2e__ollama_streaming_auto_cuts_a_rambling_first_attempt_and_finishes_t
     assert_eq!(pairs[0]["reasoning_cut_gain"], json!(1.0));
 }
 
-/// 20f. Without an adaptive mode nothing is armed: the rambling stream
-/// reaches the caller exactly as the engine produced it.
+/// 20f. An explicit `off` keeps nothing armed: the rambling stream
+/// reaches the caller exactly as the engine produced it. (An unset
+/// switch on this local lane resolves to `auto`, which is armed - the
+/// armed ramble path is pinned by the tests above.)
 #[tokio::test]
 async fn e2e__ollama_streaming_without_adaptive_delivers_the_ramble_untouched() {
-    let ts = start_env(config_with_keys(), &[("STUB_RAMBLE_ON", "stub-ramble")]).await;
+    let mut cfg = config_with_keys();
+    cfg.adaptive.mode = Some(blazar_core::AdaptiveMode::Off);
+    let ts = start_env(cfg, &[("STUB_RAMBLE_ON", "stub-ramble")]).await;
     let outcome = ollama_chat(&ts.base, &rambling_ollama_request(), &[]).await;
     ts.state.sup.shutdown_all().await.unwrap();
 
@@ -3005,8 +3079,11 @@ async fn e2e__mcp_adaptive_stamps_the_budget_receipt_and_legacy_does_not() {
     assert_eq!(snapshot[0].stats.requests, 1);
     assert!((snapshot[0].stats.first_pass - 1.0).abs() < 1e-12);
 
-    // Legacy: same tool round, no adaptive receipt, no statistics.
+    // Legacy: same tool round, no adaptive receipt, no statistics. The
+    // unset local default would arm the controller, so the opt-out is
+    // pinned by name.
     let mut cfg = config_with_keys();
+    cfg.adaptive.mode = Some(blazar_core::AdaptiveMode::Off);
     cfg.mcp = vec![mcp_fs_server()];
     let ts = start_env(cfg, &mcp_stub_env()).await;
     let outcome = chat(
@@ -3531,7 +3608,7 @@ async fn e2e__ollama_remote_lane_plus_adaptive_stays_refused() {
 async fn e2e__ollama_upstream_500_error_path_carries_the_receipt_and_releases_the_lane() {
     let cfg = blazar_core::Config {
         adaptive: blazar_core::AdaptiveConfig {
-            mode: blazar_core::AdaptiveMode::Auto,
+            mode: Some(blazar_core::AdaptiveMode::Auto),
             deadline_secs: 30,
             ..blazar_core::AdaptiveConfig::default()
         },
@@ -3969,7 +4046,7 @@ async fn stats_families(base: &str) -> Vec<String> {
 async fn e2e__anthropic_upstream_500_error_path_carries_the_receipt_and_releases_the_lane() {
     let cfg = blazar_core::Config {
         adaptive: blazar_core::AdaptiveConfig {
-            mode: blazar_core::AdaptiveMode::Auto,
+            mode: Some(blazar_core::AdaptiveMode::Auto),
             deadline_secs: 30,
             ..blazar_core::AdaptiveConfig::default()
         },
@@ -4711,7 +4788,11 @@ async fn e2e__fit_refusal_stays_exact_when_off_and_is_absorbed_when_auto() {
         "messages": [{"role": "user", "content": big}]
     });
 
+    // The exact-refusal half pins an explicit opt-out: an unset switch
+    // on this local lane now resolves to auto (and absorbs the refusal
+    // via decompose), so legacy behavior needs `off` by name.
     let mut cfg_off = config_with_keys();
+    cfg_off.adaptive.mode = Some(blazar_core::AdaptiveMode::Off);
     cfg_off.default_ctx = 64;
     let off = start(cfg_off).await;
     let refused = chat(&off.base, &request, &[]).await;

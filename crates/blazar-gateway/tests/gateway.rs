@@ -4894,9 +4894,15 @@ async fn e2e__sentinel__body_stall_fires_detection_and_bounded_close() {
     // must (1) fire the stall detector, (2) evict the wedged child
     // (which terminates the upstream body), and (3) close the client
     // stream within a bounded window instead of parking until the
-    // client gives up.
+    // client gives up. Pinned to the legacy lane: the stall detector
+    // watches live stream chunks, and the adaptive runtime answers
+    // this shape buffered (its own deadline governs).
     let cfg = Config {
         sentinel_stall_secs: 5,
+        adaptive: blazar_core::AdaptiveConfig {
+            mode: Some(blazar_core::AdaptiveMode::Off),
+            ..Default::default()
+        },
         ..Config::default()
     };
     let ts = start_with(
@@ -8248,9 +8254,16 @@ async fn e2e__prompt_fit__limit_is_the_unified_pool_not_the_slot_share() {
 async fn e2e__prompt_fit__overflow_names_the_pool_and_the_real_limit() {
     // Beyond the pool: refused with the exact count, the real limit and
     // what the engine would do (reject - context shift is off).
+    // Pinned to the legacy preflight contract: under the unset
+    // `auto` default the adaptive decomposition stage absorbs the
+    // overflow instead (pinned on the adaptive suite).
     let ts = start_unified_kv(Config {
         default_ctx: 32_768,
         slots: 2,
+        adaptive: blazar_core::AdaptiveConfig {
+            mode: Some(blazar_core::AdaptiveMode::Off),
+            ..Default::default()
+        },
         ..Config::default()
     })
     .await;
@@ -8271,10 +8284,16 @@ async fn e2e__prompt_fit__overflow_names_the_pool_and_the_real_limit() {
 async fn e2e__prompt_fit__certain_overflow_is_refused_before_a_cold_load() {
     // Hex blobs tokenize near one token per character on every tokenizer
     // measured: past the limit the gateway refuses on the estimate and
-    // never pays the model load.
+    // never pays the model load. Pinned to the legacy preflight
+    // contract: under the unset `auto` default the adaptive
+    // decomposition stage absorbs the overflow instead.
     let ts = start_unified_kv(Config {
         default_ctx: 32_768,
         slots: 2,
+        adaptive: blazar_core::AdaptiveConfig {
+            mode: Some(blazar_core::AdaptiveMode::Off),
+            ..Default::default()
+        },
         ..Config::default()
     })
     .await;
@@ -8317,9 +8336,16 @@ async fn e2e__prompt_fit__uncertain_cold_prompt_is_counted_exactly_once_loaded()
     // Plain words sit in the wide band of the estimate: the gateway
     // admits the request, loads the model, then counts exactly and
     // refuses before any generation when the prompt is over the limit.
+    // Pinned to the legacy preflight contract: under the unset `auto`
+    // default the adaptive decomposition stage absorbs the overflow
+    // instead.
     let ts = start_unified_kv(Config {
         default_ctx: 32_768,
         slots: 2,
+        adaptive: blazar_core::AdaptiveConfig {
+            mode: Some(blazar_core::AdaptiveMode::Off),
+            ..Default::default()
+        },
         ..Config::default()
     })
     .await;

@@ -76,6 +76,33 @@ pub(crate) fn lane_mode_of(mode: AdaptiveMode) -> Option<Mode> {
     }
 }
 
+/// The `[adaptive]` switch as one lane sees it. An unset switch follows
+/// the evidence-backed default: a local chat lane runs `auto`, a remote
+/// lane stays off (its extra calls are paid tokens). An explicit value
+/// is honored on every lane, and the header still wins over both.
+pub(crate) fn configured_mode(configured: Option<AdaptiveMode>, remote: bool) -> AdaptiveMode {
+    match configured {
+        Some(mode) => mode,
+        None if remote => AdaptiveMode::Off,
+        None => AdaptiveMode::Auto,
+    }
+}
+
+/// Whether adaptive support on this request rides on the *unset* default
+/// rather than an explicit ask (header or config). The unset default must
+/// never arm the adaptive runtime on a lane that structurally cannot
+/// serve it - streaming-only contracts, `best_of`, recipe-rendered
+/// completion lanes, PD disaggregation - so those lanes demote to the
+/// legacy path instead of teaching a 400 nobody asked for. An explicit
+/// `off` header reads as unset here; combined with an unset config the
+/// mode is `Off` already, so the demotion is a no-op in practice.
+pub(crate) fn default_armed(
+    header: Option<AdaptiveMode>,
+    configured: Option<AdaptiveMode>,
+) -> bool {
+    header.is_none_or(|mode| mode == AdaptiveMode::Off) && configured.is_none()
+}
+
 /// Resolve the opt-in header. `Ok(None)` means no header; an explicit
 /// `off` is `Ok(Some(AdaptiveMode::Off))`, so the caller can let the
 /// header override a configured switch with `off`.
@@ -468,6 +495,40 @@ mod tests {
         assert_eq!(lane_mode(&headers), Ok(None));
         headers.insert(HEADER, "deep".parse().unwrap());
         assert_eq!(lane_mode(&headers), Ok(Some(Mode::Deep)));
+    }
+
+    #[test]
+    fn unit__configured_mode__unset_is_local_auto_remote_off() {
+        // An explicit switch is honored on every lane, remote or not.
+        assert_eq!(
+            configured_mode(Some(AdaptiveMode::Deep), false),
+            AdaptiveMode::Deep
+        );
+        assert_eq!(
+            configured_mode(Some(AdaptiveMode::Off), true),
+            AdaptiveMode::Off
+        );
+        // Unset: a local lane earns the auto default; a remote lane stays
+        // legacy so an upgrade never silently buys paid tokens.
+        assert_eq!(configured_mode(None, false), AdaptiveMode::Auto);
+        assert_eq!(configured_mode(None, true), AdaptiveMode::Off);
+    }
+
+    #[test]
+    fn unit__default_armed__only_the_unset_default_rides_the_demotion() {
+        // No header and an unset config: the auto default is armed, so
+        // structurally-limited lanes demote to legacy instead of a 400.
+        assert!(default_armed(None, None));
+        // Any explicit config ask keeps its honest errors.
+        assert!(!default_armed(None, Some(AdaptiveMode::Auto)));
+        assert!(!default_armed(None, Some(AdaptiveMode::Off)));
+        // Any explicit header ask (including off) keeps its honest errors;
+        // off-unset collapses to Off anyway, so demotion is a no-op there.
+        assert!(!default_armed(Some(AdaptiveMode::Auto), None));
+        assert!(!default_armed(
+            Some(AdaptiveMode::Off),
+            Some(AdaptiveMode::Deep)
+        ));
     }
 
     #[tokio::test]

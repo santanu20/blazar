@@ -1382,9 +1382,61 @@ pub async fn chat(
         Ok(mode) => mode,
         Err(msg) => return api_error(400, &msg),
     };
-    let effective_mode =
-        crate::adaptive::router::effective_mode(header_mode, state.cfg().adaptive.mode);
+    // An unset `[adaptive]` switch follows the lane: local chat runs
+    // `auto`, a remote-prefixed ask stays off (its extra calls are paid
+    // tokens, and this lane's adaptive path does not serve remotes).
+    let model_field = req["model"].as_str().unwrap_or_default().to_string();
+    let remote_model = crate::remotes::split_remote(&model_field, &state.cfg()).is_some();
+    let effective_mode = crate::adaptive::router::effective_mode(
+        header_mode,
+        crate::adaptive::configured_mode(state.cfg().adaptive.mode, remote_model),
+    );
     let adaptive_mode = crate::adaptive::lane_mode_of(effective_mode);
+    // Two asks demote here, for different reasons:
+    // - a pinned ollama-compat spelling renders a single child completion
+    //   the runtime cannot re-enter: the unset default demotes before the
+    //   budget parse so the whole path stays legacy - the recheck seam
+    //   below included. The lookup keys on the request spelling, the same
+    //   fact the pre-admission fit check keys on; the execution gate
+    //   inside proxy_core_chat demotes what the spelling alone hides (a
+    //   pinned alias, an mlx-tools body). An explicit ask keeps the honest
+    //   400.
+    // - a local `model+adapter` variant spelling rides the dense base
+    //   child through a per-request LoRA stamp the legacy proxy path
+    //   injects; the adaptive runtime's own child rounds do not carry it,
+    //   so an armed request would silently answer from the base weights.
+    //   Never arm adaptive for a variant ask, whatever armed it
+    //   (correctness, not preference); the remote lane forwards the raw
+    //   spelling and is exempt.
+    let variant_lane = !remote_model
+        && blazar_core::catalog::split_lora_suffix(&model_field)
+            .1
+            .is_some();
+    let adaptive_mode = if adaptive_mode.is_some()
+        && (state.cfg().effective_prompt_recipe(&model_field)
+            == crate::prompt_recipe::OLLAMA_COMPAT
+            || variant_lane)
+        && (variant_lane || crate::adaptive::default_armed(header_mode, state.cfg().adaptive.mode))
+    {
+        None
+    } else {
+        adaptive_mode
+    };
+    // Router rule 1 parity with the OpenAI lane (`routable`): the
+    // controller never serves a tool-carrying or multi-choice request -
+    // the tool loop and the choice fan stay on their legacy path. The
+    // OpenAI lane enforces this before arming; this lane must too, or
+    // the same request takes a different path per dialect (controller
+    // wrapping, receipt, sentinel route tags). Applies to explicit asks
+    // as on the OpenAI lane: the ask silently rides legacy.
+    let adaptive_mode = if adaptive_mode.is_some() && {
+        let features = crate::adaptive::router::features::inspect(&req);
+        features.caller_tools || features.n != 1
+    } {
+        None
+    } else {
+        adaptive_mode
+    };
     // The caller's budget ceilings may only tighten the server's; a
     // malformed header is a 400 before any admission is spent.
     let budget_ceilings = if adaptive_mode.is_some() {
@@ -1401,7 +1453,6 @@ pub async fn chat(
     } else {
         None
     };
-    let model_field = req["model"].as_str().unwrap_or_default().to_string();
     // A3 cascade routing: a chain ask re-enters this handler per
     // candidate (each pays its own admission against its resolved row)
     // and serves the first answer that passes the judge; no chain ask
@@ -1528,6 +1579,17 @@ pub async fn chat(
     // POOL-aware (C4): select among same-named remotes with prefix
     // stickiness + circuit health, not just the first configured entry.
     if crate::remotes::split_remote(&model_field, &state.cfg()).is_some() {
+        // The unset default can arm adaptive on a raw spelling that a
+        // pool then routed to a remote member: nobody asked for the
+        // controller here, so the ask keeps its legacy remote forward.
+        // An explicit header or `mode` still earns the teaching error.
+        let adaptive_mode = if adaptive_mode.is_some()
+            && crate::adaptive::default_armed(header_mode, state.cfg().adaptive.mode)
+        {
+            None
+        } else {
+            adaptive_mode
+        };
         if adaptive_mode.is_some() {
             return api_error(
                 400,
@@ -1950,6 +2012,19 @@ pub async fn chat(
             "best_of requires stream=false - a winner cannot be judged before completion",
         );
     }
+    // The unset default never arms adaptive on a best-of ask: the
+    // fan-out and the controller each select their own strategy, and
+    // combining them is an explicit-only contract. Demote here so the
+    // proxy round below runs the fan-out legacy; an explicit ask keeps
+    // the honest combine 400.
+    let adaptive_mode = if adaptive_mode.is_some()
+        && best_of.is_some()
+        && crate::adaptive::default_armed(header_mode, state.cfg().adaptive.mode)
+    {
+        None
+    } else {
+        adaptive_mode
+    };
 
     // WorkClass: raw-lane classification follows the LANE the request
     // will actually take - image requests fall back to the child lane
@@ -2760,6 +2835,25 @@ async fn proxy_core_chat(
                 .as_ref()
                 .is_some_and(|v| !crate::prompt_recipe::has_images(v))
     };
+    // The unset default never arms the recipe-rendered completion lane:
+    // demote what the request-spelling lookup at lane entry could not
+    // see (a pinned alias, an mlx-tools body the spelling alone does
+    // not reveal). An explicit ask keeps the honest 400s at the
+    // execution gate below. `adaptive_headers` carries the caller's
+    // original header spelling (malformed values already 400'd at lane
+    // entry, so the fallback here never hides one).
+    let adaptive_mode = if ollama_compat
+        && adaptive_mode.is_some()
+        && crate::adaptive::default_armed(
+            crate::adaptive::mode_from_headers(&adaptive_headers)
+                .ok()
+                .flatten(),
+            state.cfg().adaptive.mode,
+        ) {
+        None
+    } else {
+        adaptive_mode
+    };
     // Tool names the recipe adapters may lift a marker-less JSON call
     // for - read from the PRE-render chat body: `to_completion_request`
     // bakes the descriptors into the prompt text, so the re-rendered
@@ -3063,6 +3157,12 @@ async fn proxy_core_chat(
         };
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
+            // A paced child (an open lane circuit, a throttling engine)
+            // tells the caller how long to wait via the standard
+            // `Retry-After` header. The dialect rebuild below must not
+            // eat it: the OpenAI lane forwards child headers verbatim,
+            // and the ollama caller deserves the same pacing hint.
+            let retry_after = resp.headers().get(axum::http::header::RETRY_AFTER).cloned();
             let text = resp.text().await.unwrap_or_default();
             // Constraint-pinned chat failure: append the pin + workaround
             // teaching (signature-gated; see proxy::constraint_chat_failure_text).
@@ -3070,6 +3170,10 @@ async fn proxy_core_chat(
                 .map(|teach| format!("{text} - {teach}"))
                 .unwrap_or(text);
             let mut r = api_error(status, &format!("engine error: {text}"));
+            if let Some(wait) = retry_after {
+                r.headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, wait);
+            }
             crate::bestof::stamp(&mut r, bestof_hdr.as_deref());
             crate::mcp::stamp(&mut r, mcp_hdr.as_deref());
             crate::adaptive::stamp(&mut r, adaptive_hdr.as_deref());

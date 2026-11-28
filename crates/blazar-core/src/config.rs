@@ -3792,15 +3792,18 @@ pub enum SearchPolicy {
 
 /// `[adaptive]`: server ceilings and stage switches for the adaptive
 /// router. They bound what one request may spend; a request still runs
-/// the stages only when it opted in (its header, or `mode`).
+/// the stages only when it opted in (its header, an explicit `mode`,
+/// or the local-lane default an unset `mode` resolves to).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 // One switch per stage is the product surface, not an accident to pack
 // into a bitfield.
 #[allow(clippy::struct_excessive_bools)]
 pub struct AdaptiveConfig {
-    /// Router switch for every chat request.
-    pub mode: AdaptiveMode,
+    /// Router switch for every chat request. Unset follows the lane:
+    /// local chat runs `auto`, remote lanes stay off (their extra calls
+    /// are paid tokens). An explicit value is honored on every lane.
+    pub mode: Option<AdaptiveMode>,
     /// Model calls the router may add to one request.
     pub max_extra_calls: u32,
     /// Ceiling on concurrent samples in one burst.
@@ -3826,7 +3829,7 @@ pub struct AdaptiveConfig {
 impl Default for AdaptiveConfig {
     fn default() -> Self {
         Self {
-            mode: AdaptiveMode::Off,
+            mode: None,
             max_extra_calls: 6,
             max_parallel: 4,
             deadline_secs: 120,
@@ -10599,7 +10602,7 @@ rpc_servers = "127.0.0.1:51001,127.0.0.1:51002"
     #[test]
     fn unit__validation__adaptive_defaults_match_the_documented_switches() {
         let defaults = AdaptiveConfig::default();
-        assert_eq!(defaults.mode, AdaptiveMode::Off);
+        assert_eq!(defaults.mode, None, "unset follows the lane");
         assert_eq!(defaults.max_extra_calls, 6);
         assert_eq!(defaults.max_parallel, 4);
         assert_eq!(defaults.deadline_secs, 120);
@@ -10738,7 +10741,7 @@ rpc_servers = "127.0.0.1:51001,127.0.0.1:51002"
     fn unit__validation__adaptive_toml_round_trip() {
         let cfg = Config {
             adaptive: AdaptiveConfig {
-                mode: AdaptiveMode::Deep,
+                mode: Some(AdaptiveMode::Deep),
                 max_extra_calls: 9,
                 max_parallel: 8,
                 deadline_secs: 45,
@@ -10810,7 +10813,7 @@ rpc_servers = "127.0.0.1:51001,127.0.0.1:51002"
         for mode in ["off", "auto", "deep"] {
             let parsed: AdaptiveConfig = toml::from_str(&format!("mode = \"{mode}\"\n"))
                 .unwrap_or_else(|e| panic!("mode {mode} must parse: {e}"));
-            assert_eq!(parsed.mode.as_str(), mode);
+            assert_eq!(parsed.mode.expect("an explicit mode parses").as_str(), mode);
         }
     }
 
