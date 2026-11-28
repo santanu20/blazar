@@ -9833,6 +9833,24 @@ fn resolve_slots(
             autofit: None,
         };
     }
+    // --- demand-first: one slot owns the whole ctx budget, and adaptive
+    // slots grow it on sustained queueing (re-spending this same budget).
+    // Pre-sizing by capacity instead cost 40% per stream on an idle 9B
+    // spawn (live receipt 2026-11-27: -np 4 with a 4x ctx pool ran 23.7
+    // t/s where -np 1 ran 40.0 on the same card) and relocated the pool
+    // to host on a shared card (3.1 vs 22.6 t/s).
+    if input.config.slots_policy == crate::config::SlotsPolicy::Demand {
+        tracing::info!(
+            model = input.model_name,
+            "profile: slots demand-first -np 1 (ctx {base_ctx}) - slots grow on sustained queueing (adaptive slots, same ctx budget re-spent); set slots_policy = \"capacity\" for the throughput-first spawn"
+        );
+        return ResolvedSlots {
+            slots: 1,
+            total_ctx: base_ctx,
+            per_slot_ctx: base_ctx,
+            autofit: None,
+        };
+    }
     // --- auto: probe capacity at the resolved per-slot ctx first
     let mut np = auto_slots_capacity(input, base_ctx, vram_bytes);
     if ctx_pinned && np >= 2 && kv_unified_emitted(input) {
@@ -11305,7 +11323,7 @@ mod tests {
     fn unit__profile_base_rules__emitted_in_order() {
         let cfg = Config {
             spec: "off".into(), // purpose-scoped: base rules, not the spec lane
-            ..Config::default()
+            ..capacity_cfg()
         };
         let hw = gpu_hw(12_000, 32_000, 8);
         let g = meta();
@@ -13095,7 +13113,7 @@ mod tests {
     fn unit__ctx_clamped_to_train_context() {
         let cfg = Config {
             default_ctx: 131_072, // > ctx_train 40960
-            ..Config::default()
+            ..capacity_cfg()
         };
         let hw = gpu_hw(12_000, 32_000, 8);
         let g = meta();
@@ -13127,7 +13145,7 @@ mod tests {
         let cfg = Config {
             default_ctx: 131_072,
             ctx_extend: 2.0,
-            ..Config::default()
+            ..capacity_cfg()
         };
         let hw = gpu_hw(12_000, 32_000, 8);
         let g = meta();
@@ -13245,7 +13263,7 @@ mod tests {
         // refuses). Auto walks down and says so; the pin itself stays.
         let cfg = Config {
             default_ctx: 8_192,
-            ..Config::default()
+            ..capacity_cfg()
         };
         let hw = gpu_hw(1_600, 13_674, 8);
         let g = meta();
@@ -13441,7 +13459,7 @@ mod tests {
         // Regression guard: pools that already fit must keep resolve_slots'
         // own plan untouched (slots-auto np2, total ctx 32768) and get no
         // new warning from the unified-KV fit rule.
-        let cfg = Config::default();
+        let cfg = capacity_cfg();
         let hw = gpu_hw(12_000, 32_000, 8);
         let g = meta();
         let mut inp = input(&g, &hw, &cfg, &ALL_FLAGS);
@@ -13460,7 +13478,7 @@ mod tests {
         let cfg = Config {
             default_ctx: 131_072,
             ctx_extend: 1.5, // 40960 -> 61440
-            ..Config::default()
+            ..capacity_cfg()
         };
         let hw = gpu_hw(12_000, 32_000, 8);
         let g = meta();
@@ -15797,6 +15815,75 @@ mod tests {
         assert!(!p.argv.windows(2).any(|w| w == ["--device", "Vulkan1"]));
     }
 
+    /// The legacy throughput-first spawn: `slots = 0` pre-sized by device
+    /// capacity. Auto-slot tests build on it explicitly, so the demand-first
+    /// default cannot silently change the shape they pin.
+    fn capacity_cfg() -> Config {
+        Config {
+            slots_policy: crate::config::SlotsPolicy::Capacity,
+            ..Config::default()
+        }
+    }
+
+    /// Demand-first is the default: `slots = 0` spawns at one slot holding
+    /// the whole ctx budget, and adaptive slots grow it on real queueing.
+    /// The fixture below earns np=2 with the ctx doubled under the capacity
+    /// policy, so the policy is the only difference between the two shapes.
+    #[test]
+    fn unit__slots_policy__demand_default_spawns_one_slot_with_full_ctx() {
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let g = meta();
+        let p = compile(
+            &input(&g, &hw, &Config::default(), &ALL_FLAGS),
+            &TuningOverrides::default(),
+        )
+        .unwrap();
+        assert!(
+            p.argv.windows(2).any(|w| w == ["-np", "1"]),
+            "one slot at spawn: {:?}",
+            p.argv
+        );
+        assert!(
+            p.argv.windows(2).any(|w| w == ["--ctx-size", "16384"]),
+            "the per-slot ctx is not multiplied: {:?}",
+            p.argv
+        );
+        assert_eq!(p.ctx, 16_384, "Profile.ctx stays per-slot");
+        let p = compile(
+            &input(&g, &hw, &capacity_cfg(), &ALL_FLAGS),
+            &TuningOverrides::default(),
+        )
+        .unwrap();
+        assert!(p.argv.windows(2).any(|w| w == ["-np", "2"]));
+        assert!(
+            p.argv.windows(2).any(|w| w == ["--ctx-size", "32768"]),
+            "capacity still pre-sizes: {:?}",
+            p.argv
+        );
+    }
+
+    /// An explicit `slots = N` is the user's decision under either policy:
+    /// the spawn keeps the total ctx at the per-slot budget and divides it.
+    #[test]
+    fn unit__slots_policy__explicit_slots_pin_is_sovereign_under_demand() {
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let g = meta();
+        let ov = ModelOverride {
+            slots: Some(3),
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let mut i = input(&g, &hw, &cfg, &ALL_FLAGS);
+        i.overlay = &ov;
+        let p = compile(&i, &TuningOverrides::default()).unwrap();
+        assert!(p.argv.windows(2).any(|w| w == ["-np", "3"]), "{:?}", p.argv);
+        assert!(
+            p.argv.windows(2).any(|w| w == ["--ctx-size", "16384"]),
+            "a pin divides the ctx instead of scaling it: {:?}",
+            p.argv
+        );
+    }
+
     #[test]
     fn unit__slots__overlay_shadows_global() {
         let hw = gpu_hw(12_000, 32_000, 8);
@@ -15805,7 +15892,7 @@ mod tests {
             slots: Some(3),
             ..Default::default()
         };
-        let cfg0 = Config::default();
+        let cfg0 = capacity_cfg();
         let mut i = input(&g, &hw, &cfg0, &ALL_FLAGS);
         i.overlay = &ov;
         let p = compile(&i, &TuningOverrides::default()).unwrap();
@@ -15814,7 +15901,7 @@ mod tests {
         // decides - this fixture (train 40960, base 16384, unified KV,
         // comfortable RAM/VRAM) earns np=2 with the total ctx scaled.
         let p = compile(
-            &input(&g, &hw, &Config::default(), &ALL_FLAGS),
+            &input(&g, &hw, &capacity_cfg(), &ALL_FLAGS),
             &TuningOverrides::default(),
         )
         .unwrap();
@@ -15832,14 +15919,14 @@ mod tests {
     #[test]
     fn unit__auto_slots__matrix_train_ram_vram_and_pins() {
         let g = meta(); // kv/slot @16384 = 896 MiB, train 40960
-        let cfg = Config::default();
+        let cfg = capacity_cfg();
         let cfg_tight = Config {
             cache_ram_mb: 1024,
-            ..Config::default()
+            ..capacity_cfg()
         };
         let cfg_pin = Config {
             slots: 3,
-            ..Config::default()
+            ..capacity_cfg()
         };
         let g_default = GgufMeta::default();
         let ov1 = ModelOverride {
@@ -15930,7 +16017,7 @@ mod tests {
             context_length: Some(131_072),
             ..meta()
         };
-        let cfg = Config::default();
+        let cfg = capacity_cfg();
         let mut classic = full_flags();
         classic.remove("--kv-unified");
         let hw = gpu_hw(24_000, 64_000, 8);
@@ -15973,7 +16060,7 @@ mod tests {
         let cfg = Config {
             default_ctx: 8_192,
             cache_ram_mb: 4_608,
-            ..Config::default()
+            ..capacity_cfg()
         };
         // cap 8, train 32, ram 4608/448 = 10, vram NON-binding -> np 8
         // at the full 8x8192 total (old device-side math vetoed at 3).
@@ -15998,7 +16085,7 @@ mod tests {
             default_ctx: 8_192,
             cache_ram_mb: 4_608,
             no_kv_offload: true,
-            ..Config::default()
+            ..capacity_cfg()
         };
         inp.config = &cfg_guard;
         let p2 = compile(&inp, &TuningOverrides::default()).unwrap();
@@ -16055,7 +16142,7 @@ mod tests {
             default_ctx: 8_192,
             cache_ram_mb: 4_608,
             cache_type: "f16".into(),
-            ..Config::default()
+            ..capacity_cfg()
         };
         let inp = ProfileInput {
             model_bytes: 5_366 * MIB,
@@ -16130,7 +16217,7 @@ mod tests {
         let hw = gpu_hw(24_000, 64_000, 8); // auto would pick np 2 (train cap)
         let cfg = Config {
             deterministic: true,
-            ..Config::default()
+            ..capacity_cfg()
         };
         let p = compile(
             &input(&g, &hw, &cfg, &ALL_FLAGS),
@@ -16149,7 +16236,7 @@ mod tests {
         let cfg_pin = Config {
             deterministic: true,
             slots: 3,
-            ..Config::default()
+            ..capacity_cfg()
         };
         let p2 = compile(
             &input(&g, &hw, &cfg_pin, &ALL_FLAGS),
@@ -16181,7 +16268,7 @@ mod tests {
         let cfg1 = Config {
             deterministic: true,
             slots: 1,
-            ..Config::default()
+            ..capacity_cfg()
         };
         let p4 = compile(
             &input(&g, &hw, &cfg1, &ALL_FLAGS),
@@ -17452,7 +17539,7 @@ mod tests {
     #[test]
     fn unit__auto_slots__vulkan_class_with_projector_caps_conservatively() {
         let g = meta();
-        let cfg = Config::default();
+        let cfg = capacity_cfg();
         // Mixed census - integrated iGPU alongside the discrete card -
         // is the vulkan-class signature (a CUDA census lists CUDA
         // devices only). 5900 MiB vram: headroom 688 MiB admits exactly
@@ -17530,7 +17617,7 @@ mod tests {
         // (measured live: scoped census spawned np4/65536 and rode the
         // VRAM cliff that the mixed-census cap was built to avoid).
         let g = meta();
-        let cfg = Config::default();
+        let cfg = capacity_cfg();
         let mixed_census = vec![
             GpuInfo {
                 name: "iGPU".into(),
@@ -17576,7 +17663,7 @@ mod tests {
         // full ctx, but the halved ctx earns capacity - 4x4096 wins.
         let cfg_tight = Config {
             cache_ram_mb: 1024,
-            ..Config::default()
+            ..capacity_cfg()
         };
         let p = compile(
             &input(&g, &hw, &cfg_tight, &ALL_FLAGS),
@@ -17617,7 +17704,7 @@ mod tests {
         // Default ctx already at the floor: nothing to divide.
         let cfg_floor = Config {
             default_ctx: 4_096,
-            ..Config::default()
+            ..capacity_cfg()
         };
         let p4 = compile(
             &input(&g, &hw, &cfg_floor, &ALL_FLAGS),
@@ -17633,7 +17720,7 @@ mod tests {
         // ctx, no autofit trade.
         let cfg_shallow = Config {
             default_ctx: 8_192,
-            ..Config::default()
+            ..capacity_cfg()
         };
         let p5 = compile(
             &input(&g, &hw, &cfg_shallow, &ALL_FLAGS),

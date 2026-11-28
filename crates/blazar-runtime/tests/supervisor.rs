@@ -159,11 +159,19 @@ fn base_config() -> Config {
     Config::default()
 }
 
+/// The legacy throughput-first spawn: `slots = 0` pre-sized by capacity.
+fn capacity_config() -> Config {
+    Config {
+        slots_policy: blazar_core::config::SlotsPolicy::Capacity,
+        ..Config::default()
+    }
+}
+
 #[tokio::test]
 #[allow(non_snake_case)]
 async fn integration__ensure_ready__health_and_argv_flags() {
     let (_t, dirs) = setup(&[("m1", 500)]);
-    let sup = supervisor(&dirs, base_config(), true);
+    let sup = supervisor(&dirs, capacity_config(), true);
     let ep = sup.ensure("m1").await.expect("ensure");
     // Endpoint answers health.
     let url = match &ep.endpoint {
@@ -216,8 +224,8 @@ async fn integration__ensure_ready__health_and_argv_flags() {
         "slot-save-path per-model dir: {argv:?}"
     );
     assert!(argv.windows(2).any(|w| w[0] == "--alias" && w[1] == "m1"));
-    // Default slots=0 auto: train ctx 40960 / base 16384 -> np 2 with the
-    // total ctx scaled; ps still reports the per-slot ctx below.
+    // slots_policy = capacity: train ctx 40960 / base 16384 -> np 2 with
+    // the total ctx scaled; ps still reports the per-slot ctx below.
     assert!(
         argv.windows(2)
             .any(|w| w[0] == "--ctx-size" && w[1] == "32768")
@@ -229,6 +237,38 @@ async fn integration__ensure_ready__health_and_argv_flags() {
     assert_eq!(ps.len(), 1);
     assert_eq!(ps[0].state, "ready");
     assert_eq!(ps[0].ctx, 16384, "ps ctx stays per-slot");
+
+    sup.shutdown_all().await.unwrap();
+}
+
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__slots_policy__demand_default_spawns_one_slot_and_pins_admission_to_it() {
+    let (_t, dirs) = setup(&[("m1", 500)]);
+    // Config::default() is slots_policy "demand": the spawn starts at one
+    // slot holding the whole ctx budget, and the admission ceiling reads
+    // that live argv - a second request queues at the gateway, where
+    // adaptive slots can see it - instead of inside an idle engine slot.
+    let sup = supervisor(&dirs, base_config(), true);
+    sup.ensure("m1").await.expect("ensure");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let argv: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(dirs.run_dir().join("argv.json")).unwrap())
+            .unwrap();
+    assert!(
+        argv.windows(2).any(|w| w[0] == "-np" && w[1] == "1"),
+        "a demand spawn is one slot: {argv:?}"
+    );
+    assert!(
+        argv.windows(2)
+            .any(|w| w[0] == "--ctx-size" && w[1] == "16384"),
+        "one slot keeps the whole ctx, nothing is multiplied: {argv:?}"
+    );
+    assert_eq!(sup.slot_cap("m1"), 1, "slot_cap reads the live argv");
+    assert_eq!(sup.admission_ceiling("m1"), 1);
+    let ps = sup.ps();
+    assert_eq!(ps.len(), 1);
+    assert_eq!(ps[0].ctx, 16384);
 
     sup.shutdown_all().await.unwrap();
 }

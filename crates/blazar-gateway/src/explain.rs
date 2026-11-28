@@ -431,7 +431,19 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
         "live": live,
         "live_in_flight": live_inflight,
         "adaptive_slots": state.cfg().adaptive_slots,
-        "note": if live.is_some() { "" } else { "slots = 0 (auto) is sized at spawn from device capacity" },
+        "slots_policy": state.cfg().slots_policy,
+        "note": if live.is_some() {
+            ""
+        } else {
+            match state.cfg().slots_policy {
+                blazar_core::config::SlotsPolicy::Demand => {
+                    "slots = 0 (auto) spawns at one slot and grows on sustained queueing"
+                }
+                blazar_core::config::SlotsPolicy::Capacity => {
+                    "slots = 0 (auto) is sized at spawn from device capacity"
+                }
+            }
+        },
     });
 
     // Speculation: a live spawn's receipts when resident (its own
