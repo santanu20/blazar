@@ -54,7 +54,6 @@ struct Cli {
     /// When to emit ANSI accents: `auto` colors only interactive
     /// terminals (honoring `NO_COLOR` and `TERM=dumb`), `always` forces
     /// color on, `never` forces plain bytes for scripted consumption
-    /// [default: auto]
     #[arg(long, value_enum, default_value_t = ColorWhen::Auto, global = true)]
     color: ColorWhen,
 }
@@ -602,8 +601,25 @@ enum Cmd {
             value_parser = clap::builder::NonEmptyStringValueParser::new()
         )]
         quant: Option<String>,
+        /// Show the full quant list in the QUANTS column (no `+N`
+        /// collapse) - the table's default caps at 3 tokens.
+        #[arg(long)]
+        full: bool,
+        /// Max rows to fetch and show (1..=100; out-of-range values
+        /// clamp with a notice on stderr). Default 20.
+        #[arg(long, value_name = "N", default_value_t = 20)]
+        limit: u32,
+        /// Repo detail card instead of a search: every weight file with
+        /// its quant, size and license/context header. Accepts
+        /// `OWNER/REPO`, `OWNER/REPO:QUANT` (rows filtered to that
+        /// quant family) and catalog short names (resolved, with the
+        /// resolved id shown). `--quant` filters card rows the same
+        /// way; `--full`/`--limit`/`--format` apply to searches only.
+        #[arg(long, value_name = "REPO", conflicts_with = "query")]
+        repo: Option<String>,
         /// One JSON object per row (JSONL, like `doctor --json`) for
-        /// scripting; suppresses the table, footers and hints.
+        /// scripting; suppresses the table, footers and hints. With
+        /// `--repo`, a single object with a `files` array instead.
         #[arg(long)]
         json: bool,
     },
@@ -2752,8 +2768,25 @@ blazar mmproj <model> <mmproj.gguf path>"
             query,
             format,
             quant,
+            full,
+            limit,
+            repo,
             json,
-        } => search(&query.join(" "), &format, quant.as_deref(), json).await,
+        } => {
+            if let Some(repo) = repo.as_deref() {
+                search_repo_detail(repo, quant.as_deref(), json).await
+            } else {
+                search(
+                    &query.join(" "),
+                    &format,
+                    quant.as_deref(),
+                    full,
+                    limit,
+                    json,
+                )
+                .await
+            }
+        }
         Cmd::Fit { target, json } => fit(&target, json).await,
         Cmd::Storage { json } => storage_cmd(json).await,
         Cmd::Connect {
@@ -27812,7 +27845,14 @@ fn human_count(n: u64) -> String {
 }
 
 #[allow(clippy::too_many_lines)] // result table renderer: header, rows, footer
-async fn search(query: &str, format: &str, quant: Option<&str>, json: bool) -> Result<()> {
+async fn search(
+    query: &str,
+    format: &str,
+    quant: Option<&str>,
+    full: bool,
+    limit: u32,
+    json: bool,
+) -> Result<()> {
     // Table-only cap on the ARCH column: long architecture ids
     // (xlm-roberta, nomic_bert) once bled into CTX under a fixed width;
     // 18 keeps every known arch whole and ellipsizes runaways.
@@ -27839,7 +27879,15 @@ async fn search(query: &str, format: &str, quant: Option<&str>, json: bool) -> R
     }
     let token = std::env::var("HF_TOKEN").ok();
     let client = blazar_runtime::hf::HfClient::new(token)?;
-    let mut results = client.search(&query, format, 20).await?;
+    // Clamp once at the CLI edge with a notice - a silent 500 -> 100
+    // would be a hidden behavior change to a scripted caller.
+    let limit = if (1..=100).contains(&limit) {
+        limit
+    } else {
+        eprintln!("# limit {limit} out of range 1..=100 - clamped");
+        limit.clamp(1, 100)
+    };
+    let mut results = client.search(&query, format, limit).await?;
     if !filters.is_empty() {
         let candidates = results.len();
         results.retain(|r| quant_filter_matches(&entry_quants(r), &filters));
@@ -27908,19 +27956,24 @@ async fn search(query: &str, format: &str, quant: Option<&str>, json: bool) -> R
     // pull discriminator - fully visible; column widths adapt inside
     // render_table.
     let cap = 64usize;
-    let human_ctx = |c: u64| {
-        if c >= 1024 * 1024 {
-            format!("{}M", c / (1024 * 1024))
-        } else if c >= 1024 {
-            format!("{}k", c / 1024)
-        } else {
-            c.to_string()
-        }
-    };
     let mut table: Vec<Vec<String>> = Vec::new();
     for r in results {
         let id = truncate_repo_id(&r.id, cap);
         let arch = entry_arch(&r).map_or_else(|| "-".to_string(), |a| trunc_ellipsis(&a, ARCH_CAP));
+        // Filter mode renders WHAT matched, not the collapsed head: the
+        // user asked `--quant q3` to find q3 variants, so hiding which
+        // ones a repo carries defeats the filter. Uncapped - matched
+        // families are short by nature (`q3_k_s` not 24 tokens).
+        let quants = if filters.is_empty() {
+            collapse_tokens(&entry_quants(&r), full)
+        } else {
+            let matched = matched_quant_tokens(&entry_quants(&r), &filters);
+            if matched.is_empty() {
+                "-".to_string()
+            } else {
+                matched.join(",")
+            }
+        };
         table.push(vec![
             id,
             human_count(r.downloads.unwrap_or(0)),
@@ -27935,7 +27988,7 @@ async fn search(query: &str, format: &str, quant: Option<&str>, json: bool) -> R
                 .as_ref()
                 .and_then(|g| g.context_length)
                 .map_or_else(|| "-".to_string(), human_ctx),
-            collapse_tokens(&entry_quants(&r)),
+            quants,
         ]);
     }
     print!(
@@ -27972,6 +28025,276 @@ async fn search(query: &str, format: &str, quant: Option<&str>, json: bool) -> R
             "\n# pull one: blazar pull <REPO>   (GGUF/safetensors/MLX dirs serve via their lanes)"
         ),
     }
+    // Depth teach: the table's QUANTS column collapses; the repo card
+    // and the fit preview are where the per-file sizes live.
+    println!("# all quants + sizes: blazar search --repo <REPO> (fit preview: blazar fit <REPO>)");
+    Ok(())
+}
+
+/// CTX cell / card line: `1048576` -> `1M`, `32768` -> `32k`, bare
+/// below 1024. Shared by the search table and the `--repo` card.
+fn human_ctx(c: u64) -> String {
+    if c >= 1024 * 1024 {
+        format!("{}M", c / (1024 * 1024))
+    } else if c >= 1024 {
+        format!("{}k", c / 1024)
+    } else {
+        c.to_string()
+    }
+}
+
+/// `blazar search --repo OWNER/NAME[:quant]` - the depth view behind the
+/// search table: one request to the single-repo endpoint (blobs=true,
+/// the same call `pull` trusts) yields the card header (downloads,
+/// likes, format, arch, ctx, licence, last push, stored bytes) plus one
+/// row per weight file with its quant and exact size. Catalog short
+/// names resolve through the same parser `pull` uses, and the resolved
+/// id is shown so the card never masquerades as a different repo than
+/// the user typed.
+async fn search_repo_detail(target: &str, quant: Option<&str>, json: bool) -> Result<()> {
+    let parsed = blazar_runtime::hf::parse_pull_target(target)?;
+    // Filter set: the `REPO:QUANT` slot and `--quant` both narrow the
+    // card's file rows (OR-merged, like search's filters).
+    let mut filters: Vec<String> = parsed
+        .quant
+        .map(|q| q.to_ascii_lowercase())
+        .into_iter()
+        .collect();
+    if let Some(raw) = quant {
+        for f in parse_quant_filters(raw) {
+            if !filters.contains(&f) {
+                filters.push(f);
+            }
+        }
+    }
+    if !filters.is_empty() {
+        eprintln!(
+            "# quant filter: {} (card rows filtered to the matching files)",
+            filters.join(", ")
+        );
+    }
+    let token = std::env::var("HF_TOKEN").ok();
+    let client = blazar_runtime::hf::HfClient::new(token)?;
+    let mut info = client.model_info(&parsed.repo).await?;
+    // Size completion: the models endpoint lists every file but only
+    // LFS blobs carry sizes. When a WEIGHT file lacks one (index lag on
+    // freshly pushed repos), the tree API's expand=true walk fills them
+    // in - same fallback shape revision pulls use. Fired only on the
+    // miss; READMEs without sizes never trigger it.
+    let is_weight_file = |name: &str| {
+        let lower = name.to_ascii_lowercase();
+        [".gguf", ".safetensors", ".npz", ".bin"]
+            .iter()
+            .any(|e| lower.ends_with(e))
+    };
+    let sibling_size =
+        |s: &blazar_runtime::hf::HfSibling| s.lfs.as_ref().and_then(|l| l.size).or(s.size);
+    let missing_size = info
+        .siblings
+        .iter()
+        .any(|s| is_weight_file(&s.rfilename) && sibling_size(s).is_none());
+    if missing_size {
+        if let Ok(tree) = client.list_tree(&parsed.repo, "", true).await {
+            let mapped: Vec<_> = tree.into_iter().filter_map(|e| e.as_sibling()).collect();
+            if !mapped.is_empty() {
+                info.siblings = mapped;
+            }
+        }
+    }
+    // Rows: one per weight file, quant from the shared grammar (GGUF
+    // files only - safetensors/mlx shards show `-`), size from the LFS
+    // blob. mmproj projectors are weight payload too (multimodal pulls
+    // fetch them), so they stay listed with quant `-`.
+    let mut rows: Vec<(Option<String>, Option<u64>, String)> = Vec::new();
+    for s in &info.siblings {
+        if !is_weight_file(&s.rfilename) {
+            continue;
+        }
+        // quant_tokens is the .gguf-gated grammar (dedup is irrelevant
+        // for a single name); reuse beats re-deriving the rules here.
+        let q = blazar_runtime::hf::quant_tokens([s.rfilename.as_str()])
+            .into_iter()
+            .next();
+        if !filters.is_empty()
+            && !q
+                .as_deref()
+                .is_some_and(|q| quant_token_matches(q, &filters))
+        {
+            continue;
+        }
+        rows.push((q, sibling_size(s), s.rfilename.clone()));
+    }
+    // Grouped scan order: quant first (every Q3 variant adjacent),
+    // unquantized payload (mmproj, safetensors shards) last.
+    rows.sort_by(|a, b| match (a.0.as_deref(), b.0.as_deref()) {
+        (Some(x), Some(y)) => x.cmp(y).then_with(|| a.2.cmp(&b.2)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.2.cmp(&b.2),
+    });
+    let arch = info
+        .gguf
+        .as_ref()
+        .and_then(|g| g.architecture.clone())
+        .or_else(|| {
+            info.config
+                .as_ref()
+                .and_then(blazar_runtime::hf::HfConfigSummary::arch_hint)
+        });
+    let ctx = info.gguf.as_ref().and_then(|g| g.context_length);
+    let license = info
+        .card_data
+        .as_ref()
+        .and_then(|card| card.license.clone());
+    let format = format_of_repo(&info.id, &info.tags, &info.siblings);
+    if json {
+        // Single object with a files array (jq '.files[]' drills in);
+        // fields mirror the search JSONL shapes where they overlap.
+        let resolved_from = if target.trim() == parsed.repo {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::String(target.trim().to_string())
+        };
+        let files: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|(q, bytes, file)| {
+                serde_json::json!({
+                    "quant": q
+                        .as_deref()
+                        .map(|q| serde_json::Value::String(q.to_string()))
+                        .unwrap_or(serde_json::Value::Null),
+                    "file": file,
+                    "size_bytes": bytes.map_or(serde_json::Value::Null, serde_json::Value::from),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "repo": info.id,
+                "resolved_from": resolved_from,
+                "downloads": info.downloads.unwrap_or(0),
+                "likes": info.likes.unwrap_or(0),
+                "format": match format.as_str() {
+                    "?" => serde_json::Value::Null,
+                    f => serde_json::Value::String(f.to_string()),
+                },
+                "arch": arch
+                    .as_deref()
+                    .map(|a| serde_json::Value::String(a.to_string()))
+                    .unwrap_or(serde_json::Value::Null),
+                "ctx": ctx,
+                "license": license
+                    .as_deref()
+                    .map(|l| serde_json::Value::String(l.to_string()))
+                    .unwrap_or(serde_json::Value::Null),
+                "last_modified": info.last_modified
+                    .as_deref()
+                    .map(|m| serde_json::Value::String(m.to_string()))
+                    .unwrap_or(serde_json::Value::Null),
+                "used_storage_bytes": info.used_storage
+                    .map(serde_json::Value::from)
+                    .unwrap_or(serde_json::Value::Null),
+                "files": files,
+            })
+        );
+        return Ok(());
+    }
+    // Header: repo identity line, stats line, storage line - compact
+    // labelled card, every missing fact drops its segment (never a
+    // dangling `-` in prose).
+    println!("{}", info.id);
+    if target.trim() != parsed.repo {
+        println!("  resolved from catalog name: {}", target.trim());
+    }
+    let identity = [
+        (!format.eq("?")).then(|| format!("format {format}")),
+        arch.as_deref().map(|a| format!("arch {a}")),
+        ctx.map(|c| format!("ctx {}", human_ctx(c))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("  ·  ");
+    if !identity.is_empty() {
+        println!("  {identity}");
+    }
+    let stats = [
+        Some(format!(
+            "downloads {}",
+            human_count(info.downloads.unwrap_or(0))
+        )),
+        Some(format!("likes {}", human_count(info.likes.unwrap_or(0)))),
+        license.as_deref().map(|l| format!("license {l}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("  ·  ");
+    if !stats.is_empty() {
+        println!("  {stats}");
+    }
+    let storage = [
+        info.last_modified
+            .as_deref()
+            .and_then(|m| m.split('T').next())
+            .map(|d| format!("last push {d}")),
+        info.used_storage.map(|b| {
+            format!(
+                "stored {} (all revisions)",
+                humansize(i64::try_from(b).unwrap_or(i64::MAX))
+            )
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("  ·  ");
+    if !storage.is_empty() {
+        println!("  {storage}");
+    }
+    println!();
+    if rows.is_empty() {
+        if filters.is_empty() {
+            println!("no weight files (gguf/safetensors/mlx) in this repo");
+        } else {
+            println!(
+                "no files match quant(s) {} in this repo",
+                filters.join(", ")
+            );
+        }
+    } else {
+        let table: Vec<Vec<String>> = rows
+            .iter()
+            .map(|(q, bytes, file)| {
+                vec![
+                    q.clone().unwrap_or_else(|| "-".to_string()),
+                    bytes.map_or_else(
+                        || "-".to_string(),
+                        |b| humansize(i64::try_from(b).unwrap_or(i64::MAX)),
+                    ),
+                    file.clone(),
+                ]
+            })
+            .collect();
+        print!("{}", render_table(&["QUANT", "SIZE", "FILE"], &table, &[1]));
+    }
+    let any_quant = rows.iter().any(|(q, _, _)| q.is_some());
+    if any_quant {
+        println!(
+            "\n# pull one: blazar pull {}[:quant]   (quant from the rows above; safetensors repos pull whole)",
+            info.id
+        );
+    } else {
+        println!(
+            "\n# pull whole repo (no per-file quants): blazar pull {}",
+            info.id
+        );
+    }
+    println!(
+        "# fit preview (VRAM/RAM split per quant): blazar fit {}",
+        info.id
+    );
     Ok(())
 }
 
@@ -28006,21 +28329,7 @@ fn parse_quant_filters(raw: &str) -> Vec<String> {
 /// i-quant twin is folded in only for `q`-filters - `q4` also covers
 /// `iq4_xs`, but `iq4` never matches plain `q4_k_m`.
 fn quant_filter_matches(tokens: &[String], filters: &[String]) -> bool {
-    let hit = |tok: &str, f: &str| {
-        tok.strip_prefix(f)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
-    };
-    tokens.iter().any(|t| {
-        let t = t.to_ascii_lowercase();
-        filters.iter().any(|raw| {
-            let f = raw.to_ascii_lowercase();
-            hit(&t, &f)
-                || (!f.starts_with('i')
-                    && t.strip_prefix("iq")
-                        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
-                        .is_some_and(|rest| hit(&format!("q{rest}"), &f)))
-        })
-    })
+    tokens.iter().any(|t| quant_token_matches(t, filters))
 }
 
 /// Split a text query into (query, quant filters): bare tokens that ARE
@@ -28075,18 +28384,29 @@ fn format_of(tags: &[String]) -> String {
 /// Untagged repos (live: `ComfyUI` `diffusion-single-file` mirrors carry
 /// no format tag at all) fall back to their sibling file extensions.
 fn format_of_entry(r: &blazar_runtime::hf::SearchEntry) -> String {
-    let model = r.id.rsplit('/').next().unwrap_or(&r.id);
+    format_of_repo(&r.id, &r.tags, &r.siblings)
+}
+
+/// FORMAT for one repo from its id, tags and file list - the shape both
+/// search rows and the `--repo` detail card share (search rows read the
+/// Hub search expansion; the card reads the single-repo endpoint).
+fn format_of_repo(
+    repo_id: &str,
+    tags: &[String],
+    siblings: &[blazar_runtime::hf::HfSibling],
+) -> String {
+    let model = repo_id.rsplit('/').next().unwrap_or(repo_id);
     if model
         .split(['-', '.', '_'])
         .any(|seg| seg.eq_ignore_ascii_case("mlx"))
     {
         return "mlx".to_string();
     }
-    let tagged = format_of(&r.tags);
+    let tagged = format_of(tags);
     if tagged != "?" {
         return tagged;
     }
-    format_of_siblings(&r.siblings)
+    format_of_siblings(siblings)
 }
 
 /// FORMAT when tags carry none: first match over sibling extensions,
@@ -28189,14 +28509,49 @@ fn quant_markers(repo_id: &str) -> Vec<String> {
 }
 
 /// QUANTS cell: up to three tokens, then `+N` overflow; `-` when empty.
-fn collapse_tokens(tokens: &[String]) -> String {
+/// `full` shows every token (the `--full` flag) - the collapse is display
+/// dressing, never a data limit.
+fn collapse_tokens(tokens: &[String], full: bool) -> String {
     if tokens.is_empty() {
         "-".to_string()
-    } else if tokens.len() <= 3 {
+    } else if full || tokens.len() <= 3 {
         tokens.join(",")
     } else {
         format!("{},+{}", tokens[..3].join(","), tokens.len() - 3)
     }
+}
+
+/// The tokens that satisfy a quant filter, in their canonical case -
+/// powers the filter-mode QUANTS cell so a retained row shows WHICH
+/// variants matched. Same predicate as [`quant_filter_matches`]:
+/// exact token or family prefix, i-quant twins folded in for
+/// `q`-filters only.
+fn matched_quant_tokens(tokens: &[String], filters: &[String]) -> Vec<String> {
+    tokens
+        .iter()
+        .filter(|t| quant_token_matches(t, filters))
+        .cloned()
+        .collect()
+}
+
+/// Per-token half of the quant filter: true when this single quant
+/// satisfies any filter (exact or family prefix, iq-twin fold). Shared
+/// by row retention (`quant_filter_matches`) and the matched-list
+/// rendering so filter and display can never disagree.
+fn quant_token_matches(token: &str, filters: &[String]) -> bool {
+    let t = token.to_ascii_lowercase();
+    filters.iter().any(|raw| {
+        let f = raw.to_ascii_lowercase();
+        let hit = |tok: &str, f: &str| {
+            tok.strip_prefix(f)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
+        };
+        hit(&t, &f)
+            || (!f.starts_with('i')
+                && t.strip_prefix("iq")
+                    .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+                    .is_some_and(|rest| hit(&format!("q{rest}"), &f)))
+    })
 }
 
 /// A pulled model's store row, when `target` names one. The catalog is
@@ -32909,6 +33264,55 @@ mod tests {
         assert!(!quant_filter_matches(&[], &["q4".to_string()]));
     }
 
+    /// The filter-mode QUANTS cell shows exactly the variants that
+    /// matched, canonical case preserved - the cell and row retention
+    /// share one predicate, so they can never disagree.
+    #[test]
+    fn unit__matched_quant_tokens__matched_variants_only_canonical_case() {
+        let toks: Vec<String> = ["BF16", "Q3_K_S", "Q4_K_M", "IQ4_XS", "IQ3_XXS"]
+            .iter()
+            .map(|t| (*t).to_string())
+            .collect();
+        assert_eq!(
+            matched_quant_tokens(&toks, &["q3".to_string()]),
+            vec!["Q3_K_S".to_string(), "IQ3_XXS".to_string()],
+            "q3 family: plain and i-quant variants, original case"
+        );
+        assert_eq!(
+            matched_quant_tokens(&toks, &["q4_k_m".to_string()]),
+            vec!["Q4_K_M".to_string()],
+            "exact filter picks exactly that variant"
+        );
+        assert!(
+            matched_quant_tokens(&toks, &["q2".to_string()]).is_empty(),
+            "no matching variant yields an empty cell"
+        );
+    }
+
+    /// Prefix boundaries: a filter is a family prefix, not a substring -
+    /// `Q4K_M` (no underscore) and `Q40` stay out, and the iq-twin only
+    /// fires when the rest after `iq` starts with a digit.
+    #[test]
+    fn unit__quant_token_matches__prefix_boundary_and_twin_digit_gate() {
+        assert!(!quant_token_matches("Q4K_M", &["q4".to_string()]));
+        assert!(!quant_token_matches("Q40", &["q4".to_string()]));
+        assert!(quant_token_matches("IQ4_XS", &["q4".to_string()]));
+        assert!(!quant_token_matches("IQLORA", &["q4".to_string()]));
+        assert!(quant_token_matches("BF16", &["bf16".to_string()]));
+        assert!(quant_token_matches("Q4_0", &["Q4".to_string()]));
+    }
+
+    /// Shared CTX cell: binary k/M, bare below 1024.
+    #[test]
+    fn unit__human_ctx__binary_k_and_m_with_bare_small() {
+        assert_eq!(human_ctx(0), "0");
+        assert_eq!(human_ctx(999), "999");
+        assert_eq!(human_ctx(1024), "1k");
+        assert_eq!(human_ctx(32_768), "32k");
+        assert_eq!(human_ctx(1_048_576), "1M");
+        assert_eq!(human_ctx(4_000_000), "3M");
+    }
+
     #[test]
     fn unit__parse_quant_filters__comma_trim_case_dedupe() {
         assert_eq!(parse_quant_filters(" Q4, q5 ,q4 "), ["q4", "q5"]);
@@ -33829,12 +34233,14 @@ mod tests {
     }
 
     #[test]
-    fn unit__collapse_tokens__dash_three_and_overflow() {
-        assert_eq!(collapse_tokens(&[]), "-");
+    fn unit__collapse_tokens__dash_three_overflow_and_full() {
+        assert_eq!(collapse_tokens(&[], false), "-");
         let two: Vec<String> = vec!["AWQ".into(), "8BIT".into()];
-        assert_eq!(collapse_tokens(&two), "AWQ,8BIT");
+        assert_eq!(collapse_tokens(&two, false), "AWQ,8BIT");
         let four: Vec<String> = vec!["A".into(), "B".into(), "C".into(), "D".into()];
-        assert_eq!(collapse_tokens(&four), "A,B,C,+1");
+        assert_eq!(collapse_tokens(&four, false), "A,B,C,+1");
+        // --full disables the collapse entirely.
+        assert_eq!(collapse_tokens(&four, true), "A,B,C,D");
     }
 
     /// The race never tries more slots than streams, nor a per-slot ctx

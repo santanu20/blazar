@@ -13011,6 +13011,53 @@ def phase_commands() -> None:
             ),
             f"{len(jrows)} JSONL rows, every row carries a Q4-family quant",
         )
+        # --repo detail card: one request to the single-repo endpoint
+        # renders the per-file quant/size table plus the fit teach footer.
+        p6 = cli("search", "--repo", "ggml-org/Qwen3-0.6B-GGUF", timeout=120)
+        reg(
+            "search.repo-card",
+            p6.returncode == 0
+            and "ggml-org/Qwen3-0.6B-GGUF" in p6.stdout
+            and all(h in p6.stdout for h in ("QUANT", "SIZE", "FILE"))
+            and "blazar fit ggml-org/Qwen3-0.6B-GGUF" in p6.stdout,
+            p6.stdout.strip().splitlines()[0][:100] if p6.stdout.strip() else "",
+        )
+        p7 = cli("search", "--repo", "ggml-org/Qwen3-0.6B-GGUF", "--json", timeout=120)
+        card = json.loads(p7.stdout) if p7.stdout.strip() else {}
+        reg(
+            "search.repo-card-json",
+            p7.returncode == 0
+            and card.get("repo") == "ggml-org/Qwen3-0.6B-GGUF"
+            and bool(card.get("files"))
+            and all(set(f) == {"quant", "file", "size_bytes"} for f in card["files"])
+            and any(f["quant"].startswith(("Q4", "IQ4")) for f in card["files"]),
+            f"{len(card.get('files', []))} files, Q4-family quant present",
+        )
+        # --full disables the QUANTS-cell +N collapse; --limit bounds the
+        # row count and clamps out-of-range values with a stderr notice
+        # instead of silently changing behaviour for scripted callers.
+        p8 = cli("search", "qwen", "0.5b", "--full", timeout=120)
+        full_rows = [line for line in p8.stdout.splitlines() if "/" in line]
+        reg(
+            "search.full",
+            p8.returncode == 0
+            and bool(full_rows)
+            and not any(re.search(r",\+\d+", line) for line in full_rows),
+            f"rc={p8.returncode} rows={len(full_rows)} collapsed_cells=0",
+        )
+        p9 = cli("search", "qwen", "0.5b", "--limit", "4", timeout=120)
+        rows9 = [line for line in p9.stdout.splitlines() if "/" in line]
+        reg(
+            "search.limit",
+            p9.returncode == 0 and len(rows9) == 4,
+            f"rc={p9.returncode} rows={len(rows9)} expected=4",
+        )
+        p10 = cli("search", "qwen", "0.5b", "--limit", "0", timeout=120)
+        reg(
+            "search.limit-clamp",
+            p10.returncode == 0 and "out of range 1..=100 - clamped" in p10.stderr,
+            "stderr carries the clamp notice",
+        )
 
     lane("search", _search)
 

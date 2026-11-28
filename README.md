@@ -76,6 +76,7 @@ The Blazar binary and inference engines are separate artifacts. The Linux/macOS 
 
 ```sh
 blazar search qwen3 instruct
+blazar search --repo ggml-org/Qwen3-8B-GGUF
 blazar pull qwen3-0.6b
 blazar pull ggml-org/Qwen3-8B-GGUF:Q4_K_M
 blazar import /path/to/model.gguf --name mymodel
