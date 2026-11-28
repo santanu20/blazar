@@ -487,3 +487,53 @@ in order of expected value:
 3. Recursion beyond depth one stays out: the branch's decompose stage follows the
    depth-1 reproduction (arXiv 2603.02615), which found deeper recursion degrades
    quality while inflating cost. RLM source: arXiv 2512.24601.
+
+## 9. Quality matrix on the adaptive branch (2026-11-28)
+
+After the second merge of `main` (`e9187714`) the branch's deep ladder and the tree search
+were measured with a deterministic battery on qwen3.5-9b (thinking off, temperature 0,
+ctx 16384, isolated daemon): 19 exact-answer math and logic prompts, 2 JSON tasks checked
+by executing test code, 4 code tasks checked by executing them, and 3 fact lookups in a
+20,464-token log dump that does not fit the context.
+
+| lane | accuracy | exact | json | code | lookups beyond ctx | wall | tokens |
+|---|---|---|---|---|---|---|---|
+| plain (`X-Blazar-Adaptive: off`) | 25/28 | 19/19 | 2/2 | 4/4 | 0/3 (400 PROMPT_TOO_LONG) | 98 s | 4,007 |
+| deep, `reasoning_search = "off"` | 26/28 | 19/19 | 2/2 | 4/4 | 1/3 | 277 s | 9,853 |
+| deep, search on (final binary) | 26/28 | 19/19 | 2/2 | 4/4 | 1/3 | 239 s | 8,119 |
+
+### 9.1 What landed for this pass
+
+| commit | change |
+|---|---|
+| `c643efd5` | Parallel PUCT: `select_leaves(k)` claims up to k distinct leaves per round with pending visits (a pessimistic virtual loss), sized by `Budget::max_parallel`; corroboration reward (two independent branches reaching the same normalized answer) with an early `corroborated_answer` stop; receipt gains `parallel=` and `corroborated=`. |
+| `32171f60` | Referee: in `deep` mode a passing answer still owes the consensus vote when the turn reads as reasoning-like and no trusted check can vouch for it; a split vote hands the passing answer to the search. |
+| `a1d4754d` | The referee skips answers without a consensus key (fenced code, long write-ups): a vote with nothing to agree on can only split. |
+
+### 9.2 Findings
+
+- **Solvable tasks:** deep mode returns the same answers as plain (25/25 short tasks,
+  first attempt). The referee adds one confirming sample per reasoning-like prompt.
+- **Beyond the context:** plain refuses with 400; deep routes to the RLM-style agent
+  decompose (four chunks, context tools) and answers 1/3. A confident wrong decompose
+  answer is still accepted: long prompts are not classified reasoning-like, so no vote
+  runs, and one lookup ran out of calls.
+- **Search without a scorer does not raise quality.** The free-form train prompt reached
+  the search live after a split vote (search receipt present, seven calls, 51 s) and came
+  back wrong: `value_source=uncalibrated_fallback`, so PUCT ran as a prior-driven walk.
+- **Regression found and fixed by the matrix:** a correct code answer was voted, split
+  (no consensus key), handed to the search and replaced by failing code (3/4 before
+  `a1d4754d`, 4/4 after).
+
+### 9.3 Verdict and next steps
+
+Adaptive slot routing (section 7) passes on quality and speed. The branch's deep mode is
+safe on tasks the model already solves and is the only lane that serves prompts beyond
+the context, at roughly 2.4-2.8x the wall time. The search stage is reachable and
+budgeted, but cannot claim a quality gain until it has a value signal. In order:
+
+1. An in-tree value model calibrated against real outcomes (verifier passes and
+   cross-branch agreement), so `SearchPolicy::Auto` engages with something to rank by.
+2. A vote for decompose answers, and better lookup recall in the agent lane.
+3. Until then `reasoning_search` should stay `"off"` without a configured verifier or
+   process reward model.
