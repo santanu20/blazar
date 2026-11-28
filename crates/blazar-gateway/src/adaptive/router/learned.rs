@@ -146,6 +146,17 @@ pub fn search_pays_off(gate: Option<LearnedGate>) -> bool {
     search.samples < MIN_SAMPLES || search.gain >= SEARCH_MIN_GAIN
 }
 
+/// Whether the pair's own record measured the search paying off: enough
+/// runs and a gain above the floor. Unlike [`search_pays_off`] an
+/// untrained record is not evidence here - a search with nothing
+/// external to score a candidate waits until the record speaks.
+#[must_use]
+pub fn search_measured_gain(gate: Option<LearnedGate>) -> bool {
+    gate.is_some_and(|gate| {
+        gate.search.samples >= MIN_SAMPLES && gate.search.gain >= SEARCH_MIN_GAIN
+    })
+}
+
 /// Which decomposition the `auto` policy runs for one request. The fit
 /// rule comes first: map-reduce while the call budget can extract every
 /// chunk, otherwise the agent loop when the model can call tools, and

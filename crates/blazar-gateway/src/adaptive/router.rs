@@ -471,9 +471,14 @@ fn append_search(ctx: &RouteContext, reasons: &mut Vec<&'static str>, ladder: &m
         SearchPolicy::Off => false,
         SearchPolicy::On => true,
         SearchPolicy::Auto => {
-            let scored =
+            // Something external can score a candidate (verifier,
+            // calibrated PRM, requested schema): the usual record rule
+            // applies. Without one, the tree's own agreement values only
+            // steer a search once this pair measured it paying off.
+            let external =
                 ctx.verifier_configured || ctx.prm_calibrated || ctx.features.schema_requested();
-            scored && learned::search_pays_off(ctx.learned)
+            (external && learned::search_pays_off(ctx.learned))
+                || learned::search_measured_gain(ctx.learned)
         }
     };
     if joins {
@@ -1338,6 +1343,47 @@ mod tests {
             plan(&plain_ctx(SearchPolicy::Off, true)).ladder,
             [Stage::Direct, Stage::Parallel, Stage::Think]
         );
+    }
+
+    #[test]
+    fn unit__plan__auto_search_without_a_scorer_waits_for_a_measured_gain() {
+        // Nothing external scores a candidate, so the tree's own
+        // agreement values may steer the search only once this pair
+        // measured it paying off; a fruitless or untrained record keeps
+        // the search out of the ladder.
+        let plain = ask("What is 2 + 2?");
+        let ladder_for = |learned| {
+            let ctx = RouteContext {
+                mode: AdaptiveMode::Deep,
+                server: AdaptiveConfig {
+                    reasoning_search: SearchPolicy::Auto,
+                    ..AdaptiveConfig::default()
+                },
+                prm_calibrated: false,
+                learned,
+                ..context(&plain)
+            };
+            plan(&ctx).ladder
+        };
+        let with_search = [Stage::Direct, Stage::Parallel, Stage::Think, Stage::Search];
+        let without = [Stage::Direct, Stage::Parallel, Stage::Think];
+        let measured = LearnedGate {
+            search: learned::Share {
+                samples: learned::MIN_SAMPLES,
+                gain: learned::SEARCH_MIN_GAIN,
+            },
+            ..LearnedGate::default()
+        };
+        assert_eq!(ladder_for(Some(measured)), with_search);
+        let fruitless = LearnedGate {
+            search: learned::Share {
+                samples: learned::MIN_SAMPLES,
+                gain: 0.0,
+            },
+            ..LearnedGate::default()
+        };
+        assert_eq!(ladder_for(Some(fruitless)), without);
+        assert_eq!(ladder_for(None), without);
     }
 
     #[test]
