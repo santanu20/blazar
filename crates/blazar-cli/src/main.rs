@@ -28068,12 +28068,71 @@ fn collapse_tokens(tokens: &[String]) -> String {
     }
 }
 
+/// A pulled model's store row, when `target` names one. The catalog is
+/// not the list of what this machine can fit: a hand-pulled repo has a
+/// store row and no catalog entry, and the bytes on disk are a
+/// measurement where the Hub only predicts.
+fn fit_store_row(target: &str) -> Option<blazar_core::store::ModelRow> {
+    let store = Store::open(&dirs()).ok()?;
+    blazar_core::store::row_or_warn("models.fit", store.get_model(target)).flatten()
+}
+
+/// The Hub file name of a pulled row (its path may sit in a store
+/// subdirectory the repo listing does not repeat).
+fn pulled_file_name(row: &blazar_core::store::ModelRow) -> &str {
+    std::path::Path::new(&row.path)
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or(row.path.as_str())
+}
+
+/// The repo's file list with the pulled file's on-disk size in place of
+/// the Hub's prediction, and the pulled file appended when the repo no
+/// longer lists it (a renamed or hand-placed file still fits or not).
+fn fit_sibling_sizes(
+    siblings: &[blazar_runtime::hf::HfSibling],
+    pulled: &blazar_core::store::ModelRow,
+) -> Vec<blazar_runtime::hf::HfSibling> {
+    let pulled_file = pulled_file_name(pulled);
+    let on_disk = u64::try_from(pulled.bytes.max(0)).unwrap_or(0);
+    let mut out = siblings.to_vec();
+    if let Some(hit) = out.iter_mut().find(|s| {
+        std::path::Path::new(&s.rfilename)
+            .file_name()
+            .and_then(|f| f.to_str())
+            == Some(pulled_file)
+    }) {
+        hit.size = Some(on_disk);
+    } else {
+        out.push(blazar_runtime::hf::HfSibling {
+            rfilename: pulled_file.to_string(),
+            size: Some(on_disk),
+            lfs: None,
+        });
+    }
+    out
+}
+
 async fn fit(target: &str, json: bool) -> Result<()> {
     use blazar_runtime::storage;
-    let parsed = blazar_runtime::parse_pull_target(target)?;
+    // A catalog short name or an owner/repo target. A name only the
+    // store knows resolves through its row: same table, sized from the
+    // repo the row was pulled from.
+    let (parsed, pulled) = match blazar_runtime::parse_pull_target(target) {
+        Ok(parsed) => (parsed, None),
+        Err(catalog_miss) => {
+            let row = fit_store_row(target).ok_or_else(|| anyhow!("{catalog_miss}"))?;
+            (
+                blazar_runtime::PullTarget {
+                    repo: row.repo.clone(),
+                    quant: None,
+                },
+                Some(row),
+            )
+        }
+    };
     let token = std::env::var("HF_TOKEN").ok();
     let client = blazar_runtime::hf::HfClient::new(token)?;
-    let info = client.model_info(&parsed.repo).await?;
     let cfg = config()?;
     // Local hardware: probe needs an engine; fall back to store manifest.
     let vram = {
@@ -28088,7 +28147,16 @@ async fn fit(target: &str, json: bool) -> Result<()> {
             })
     };
     let vram_bytes = blazar_core::Hardware::bytes(vram);
-    let rows = blazar_runtime::hf::fit_rows(&info.siblings, vram_bytes, cfg.default_ctx);
+    // Offline, a pulled model still gets its own row from the bytes on
+    // disk; only the other quants of the repo need the Hub.
+    let (siblings, hub_unreachable) = match (client.model_info(&parsed.repo).await, pulled.as_ref())
+    {
+        (Ok(info), Some(row)) => (fit_sibling_sizes(&info.siblings, row), None),
+        (Ok(info), None) => (info.siblings.clone(), None),
+        (Err(e), Some(row)) => (fit_sibling_sizes(&[], row), Some(format!("{e:#}"))),
+        (Err(e), None) => return Err(e),
+    };
+    let rows = blazar_runtime::hf::fit_rows(&siblings, vram_bytes, cfg.default_ctx);
     let models_path = dirs().models_dir();
     let disk_free = storage::disk_free_bytes(&models_path);
     if json {
@@ -28105,15 +28173,32 @@ async fn fit(target: &str, json: bool) -> Result<()> {
                 r.bytes + storage::REQUIRED_SLACK_BYTES,
                 disk_free,
             ));
-            v["evidence"] = serde_json::json!("predicted");
+            let measured = pulled.as_ref().is_some_and(|row| {
+                std::path::Path::new(&r.file)
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    == Some(pulled_file_name(row))
+            });
+            v["evidence"] = serde_json::json!(if measured { "measured" } else { "predicted" });
             println!("{v}");
         }
         return Ok(());
     }
+
     println!(
         "fit preview for {} (local VRAM: {}) - predicted, analytic estimates, not measured",
         parsed.repo,
         humansize(i64::try_from(vram_bytes).unwrap_or(i64::MAX))
+    );
+    if let Some(row) = &pulled {
+        println!(
+            "# pulled here as {} - its SIZE is the file on disk (measured)",
+            row.name
+        );
+    }
+    println!(
+        "{:<10} {:>10} {:>8} {:>12} {:>12}  FILE",
+        "QUANT", "SIZE", "FITS", "REC_CTX", "CTX@KV_Q8"
     );
     println!(
         "{:<10} {:>10} {:>8} {:>12} {:>12}  FILE",
@@ -28156,6 +28241,11 @@ async fn fit(target: &str, json: bool) -> Result<()> {
             }
             None => println!("  available:        unknown ({})", models_path.display()),
         }
+    }
+    if let Some(reason) = hub_unreachable {
+        println!(
+            "\n# Hub unreachable ({reason}) - only the pulled file is shown, sized from disk; the repo's other quants need the network"
+        );
     }
     if rows.first().is_some_and(|r| r.quant == "safetensors") {
         println!(
@@ -33593,6 +33683,59 @@ mod tests {
         assert_eq!(collapse_tokens(&two), "AWQ,8BIT");
         let four: Vec<String> = vec!["A".into(), "B".into(), "C".into(), "D".into()];
         assert_eq!(collapse_tokens(&four), "A,B,C,+1");
+    }
+
+    /// A pulled row sizes its own file from disk and survives the repo
+    /// renaming it; the other quants keep the Hub's predictions.
+    #[test]
+    fn unit__fit_sibling_sizes__pulled_file_is_sized_from_disk() {
+        use blazar_runtime::hf::HfSibling;
+        let hub = vec![
+            HfSibling {
+                rfilename: "Loop-9B-Q8_0.gguf".into(),
+                size: Some(9_000),
+                lfs: None,
+            },
+            HfSibling {
+                rfilename: "sub/Loop-9B-Q4_K_M.gguf".into(),
+                size: Some(6_000),
+                lfs: None,
+            },
+        ];
+        let row = blazar_core::store::ModelRow {
+            name: "loop".into(),
+            repo: "org/Loop-9B-GGUF".into(),
+            quant: "Q4_K_M".into(),
+            path: "/store/models/loop/Loop-9B-Q4_K_M.gguf".into(),
+            bytes: 5_400,
+            sha256: None,
+            mmproj_path: None,
+            components: vec![],
+            shards: 1,
+            arch: None,
+            params: None,
+            ctx_train: None,
+            pulled_at: 0,
+            last_used_at: 0,
+            license: None,
+        };
+        let sized = fit_sibling_sizes(&hub, &row);
+        assert_eq!(sized.len(), 2);
+        assert_eq!(sized[0].size, Some(9_000), "other quants stay predicted");
+        assert_eq!(sized[1].size, Some(5_400), "pulled file sized from disk");
+        assert_eq!(pulled_file_name(&row), "Loop-9B-Q4_K_M.gguf");
+        let hand_placed = blazar_core::store::ModelRow {
+            path: "/store/models/loop/hand-placed.gguf".into(),
+            ..row
+        };
+        let sized = fit_sibling_sizes(&hub, &hand_placed);
+        assert_eq!(
+            sized.len(),
+            3,
+            "a file the repo no longer lists is appended"
+        );
+        assert_eq!(sized[2].rfilename, "hand-placed.gguf");
+        assert_eq!(sized[2].size, Some(5_400));
     }
 
     /// `config edit <model>` hint blocks must stay in lockstep with the
