@@ -182,10 +182,47 @@ on both.
 - The qwen grade is still q4_0: the KV ladder charges the lazy-held projector. That is the
   first Phase 2 item.
 
-### Phase 2: quality floor in the KV ladder
+### Phase 2: the KV ladder charges only the projector that rides
 
-When ctx is unpinned, shrink ctx before demoting the KV grade; demote only when capacity
-requires it. Keeps f16 > q8_0 > q4_0 where it fits.
+The plan was to shrink ctx before demoting the KV grade. Reading the rule order settled
+that no new rule is needed there: the KV pool fit (§2b) already walks an unpinned ctx down
+with f16 KV math to an 85% target before the ladder (90% budget) can demote it, so the
+ladder only demotes a pinned ctx or one that reached the floor. The live evidence pointed
+somewhere else: the ladder added the projector file to the resident bytes whether or not
+the spawn would load it, so a model with a lazy-held projector paid for it.
+
+Commit `b061ec33`. `kv_quant_ladder` derives the projector bytes from the same
+riding-projector rule the spawn gate uses (an explicit `-mm` / `--mmproj` token, a forced
+vision spawn, or an attach policy on an engine that carries the flag), and the planner
+logs the VRAM budget it judged against whenever co-tenants hold part of the card.
+
+Live receipt, qwen3.5-9b at ctx 16384 on an 8 GiB card with 1479 MiB held by co-tenants:
+
+- Before: `KV q4_0 engaged but weights+KV still exceed 90% VRAM`. The resident estimate was
+  weights + an 879 MiB projector the spawn holds back.
+- After: no grade flags in the child argv (f16 KV), demand 5878 MiB against a 6709 MiB free
+  budget, `spawn settle measured 6067 MiB against predicted 5878 MiB`, and one new planner
+  line: `profile: vram budget 6709 MiB free of 8188 MiB - co-tenants hold 1479 MiB`.
+
+Adaptive cells re-run on that build against `cells.before-phase2.jsonl`:
+
+| Cell | Before (q4_0 KV) | After (f16 KV) |
+|---|---|---|
+| qwen single-stream decode (t/s) | 40.24 | 40.48 |
+| qwen ITL p50 / p99 (ms) | 23.67 / 47.66 | 23.51 / 47.22 |
+| qwen TTFT p50 (ms) | 89.2 | 79.3 |
+| qwen GPU peak single / C4 (MiB) | 6802 / 6835 | 7041 / 7201 |
+| qwen C1 / C2 / C4 system (t/s) | 40.64 / 40.43 / 34.16 | 40.81 / 40.22 / 34.36 |
+| sensenova single-stream decode (t/s), q8_0 | 22.58 | 22.60 |
+| sensenova C1 / C2 / C4 system (t/s) | 21.88 / 22.07 / 27.9 | 21.66 / 21.92 / 27.0 |
+
+- A pure quality gain: one grade step of KV on a model that had the room all along, with
+  no measurable throughput or latency cost. sensenova-loop-9b has no projector and is
+  unchanged.
+- The child now holds 90.4% of the free share it was planned against. The ladder's 10%
+  margin is the only headroom if a co-tenant grows after the plan, and the predictor
+  under-counts about 190 MiB of non-KV buffers. A post-spawn check of measured against
+  planned bytes, with a reshape on a persistent miss, is the open item.
 
 ### Phase 3: measured shape receipts
 
