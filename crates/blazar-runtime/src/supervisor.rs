@@ -2864,6 +2864,10 @@ pub struct Supervisor {
     /// streams; under 24/7 saturation it defers to the natural
     /// idle-evict respawn instead.
     reshape_queue: DashMap<String, String>,
+    /// Wakes the reaper between ticks when the last live stream of a
+    /// model with a queued reshape ends, so the drain runs at quiesce
+    /// instead of waiting for the next tick.
+    reshape_nudge: Notify,
     /// Admission-pressure events per model since the last reaper tick:
     /// every gateway request that hit `AllSlotsBusy` and queued (the
     /// demand signal for adaptive slots - engine `in_flight` can never
@@ -3195,6 +3199,7 @@ impl Supervisor {
             idle_streak: DashMap::new(),
             adopted_slots: DashMap::new(),
             reshape_queue: DashMap::new(),
+            reshape_nudge: Notify::new(),
             slot_pressure: DashMap::new(),
             slot_pressure_seen: DashMap::new(),
             fast_adopted_at: DashMap::new(),
@@ -9878,25 +9883,35 @@ drop them from rpc_servers in config.toml",
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut heartbeat_at = Instant::now();
             loop {
-                ticker.tick().await;
-                mgr.reap_dead_children().await;
-                mgr.reap_once().await;
-                mgr.reap_lmcache_daemon().await;
-                mgr.autotune_schedule_tick();
-                if heartbeat_at.elapsed() >= Self::DAEMON_HEARTBEAT_INTERVAL {
-                    heartbeat_at = Instant::now();
-                    let resident = mgr.instances.len();
-                    let inflight = mgr
-                        .instances
-                        .iter()
-                        .map(|entry| entry.value().in_flight.load(Ordering::SeqCst))
-                        .sum::<i64>();
-                    tracing::info!(
-                        target: "blazar::heartbeat",
-                        resident,
-                        inflight,
-                        "daemon heartbeat"
-                    );
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        mgr.reap_dead_children().await;
+                        mgr.reap_once().await;
+                        mgr.reap_lmcache_daemon().await;
+                        mgr.autotune_schedule_tick();
+                        if heartbeat_at.elapsed() >= Self::DAEMON_HEARTBEAT_INTERVAL {
+                            heartbeat_at = Instant::now();
+                            let resident = mgr.instances.len();
+                            let inflight = mgr
+                                .instances
+                                .iter()
+                                .map(|entry| entry.value().in_flight.load(Ordering::SeqCst))
+                                .sum::<i64>();
+                            tracing::info!(
+                                target: "blazar::heartbeat",
+                                resident,
+                                inflight,
+                                "daemon heartbeat"
+                            );
+                        }
+                    }
+                    // A model with a queued reshape went idle between
+                    // ticks: drain now so the reshape lands at quiesce
+                    // instead of up to a full tick later. Same task as
+                    // the tick body, so the two drains never overlap.
+                    _ = mgr.reshape_nudge.notified() => {
+                        mgr.drain_reshape_queue().await;
+                    }
                 }
             }
         })
@@ -11584,37 +11599,40 @@ drop them from rpc_servers in config.toml",
                 .get(&key)
                 .is_some_and(|i| i.in_flight.load(Ordering::SeqCst) > 0);
             if busy {
-                // Capture the PREVIOUS phase before the insert overwrites
-                // it - reading the age after the write would always see a
-                // fresh timestamp and the bound could never trip.
-                let prev = self.reshape_draining.insert(
-                    model.clone(),
-                    ReshapeDrain::Parking(std::time::Instant::now()),
-                );
-                match prev {
-                    None => {
+                // The FIRST busy observation dates the parking episode.
+                // Replacing the entry every tick would hand the bound a
+                // fresh instant each time, so it could never trip, and
+                // would re-park an episode that had already cut over.
+                match self.reshape_draining.entry(model.clone()) {
+                    dashmap::mapref::entry::Entry::Vacant(entry) => {
+                        entry.insert(ReshapeDrain::Parking(std::time::Instant::now()));
                         tracing::info!(
                             model = %model,
                             "adaptive slots: holding admissions to drain live streams for the reshape"
                         );
                     }
-                    // Cutover phase: admissions are open by decision -
-                    // never re-park this episode; the reshape lands at
-                    // the next natural quiesce the not-busy arm below
-                    // catches.
-                    Some(ReshapeDrain::Cutover) => {}
-                    Some(ReshapeDrain::Parking(since)) => {
-                        let age = since.elapsed();
-                        if age >= SLOTS_DRAIN_BOUND {
-                            // D3 starvation bound: the reshape is a
-                            // latency optimization - a parking floor
-                            // longer than the budget costs more tail
-                            // latency than the reshape recovers.
-                            // Reopen admissions into the old shape;
-                            // the reshape waits for the next natural
-                            // quiesce instead of holding waiters.
-                            self.reshape_draining
-                                .insert(model.clone(), ReshapeDrain::Cutover);
+                    dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                        // Cutover phase: admissions are open by decision -
+                        // never re-park this episode; the reshape lands at
+                        // the next natural quiesce the not-busy arm below
+                        // catches.
+                        //
+                        // D3 starvation bound: the reshape is a latency
+                        // optimization - a parking floor longer than the
+                        // budget costs more tail latency than the reshape
+                        // recovers. Reopen admissions into the old shape;
+                        // the reshape waits for the next natural quiesce
+                        // instead of holding waiters.
+                        let elapsed = match *entry.get() {
+                            ReshapeDrain::Cutover => None,
+                            ReshapeDrain::Parking(since) => {
+                                let age = since.elapsed();
+                                (age >= SLOTS_DRAIN_BOUND).then_some(age)
+                            }
+                        };
+                        if let Some(age) = elapsed {
+                            entry.insert(ReshapeDrain::Cutover);
+                            drop(entry);
                             tracing::warn!(
                                 model = %model,
                                 waited_secs = age.as_secs(),
@@ -12083,6 +12101,15 @@ drop them from rpc_servers in config.toml",
                 Ok(_) => break,
                 Err(now) => cur = now,
             }
+        }
+        // The last live stream of a model with a queued reshape just
+        // ended: wake the reaper now instead of at the next tick, so the
+        // reshape lands at quiesce and parked admissions reopen seconds
+        // earlier (live receipt 2026-11-28: 8 of the 28 s a parked
+        // request waited were the idle gap before the next 10 s tick).
+        // Coarse by design - the drain re-checks busy state per entry.
+        if cur <= 1 && !self.reshape_queue.is_empty() {
+            self.reshape_nudge.notify_one();
         }
         *i.last_used.write().expect("idle lock") = Instant::now();
         // F3: a completed request may have changed slot KV - arm the
@@ -17347,6 +17374,161 @@ mod routing_tests {
     /// at C=8 for the whole campaign because the drain skipped every
     /// tick). Busy tick sets the draining mark (the admission gate then
     /// parks new requests); once in-flight reaches 0 the drain reshapes,
+    /// 2026-11-28 drain-bound fix: every busy drain used to overwrite
+    /// the parking mark with a fresh instant, so the 90 s starvation
+    /// bound could never trip outside a test. The first busy observation
+    /// must date the episode.
+    #[tokio::test]
+    async fn unit__adaptive_slots__busy_drains_keep_the_first_parking_instant() {
+        let sup = routing_sup(1);
+        let (inst, ph) = fake_instance("m", InstanceState::Ready, 1);
+        sup.instances.insert("m".into(), inst);
+        sup.reshape_queue.insert("m".to_string(), "m".to_string());
+        sup.drain_reshape_queue().await;
+        let ReshapeDrain::Parking(first) = *sup.reshape_draining.get("m").expect("parking") else {
+            panic!("a busy lane parks");
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        sup.drain_reshape_queue().await;
+        let ReshapeDrain::Parking(again) = *sup.reshape_draining.get("m").expect("parking") else {
+            panic!("a busy lane stays parked");
+        };
+        assert_eq!(
+            again, first,
+            "a busy drain must not restart the parking clock"
+        );
+        kill_all(&[ph]);
+    }
+
+    /// 2026-11-28 drain-phase fix: once an episode cut over, admissions
+    /// are open by decision - a later busy drain must not re-park them.
+    #[tokio::test]
+    async fn unit__adaptive_slots__cutover_is_never_re_parked() {
+        let sup = routing_sup(1);
+        let (inst, ph) = fake_instance("m", InstanceState::Ready, 1);
+        sup.instances.insert("m".into(), inst);
+        sup.reshape_queue.insert("m".to_string(), "m".to_string());
+        sup.reshape_draining
+            .insert("m".to_string(), ReshapeDrain::Cutover);
+        sup.drain_reshape_queue().await;
+        assert!(
+            matches!(
+                *sup.reshape_draining.get("m").expect("drain mark"),
+                ReshapeDrain::Cutover
+            ),
+            "a cut-over episode must stay cut over"
+        );
+        kill_all(&[ph]);
+    }
+
+    /// 2026-11-28 quiesce trigger: the stream that makes a lane idle
+    /// nudges the reaper only when a reshape is queued for it.
+    #[tokio::test]
+    async fn unit__end_request__idle_lane_with_a_queued_reshape_nudges_the_reaper() {
+        let quiet = routing_sup(1);
+        let (inst, ph) = fake_instance("m", InstanceState::Ready, 1);
+        quiet.instances.insert("m".into(), inst);
+        quiet.end_request("m");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), quiet.reshape_nudge.notified())
+                .await
+                .is_err(),
+            "nothing is queued, so there is nothing to drain"
+        );
+        let sup = routing_sup(1);
+        let (inst, ph2) = fake_instance("m", InstanceState::Ready, 1);
+        sup.instances.insert("m".into(), inst);
+        sup.reshape_queue.insert("m".to_string(), "m".to_string());
+        sup.end_request("m");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), sup.reshape_nudge.notified())
+                .await
+                .is_ok(),
+            "the lane went idle with a queued reshape: the reaper must wake"
+        );
+        kill_all(&[ph, ph2]);
+    }
+
+    /// 2026-11-28 quiesce timing: with the reaper running, the last live
+    /// stream of a model with a queued reshape lands the reshape within
+    /// the drain pass instead of waiting for the next 10 s tick. Live
+    /// receipt: 8 of the 28 s a parked request waited were that gap.
+    #[tokio::test]
+    async fn unit__adaptive_slots__idle_stream_nudges_the_reaper_to_reshape_at_quiesce() {
+        let sup = Arc::new(routing_sup(1));
+        sup.mut_config(|c| c.adaptive_slots = true);
+        let model_path = sup.dirs.data_dir.join("models").join("m-q4_0.gguf");
+        std::fs::create_dir_all(model_path.parent().unwrap()).unwrap();
+        write_minimal_qwen3_gguf(&model_path);
+        blazar_core::Store::open(&sup.dirs)
+            .unwrap()
+            .upsert_model(&blazar_core::ModelRow {
+                name: "m".into(),
+                repo: "m".into(),
+                quant: "Q4_0".into(),
+                path: model_path.to_string_lossy().into_owned(),
+                bytes: 1,
+                sha256: None,
+                mmproj_path: None,
+                components: vec![],
+                shards: 1,
+                arch: None,
+                params: None,
+                ctx_train: None,
+                pulled_at: 0,
+                last_used_at: 0,
+                license: None,
+            })
+            .unwrap();
+        let (mut inst, ph) = fake_instance("m", InstanceState::Ready, 2);
+        Arc::get_mut(&mut inst).expect("sole owner").argv =
+            vec!["llama-server".into(), "-np".into(), "1".into()];
+        sup.instances.insert("m".into(), inst);
+        sup.adopted_slots.insert("m".to_string(), 4);
+        sup.reshape_queue.insert("m".to_string(), "m".to_string());
+        let mut rx = sup.bus.subscribe();
+        sup.drain_reshape_queue().await;
+        assert!(sup.is_reshaping("m"));
+        let reaper = sup.clone().spawn_reaper();
+        // Two live streams end back to back; only the second one makes
+        // the lane idle.
+        sup.end_request("m");
+        assert!(
+            sup.is_reshaping("m"),
+            "a live stream keeps the drain parked"
+        );
+        sup.end_request("m");
+        let reshaped = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx.try_recv() {
+                    Ok(BlazarEvent::SlotsReshaped { .. }) => break,
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(e) => panic!("event bus: {e}"),
+                }
+            }
+        })
+        .await;
+        reaper.abort();
+        assert!(
+            reshaped.is_ok(),
+            "the reshape must land at quiesce, well before the 10 s tick"
+        );
+        assert!(sup.reshape_queue.get("m").is_none());
+        sup.instances
+            .get("m")
+            .expect("respawned instance")
+            .child
+            .lock()
+            .await
+            .kill()
+            .await
+            .expect("kill respawned child");
+        kill_all(&[ph]);
+    }
+
     /// clears the mark, and publishes `SlotsReshaped`.
     #[tokio::test]
     async fn unit__adaptive_slots__drain_holds_while_busy_then_reshapes_at_idle() {

@@ -64,6 +64,9 @@ pub struct ExecutionPlanInputs<'a> {
     pub config_ctx: u32,
     /// Effective `slots` (0 = auto-sized at spawn).
     pub config_slots: u32,
+    /// How `config_slots = 0` is sized: one slot at spawn that adaptive
+    /// slots grow, or a capacity split at spawn.
+    pub slots_policy: crate::config::SlotsPolicy,
     /// Effective `spec` mode literal ("auto", "off", "ngram", ...).
     pub spec_mode: &'a str,
     /// Effective KV `cache_type` literal ("" = auto ladder).
@@ -92,7 +95,9 @@ pub enum PlanSource {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanSlots {
-    /// `slots = 0`: the spawn path capacity-sizes against live VRAM;
+    /// `slots = 0`: sized by the configured slots policy - one slot at
+    /// spawn under the demand policy (adaptive slots grow it), a
+    /// capacity split at spawn under the capacity policy;
     /// `hint` is the planner's coarse predicted range, labeled as a
     /// prediction, never a promise.
     Auto {
@@ -296,6 +301,7 @@ pub fn plan_execution(input: &ExecutionPlanInputs<'_>) -> Result<ExecutionPlan, 
         ));
         PlanSlots::Pinned(input.config_slots)
     } else {
+        let demand = input.slots_policy == crate::config::SlotsPolicy::Demand;
         let hint = match (
             input.hardware.vram_bytes,
             u64::try_from(input.row.bytes).ok(),
@@ -303,16 +309,29 @@ pub fn plan_execution(input: &ExecutionPlanInputs<'_>) -> Result<ExecutionPlan, 
             (Some(vram), Some(bytes)) if vram > 0 && bytes > 0 => {
                 // Coarse VRAM headroom split: weights resident plus a
                 // per-slot KV allowance. Labeled a prediction - the
-                // spawn path's capacity math owns the real number.
+                // spawn path's capacity math owns the real number. The
+                // demand policy quotes no ceiling here: the live growth
+                // is sized by sustained queueing, not by this split.
                 let headroom = vram.saturating_sub(bytes);
                 let per_slot = bytes.max(64 * 1024 * 1024);
                 let n = (headroom / per_slot).clamp(1, 4);
-                format!("predicted {n} (VRAM headroom split, spawn re-sizes)")
+                if demand {
+                    "predicted 1 at spawn; adaptive slots grow it on sustained queueing".to_string()
+                } else {
+                    format!("predicted {n} (VRAM headroom split, spawn re-sizes)")
+                }
+            }
+            _ if demand => {
+                "unknown - hardware not probed; one slot at spawn, adaptive slots grow it"
+                    .to_string()
             }
             _ => "unknown - hardware not probed; spawn capacity-sizes".to_string(),
         };
-        reasons
-            .push("slots auto (slots = 0): spawn path capacity-sizes against live memory".into());
+        reasons.push(if demand {
+            "slots auto (slots = 0): one slot at spawn; adaptive slots grow it on sustained queueing".into()
+        } else {
+            "slots auto (slots = 0): spawn path capacity-sizes against live memory".into()
+        });
         PlanSlots::Auto { hint }
     };
 
@@ -488,6 +507,7 @@ mod tests {
             hardware: HardwareBudget::default(),
             config_ctx: 8_192,
             config_slots: 0,
+            slots_policy: crate::config::SlotsPolicy::Capacity,
             spec_mode: "auto",
             cache_type: "",
             has_bench_receipt: false,
@@ -624,6 +644,49 @@ mod tests {
         let plan = plan_execution(&inp).unwrap();
         match &plan.slots {
             PlanSlots::Auto { hint } => assert!(hint.contains("predicted")),
+            PlanSlots::Pinned(_) => panic!("expected Auto, got Pinned"),
+        }
+    }
+
+    /// The default policy states what the spawn really does: one slot
+    /// first, the headroom figure only bounds the growth.
+    #[test]
+    fn unit__plan_execution__demand_policy_explains_the_one_slot_spawn() {
+        let r = row("m");
+        let lanes = installed();
+        let mut inp = inputs_for(&r, &lanes);
+        inp.slots_policy = crate::config::SlotsPolicy::Demand;
+        inp.hardware = HardwareBudget {
+            gpu_name: Some("RTX 4070".into()),
+            vram_bytes: Some(8 * 1024 * 1024 * 1024),
+            ram_bytes: None,
+        };
+        let plan = plan_execution(&inp).unwrap();
+        match &plan.slots {
+            PlanSlots::Auto { hint } => {
+                assert!(
+                    hint.contains("predicted 1 at spawn; adaptive slots grow it"),
+                    "{hint}"
+                );
+            }
+            PlanSlots::Pinned(_) => panic!("expected Auto, got Pinned"),
+        }
+        assert!(
+            plan.reasons
+                .iter()
+                .any(|s| s.contains("adaptive slots grow it"))
+        );
+
+        let plan = plan_execution(&ExecutionPlanInputs {
+            slots_policy: crate::config::SlotsPolicy::Demand,
+            hardware: HardwareBudget::default(),
+            ..inputs_for(&r, &lanes)
+        })
+        .unwrap();
+        match &plan.slots {
+            PlanSlots::Auto { hint } => {
+                assert!(hint.contains("one slot at spawn"), "{hint}");
+            }
             PlanSlots::Pinned(_) => panic!("expected Auto, got Pinned"),
         }
     }

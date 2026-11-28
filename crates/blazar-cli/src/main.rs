@@ -14483,6 +14483,7 @@ fn canonical_plan_for(
         hardware,
         config_ctx: overlay.ctx.unwrap_or(cfg.default_ctx),
         config_slots: overlay.slots.unwrap_or(cfg.slots),
+        slots_policy: cfg.slots_policy,
         spec_mode: spec_mode.as_str(),
         cache_type: cache_type.as_str(),
         has_bench_receipt,
