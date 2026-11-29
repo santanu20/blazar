@@ -599,6 +599,7 @@ impl Forwarder<'_> {
                     );
                     return Step::StoodDown;
                 }
+                self.answer.absorb_usage(&frame);
                 self.held.extend_from_slice(&frame);
                 continue;
             }
@@ -693,6 +694,17 @@ fn is_terminal(frame: &[u8]) -> bool {
 
 /// The answer a stream assembled, reconstructed into the buffered
 /// shape the check and repair machinery already speaks.
+/// The JSON chunks one SSE frame carries, in order.
+fn data_frames(frame: &[u8]) -> Vec<Value> {
+    let text = String::from_utf8_lossy(frame).into_owned();
+    text.lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(|data| data.strip_prefix(' ').unwrap_or(data).trim())
+        .filter(|data| *data != "[DONE]" && !data.is_empty())
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .collect()
+}
+
 #[derive(Default)]
 struct StreamedAnswer {
     id: Option<String>,
@@ -711,17 +723,18 @@ struct StreamedAnswer {
 impl StreamedAnswer {
     /// Read one complete frame's contribution to the answer.
     fn absorb_frame(&mut self, frame: &[u8]) {
-        let text = String::from_utf8_lossy(frame);
-        for line in text.lines() {
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.strip_prefix(' ').unwrap_or(data).trim();
-            if data == "[DONE]" || data.is_empty() {
-                continue;
-            }
-            if let Ok(chunk) = serde_json::from_str::<Value>(data) {
-                self.absorb_chunk(&chunk);
+        for chunk in data_frames(frame) {
+            self.absorb_chunk(&chunk);
+        }
+    }
+
+    /// Read only a frame's usage report. Frames held for judgment are
+    /// not answer text, but the usage frame rides behind the finish
+    /// reason and is the one place a streamed attempt states its cost.
+    fn absorb_usage(&mut self, frame: &[u8]) {
+        for chunk in data_frames(frame) {
+            if let Some(usage) = chunk.get("usage").filter(|usage| usage.is_object()) {
+                self.usage = Some(usage.clone());
             }
         }
     }
@@ -1132,6 +1145,38 @@ mod tests {
         };
         answer.absorb_chunk(&json!({"choices": [{"delta": {"reasoning_content": reasoning}}]}));
         answer
+    }
+
+    #[test]
+    fn unit__streamed_answer__the_usage_frame_behind_the_finish_reason_is_read() {
+        let mut answer = StreamedAnswer::default();
+        answer.absorb_frame(
+            b"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"60 minutes\"},\"finish_reason\":null}]}\n\n",
+        );
+        answer.absorb_frame(
+            b"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        );
+        assert_eq!(answer.usage, None, "no usage report yet");
+
+        // The usage frame arrives once the finish reason is held back.
+        answer.absorb_usage(
+            b"data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":9,\"total_tokens\":49}}\n\n",
+        );
+        assert_eq!(
+            answer.usage,
+            Some(json!({"prompt_tokens": 40, "completion_tokens": 9, "total_tokens": 49}))
+        );
+        assert_eq!(answer.content, "60 minutes", "the usage frame adds no text");
+
+        // A held frame that carries no usage leaves the report alone.
+        answer.absorb_usage(b"data: [DONE]\n\n");
+        assert_eq!(
+            answer
+                .usage
+                .as_ref()
+                .and_then(|usage| usage["prompt_tokens"].as_u64()),
+            Some(40)
+        );
     }
 
     #[test]

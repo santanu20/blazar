@@ -2538,6 +2538,53 @@ async fn e2e__streaming_local_auto_direct_only_is_byte_identical_legacy() {
     assert_eq!(adaptive.receipt, String::new());
 }
 
+/// 19a. A Direct-only stream still files its cost: the usage frame the
+/// stub sends behind its finish reason (the caller asked for one) lands
+/// in the pair's token totals, though no stage ledger exists for a
+/// stream the lane itself framed.
+#[tokio::test]
+async fn e2e__streaming_direct_only_files_the_usage_frame_in_the_pair_totals() {
+    let ts = start(auto_config()).await;
+    let request = json!({
+        "model": "m1",
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "messages": [{"role": "user", "content": "a plain streamed answer"}],
+    });
+    let outcome = chat_stream(&ts.base, &request, &[("x-blazar-adaptive", "auto")]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(outcome.content(), "stub:m1:a plain streamed answer");
+
+    let pairs = stats_pairs(&ts.base).await;
+    let pair = pairs
+        .iter()
+        .find(|pair| pair["model"] == "m1" && pair["task_family"] == "plain")
+        .expect("the streamed request is filed under its pair");
+    assert_eq!(pair["requests"], json!(1), "{pair}");
+    assert_eq!(pair["calls"], json!(1), "{pair}");
+    assert_eq!(pair["accepted"], json!(1), "{pair}");
+    let prompt = pair["prompt_tokens"]
+        .as_u64()
+        .expect("prompt_tokens is a count");
+    let completion = pair["completion_tokens"]
+        .as_u64()
+        .expect("completion_tokens is a count");
+    assert!(
+        prompt > 0,
+        "the usage frame behind the finish reason is read: {pair}"
+    );
+    assert!(
+        completion > 0,
+        "the usage frame behind the finish reason is read: {pair}"
+    );
+    assert_eq!(
+        pair["engine_ms"],
+        json!(0),
+        "a stream reports no engine time"
+    );
+}
+
 /// 20. The stats endpoint: pairs and evaluator breakers as JSON, under
 /// the `/api` family's key policy (admin reads, a scoped inference key
 /// is refused, a missing key is a 401 from the shared middleware).
