@@ -2454,8 +2454,12 @@ async fn issue_burst(
 
 /// Extra samples need non-greedy sampling (v2 §6): a seeded request
 /// samples at `seed + index`, and a request without a temperature (or
-/// with zero) samples at 0.7. A sample the caller left uncapped lands
-/// on the re-ask bound. The first attempt is never modified.
+/// with zero) samples on a low/medium/high ladder - 0.3, 0.7, 1.0 - so
+/// the samples of one burst do not agree merely because they sampled
+/// alike (the 2026-11-29 0.6B campaign measured a 0.19 payoff for
+/// bursts that all sampled at one flat 0.7). A temperature the caller
+/// set is kept as the caller set it. A sample the caller left uncapped
+/// lands on the re-ask bound. The first attempt is never modified.
 fn varied_request(base: &Value, index: u32, reask_bound: u32) -> Value {
     let mut sample = base.clone();
     if let Some(seed) = base.get("seed").and_then(Value::as_i64) {
@@ -2463,7 +2467,9 @@ fn varied_request(base: &Value, index: u32, reask_bound: u32) -> Value {
     }
     let temperature = base.get("temperature").and_then(Value::as_f64);
     if temperature.is_none() || temperature == Some(0.0) {
-        sample["temperature"] = serde_json::json!(0.7);
+        const LADDER: [f64; 3] = [0.3, 0.7, 1.0];
+        let rung = LADDER[usize::try_from(index % 3).unwrap_or(0)];
+        sample["temperature"] = serde_json::json!(rung);
     }
     cap_reask(&mut sample, reask_bound);
     sample
@@ -3431,6 +3437,15 @@ pub(crate) mod tests {
             sample["max_tokens"],
             json!(2048),
             "a sample the caller left uncapped lands on the re-ask bound"
+        );
+        let ladder: Vec<Value> = [0_u32, 1, 2, 3]
+            .iter()
+            .map(|index| varied_request(&unseeded, *index, 2048)["temperature"].clone())
+            .collect();
+        assert_eq!(
+            ladder,
+            vec![json!(0.3), json!(0.7), json!(1.0), json!(0.3)],
+            "samples without a caller temperature spread over the ladder"
         );
         let caller_capped = json!({
             "max_tokens": 100,
