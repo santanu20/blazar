@@ -1,0 +1,131 @@
+[
+ {
+  "case": "stat_median",
+  "mode": "off",
+  "truth": "19",
+  "status": 200,
+  "content": "19",
+  "reasoning_chars": 1526,
+  "finish": "stop",
+  "receipt": "",
+  "ms": 15782
+ },
+ {
+  "case": "stat_median",
+  "mode": "auto",
+  "truth": "19",
+  "status": 200,
+  "content": "19",
+  "reasoning_chars": 1454,
+  "finish": "stop",
+  "receipt": "mode=auto route=direct route_reason=no_trusted_check budget_source=headroom checks=contract calls=1 parallel=0 stage=direct selection=first_attempt gain=n/a stop=first_pass elapsed_ms=14052",
+  "ms": 14057
+ },
+ {
+  "case": "ratio_chain",
+  "mode": "off",
+  "truth": "8",
+  "status": 200,
+  "content": "8",
+  "reasoning_chars": 1186,
+  "finish": "stop",
+  "receipt": "",
+  "ms": 9962
+ },
+ {
+  "case": "ratio_chain",
+  "mode": "auto",
+  "truth": "8",
+  "status": 200,
+  "content": "8",
+  "reasoning_chars": 1460,
+  "finish": "stop",
+  "receipt": "mode=auto route=direct route_reason=no_trusted_check budget_source=headroom checks=contract calls=1 parallel=0 stage=direct selection=first_attempt gain=n/a stop=first_pass elapsed_ms=11474",
+  "ms": 11477
+ },
+ {
+  "case": "constraint",
+  "mode": "off",
+  "truth": "72",
+  "status": 200,
+  "content": "72",
+  "reasoning_chars": 2382,
+  "finish": "stop",
+  "receipt": "",
+  "ms": 23707
+ },
+ {
+  "case": "constraint",
+  "mode": "auto",
+  "truth": "72",
+  "status": 200,
+  "content": "72",
+  "reasoning_chars": 2366,
+  "finish": "stop",
+  "receipt": "mode=auto route=direct route_reason=no_trusted_check budget_source=headroom checks=contract calls=1 parallel=0 stage=direct selection=first_attempt gain=n/a stop=first_pass elapsed_ms=24330",
+  "ms": 24334
+ },
+ {
+  "case": "table_margin",
+  "mode": "off",
+  "truth": "pens, 55.6",
+  "status": 200,
+  "content": "pens, 55.6",
+  "reasoning_chars": 2511,
+  "finish": "stop",
+  "receipt": "",
+  "ms": 25374
+ },
+ {
+  "case": "table_margin",
+  "mode": "auto",
+  "truth": "pens, 55.6",
+  "status": 200,
+  "content": "pens, 55.6",
+  "reasoning_chars": 2245,
+  "finish": "stop",
+  "receipt": "mode=auto route=direct route_reason=no_trusted_check budget_source=headroom checks=contract calls=1 parallel=0 stage=direct selection=first_attempt gain=n/a stop=first_pass elapsed_ms=20889",
+  "ms": 20896
+ },
+ {
+  "case": "percent_change",
+  "mode": "off",
+  "truth": "270",
+  "status": 200,
+  "content": "270",
+  "reasoning_chars": 1334,
+  "finish": "stop",
+  "receipt": "",
+  "ms": 14861
+ },
+ {
+  "case": "percent_change",
+  "mode": "auto",
+  "truth": "270",
+  "status": 200,
+  "content": "270",
+  "reasoning_chars": 1404,
+  "finish": "stop",
+  "receipt": "mode=auto route=direct route_reason=no_trusted_check budget_source=headroom checks=contract calls=1 parallel=0 stage=direct selection=first_attempt gain=n/a stop=first_pass elapsed_ms=14007",
+  "ms": 14009
+ },
+ {
+  "case": "calendar",
+  "mode": "off",
+  "truth": "April 14, 2025",
+  "status": 200,
+  "content": "",
+  "reasoning_chars": 10833,
+  "finish": "length",
+  "receipt": "",
+  "ms": 97335
+ },
+ {
+  "case": "calendar",
+  "mode": "auto",
+  "truth": "April 14, 2025",
+  "status": 502,
+  "error": "{\"error\":{\"blazar_code\":\"BAD_GATEWAY\",\"code\":502,\"details\":\"stop=deadline selection=first_attempt\",\"message\":\"10232 reasoning chars, zero answer content - finish=length at 4096 completion tokens (reas",
+  "ms": 120274
+ }
+]

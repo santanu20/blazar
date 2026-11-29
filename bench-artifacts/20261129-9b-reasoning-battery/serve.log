@@ -1,0 +1,132 @@
+blazar 0.34.3 - powered by upstream llama.cpp, mistral.rs and SGLang
+engine: local (build 12823)
+hardware: 16 cores, 13674 MiB RAM, 1 GPU(s), 8188 MiB VRAM
+vram: 896 MiB already held by 7 other process(es):
+  - pid 617519 /home/santanu/Projects/geokit/.venv/bin/python (128 MiB)
+  - pid 617506 /home/santanu/Projects/geokit/.venv/bin/python (128 MiB)
+  - pid 617516 /home/santanu/Projects/geokit/.venv/bin/python (128 MiB)
+  - pid 617520 /home/santanu/Projects/geokit/.venv/bin/python (128 MiB)
+  - pid 617523 /home/santanu/Projects/geokit/.venv/bin/python (128 MiB)
+  - pid 617524 /home/santanu/Projects/geokit/.venv/bin/python (128 MiB)
+  - pid 617522 /home/santanu/Projects/geokit/.venv/bin/python (128 MiB)
+  stop or unload them to free VRAM for larger models
+config: /tmp/opencode/pr17bench/blazar/config.toml
+data:   /tmp/opencode/pr17bench-data/blazar
+[2m2026-11-28T19:22:19.245733Z[0m [33m WARN[0m lane local: one-time arch mining skipped (https://raw.githubusercontent.com/ggml-org/llama.cpp/local/src/llama-arch.cpp answered HTTP 404 Not Found) - supersede coverage may be incomplete until next restart
+[2m2026-11-28T19:22:19.275253Z[0m [32m INFO[0m blazar listening on http://127.0.0.1:11598 (OpenAI + ollama APIs)
+[2m2026-11-28T19:22:19.275265Z[0m [32m INFO[0m powered by upstream llama.cpp, mistral.rs and SGLang - unmodified engines
+[2m2026-11-28T19:22:27.684412Z[0m [32m INFO[0m request [3mtrace[0m[2m=[0mplm-1a2239bdfe2-1 [3mmethod[0m[2m=[0mGET [3mpath[0m[2m=[0m/healthz [3mstatus[0m[2m=[0m200 [3mms[0m[2m=[0m1 [3mpriority[0m[2m=[0mnormal [3mqueue_depth[0m[2m=[0m0
+[2m2026-11-28T19:23:19.250008Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m0 [3minflight[0m[2m=[0m0
+[2m2026-11-28T19:23:29.357087Z[0m [32m INFO[0m workload-aware routing derived a policy from measured usage [3mmodel[0m[2m=[0mqwen3.5-9b [3mfrom[0m[2m=[0mQuality [3mto[0m[2m=[0mLatency [3mreason[0m[2m=[0mworkload mix: 43/43 signalled requests latency-shaped (interactive 43 + tool 0 vs long_prefill 0 + batch 0) - latency policy
+[2m2026-11-28T19:23:29.837862Z[0m [32m INFO[0m profile: vram budget 6709 MiB free of 8188 MiB - co-tenants hold 1479 MiB; capacity rules judge the free share [3mmodel[0m[2m=[0m"qwen3.5-9b"
+[2m2026-11-28T19:23:29.837956Z[0m [32m INFO[0m profile: cache_ram_mb 8192 clamped to 4102 (30% of 13674 MiB RAM, hit-rate n/a); override via model_overrides extra_args --cache-ram or set 0 = unlimited [3mmodel[0m[2m=[0m"qwen3.5-9b"
+[2m2026-11-28T19:23:29.837961Z[0m [32m INFO[0m profile: slots demand-first -np 1 (ctx 16384) - slots grow on sustained queueing (adaptive slots, same ctx budget re-spent); set slots_policy = "capacity" for the throughput-first spawn [3mmodel[0m[2m=[0m"qwen3.5-9b"
+[2m2026-11-28T19:23:29.838155Z[0m [32m INFO[0m profile: load-mode mlock auto - weights 5366 MiB (+ 0 MiB resident) <= 40% of 13674 MiB RAM; eager page-in measured ~0.7s faster to first token; set load_mode = "mmap" to opt out [3mmodel[0m[2m=[0m"qwen3.5-9b"
+[2m2026-11-28T19:23:29.838173Z[0m [33m WARN[0m profile: cache-ram budget 4102 MiB < weights 5366 MiB (the budget caps the weights mmap) - floored to 6388 MiB; a sub-weights budget makes the engine fitter CPU-split layers (measured 15.6 vs 39.9 t/s on a 9B) [3mmodel[0m[2m=[0m"qwen3.5-9b"
+[2m2026-11-28T19:23:29.838272Z[0m [33m WARN[0m profile: spec=auto: draft pair draft-mtp for qwen3.5-9b is not pulled; running dense - `blazar pull unsloth/Qwen3.5-9B-MTP-GGUF` engages it only when model (5366 MiB) + draft + KV floor + spawn overhead fit one card (8188 MiB card) [3mmodel[0m[2m=[0m"qwen3.5-9b"
+[2m2026-11-28T19:23:29.838278Z[0m [33m WARN[0m profile: spec=auto: no usable draft pair for qwen3.5-9b - n-gram lookup speculation engaged (self-drafting, no extra VRAM; warm across restarts via spec_cache); set spec = "off" or spec_auto_ngram = false to disable [3mmodel[0m[2m=[0m"qwen3.5-9b"
+[2m2026-11-28T19:23:33.579038Z[0m [32m INFO[0m restored banked session _auto-16384 into slot 0 (1273 tokens into slot KV) [3mmodel[0m[2m=[0m"qwen3.5-9b"
+[2m2026-11-28T19:23:33.579516Z[0m [32m INFO[0m engine child up: resident serving [3mmodel[0m[2m=[0m"qwen3.5-9b" [3mkey[0m[2m=[0m"qwen3.5-9b" [3mnp[0m[2m=[0m1
+[2m2026-11-28T19:23:33.602816Z[0m [32m INFO[0m host settle: process-group RSS after load (ledger charge caps at the weights) [3mmodel[0m[2m=[0mqwen3.5-9b [3mmeasured_host_rss_mib[0m[2m=[0m1045 [3mweights_mib[0m[2m=[0m5366
+[2m2026-11-28T19:23:33.609605Z[0m [32m INFO[0m warm-peg ok - child surface answered; no decode shapes to peg on this class [3mmodel[0m[2m=[0m"qwen3.5-9b" [3msurface[0m[2m=[0m"/v1/embeddings"
+[2m2026-11-28T19:23:34.033552Z[0m [32m INFO[0m spawn settle: card free-VRAM delta after load (predicted = weights+KV estimate) [3mmodel[0m[2m=[0mqwen3.5-9b [3mcard[0m[2m=[0mCUDA0 [3mmeasured_mib[0m[2m=[0m6069 [3mpredicted_mib[0m[2m=[0m5878 [3mused_pct[0m[2m=[0m92
+[2m2026-11-28T19:23:39.253330Z[0m [33m WARN[0m host memory pressure state changed (0 normal / 1 degraded / 2 pressure) [3mmem_available_mib[0m[2m=[0m1421 [3mfrom[0m[2m=[0m0 [3mto[0m[2m=[0m1
+[2m2026-11-28T19:23:46.367274Z[0m [32m INFO[0m request [3mtrace[0m[2m=[0mplm-1a2239cd0ca-2 [3mmethod[0m[2m=[0mPOST [3mpath[0m[2m=[0m/v1/chat/completions [3mstatus[0m[2m=[0m200 [3mms[0m[2m=[0m17012 [3mpriority[0m[2m=[0mnormal [3mqueue_depth[0m[2m=[0m0
+[2m2026-11-28T19:23:57.013167Z[0m [32m INFO[0m request [3mtrace[0m[2m=[0mplm-1a2239d1345-3 [3mmethod[0m[2m=[0mPOST [3mpath[0m[2m=[0m/v1/chat/completions [3mstatus[0m[2m=[0m200 [3mms[0m[2m=[0m10639 [3mpriority[0m[2m=[0mnormal [3mqueue_depth[0m[2m=[0m0
+[2m2026-11-28T19:24:18.960590Z[0m [32m INFO[0m request [3mtrace[0m[2m=[0mplm-1a2239d3cd6-4 [3mmethod[0m[2m=[0mPOST [3mpath[0m[2m=[0m/v1/chat/completions [3mstatus[0m[2m=[0m200 [3mms[0m[2m=[0m21946 [3mpriority[0m[2m=[0mnormal [3mqueue_depth[0m[2m=[0m0
+[2m2026-11-28T19:24:19.251722Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m1
+[2m2026-11-28T19:25:29.250350Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m1
+[2m2026-11-28T19:25:56.636328Z[0m [33m WARN[0m model produced reasoning but never answered [3mtrace[0m[2m=[0m [3mmodel[0m[2m=[0mqwen3.5-9b [3mcode[0m[2m=[0m"reasoning_no_answer" [3mdetail[0m[2m=[0m11680 reasoning chars, zero answer content - finish=length at 4096 completion tokens (reasoning consumed the budget)
+[2m2026-11-28T19:26:39.249690Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m1
+[2m2026-11-28T19:27:39.250650Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m1
+[2m2026-11-28T19:27:47.495878Z[0m [32m INFO[0m request [3mtrace[0m[2m=[0mplm-1a2239d9291-5 [3mmethod[0m[2m=[0mPOST [3mpath[0m[2m=[0m/v1/chat/completions [3mstatus[0m[2m=[0m502 [3mms[0m[2m=[0m208534 [3mpriority[0m[2m=[0mnormal [3mqueue_depth[0m[2m=[0m0
+[2m2026-11-28T19:27:47.496004Z[0m [33m WARN[0m model produced reasoning but never answered [3mtrace[0m[2m=[0m [3mmodel[0m[2m=[0mqwen3.5-9b [3mcode[0m[2m=[0m"reasoning_no_answer" [3mdetail[0m[2m=[0m18020 reasoning chars, zero answer content - finish=length at 6144 completion tokens (reasoning consumed the budget)
+[2m2026-11-28T19:28:00.565041Z[0m [32m INFO[0m request [3mtrace[0m[2m=[0mplm-1a223a0c129-6 [3mmethod[0m[2m=[0mPOST [3mpath[0m[2m=[0m/v1/chat/completions [3mstatus[0m[2m=[0m200 [3mms[0m[2m=[0m13067 [3mpriority[0m[2m=[0mnormal [3mqueue_depth[0m[2m=[0m0
+[2m2026-11-28T19:28:49.250510Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m1
+[2m2026-11-28T19:29:38.916562Z[0m [33m WARN[0m model produced reasoning but never answered [3mtrace[0m[2m=[0m [3mmodel[0m[2m=[0mqwen3.5-9b [3mcode[0m[2m=[0m"reasoning_no_answer" [3mdetail[0m[2m=[0m10270 reasoning chars, zero answer content - finish=length at 4096 completion tokens (reasoning consumed the budget)
+[2m2026-11-28T19:29:39.250648Z[0m [33m WARN[0m host memory pressure state changed (0 normal / 1 degraded / 2 pressure) [3mmem_available_mib[0m[2m=[0m5101 [3mfrom[0m[2m=[0m1 [3mto[0m[2m=[0m0
+[2m2026-11-28T19:29:59.251323Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m1
+[2m2026-11-29T02:42:08.433076Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m1
+[2m2026-11-29T02:42:46.944646Z[0m [32m INFO[0m request [3mtrace[0m[2m=[0mplm-1a223a0f438-7 [3mmethod[0m[2m=[0mPOST [3mpath[0m[2m=[0m/v1/chat/completions [3mstatus[0m[2m=[0m502 [3mms[0m[2m=[0m218354 [3mpriority[0m[2m=[0mnormal [3mqueue_depth[0m[2m=[0m0
+[2m2026-11-29T02:43:08.430709Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m0
+[2m2026-11-29T02:44:07.242713Z[0m [32m INFO[0m request [3mtrace[0m[2m=[0mplm-1a2253039c9-8 [3mmethod[0m[2m=[0mGET [3mpath[0m[2m=[0m/healthz [3mstatus[0m[2m=[0m200 [3mms[0m[2m=[0m1 [3mpriority[0m[2m=[0mnormal [3mqueue_depth[0m[2m=[0m0
+[2m2026-11-29T02:44:08.430809Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m0
+[2m2026-11-29T02:45:18.430748Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m0
+[2m2026-11-29T02:46:18.430858Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m1
+[2m2026-11-29T02:47:18.431265Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m1
+[2m2026-11-29T02:48:04.456154Z[0m [32m INFO[0m request [3mtrace[0m[2m=[0mplm-1a225320387-9 [3mmethod[0m[2m=[0mPOST [3mpath[0m[2m=[0m/v1/chat/completions [3mstatus[0m[2m=[0m504 [3mms[0m[2m=[0m120030 [3mpriority[0m[2m=[0mnormal [3mqueue_depth[0m[2m=[0m0
+[2m2026-11-29T02:48:18.456765Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m0
+[2m2026-11-29T02:49:28.448060Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m0
+[2m2026-11-29T02:49:48.447058Z[0m [33m WARN[0m host memory pressure state changed (0 normal / 1 degraded / 2 pressure) [3mmem_available_mib[0m[2m=[0m1896 [3mfrom[0m[2m=[0m0 [3mto[0m[2m=[0m1
+[2m2026-11-29T02:49:58.446465Z[0m [33m WARN[0m host memory pressure state changed (0 normal / 1 degraded / 2 pressure) [3mmem_available_mib[0m[2m=[0m3550 [3mfrom[0m[2m=[0m1 [3mto[0m[2m=[0m0
+[2m2026-11-29T02:50:28.448391Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m0
+[2m2026-11-29T02:51:38.449357Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m0
+[2m2026-11-29T02:52:40.456723Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:52:40.457252Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m0
+[2m2026-11-29T02:52:50.447607Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:53:00.449125Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:53:10.447332Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:53:20.447376Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:53:30.447253Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:53:40.447246Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:53:50.448054Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:53:50.448344Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m0
+[2m2026-11-29T02:54:00.447888Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:54:10.447323Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:54:20.448759Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:54:30.448265Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:54:40.447222Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:54:50.448015Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:55:00.448117Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:55:00.448474Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m0
+[2m2026-11-29T02:55:10.447357Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:55:20.447328Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:55:30.448321Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:55:40.448330Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:55:50.447599Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:56:00.447320Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:56:10.447436Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:56:10.447692Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m0
+[2m2026-11-29T02:56:20.449539Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:56:30.447344Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:56:40.447302Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:56:50.448015Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:57:00.449688Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:57:10.452474Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:57:10.452750Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m0
+[2m2026-11-29T02:57:20.447456Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:57:30.448143Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:57:40.447262Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:57:50.447298Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:58:00.447306Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:58:10.447454Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:58:20.447471Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:58:20.447817Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m0
+[2m2026-11-29T02:58:30.447916Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:58:40.448018Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:58:50.449050Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:59:00.447395Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:59:10.447175Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:59:20.447407Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:59:30.447148Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:59:30.447676Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m0
+[2m2026-11-29T02:59:40.447439Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T02:59:50.447958Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T03:00:00.448827Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T03:00:10.448212Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T03:00:20.448212Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T03:00:30.448349Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T03:00:30.448756Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m0
+[2m2026-11-29T03:00:40.448496Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T03:00:50.448222Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T03:01:00.448049Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T03:01:10.448311Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T03:01:20.449089Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T03:01:30.448396Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T03:01:30.456931Z[0m [32m INFO[0m daemon heartbeat [3mresident[0m[2m=[0m1 [3minflight[0m[2m=[0m0
+[2m2026-11-29T03:01:40.447332Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T03:01:50.447878Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T03:02:00.447566Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T03:02:10.448903Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T03:02:20.447627Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b
+[2m2026-11-29T03:02:30.455610Z[0m [33m WARN[0m 1 slot save(s) failed - those sessions restore cold [3mmodel[0m[2m=[0mqwen3.5-9b

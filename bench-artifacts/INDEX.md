@@ -58,3 +58,4 @@
 | 20261030-sglang-0523-c-ladder | 20261030 | blazar,cold,conc,ollama | 12 | blazar 0.28.0 |
 | 20261128-adaptive-default-flip | 20261128 | adaptive,quality,default-flip,llamacpp | 84 | tree 0905c394 (0.34.3) |
 | 20261128-adaptive-fu-qwen3-4b | 20261128 | adaptive,quality,followups,llamacpp | 84 | 54b8df8c (0.34.3) |
+| 20261129-9b-reasoning-battery | 20261129 | adaptive,quality,reasoning-wave,hybrid-thinking,llamacpp | 30 | 74d315b5 (0.34.3) |

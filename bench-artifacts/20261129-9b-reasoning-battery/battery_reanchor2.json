@@ -1,0 +1,62 @@
+[
+ {
+  "case": "stat_median",
+  "mode": "auto",
+  "truth": "19",
+  "status": 200,
+  "content": "19",
+  "reasoning_chars": 1526,
+  "finish": "stop",
+  "receipt": "mode=auto route=direct route_reason=no_trusted_check budget_source=headroom checks=contract calls=1 parallel=0 stage=direct selection=first_attempt gain=n/a stop=first_pass elapsed_ms=15380",
+  "ms": 15404
+ },
+ {
+  "case": "ratio_chain",
+  "mode": "auto",
+  "truth": "8",
+  "status": 200,
+  "content": "8",
+  "reasoning_chars": 1446,
+  "finish": "stop",
+  "receipt": "mode=auto route=direct route_reason=no_trusted_check budget_source=headroom checks=contract calls=1 parallel=0 stage=direct selection=first_attempt gain=n/a stop=first_pass elapsed_ms=11190",
+  "ms": 11191
+ },
+ {
+  "case": "constraint",
+  "mode": "auto",
+  "truth": "72",
+  "status": 200,
+  "content": "72",
+  "reasoning_chars": 1312,
+  "finish": "stop",
+  "receipt": "mode=auto route=direct route_reason=no_trusted_check budget_source=headroom checks=contract calls=1 parallel=0 stage=direct selection=first_attempt gain=n/a stop=first_pass elapsed_ms=12710",
+  "ms": 12719
+ },
+ {
+  "case": "table_margin",
+  "mode": "auto",
+  "truth": "pens, 55.6",
+  "status": 502,
+  "error": "{\"error\":{\"blazar_code\":\"BAD_GATEWAY\",\"code\":502,\"details\":\"stop=deadline selection=first_attempt\",\"message\":\"12660 reasoning chars, zero answer content - finish=length at 4096 completion tokens (reasoning consumed the budget)\",\"type\":\"blazar_error\"}}",
+  "ms": 120010
+ },
+ {
+  "case": "percent_change",
+  "mode": "auto",
+  "truth": "270",
+  "status": 200,
+  "content": "270",
+  "reasoning_chars": 1407,
+  "finish": "stop",
+  "receipt": "mode=auto route=direct route_reason=no_trusted_check budget_source=headroom checks=contract calls=1 parallel=0 stage=direct selection=first_attempt gain=n/a stop=first_pass elapsed_ms=13734",
+  "ms": 13736
+ },
+ {
+  "case": "calendar",
+  "mode": "auto",
+  "truth": "April 14, 2025",
+  "status": 502,
+  "error": "{\"error\":{\"blazar_code\":\"BAD_GATEWAY\",\"code\":502,\"details\":\"stop=deadline selection=first_attempt\",\"message\":\"11193 reasoning chars, zero answer content - finish=length at 4096 completion tokens (reasoning consumed the budget)\",\"type\":\"blazar_error\"}}",
+  "ms": 120002
+ }
+]
