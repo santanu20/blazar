@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use blazar_core::AdaptiveMode;
 
+pub mod arithmetic;
 pub mod budget;
 pub mod capabilities;
 pub mod checks;

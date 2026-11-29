@@ -61,3 +61,4 @@
 | 20261129-9b-reasoning-battery | 20261129 | adaptive,quality,reasoning-wave,hybrid-thinking,llamacpp | 30 | 74d315b5 (0.34.3) |
 | 20261129-recursion-live-gate | 20261129 | adaptive,decompose,recursion,llamacpp | 2 | tree (recursion commit) |
 | 20261129-prm-deployment | 20261129 | adaptive,prm,calibration,search,llamacpp | 8 | tree (max-potential commits) |
+| 20261129-deterministic-check | 20261129 | adaptive,quality,arithmetic,llamacpp | 2 | tree (deterministic-check commit) |

@@ -635,6 +635,7 @@ impl Sample {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CheckFamily {
     Schema,
+    Arithmetic,
     Verifier,
     None,
 }
@@ -654,13 +655,17 @@ impl CheckFamily {
 /// The task family a request runs under: the vocabulary the statistics
 /// and the learned gate key on (v3 §5). Derived from the request's
 /// shape - never from its outcome - so one pair's numbers stay
-/// comparable. `schema` pairs carry a schema check, `verifier` pairs
-/// are guarded by the configured verifier alone, `consensus` pairs are
-/// deep votes without a trusted check, `plain` pairs are everything
-/// else.
+/// comparable. `schema` pairs carry a schema check, `arithmetic` pairs
+/// ask for a mechanically computed value, `verifier` pairs are guarded
+/// by the configured verifier alone, `consensus` pairs are deep votes
+/// without a trusted check, `plain` pairs are everything else. The
+/// deterministic arithmetic check outranks the verifier (a local
+/// computation is stronger than an external judgment) but stays below
+/// the schema the request itself published.
 pub(crate) fn family_for(mode: Mode, check: CheckFamily) -> &'static str {
     match check {
         CheckFamily::Schema => "schema",
+        CheckFamily::Arithmetic => "arithmetic",
         CheckFamily::Verifier => "verifier",
         CheckFamily::None if mode == Mode::Deep => "consensus",
         CheckFamily::None => "plain",
@@ -735,11 +740,20 @@ pub(crate) fn pre_answer_plan(
 ) -> RoutePlan {
     let features = features::inspect(request);
     // The family input matches the controller's own derivation (v3
-    // §5): the schema check outranks the verifier when both apply, and
-    // a configured-but-unusable verifier counts for neither - callers
-    // pass the usable reading, exactly like the run does.
+    // §5): the schema check outranks the deterministic arithmetic
+    // check, which outranks the verifier, and a configured-but-unusable
+    // verifier counts for neither - callers pass the usable reading,
+    // exactly like the run does.
+    let task = task_context(request);
+    let expected = if features.schema_requested() {
+        None
+    } else {
+        super::arithmetic::expected_answer(&task)
+    };
     let check = if features.schema_requested() {
         CheckFamily::Schema
+    } else if expected.is_some() {
+        CheckFamily::Arithmetic
     } else if verifier_configured {
         CheckFamily::Verifier
     } else {
@@ -854,13 +868,26 @@ pub(crate) async fn run(
         }
         None => None,
     };
-    let trusted_check = schema_request.is_some() || verifier.is_some();
+    let task = task_context(request);
+    // The deterministic expectation for computable tasks: a bare
+    // arithmetic ask has one right answer the gateway computes itself.
+    // Everything that does not arm conservatively (word problems,
+    // percentages, multi-part asks) stays unjudged rather than wrong.
+    // A structured-output request is the schema check's to judge.
+    let expected = if features.schema_requested() {
+        None
+    } else {
+        super::arithmetic::expected_answer(&task)
+    };
+    let trusted_check = schema_request.is_some() || verifier.is_some() || expected.is_some();
     // The statistics family (v3 §5): the schema check outranks the
-    // verifier when both apply. Same derivation `pre_answer_plan`
-    // uses, so the pair the gate reads is the pair the outcome files
-    // under.
+    // deterministic arithmetic check, which outranks the verifier when
+    // several apply. Same derivation `pre_answer_plan` uses, so the
+    // pair the gate reads is the pair the outcome files under.
     let check_family = if schema_request.is_some() {
         CheckFamily::Schema
+    } else if expected.is_some() {
+        CheckFamily::Arithmetic
     } else if verifier.is_some() {
         CheckFamily::Verifier
     } else {
@@ -902,7 +929,11 @@ pub(crate) async fn run(
         route: vec!["direct"],
         route_reason: plan.reasons.clone(),
         budget_source: plan.budget_source,
-        checks: applicable_checks(schema_request.is_some(), verifier.is_some()),
+        checks: applicable_checks(
+            schema_request.is_some(),
+            expected.is_some(),
+            verifier.is_some(),
+        ),
         calls: 1,
         parallel: 0,
         stage: "direct",
@@ -1137,13 +1168,13 @@ pub(crate) async fn run(
     }
     let (request_ctx, _warnings) =
         crate::sentinel::request_ctx(state, "openai-chat", model, &first.body, None, false);
-    let task = task_context(request);
     let mut samples: Vec<Sample> = Vec::new();
     push_sample(
         state,
         &request_ctx,
         schema_request,
         verifier.as_ref(),
+        expected.as_ref(),
         &task,
         first,
         &mut usage_total,
@@ -1385,6 +1416,7 @@ pub(crate) async fn run(
                     &request_ctx,
                     schema_request,
                     verifier.as_ref(),
+                    expected.as_ref(),
                     &task,
                     revised,
                     &mut usage_total,
@@ -1436,6 +1468,7 @@ pub(crate) async fn run(
                     &request_ctx,
                     schema_request,
                     verifier.as_ref(),
+                    expected.as_ref(),
                     &task,
                     rethinked,
                     &mut usage_total,
@@ -1510,6 +1543,7 @@ pub(crate) async fn run(
                             &request_ctx,
                             schema_request,
                             verifier.as_ref(),
+                            expected.as_ref(),
                             &task,
                             response,
                             &mut usage_total,
@@ -1564,6 +1598,7 @@ pub(crate) async fn run(
                         &request_ctx,
                         schema_request,
                         verifier.as_ref(),
+                        expected.as_ref(),
                         &task,
                         response,
                         &mut usage_total,
@@ -1605,6 +1640,7 @@ pub(crate) async fn run(
                             &request_ctx,
                             schema_request,
                             verifier.as_ref(),
+                            expected.as_ref(),
                             &task,
                             response,
                             &mut usage_total,
@@ -1979,12 +2015,15 @@ fn blank_answer_error(
     )
 }
 
-fn applicable_checks(schema: bool, verifier: bool) -> Vec<&'static str> {
-    let mut checks = Vec::with_capacity(3);
+fn applicable_checks(schema: bool, arithmetic: bool, verifier: bool) -> Vec<&'static str> {
+    let mut checks = Vec::with_capacity(4);
     if schema {
         checks.push("schema");
     }
     checks.push("contract");
+    if arithmetic {
+        checks.push("arithmetic");
+    }
     if verifier {
         checks.push("verifier");
     }
@@ -2221,6 +2260,7 @@ async fn push_sample(
     ctx: &crate::sentinel::RequestCtx,
     schema: Option<SchemaRequest<'_>>,
     verifier: Option<&HttpVerifier>,
+    expected: Option<&super::arithmetic::Expected>,
     task: &str,
     response: BufferedResponse,
     usage_total: &mut Option<Value>,
@@ -2229,7 +2269,10 @@ async fn push_sample(
 ) {
     let body = serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
     merge_usage(usage_total, &body);
-    let verdicts = evaluate(state, ctx, schema, verifier, task, &response, &body).await;
+    let verdicts = evaluate(
+        state, ctx, schema, verifier, expected, task, &response, &body,
+    )
+    .await;
     let tool_handoff = message_has_tool_calls(&body);
     let contract_ok = !tool_handoff
         && !verdicts
@@ -2270,22 +2313,35 @@ async fn push_sample(
 }
 
 /// Evaluate every applicable trusted check on one buffered answer, in
-/// receipt order (schema, contract, verifier).
+/// receipt order (schema, contract, arithmetic, verifier).
+/// Evaluate every applicable trusted check on one buffered answer, in
+/// receipt order (schema, contract, arithmetic, verifier). The
+/// arithmetic check sits after the contract one so a non-answer
+/// repairs as a non-answer first, and before the verifier one so the
+/// deterministic comparison never waits on an external call.
 async fn evaluate(
     state: &Arc<AppState>,
     ctx: &crate::sentinel::RequestCtx,
     schema: Option<SchemaRequest<'_>>,
     verifier: Option<&HttpVerifier>,
+    expected: Option<&super::arithmetic::Expected>,
     task: &str,
     response: &BufferedResponse,
     body: &Value,
 ) -> Vec<Verdict> {
     let inspection = inspect_body(state, ctx, response);
-    let mut verdicts = Vec::with_capacity(3);
+    let mut verdicts = Vec::with_capacity(4);
     if let Some(schema) = schema {
         verdicts.push(checks::schema(&state.sentinel, schema, &inspection));
     }
     verdicts.push(checks::contract(&inspection));
+    if let Some(expected) = expected {
+        let answer = body
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        verdicts.push(checks::arithmetic(expected, answer));
+    }
     if let Some(verifier) = verifier {
         // A tool handoff is not an answer to verify.
         let answer = body

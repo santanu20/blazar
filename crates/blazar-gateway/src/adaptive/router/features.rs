@@ -56,6 +56,11 @@ pub struct RequestFeatures {
     pub prompt_tokens: u64,
     /// Characters of the last user turn.
     pub last_user_turn_chars: usize,
+    /// The last user turn is a bare arithmetic ask, so its one right
+    /// answer is mechanically computable and the deterministic check
+    /// can judge it. Only plain free-text asks arm: a structured-output
+    /// request is judged by its published schema instead.
+    pub computable_answer: bool,
     /// The last user turn looks like a question or a computation: no
     /// tools, no schema, at most [`REASONING_MAX_USER_CHARS`] characters,
     /// and a question mark, an arithmetic operator or a comparison word.
@@ -88,7 +93,13 @@ pub fn inspect(body: &Value) -> RequestFeatures {
     let reasoning_like = !caller_tools
         && structured_output == StructuredOutput::Plain
         && last_user_turn_chars <= REASONING_MAX_USER_CHARS
-        && last_user_turn.is_some_and(|texts| texts.iter().any(|text| looks_like_reasoning(text)));
+        && last_user_turn
+            .as_ref()
+            .is_some_and(|texts| texts.iter().any(|text| looks_like_reasoning(text)));
+    let computable_answer = structured_output == StructuredOutput::Plain
+        && last_user_turn.is_some_and(|texts| {
+            crate::adaptive::arithmetic::expected_answer(&texts.join("\n")).is_some()
+        });
     RequestFeatures {
         stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
         caller_tools,
@@ -99,6 +110,7 @@ pub fn inspect(body: &Value) -> RequestFeatures {
         prompt_tokens: crate::preflight::prompt_token_bounds(body).1.max(1),
         last_user_turn_chars,
         reasoning_like,
+        computable_answer,
     }
 }
 

@@ -1,0 +1,34 @@
+{
+  "model": "qwen3.5-9b no-think temp=0.9",
+  "mode": "auto (default)",
+  "check": "deterministic arithmetic",
+  "rows": [
+    {
+      "case": "big_mult_847x396",
+      "truth": 335412,
+      "status": 507,
+      "elapsed_s": 0.2,
+      "content": "",
+      "correct": false,
+      "receipt": ""
+    },
+    {
+      "case": "big_mult_3567x89",
+      "truth": 317463,
+      "status": 507,
+      "elapsed_s": 0.2,
+      "content": "",
+      "correct": false,
+      "receipt": ""
+    },
+    {
+      "case": "chain_734x12m891",
+      "truth": 7917,
+      "status": 507,
+      "elapsed_s": 0.2,
+      "content": "",
+      "correct": false,
+      "receipt": ""
+    }
+  ]
+}

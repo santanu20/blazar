@@ -769,7 +769,7 @@ fn deep_config() -> blazar_core::Config {
     cfg
 }
 
-const UNIT_PROMPT: &str = "What is 60 * 60 seconds in minutes?";
+const UNIT_PROMPT: &str = "What is the capital of France?";
 
 /// 1. Default (unset) config and no header on a remote lane: the unset
 /// switch resolves to off for remotes, so one upstream call, no receipt
@@ -994,6 +994,63 @@ async fn e2e__schema_violation_is_repaired_once_with_the_detail_quoted() {
     );
     assert!((snapshot[0].stats.repairs - 1.0).abs() < 1e-9);
     assert!(snapshot[0].stats.repair_gained >= 0.99);
+}
+
+/// 3b. A computable arithmetic ask: the wrong number fails the
+/// deterministic check, the repair round quotes the computed value,
+/// and the corrected answer is returned with the check named in the
+/// receipt. No model judgment sits in the loop - the expectation is
+/// computed from the task itself.
+#[tokio::test]
+async fn e2e__wrong_arithmetic_answer_is_repaired_with_the_computed_value() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("336412"),
+        Reply::completion("335412"),
+    ]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &json!({
+            "model": "far:m1",
+            "stream": false,
+            "messages": [{
+                "role": "user",
+                "content": "Compute 847 * 396. Reply with only the final number."
+            }],
+        }),
+        &[],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(remote.calls(), 2, "one attempt plus one targeted repair");
+    assert_eq!(outcome.content(), "335412");
+    let repair_turn = last_user_message(&remote.request(1));
+    assert!(
+        repair_turn.contains("336412"),
+        "the repair request quotes the wrong number: {repair_turn}"
+    );
+    assert!(
+        repair_turn.contains("847*396 = 335412") || repair_turn.contains("847 * 396 = 335412"),
+        "the repair request quotes the computed value: {repair_turn}"
+    );
+    for expected in [
+        "mode=auto",
+        "route=direct>repair",
+        "route_reason=trusted_check",
+        "checks=contract,arithmetic",
+        "calls=2",
+        "stage=repair",
+        "selection=repair",
+        "stop=repaired",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
 }
 
 /// 4. Schema request, the repair fails, the parallel resample: a
@@ -2000,7 +2057,7 @@ async fn e2e__streaming_auto_repairs_a_rambling_first_attempt_in_the_tail() {
     let remote = spawn_scripted(vec![Reply::rambling_stream(), Reply::completion("111")]);
     let cfg = with_remote(auto_config(), "far", &remote.base);
     let ts = start(cfg).await;
-    let mut request = plain_request("37 * 3 = ?");
+    let mut request = plain_request("why is the sky blue?");
     request["stream"] = json!(true);
     let outcome = chat_stream(
         &ts.base,
@@ -2095,7 +2152,7 @@ async fn e2e__streaming_auto_releases_a_partially_shown_answer_untouched() {
     let remote = spawn_scripted(vec![Reply::truncated_stream("1"), Reply::completion("111")]);
     let cfg = with_remote(auto_config(), "far", &remote.base);
     let ts = start(cfg).await;
-    let mut request = plain_request("37 * 3 = ?");
+    let mut request = plain_request("why is the sky blue?");
     request["stream"] = json!(true);
     let out = chat_stream(&ts.base, &request, &[("x-blazar-adaptive", "auto")]).await;
 
@@ -2514,7 +2571,7 @@ fn streaming_auto_headers() -> Vec<(&'static str, &'static str)> {
 }
 
 async fn stream_auto(base: &str) -> StreamOutcome {
-    let mut request = plain_request("37 * 3 = ?");
+    let mut request = plain_request("why is the sky blue?");
     request["stream"] = json!(true);
     chat_stream(base, &request, &streaming_auto_headers()).await
 }

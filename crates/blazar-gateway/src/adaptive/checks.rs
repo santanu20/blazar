@@ -18,6 +18,9 @@ pub enum Check {
     /// The answer is complete: not empty, not cut off, and reasoning
     /// that produced an answer.
     Contract,
+    /// The answer's number equals the task's mechanically computed
+    /// expression value.
+    Arithmetic,
     /// The configured verifier endpoint passed the answer.
     Verifier,
 }
@@ -29,6 +32,7 @@ impl Check {
         match self {
             Self::Schema => "schema",
             Self::Contract => "contract",
+            Self::Arithmetic => "arithmetic",
             Self::Verifier => "verifier",
         }
     }
@@ -171,6 +175,24 @@ pub fn contract(inspection: &Inspection) -> Verdict {
 #[must_use]
 pub fn is_non_answer(content: &str, finish: Option<&str>) -> bool {
     content.trim().is_empty() || matches!(finish, Some("length" | "content_filter"))
+}
+
+/// The arithmetic check: the answer's number must equal the value the
+/// task's own expression computes. An answer that does not reduce to a
+/// number stays unjudged (an unjudgeable answer is not a failure), and
+/// the failure detail quotes the expression, its value and the answer's
+/// number so one repair round converges.
+#[must_use]
+pub fn arithmetic(expected: &super::arithmetic::Expected, answer: &str) -> Verdict {
+    match super::arithmetic::compare(expected, answer) {
+        Some((true, _)) => Verdict::passed_by(Check::Arithmetic),
+        Some((false, detail)) => Verdict::failed_by(Check::Arithmetic, detail),
+        None => Verdict {
+            passed: None,
+            detail: String::new(),
+            source: Check::Arithmetic,
+        },
+    }
 }
 
 fn json_kind(value: &Value) -> &'static str {

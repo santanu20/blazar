@@ -2,7 +2,7 @@
 //!
 //! The map-reduce stage answers those by extracting notes per chunk and
 //! reducing them, and it grounds its answer by quoting a line the model
-//! was shown. When that first answer comes back unverified - it quotes
+//! was shown. When that first answer comes back without grounding - it quotes
 //! nothing the model was shown - this stage recurses once: the material
 //! is split into two halves, each half is analyzed on its own, and the
 //! half-answers must agree. Agreement settles the answer; a
@@ -48,7 +48,7 @@ const MIN_SPLIT_CHARS: usize = 64;
 /// A question line longer than this is material, not a question.
 const MAX_QUESTION_CHARS: usize = 240;
 
-/// Run one verified decomposition stage.
+/// Run one corroborating decomposition stage.
 ///
 /// `Agent` mode forwards to [`decompose::run`] unchanged. `MapReduce`
 /// runs the plain stage first; a grounded answer returns verbatim at
@@ -505,6 +505,56 @@ mod tests {
             candidate(None, false),
             candidate(Some(1), false),
             candidate(Some(2), false),
+        ];
+        assert_eq!(majority(&candidates), None);
+    }
+
+    #[test]
+    fn unit__majority__correlated_wrong_candidates_still_win_the_count() {
+        // Three identical answers are one answer three times: the vote
+        // is corroboration, not verification, so a shared mistake
+        // carries the count and the caller's checks stay the only
+        // thing that could have caught it.
+        let candidates = [
+            candidate(Some(7), false),
+            candidate(Some(7), false),
+            candidate(Some(7), false),
+        ];
+        assert_eq!(majority(&candidates), Some(2));
+    }
+
+    #[test]
+    fn unit__majority__two_agreeing_wrong_beat_one_right_answer() {
+        // The pair wins the count even when the singleton is the
+        // grounded one: selection by corroboration is exactly this
+        // semantics, which is why the receipt says corroborated and
+        // never verified.
+        let candidates = [
+            candidate(Some(9), false),
+            candidate(Some(9), false),
+            candidate(Some(5), true),
+        ];
+        assert_eq!(majority(&candidates), Some(1));
+    }
+
+    #[test]
+    fn unit__majority__count_beats_a_lone_grounded_candidate() {
+        let candidates = [
+            candidate(Some(4), true),
+            candidate(Some(8), false),
+            candidate(Some(8), false),
+        ];
+        assert_eq!(majority(&candidates), Some(2));
+    }
+
+    #[test]
+    fn unit__majority__unanswerable_material_returns_no_majority() {
+        // No candidate produced a key (unparseable halves): no vote,
+        // no arbitration quorum material - the first attempt stands.
+        let candidates = [
+            candidate(None, false),
+            candidate(None, false),
+            candidate(None, false),
         ];
         assert_eq!(majority(&candidates), None);
     }

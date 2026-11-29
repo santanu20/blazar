@@ -383,7 +383,8 @@ fn decomposition(
 /// Rules 3 to 5, after the optional decomposition.
 fn escalation(ctx: &RouteContext, reasons: &mut Vec<&'static str>) -> Vec<Stage> {
     let mut ladder = vec![Stage::Direct];
-    if ctx.features.schema_requested() || ctx.verifier_configured {
+    if ctx.features.schema_requested() || ctx.features.computable_answer || ctx.verifier_configured
+    {
         reasons.push(reason::TRUSTED_CHECK);
         if ctx.server.repair {
             ladder.push(Stage::Repair);
@@ -575,7 +576,7 @@ mod tests {
         let f = read(&json!({
             "tools": [json!({"type": "function", "function": {"name": "f"}})],
             "response_format": {"type": "json_object"},
-            "messages": [{"role": "user", "content": "What is 2 + 2?"}]
+            "messages": [{"role": "user", "content": "What is the capital of France?"}]
         }));
         let drawn = plan(&context(&f));
         assert_eq!(drawn.ladder, [Stage::Direct]);
@@ -592,8 +593,9 @@ mod tests {
     #[test]
     fn unit__plan__rule1_keeps_multi_completion_requests_on_the_legacy_path() {
         for n in [json!(2), json!("2")] {
-            let f =
-                read(&json!({"n": n, "messages": [{"role": "user", "content": "What is 2 + 2?"}]}));
+            let f = read(
+                &json!({"n": n, "messages": [{"role": "user", "content": "What is the capital of France?"}]}),
+            );
             let ctx = RouteContext {
                 mode: AdaptiveMode::Deep,
                 ..context(&f)
@@ -602,7 +604,9 @@ mod tests {
             assert_eq!(plan(&ctx).reasons, [reason::MULTI_COMPLETION], "n {n}");
         }
         // `n = 1` is the default shape and stays routable.
-        let f = read(&json!({"n": 1, "messages": [{"role": "user", "content": "What is 2 + 2?"}]}));
+        let f = read(
+            &json!({"n": 1, "messages": [{"role": "user", "content": "What is the capital of France?"}]}),
+        );
         let ctx = RouteContext {
             mode: AdaptiveMode::Deep,
             ..context(&f)
@@ -674,7 +678,7 @@ mod tests {
 
     #[test]
     fn unit__plan__rule2_decomposes_first_strictly_above_the_fit_ratio() {
-        let mut f = ask("What is 2 + 2?");
+        let mut f = ask("What is the capital of France?");
         let pinned = AdaptiveConfig {
             decompose_mode: DecomposeMode::MapReduce,
             ..AdaptiveConfig::default()
@@ -811,7 +815,7 @@ mod tests {
     fn unit__plan__rule2_auto_fits_the_input_to_the_call_budget() {
         // A 1000-token context cuts 256-token chunks: the 851-token ask
         // is four chunks, which the seven-call budget extracts whole.
-        let mut covered = ask("What is 2 + 2?");
+        let mut covered = ask("What is the capital of France?");
         covered.prompt_tokens = 851;
         let ctx = context(&covered);
         assert_eq!(
@@ -851,7 +855,7 @@ mod tests {
         );
         // Thirty-nine chunks never fit; a model without tools still gets
         // map-reduce over what the budget covers.
-        let mut huge = ask("What is 2 + 2?");
+        let mut huge = ask("What is the capital of France?");
         huge.prompt_tokens = 9_900;
         let with_tools = context(&huge);
         assert_eq!(
@@ -907,7 +911,7 @@ mod tests {
     fn unit__plan__rule2_auto_lets_the_pair_s_record_speak() {
         // A 1000-token context cuts 256-token chunks: the 851-token ask
         // is four chunks, which the seven-call budget extracts whole.
-        let mut covered = ask("What is 2 + 2?");
+        let mut covered = ask("What is the capital of France?");
         covered.prompt_tokens = 851;
         let read = |agent: (u64, f64), map: (u64, f64)| LearnedGate {
             decompose: learned::DecomposeRead {
@@ -979,7 +983,7 @@ mod tests {
     #[test]
     fn unit__plan__rule3_runs_direct_repair_parallel_under_a_trusted_check() {
         let schema = schema_ask("Return an object.");
-        for features in [&schema, &ask("What is 2 + 2?")] {
+        for features in [&schema, &ask("What is the capital of France?")] {
             let ctx = RouteContext {
                 mode: AdaptiveMode::Auto,
                 verifier_configured: true,
@@ -1101,7 +1105,7 @@ mod tests {
 
     #[test]
     fn unit__plan__rule4_auto_without_a_trusted_check_only_runs_direct() {
-        let f = ask("What is 2 + 2?");
+        let f = ask("What is the capital of France?");
         let ctx = context(&f);
         let plan = plan(&ctx);
         assert!(plan.is_direct_only());
@@ -1115,7 +1119,7 @@ mod tests {
         // at all, so one bounded repair round runs even though nothing
         // can judge a *replacement* answer. A clean first attempt keeps
         // the direct-only ladder above.
-        let f = ask("What is 2 + 2?");
+        let f = ask("What is the capital of France?");
         let failed = RouteContext {
             first_attempt: FirstAttempt::ContractFailed,
             ..context(&f)
@@ -1167,7 +1171,7 @@ mod tests {
 
     #[test]
     fn unit__plan__rule4_deep_without_a_trusted_check_votes_then_thinks() {
-        let f = ask("What is 2 + 2?");
+        let f = ask("What is the capital of France?");
         let ctx = RouteContext {
             mode: AdaptiveMode::Deep,
             ..context(&f)
@@ -1321,7 +1325,7 @@ mod tests {
 
         // Without a trusted check the request takes rule 4: the search
         // joins only what a calibrated process reward model can rank.
-        let plain = ask("What is 2 + 2?");
+        let plain = ask("What is the capital of France?");
         let plain_ctx = |policy, prm| RouteContext {
             mode: AdaptiveMode::Deep,
             server: AdaptiveConfig {
@@ -1351,7 +1355,7 @@ mod tests {
         // agreement values may steer the search only once this pair
         // measured it paying off; a fruitless or untrained record keeps
         // the search out of the ladder.
-        let plain = ask("What is 2 + 2?");
+        let plain = ask("What is the capital of France?");
         let ladder_for = |learned| {
             let ctx = RouteContext {
                 mode: AdaptiveMode::Deep,
@@ -1471,7 +1475,7 @@ mod tests {
             "n": 3,
             "tools": [json!({"type": "function", "function": {"name": "f"}})],
             "response_format": {"type": "json_object"},
-            "messages": [{"role": "user", "content": "What is 2 + 2?"}]
+            "messages": [{"role": "user", "content": "What is the capital of France?"}]
         }));
         let mut f_routable = f;
         f_routable.n = 1;
