@@ -57,6 +57,7 @@ const MAX_QUESTION_CHARS: usize = 240;
 /// zero extra cost, an ungrounded one recurses as described in the
 /// module docs while the budget and deadline constraints hold.
 #[allow(clippy::result_large_err)] // the lane error is the response the caller must return verbatim
+#[allow(clippy::too_many_arguments)] // the stage's flat surface, decompose::run's own
 pub(crate) async fn until_grounded(
     transport: &dyn ChatRound,
     request: &Value,
@@ -65,6 +66,7 @@ pub(crate) async fn until_grounded(
     max_parallel: u32,
     remaining_calls: u32,
     deadline: Instant,
+    embed: Option<&dyn decompose::EmbedBatch>,
 ) -> Result<DecomposeOutcome, DecomposeFailure> {
     let first = decompose::run(
         transport,
@@ -74,6 +76,7 @@ pub(crate) async fn until_grounded(
         max_parallel,
         remaining_calls,
         deadline,
+        embed,
     )
     .await?;
     if mode != Decomposition::MapReduce {
@@ -106,6 +109,7 @@ pub(crate) async fn until_grounded(
         max_parallel,
         half_budget,
         deadline,
+        embed,
     )
     .await?;
     let right_request = child_request(request, &question, &right);
@@ -117,6 +121,7 @@ pub(crate) async fn until_grounded(
         max_parallel,
         half_budget,
         deadline,
+        embed,
     )
     .await?;
 

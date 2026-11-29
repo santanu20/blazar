@@ -53,6 +53,13 @@ const SEARCH_MAX_RESULTS: usize = 8;
 /// quoted line may show.
 const SEARCH_HITS_PER_CHUNK: usize = 6;
 const SEARCH_LINE_CHARS: usize = 200;
+/// BM25 saturation and length normalization, the Robertson defaults
+/// the retrieval literature settled on.
+const BM25_K1: f64 = 1.2;
+const BM25_B: f64 = 0.75;
+/// Reciprocal-rank-fusion constant (Cormack et al. 2009): each leg
+/// contributes `1 / (60 + rank)` to a chunk's fused score.
+const RRF_K: f64 = 60.0;
 
 const TOOL_PROBE: &str = "blazar__context_probe";
 const TOOL_SEARCH: &str = "blazar__context_search";
@@ -98,6 +105,7 @@ pub(crate) struct DecomposeOutcome {
 /// engine would have received it; `usable_context_tokens` drives the chunk
 /// size; `remaining_calls` is what is left of the request's call budget.
 #[allow(clippy::result_large_err)] // the lane error is the response the caller must return verbatim
+#[allow(clippy::too_many_arguments)] // the stage's flat surface, map_reduce's plus the embed handle
 pub(crate) async fn run(
     transport: &dyn ChatRound,
     request: &Value,
@@ -106,9 +114,10 @@ pub(crate) async fn run(
     max_parallel: u32,
     remaining_calls: u32,
     deadline: Instant,
+    embed: Option<&dyn EmbedBatch>,
 ) -> Result<DecomposeOutcome, DecomposeFailure> {
     let chunk_tokens = chunk_cap(usable_context_tokens);
-    let store = ContextStore::new(&conversation_text(request), chunk_tokens);
+    let mut store = ContextStore::new(&conversation_text(request), chunk_tokens);
     match mode {
         Decomposition::MapReduce => {
             map_reduce(
@@ -122,7 +131,42 @@ pub(crate) async fn run(
             )
             .await
         }
-        Decomposition::Agent => agent(transport, request, &store, remaining_calls, deadline).await,
+        Decomposition::Agent => {
+            // One batched embeddings call up front funds the search
+            // tool's semantic leg for the whole run. It is charged to
+            // the request's call budget like any other sub-call; a leg
+            // the lane cannot serve leaves the run lexical, not failed,
+            // and is never retried.
+            let mut charged = 0u32;
+            if let Some(embed) = embed {
+                let texts: Vec<String> = store
+                    .chunks
+                    .iter()
+                    .map(|chunk| chunk.text.clone())
+                    .collect();
+                if !texts.is_empty() {
+                    charged = 1;
+                    // A short or malformed batch is dropped, never
+                    // adopted; the attempt is still charged.
+                    if let Some(vectors) = embed.embed(texts).await
+                        && vectors.len() == store.chunks.len()
+                    {
+                        store.semantic = Some(vectors);
+                    }
+                }
+            }
+            let mut outcome = agent(
+                transport,
+                request,
+                &store,
+                remaining_calls.saturating_sub(charged),
+                deadline,
+                embed,
+            )
+            .await?;
+            outcome.calls += charged;
+            Ok(outcome)
+        }
     }
 }
 
@@ -150,7 +194,144 @@ fn chunk_cap(usable_context_tokens: u32) -> u32 {
     }
 }
 
-/// One stored chunk of the original prompt.
+/// One batched embeddings call the search tool's semantic leg can
+/// make: one vector per input text, or `None` when the lane cannot
+/// serve them - the stage then ranks lexically only and says so in
+/// the tool's output. The controller owns the call and resolves the
+/// lane; the stage never spawns or warms anything.
+pub(crate) trait EmbedBatch: Send + Sync {
+    fn embed(
+        &self,
+        texts: Vec<String>,
+    ) -> futures::future::BoxFuture<'static, Option<Vec<Vec<f64>>>>;
+}
+
+/// BM25 corpus statistics over the store's chunks: per-document term
+/// frequencies, document lengths and per-term document frequencies.
+/// `score` is the textbook sum of saturated, length-normalized
+/// term contributions weighted by inverse document frequency.
+struct Bm25Index {
+    /// Term frequency per chunk, keyed by the chunk's store position.
+    docs: Vec<std::collections::HashMap<String, u32>>,
+    lengths: Vec<usize>,
+    avgdl: f64,
+    /// How many chunks hold each term at least once.
+    df: std::collections::HashMap<String, u32>,
+}
+
+impl Bm25Index {
+    #[allow(clippy::cast_precision_loss)] // corpus lengths sit far below 2^53
+    fn new(texts: &[&str]) -> Self {
+        let mut docs = Vec::with_capacity(texts.len());
+        let mut lengths = Vec::with_capacity(texts.len());
+        let mut df: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        for text in texts {
+            let mut counts: std::collections::HashMap<String, u32> =
+                std::collections::HashMap::new();
+            for term in tokenize(text) {
+                *counts.entry(term).or_insert(0) += 1;
+            }
+            for term in counts.keys() {
+                *df.entry(term.clone()).or_insert(0) += 1;
+            }
+            lengths.push(
+                counts
+                    .values()
+                    .map(|tf| usize::try_from(*tf).unwrap_or(usize::MAX))
+                    .sum(),
+            );
+            docs.push(counts);
+        }
+        let total: usize = lengths.iter().sum();
+        let avgdl = if lengths.is_empty() {
+            0.0
+        } else {
+            total as f64 / lengths.len() as f64
+        };
+        Self {
+            docs,
+            lengths,
+            avgdl,
+            df,
+        }
+    }
+
+    /// The BM25 score of one chunk for one query. Terms the chunk does
+    /// not hold contribute nothing; a query that shares no term scores
+    /// zero, the same "no match" the word-count scorer produced.
+    #[allow(clippy::cast_precision_loss)] // corpus lengths sit far below 2^53
+    fn score(&self, query: &[String], doc: usize) -> f64 {
+        let n = self.docs.len() as f64;
+        let dl = f64::from(u32::try_from(self.lengths[doc]).unwrap_or(u32::MAX));
+        let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * dl / self.avgdl.max(1.0));
+        query
+            .iter()
+            .filter_map(|term| {
+                let tf = f64::from(self.docs[doc].get(term.as_str()).copied().unwrap_or(0));
+                if tf == 0.0 {
+                    return None;
+                }
+                let df = f64::from(self.df.get(term.as_str()).copied().unwrap_or(0));
+                let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
+                Some(idf * (tf * (BM25_K1 + 1.0)) / (tf + norm))
+            })
+            .sum()
+    }
+}
+
+/// Cosine similarity of two vectors; mismatched lengths or a zero norm
+/// mean no measurable similarity, which ranks as zero.
+fn cosine(a: &[f64], b: &[f64]) -> f64 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let dot: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let norm_a: f64 = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let norm_b: f64 = b.iter().map(|y| y * y).sum::<f64>().sqrt();
+    if norm_a == 0.0 || norm_b == 0.0 {
+        0.0
+    } else {
+        dot / (norm_a * norm_b)
+    }
+}
+
+/// Reciprocal-rank fusion of the lexical ranking with the semantic
+/// one. Each list arrives sorted best-first; a chunk scores
+/// `1 / (RRF_K + rank)` per leg it appears in, so a chunk both legs
+/// like wins and a leg disagreement surfaces both candidates instead
+/// of the lexical one alone. `None` fuses nothing: the lexical order
+/// stands. Ties keep the lower chunk id first, document order.
+fn rrf_fuse(lexical: &[(u32, f64)], semantic: Option<&[(u32, f64)]>) -> Vec<(u32, f64)> {
+    let mut fused: Vec<(u32, f64)> = lexical
+        .iter()
+        .enumerate()
+        .map(|(rank, (id, _))| {
+            (
+                *id,
+                1.0 / (RRF_K + f64::from(u32::try_from(rank + 1).unwrap_or(u32::MAX))),
+            )
+        })
+        .collect();
+    if let Some(semantic) = semantic {
+        for (rank, (id, _)) in semantic.iter().enumerate() {
+            let contribution =
+                1.0 / (RRF_K + f64::from(u32::try_from(rank + 1).unwrap_or(u32::MAX)));
+            match fused.iter_mut().find(|(held, _)| held == id) {
+                Some(entry) => entry.1 += contribution,
+                None => fused.push((*id, contribution)),
+            }
+        }
+    }
+    fused.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
+    fused
+}
+
+/// One stored chunk of the original prompt, numbered by store
+/// position.
 struct Chunk {
     id: u32,
     text: String,
@@ -161,13 +342,25 @@ struct Chunk {
 struct ContextStore {
     chunks: Vec<Chunk>,
     chars: usize,
+    /// BM25 statistics over the chunks, built once with the store.
+    bm25: Bm25Index,
+    /// The chunks' embedding vectors, one per chunk in store order,
+    /// embedded once at the start of a run whose search has a semantic
+    /// leg. `None` while the run is purely lexical.
+    semantic: Option<Vec<Vec<f64>>>,
 }
 
 impl ContextStore {
     fn new(text: &str, max_chunk_tokens: u32) -> Self {
         let chunks = chunk_text(text, max_chunk_tokens);
         let chars = chunks.iter().map(|c| c.text.len()).sum();
-        Self { chunks, chars }
+        let texts: Vec<&str> = chunks.iter().map(|chunk| chunk.text.as_str()).collect();
+        Self {
+            bm25: Bm25Index::new(&texts),
+            chunks,
+            chars,
+            semantic: None,
+        }
     }
 
     fn probe(&self) -> String {
@@ -189,23 +382,45 @@ impl ContextStore {
         capped(&out)
     }
 
-    fn search(&self, query: &str, max_results: usize) -> String {
-        let words = query_words(query);
-        let mut scored: Vec<(u32, &Chunk)> = self
-            .chunks
+    /// The chunks whose BM25 score for `query` is positive, best
+    /// first, document order among equals, at most `max_results` of
+    /// them. A question that shares no term with the corpus yields an
+    /// empty list, the same "no match" the word-count scorer produced.
+    fn lexical_hits(&self, query: &str, max_results: usize) -> Vec<(u32, f64)> {
+        let terms = tokenize(query);
+        let mut hits: Vec<(u32, f64)> = self
+            .bm25
+            .docs
             .iter()
-            .map(|chunk| (search_score(&words, &chunk.text), chunk))
-            .filter(|(score, _)| *score > 0)
+            .enumerate()
+            .map(|(doc, _)| (self.chunks[doc].id, self.bm25.score(&terms, doc)))
+            .filter(|(_, score)| *score > 0.0)
             .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
+        hits.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
+        hits.truncate(max_results);
+        hits
+    }
+
+    fn search(&self, query: &str, max_results: usize) -> String {
         let take = max_results.clamp(1, SEARCH_MAX_RESULTS);
-        if scored.is_empty() {
+        let hits = self.lexical_hits(query, take);
+        if hits.is_empty() {
             return "no chunk matched the query words".to_string();
         }
-        let mut out = format!("{} matching chunks:\n", scored.len().min(take));
-        for (score, chunk) in scored.into_iter().take(take) {
+        let words = tokenize(query);
+        let mut out = format!("{} matching chunks:\n", hits.len());
+        for (id, score) in hits {
+            let chunk = self
+                .chunks
+                .iter()
+                .find(|chunk| chunk.id == id)
+                .expect("hit ids come from the store");
             let head: String = chunk.text.chars().take(120).collect();
-            let _ = writeln!(out, "chunk {} (score {}): {}", chunk.id, score, head.trim());
+            let _ = writeln!(out, "chunk {} (bm25 {score:.1}): {}", chunk.id, head.trim());
             out.push_str(&matching_lines(&chunk.text, &words));
         }
         capped(&out)
@@ -247,27 +462,28 @@ impl ContextStore {
             _ => format!("error: unknown tool {name}"),
         }
     }
-}
 
-/// Keyword search the orchestrator can steer: a word scores at most 3 per
-/// chunk so one repeated token cannot drown the ranking.
-fn search_score(words: &[String], chunk: &str) -> u32 {
-    let haystack = chunk.to_lowercase();
-    words
-        .iter()
-        .map(|word| {
-            let mut count = 0;
-            let mut at = 0;
-            while let Some(found) = haystack[at..].find(word.as_str()) {
-                count += 1;
-                at += found + word.len();
-                if count >= 3 {
-                    break;
-                }
-            }
-            count
-        })
-        .sum()
+    /// The `limit` chunks most likely to answer `question`, in document
+    /// order, ranked by the store's BM25 index. The extract budget a
+    /// map-reduce run can afford picks chunks by where the answer sits,
+    /// not by where the document begins.
+    fn chunks_by_relevance(&self, question: &str, limit: usize) -> Vec<&Chunk> {
+        let ranked = self.lexical_hits(question, limit);
+        if ranked.is_empty() {
+            // A question that shares no term with any chunk leaves the
+            // document order untouched.
+            return self.chunks.iter().take(limit).collect();
+        }
+        let mut picked: Vec<usize> = ranked
+            .iter()
+            .map(|(id, _)| usize::try_from(*id).unwrap_or(usize::MAX))
+            .collect();
+        picked.sort_unstable();
+        picked
+            .into_iter()
+            .map(|index| &self.chunks[index])
+            .collect()
+    }
 }
 
 /// The lines a search hit actually matched, grep-style, so the
@@ -297,7 +513,12 @@ fn matching_lines(text: &str, words: &[String]) -> String {
     out
 }
 
-fn query_words(query: &str) -> Vec<String> {
+/// The query's terms, lowercased and split on non-alphanumerics, two
+/// characters and up, deduplicated. The same tokenizer feeds the BM25
+/// index and the matching-line picker, so a term counts for a chunk
+/// only when the chunk holds it as a word, never as a substring of a
+/// longer one.
+fn tokenize(query: &str) -> Vec<String> {
     let mut words: Vec<String> = query
         .to_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -528,52 +749,6 @@ const GROUNDED_ANSWER_WHEN_READY: &str = "\n\nWhen you give the final answer, wr
 
 const UNQUOTED_REPLY: &str = "That reply quoted nothing from the material you were shown. Answer again from it and copy the supporting line after Evidence:";
 
-/// The `limit` chunks most likely to answer `question`, in document order.
-///
-/// A budget that cannot cover the whole document used to keep its first
-/// chunks, which says nothing about where the answer sits. Every chunk is
-/// scored against the question's words instead, each word by how few chunks
-/// hold it: a word every chunk holds says nothing about where to look. A
-/// question that shares no word with any chunk leaves the document order
-/// untouched.
-fn chunks_by_relevance<'a>(chunks: &'a [Chunk], question: &str, limit: usize) -> Vec<&'a Chunk> {
-    let words = query_words(question);
-    let lowered: Vec<String> = chunks
-        .iter()
-        .map(|chunk| chunk.text.to_lowercase())
-        .collect();
-    let weights: Vec<usize> = words
-        .iter()
-        .map(|word| {
-            let holders = lowered
-                .iter()
-                .filter(|text| text.contains(word.as_str()))
-                .count();
-            chunks.len() - holders + 1
-        })
-        .collect();
-    let mut ranked: Vec<(usize, usize)> = lowered
-        .iter()
-        .enumerate()
-        .map(|(index, text)| {
-            let score = words
-                .iter()
-                .zip(&weights)
-                .filter(|(word, _)| text.contains(word.as_str()))
-                .map(|(_, weight)| *weight)
-                .sum();
-            (score, index)
-        })
-        .collect();
-    ranked.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
-    ranked.truncate(limit);
-    ranked.sort_unstable_by_key(|(_, index)| *index);
-    ranked
-        .into_iter()
-        .map(|(_, index)| &chunks[index])
-        .collect()
-}
-
 /// A stage reply written as an `Answer:` line and an `Evidence:` line.
 struct GroundedReply {
     answer: Option<String>,
@@ -759,6 +934,7 @@ struct RunContext<'a> {
     request: &'a Value,
     store: &'a ContextStore,
     deadline: Instant,
+    embed: Option<&'a dyn EmbedBatch>,
 }
 
 impl RunContext<'_> {
@@ -777,6 +953,7 @@ impl RunContext<'_> {
             request,
             store,
             deadline,
+            embed: _,
         } = *self;
         for tool_call in response_tool_calls(body) {
             let id = tool_call
@@ -794,6 +971,8 @@ impl RunContext<'_> {
             let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
             let content = if name == TOOL_QUERY {
                 sub_query(transport, request, &args, deadline, calls).await?
+            } else if name == TOOL_SEARCH {
+                self.search_tool(&args, calls).await
             } else {
                 store.tool_result(name, &args)
             };
@@ -806,6 +985,102 @@ impl RunContext<'_> {
             }));
         }
         Ok(())
+    }
+
+    /// The search tool with its optional semantic leg. The store's BM25
+    /// ranking always runs; when an embed lane is available the query is
+    /// embedded and cosined against the chunk vectors embedded at the
+    /// start of the run, and the two rankings are fused by reciprocal
+    /// rank, so a chunk both legs like wins and a disagreement surfaces
+    /// both candidates. The semantic leg costs one sub-call, the same
+    /// as a sub-query. A lane that cannot serve the query - or a run
+    /// whose chunk vectors never landed - leaves the ranking lexical
+    /// with a note, never a failed tool round.
+    fn chunks_lookup(&self, id: u32) -> &Chunk {
+        self.store
+            .chunks
+            .iter()
+            .find(|chunk| chunk.id == id)
+            .expect("search hits come from the store")
+    }
+
+    async fn search_tool(&self, args: &Value, calls: &mut u32) -> String {
+        let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+        if query.trim().is_empty() {
+            return "error: search requires a non-empty 'query' string".to_string();
+        }
+        let max_results = args
+            .get("max_results")
+            .and_then(Value::as_u64)
+            .map_or(SEARCH_DEFAULT_RESULTS, |n| {
+                usize::try_from(n).unwrap_or(SEARCH_MAX_RESULTS)
+            });
+        let Some(embed) = self.embed else {
+            return self.store.search(query, max_results);
+        };
+        // The semantic leg is one embeddings call, charged like a
+        // sub-query whether or not the lane serves it.
+        *calls += 1;
+        let query_vector = embed
+            .embed(vec![query.to_string()])
+            .await
+            .and_then(|mut vectors| vectors.pop());
+        let served = query_vector.is_some();
+        let semantic = match (query_vector, &self.store.semantic) {
+            (Some(query_vector), Some(chunk_vectors)) => {
+                let mut hits: Vec<(u32, f64)> = chunk_vectors
+                    .iter()
+                    .zip(&self.store.chunks)
+                    .map(|(vector, chunk)| (chunk.id, cosine(vector, &query_vector)))
+                    .filter(|(_, similarity)| *similarity > 0.0)
+                    .collect();
+                hits.sort_by(|a, b| {
+                    b.1.partial_cmp(&a.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(a.0.cmp(&b.0))
+                });
+                hits
+            }
+            _ => Vec::new(),
+        };
+        if !served || self.store.semantic.is_none() {
+            // The lane could not embed the query, or the run never
+            // landed its chunk vectors: either way the semantic leg is
+            // unavailable and the ranking says so instead of silently
+            // pretending to be fused.
+            return format!(
+                "semantic leg unavailable; lexical ranking:\n{}",
+                self.store.search(query, max_results)
+            );
+        }
+        let take = max_results.clamp(1, SEARCH_MAX_RESULTS);
+        let lexical = self.store.lexical_hits(query, take);
+        let fused = rrf_fuse(&lexical, (!semantic.is_empty()).then_some(&semantic));
+        if fused.is_empty() {
+            return "no chunk matched the query words".to_string();
+        }
+        let words = tokenize(query);
+        let mut out = format!("{} matching chunks:\n", fused.len().min(take));
+        for (id, fused_score) in fused.into_iter().take(take) {
+            let bm25 = lexical
+                .iter()
+                .find(|(hit, _)| *hit == id)
+                .map_or(0.0, |(_, score)| *score);
+            let similarity = semantic
+                .iter()
+                .find(|(hit, _)| *hit == id)
+                .map_or(0.0, |(_, score)| *score);
+            let chunk = self.chunks_lookup(id);
+            let head: String = chunk.text.chars().take(120).collect();
+            let _ = writeln!(
+                out,
+                "chunk {} (rrf {fused_score:.3}, bm25 {bm25:.1}, cosine {similarity:.2}): {}",
+                chunk.id,
+                head.trim()
+            );
+            out.push_str(&matching_lines(&chunk.text, &words));
+        }
+        capped(&out)
     }
 }
 
@@ -837,7 +1112,7 @@ async fn map_reduce(
         });
     }
 
-    let usable_chunks = chunks_by_relevance(&store.chunks, &question, (budget - 1) as usize);
+    let usable_chunks = store.chunks_by_relevance(&question, (budget - 1) as usize);
     let parallel = max_parallel.clamp(
         1,
         u32::try_from(usable_chunks.len())
@@ -1104,6 +1379,7 @@ async fn agent(
     store: &ContextStore,
     remaining_calls: u32,
     deadline: Instant,
+    embed: Option<&dyn EmbedBatch>,
 ) -> Result<DecomposeOutcome, DecomposeFailure> {
     let question = task_hint(request);
     let chunk_count = u32::try_from(store.chunks.len()).unwrap_or(u32::MAX);
@@ -1177,6 +1453,7 @@ async fn agent(
             request,
             store,
             deadline,
+            embed,
         }
         .run_tools(&body, &mut messages, &mut seen, &mut calls)
         .await?;
@@ -1541,7 +1818,7 @@ mod tests {
         let transport = MockRound::new(vec![tool_reply, final_reply]);
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
         let store = ContextStore::new("blob: find the value", 64);
-        let outcome = agent(&transport, &request, &store, 8, deadline)
+        let outcome = agent(&transport, &request, &store, 8, deadline, None)
             .await
             .unwrap();
         let requests = transport.requests();
@@ -1586,7 +1863,7 @@ mod tests {
         let transport = MockRound::new(vec![tool_reply, final_reply]);
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
         let store = ContextStore::new("x", 64);
-        let outcome = agent(&transport, &request, &store, 8, deadline)
+        let outcome = agent(&transport, &request, &store, 8, deadline, None)
             .await
             .unwrap();
         let second = transport.requests()[1]["messages"]
@@ -1620,7 +1897,7 @@ mod tests {
         let transport = MockRound::new(vec![tool_reply; 16]);
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
         let store = ContextStore::new("x", 64);
-        let outcome = agent(&transport, &request, &store, 9, deadline)
+        let outcome = agent(&transport, &request, &store, 9, deadline, None)
             .await
             .unwrap();
         let requests = transport.requests();
@@ -1691,7 +1968,7 @@ mod tests {
             .position(|chunk| chunk.text.contains("mango"))
             .expect("the needle is stored");
         assert!(needle >= 2, "the needle must sit beyond the first chunks");
-        let picked = chunks_by_relevance(&store.chunks, "where does the mango ripen", 2);
+        let picked = store.chunks_by_relevance("where does the mango ripen", 2);
         assert_eq!(picked.len(), 2);
         assert!(picked.iter().any(|chunk| chunk.text.contains("mango")));
         let order: Vec<usize> = picked
@@ -1706,7 +1983,7 @@ mod tests {
             .collect();
         assert!(order.windows(2).all(|pair| pair[0] < pair[1]));
 
-        let untouched = chunks_by_relevance(&store.chunks, "zzz qqq", 3);
+        let untouched = store.chunks_by_relevance("zzz qqq", 3);
         assert!(
             untouched
                 .iter()
@@ -1880,7 +2157,7 @@ mod tests {
         ]);
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
         let store = ContextStore::new("blob: find the value", 64);
-        let outcome = agent(&transport, &request, &store, 8, deadline)
+        let outcome = agent(&transport, &request, &store, 8, deadline, None)
             .await
             .unwrap();
         assert_eq!(outcome.calls, 3);
@@ -1890,5 +2167,306 @@ mod tests {
         let requests = transport.requests();
         let third = requests[2]["messages"].as_array().unwrap();
         assert_eq!(third.last().unwrap()["content"], json!(UNQUOTED_REPLY));
+    }
+
+    /// An embed lane that answers canned vectors: the same reply for
+    /// every batch, so the batch call and the per-query call both get
+    /// the full list and the query vector is the last entry.
+    struct MockEmbed {
+        vectors: Option<Vec<Vec<f64>>>,
+    }
+
+    impl super::EmbedBatch for MockEmbed {
+        fn embed(
+            &self,
+            _texts: Vec<String>,
+        ) -> futures::future::BoxFuture<'static, Option<Vec<Vec<f64>>>> {
+            let vectors = self.vectors.clone();
+            Box::pin(async move { vectors })
+        }
+    }
+
+    #[test]
+    fn unit__bm25__a_rare_term_outranks_a_common_one() {
+        let texts = [
+            "filler filler filler filler",
+            "filler filler filler filler",
+            "filler filler needle filler",
+        ];
+        let index = Bm25Index::new(&texts);
+        let rare = tokenize("needle");
+        let common = tokenize("filler");
+        // The rare term's inverse document frequency outweighs the
+        // common one's raw term frequency.
+        assert!(index.score(&rare, 2) > index.score(&common, 2));
+        // A term no chunk holds scores zero, whatever else matches.
+        assert_eq!(index.score(&tokenize("zzz"), 0), 0.0);
+    }
+
+    #[test]
+    fn unit__tokenize__ranks_words_not_substrings() {
+        // The word-count scorer matched "cat" inside "category"; the
+        // BM25 tokenizer holds a term only as a whole word.
+        let store = ContextStore::new("category category category", 64);
+        let out = store.search("cat", 8);
+        assert!(
+            out.contains("no chunk matched the query words"),
+            "a substring is not a term: {out}"
+        );
+        assert!(store.search("category", 8).contains("matching chunks"));
+    }
+
+    #[test]
+    fn unit__rrf_fuse__agreement_disagreement_and_ties() {
+        let lexical = vec![(0u32, 9.0), (1, 5.0)];
+        let semantic = vec![(2u32, 0.9), (0, 0.8)];
+        let fused = rrf_fuse(&lexical, Some(&semantic));
+        // Chunk 0 is the lexical first rank and the semantic second:
+        // its fused score is the sum of both contributions.
+        assert_eq!(fused[0].0, 0);
+        let first = 1.0 / (RRF_K + 1.0);
+        let second = 1.0 / (RRF_K + 2.0);
+        assert!((fused[0].1 - (first + second)).abs() < 1e-12);
+        // Chunk 2 leads the semantic leg alone and outranks chunk 1,
+        // which holds the lexical second rank alone.
+        assert_eq!(fused[1].0, 2);
+        assert!((fused[1].1 - first).abs() < 1e-12);
+        assert_eq!(fused[2].0, 1);
+        assert!((fused[2].1 - second).abs() < 1e-12);
+        // A missing semantic leg fuses nothing: lexical order stands.
+        let solo = rrf_fuse(&lexical, None);
+        assert_eq!(solo.len(), 2);
+        assert_eq!((solo[0].0, solo[1].0), (0, 1));
+    }
+
+    #[test]
+    fn unit__cosine__only_measurable_similarity_counts() {
+        assert!((cosine(&[1.0, 0.0], &[2.0, 0.0]) - 1.0).abs() < 1e-12);
+        assert_eq!(cosine(&[1.0, 0.0], &[0.0, 1.0]), 0.0);
+        assert_eq!(cosine(&[1.0], &[1.0, 0.0]), 0.0);
+        assert_eq!(cosine(&[], &[]), 0.0);
+        assert_eq!(cosine(&[0.0, 0.0], &[1.0, 1.0]), 0.0);
+    }
+
+    #[tokio::test]
+    async fn unit__search_tool__fuses_both_legs_when_the_lane_serves() {
+        let request = json!({"messages": [{"role": "user", "content": "x"}]});
+        let transport = MockRound::new(vec![]);
+        // Paragraphs long enough that the store cuts one chunk each.
+        let material = format!(
+            "{}\n\n{}\n\n{}",
+            "alpha ".repeat(12).trim(),
+            "beta ".repeat(12).trim(),
+            "delta ".repeat(12).trim(),
+        );
+        let mut store = ContextStore::new(&material, 32);
+        assert_eq!(store.chunks.len(), 3, "one paragraph per chunk");
+        // Chunk vectors orthogonal to each other; the query embeds to
+        // the last one, so only chunk 2 is semantically similar.
+        store.semantic = Some(vec![
+            vec![1.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0],
+            vec![0.0, 0.0, 1.0],
+        ]);
+        let embed = MockEmbed {
+            vectors: Some(vec![
+                vec![1.0, 0.0, 0.0],
+                vec![0.0, 1.0, 0.0],
+                vec![0.0, 0.0, 1.0],
+            ]),
+        };
+        let ctx = RunContext {
+            transport: &transport,
+            request: &request,
+            store: &store,
+            deadline: Instant::now() + std::time::Duration::from_secs(30),
+            embed: Some(&embed),
+        };
+        let mut calls = 0u32;
+        let out = ctx
+            .search_tool(&json!({"query": "alpha", "max_results": 4}), &mut calls)
+            .await;
+        assert_eq!(calls, 1, "the semantic leg is one charged sub-call");
+        // Both legs surface: chunk 0 wins lexically, chunk 2 is the
+        // semantic hit, and the fused lines carry every score.
+        assert!(out.contains("rrf "), "fused lines: {out}");
+        assert!(out.contains("bm25 "), "lexical score shown: {out}");
+        assert!(out.contains("cosine "), "semantic score shown: {out}");
+        assert!(out.contains("chunk 0"));
+        assert!(out.contains("chunk 2"));
+        let chunk0 = out.find("chunk 0").expect("chunk 0 ranked");
+        let chunk2 = out.find("chunk 2").expect("chunk 2 ranked");
+        assert!(
+            chunk0 < chunk2,
+            "an agreed first place outranks a single leg: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unit__search_tool__an_unserving_lane_stays_lexical_and_says_so() {
+        let request = json!({"messages": [{"role": "user", "content": "x"}]});
+        let transport = MockRound::new(vec![]);
+        let store = ContextStore::new("alpha alpha\n\nbeta", 64);
+        let embed = MockEmbed { vectors: None };
+        let ctx = RunContext {
+            transport: &transport,
+            request: &request,
+            store: &store,
+            deadline: Instant::now() + std::time::Duration::from_secs(30),
+            embed: Some(&embed),
+        };
+        let mut calls = 0u32;
+        let out = ctx
+            .search_tool(&json!({"query": "alpha", "max_results": 4}), &mut calls)
+            .await;
+        assert_eq!(calls, 1, "the attempt is charged even when unserved");
+        assert!(
+            out.starts_with("semantic leg unavailable; lexical ranking:"),
+            "the run says which leg it lost: {out}"
+        );
+        assert!(out.contains("chunk 0"));
+
+        // No embed lane at all: plain lexical, no note, no charge.
+        let ctx = RunContext {
+            transport: &transport,
+            request: &request,
+            store: &store,
+            deadline: Instant::now() + std::time::Duration::from_secs(30),
+            embed: None,
+        };
+        let mut calls = 0u32;
+        let out = ctx
+            .search_tool(&json!({"query": "alpha", "max_results": 4}), &mut calls)
+            .await;
+        assert_eq!(calls, 0);
+        assert!(!out.contains("semantic leg unavailable"));
+        assert!(out.contains("chunk 0"));
+    }
+
+    #[tokio::test]
+    async fn unit__run__an_embedded_agent_run_charges_the_batch_up_front() {
+        let request = json!({"messages": [{"role": "user", "content": "blob: find the value"}]});
+        let tool_reply = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "blazar__context_search",
+                            "arguments": "{\"query\": \"blob\", \"max_results\": 4}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let final_reply = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Answer: 42\nEvidence: blob: find the value"
+                }
+            }]
+        });
+        let transport = MockRound::new(vec![tool_reply, final_reply]);
+        // One chunk, so the batch of one text must answer one vector;
+        // the query embeds to the same one, a perfect cosine hit.
+        let embed = MockEmbed {
+            vectors: Some(vec![vec![1.0, 0.0, 0.0]]),
+        };
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let outcome = run(
+            &transport,
+            &request,
+            0,
+            Decomposition::Agent,
+            1,
+            8,
+            deadline,
+            Some(&embed),
+        )
+        .await
+        .unwrap();
+        // Two agent rounds, the search's query embedding, and the
+        // batched embeddings call that funded it.
+        assert_eq!(outcome.calls, 4, "the batch is charged like a sub-call");
+        assert_eq!(outcome.tool_rounds, 1);
+        let requests = transport.requests();
+        // The tool result rides the history of the next round.
+        let second = requests[1]["messages"].as_array().unwrap();
+        let search = second
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("the search tool ran");
+        assert!(
+            search["content"].as_str().unwrap().contains("(rrf"),
+            "the search ran fused: {}",
+            search["content"]
+        );
+    }
+
+    #[tokio::test]
+    async fn unit__run__a_short_vector_batch_stays_lexical() {
+        let request = json!({"messages": [{"role": "user", "content": "blob: find the value"}]});
+        let tool_reply = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "blazar__context_search",
+                            "arguments": "{\"query\": \"blob\", \"max_results\": 4}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let final_reply = json!({
+            "choices": [{"message": {"role": "assistant", "content": "Answer: 42\nEvidence: blob: find the value"}}]
+        });
+        let transport = MockRound::new(vec![tool_reply, final_reply]);
+        // Two vectors for one chunk: the shape is wrong, the run must
+        // not adopt it.
+        let embed = MockEmbed {
+            vectors: Some(vec![vec![1.0], vec![1.0]]),
+        };
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let outcome = run(
+            &transport,
+            &request,
+            0,
+            Decomposition::Agent,
+            1,
+            8,
+            deadline,
+            Some(&embed),
+        )
+        .await
+        .unwrap();
+        // The batch attempt, two agent rounds, and the query embedding
+        // the search still spent on the unavailable leg.
+        assert_eq!(outcome.calls, 4, "the attempt is still charged");
+        let requests = transport.requests();
+        // The tool result rides the history of the next round.
+        let second = requests[1]["messages"].as_array().unwrap();
+        let search = second
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("the search tool ran");
+        assert!(
+            search["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("semantic leg unavailable; lexical ranking:"),
+            "a bad batch is reported, never adopted: {}",
+            search["content"]
+        );
     }
 }

@@ -23,6 +23,8 @@ use serde_json::Value;
 use blazar_core::AdaptiveMode;
 
 use crate::state::AppState;
+use blazar_runtime::EngineRef;
+use futures::future::BoxFuture;
 
 use super::budget::BudgetCeilings;
 use super::checks::{self, Check, SchemaRequest, Verdict};
@@ -1004,6 +1006,61 @@ pub(crate) fn direct_only_plan(
     )
 }
 
+/// The decompose search's semantic leg: one embeddings call on an
+/// operator-named lane that is already live. The controller resolves
+/// the lane once per request; the stage only sees the
+/// [`super::decompose::EmbedBatch`] call. A lane that cannot serve a
+/// batch - timeout, error status, malformed or short reply - answers
+/// `None` and the stage ranks lexically, never a failed run.
+struct LaneEmbedder {
+    state: Arc<AppState>,
+    engine: EngineRef,
+}
+
+/// A whole chunk batch must answer well inside a stage round; a lane
+/// slower than this is treated as unavailable rather than waited on.
+const EMBED_BATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+impl super::decompose::EmbedBatch for LaneEmbedder {
+    fn embed(&self, texts: Vec<String>) -> BoxFuture<'static, Option<Vec<Vec<f64>>>> {
+        let state = Arc::clone(&self.state);
+        let engine = self.engine.clone();
+        Box::pin(async move {
+            let url = format!(
+                "{}/v1/embeddings",
+                crate::proxy::child_base(&engine.endpoint)
+            );
+            let request = crate::state::child_client(&state, &engine.endpoint)
+                .post(&url)
+                .timeout(EMBED_BATCH_TIMEOUT);
+            let body = serde_json::json!({"model": engine.name, "input": texts});
+            let response = crate::proxy::child_auth(request, &engine)
+                .json(&body)
+                .send()
+                .await
+                .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let parsed: Value = response.json().await.ok()?;
+            let data = parsed.get("data")?.as_array()?;
+            let mut rows: Vec<Vec<f64>> = Vec::with_capacity(data.len());
+            for entry in data {
+                let row: Option<Vec<f64>> = entry
+                    .get("embedding")
+                    .and_then(Value::as_array)
+                    .map(|values| values.iter().filter_map(Value::as_f64).collect());
+                let row = row?;
+                if row.is_empty() {
+                    return None;
+                }
+                rows.push(row);
+            }
+            Some(rows)
+        })
+    }
+}
+
 /// Run one adaptive request to its final answer. The first attempt is
 /// `transport`'s round of `request` as the caller wrote it; every later
 /// call is the controller's. `headroom` is the lane's live reading
@@ -1132,6 +1189,28 @@ pub(crate) async fn run(
     // Set when the decompose lead produced the answer; every settle path
     // must carry it instead of resetting the receipt to first_attempt.
     let mut decompose_selection: Option<&'static str> = None;
+    // The decompose search's optional semantic leg: the operator may
+    // name an embedder whose already-warm lane the search may borrow.
+    // A cold lane is skipped exactly like a cold escalate target - the
+    // run stays lexical rather than paying a cold start.
+    let embedder_lane = config
+        .adaptive
+        .decompose_embedder
+        .as_deref()
+        .and_then(|name| {
+            state
+                .sup
+                .live_http_endpoints()
+                .into_iter()
+                .find(|engine| engine.name == name)
+        })
+        .map(|engine| LaneEmbedder {
+            state: Arc::clone(state),
+            engine,
+        });
+    let embed: Option<&dyn super::decompose::EmbedBatch> = embedder_lane
+        .as_ref()
+        .map(|lane| lane as &dyn super::decompose::EmbedBatch);
     let first = if let Some(Stage::Decompose(decomposition)) = plan.ladder.first().copied() {
         // The recursing stage wraps the plain one: an answer that quotes
         // nothing recurses once into two half-material analyses whose agreement
@@ -1147,6 +1226,7 @@ pub(crate) async fn run(
             plan.budget.max_parallel,
             plan.budget.max_calls,
             deadline,
+            embed,
         )
         .await
         {

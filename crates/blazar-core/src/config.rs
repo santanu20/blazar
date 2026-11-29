@@ -3829,6 +3829,13 @@ pub struct AdaptiveConfig {
     /// mid-request would cost more than the ask); `blazar warm` arms the
     /// ladder. `None` leaves the ladder as it is.
     pub escalate_to: Option<String>,
+    /// Model the decompose stage's search may borrow for its semantic
+    /// leg, hybrid-ranked with the lexical one by reciprocal-rank
+    /// fusion. Used only when that lane is already live - a cold
+    /// embedder is skipped rather than spawned mid-request, exactly
+    /// like `escalate_to`; the stage then ranks lexically only.
+    /// `None` keeps the search purely lexical.
+    pub decompose_embedder: Option<String>,
 }
 
 impl Default for AdaptiveConfig {
@@ -3846,6 +3853,7 @@ impl Default for AdaptiveConfig {
             decompose_mode: DecomposeMode::Auto,
             reasoning_search: SearchPolicy::Auto,
             escalate_to: None,
+            decompose_embedder: None,
         }
     }
 }
@@ -10759,6 +10767,7 @@ rpc_servers = "127.0.0.1:51001,127.0.0.1:51002"
                 decompose_mode: DecomposeMode::Agent,
                 reasoning_search: SearchPolicy::On,
                 escalate_to: None,
+                decompose_embedder: Some("nomic-embed".into()),
             },
             ..Config::default()
         };
