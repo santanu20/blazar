@@ -2314,6 +2314,132 @@ fn assert_receipt_comment_after_done(outcome: &StreamOutcome, expected: &[&str])
     }
 }
 
+/// 14c. The optimistic tail-check lane, opted in: a streamed request
+/// under a trusted check alone keeps the lane's own stream instead of
+/// the buffered synthesized one. The role and reasoning frames are the
+/// caller's the moment they exist; the answer is held from its first
+/// content token and judged at the stream's end. Here the held answer
+/// violates the request's schema, so one buffered repair round
+/// replaces it in the tail and the receipt rides an SSE comment after
+/// [DONE] naming the checks that judged it.
+#[tokio::test]
+async fn e2e__optimistic_stream__a_failed_check_repairs_the_held_answer_in_the_tail() {
+    let remote = spawn_scripted(vec![
+        Reply::thinking_stream("reasoning it through", "Paris"),
+        Reply::completion("{\"city\":\"Paris\"}"),
+    ]);
+    let mut cfg = with_remote(auto_config(), "far", &remote.base);
+    cfg.adaptive.optimistic_stream = true;
+    let ts = start(cfg).await;
+    let mut request = schema_request("Name one city.");
+    request["stream"] = json!(true);
+    let outcome = chat_stream(
+        &ts.base,
+        &request,
+        &[
+            ("x-blazar-adaptive", "auto"),
+            (
+                "x-blazar-adaptive-budget",
+                "max_calls=4;max_parallel=3;deadline_ms=30000",
+            ),
+        ],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert!(
+        outcome.content_type.starts_with("text/event-stream"),
+        "content type: {}",
+        outcome.content_type
+    );
+    assert_eq!(
+        outcome.content(),
+        "{\"city\":\"Paris\"}",
+        "the repaired answer"
+    );
+    assert!(
+        outcome.raw.contains("reasoning it through"),
+        "the reasoning streams live under the optimistic lane: {}",
+        outcome.raw
+    );
+    assert!(
+        !outcome.raw.contains("\"content\":\"Paris\""),
+        "the failed held answer never reaches the caller: {}",
+        outcome.raw
+    );
+    assert!(
+        outcome.raw.contains("\"finish_reason\":\"stop\""),
+        "the caller sees the repaired terminal frame: {}",
+        outcome.raw
+    );
+    assert_receipt_comment_after_done(
+        &outcome,
+        &[
+            "mode=auto",
+            "route=direct>repair",
+            "checks=schema,contract,steps",
+            "calls=2",
+            "stage=repair",
+            "selection=repair",
+            "stop=repaired",
+        ],
+    );
+}
+
+/// 14d. The optimistic lane on a passing answer: the held bytes are
+/// released verbatim - same frames, same timing, no receipt comment,
+/// because nothing was repaired and no check failed.
+#[tokio::test]
+async fn e2e__optimistic_stream__a_passing_check_releases_the_held_bytes_verbatim() {
+    let remote = spawn_scripted(vec![Reply::thinking_stream(
+        "sure of this one",
+        "{\"city\":\"Paris\"}",
+    )]);
+    let mut cfg = with_remote(auto_config(), "far", &remote.base);
+    cfg.adaptive.optimistic_stream = true;
+    let ts = start(cfg).await;
+    let mut request = schema_request("Name one city.");
+    request["stream"] = json!(true);
+    let outcome = chat_stream(
+        &ts.base,
+        &request,
+        &[
+            ("x-blazar-adaptive", "auto"),
+            (
+                "x-blazar-adaptive-budget",
+                "max_calls=4;max_parallel=3;deadline_ms=30000",
+            ),
+        ],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(outcome.content(), "{\"city\":\"Paris\"}");
+    assert!(
+        outcome.raw.contains("sure of this one"),
+        "the reasoning streams live: {}",
+        outcome.raw
+    );
+    assert!(
+        outcome
+            .raw
+            .contains("\"content\":\"{\\\"city\\\":\\\"Paris\\\"}\""),
+        "the passing answer's own frames are released verbatim: {}",
+        outcome.raw
+    );
+    assert!(
+        !outcome.raw.contains("x-blazar-adaptive-result"),
+        "a passing optimistic stream carries no receipt: {}",
+        outcome.raw
+    );
+    assert_eq!(
+        outcome.events.last(),
+        Some(&"[DONE]".to_string()),
+        "the stream terminates: {:?}",
+        outcome.events
+    );
+}
+
 /// 14a. Streaming under `auto` with no trusted check on the remote lane:
 /// the first stream rambles - it opens the turn, thinks, and is cut off
 /// by the token limit without answering. The gateway forwards the

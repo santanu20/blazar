@@ -622,10 +622,12 @@ impl AdaptiveReceipt {
     /// A tail recovery's receipt: the streamed first attempt, plus the
     /// repair round it took when the first attempt was an objective
     /// non-answer.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stream_repair(
         mode: Mode,
         reasons: &[&'static str],
         budget_source: &'static str,
+        checks: Vec<&'static str>,
         outcome: TailOutcome,
         elapsed_ms: u64,
         repair: Option<&super::cost::StageCost>,
@@ -666,7 +668,7 @@ impl AdaptiveReceipt {
             route,
             route_reason: reasons.to_vec(),
             budget_source,
-            checks: vec!["contract", "steps"],
+            checks,
             calls,
             parallel: 0,
             stage,
@@ -997,6 +999,47 @@ pub(crate) fn pre_answer_plan(
         learned,
     );
     router::plan(&ctx)
+}
+
+/// Whether an opt-in streamed request runs the optimistic tail-check
+/// lane instead of the buffered controller: the answer's first content
+/// token is held back, everything before it (the role frame, the
+/// reasoning) streams live, and the trusted checks judge the held
+/// answer at the stream's end - one repair round in the tail on
+/// failure, the held bytes released verbatim on pass. Only an `auto`
+/// request whose plan enters on a trusted check alone qualifies: a
+/// ladder that decomposes or thinks keeps the buffered
+/// synthesized stream, because those stages replace more than the
+/// first attempt's text and their samples need the controller's
+/// accounting; a resample burst is the one rescue an opt-in stream
+/// trades away for live tokens. `deep` is never optimistic, and the
+/// knob is off by default.
+pub(crate) fn optimistic_stream_applies(
+    state: &Arc<AppState>,
+    mode: Mode,
+    model: &str,
+    request: &Value,
+    ceilings: Option<BudgetCeilings>,
+) -> bool {
+    if mode != Mode::Auto || !state.cfg().adaptive.optimistic_stream {
+        return false;
+    }
+    let plan = direct_only_plan(state, mode, model, request, ceilings);
+    !plan.is_direct_only()
+        && plan.reasons.contains(&super::router::reason::TRUSTED_CHECK)
+        && plan.ladder.iter().all(|stage| {
+            // A resample burst is the one rescue the optimistic tail
+            // forgoes: the vote would need the buffered controller's
+            // accounting, and an opt-in stream trades it for live
+            // tokens. Anything heavier - thinking, decomposition,
+            // search - keeps the buffered synthesized stream.
+            matches!(
+                stage,
+                super::router::Stage::Direct
+                    | super::router::Stage::Repair
+                    | super::router::Stage::Parallel
+            )
+        })
 }
 
 /// Whether a streaming chat request enters the controller (v3 §3): a

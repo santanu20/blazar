@@ -2882,7 +2882,16 @@ async fn proxy_core_chat(
             // which fails loudly at the child on its own terms.
             let request =
                 serde_json::from_slice::<serde_json::Value>(&openai_body).unwrap_or_default();
-            crate::adaptive::controller::streaming_enters_controller(
+            // The opt-in optimistic lane keeps this lane's own stream
+            // too: the answer is held from its first content token and
+            // judged at the tail like the OpenAI lanes.
+            !crate::adaptive::controller::optimistic_stream_applies(
+                state,
+                mode,
+                &engine.name,
+                &request,
+                budget_ceilings,
+            ) && crate::adaptive::controller::streaming_enters_controller(
                 state,
                 mode,
                 &engine.name,
@@ -3370,6 +3379,22 @@ async fn proxy_core_chat(
                 && let Some(request) = arm.request.as_object_mut()
             {
                 request.remove("stream_options");
+            }
+            // The optimistic tail-check lane, when its plan qualifies:
+            // the checks arm from the request's own response_format and
+            // the gateway's configured verifier and code checker.
+            let optimistic = crate::adaptive::controller::optimistic_stream_applies(
+                state,
+                mode,
+                model,
+                &body_with_usage,
+                budget_ceilings,
+            );
+            if optimistic && let Some(arm) = &mut arm {
+                arm.optimistic = crate::adaptive::stream_recover::RecoverArm::optimistic_checks(
+                    state,
+                    &body_with_usage,
+                );
             }
             arm
         }

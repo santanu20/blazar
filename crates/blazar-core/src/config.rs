@@ -3878,6 +3878,14 @@ pub struct AdaptiveConfig {
     /// like `escalate_to`; the stage then ranks lexically only.
     /// `None` keeps the search purely lexical.
     pub decompose_embedder: Option<String>,
+    /// Stream a trusted-checked request optimistically: the lane's own
+    /// live stream starts at once (role and reasoning frames forward
+    /// as they arrive) while the answer's content is held from its
+    /// first token, judged at stream end, and either released verbatim
+    /// or repaired in the tail. `false` (the default) answers the
+    /// whole round buffered and delivers one synthesized stream, so
+    /// time-to-first-token equals the answer's latency.
+    pub optimistic_stream: bool,
 }
 
 impl Default for AdaptiveConfig {
@@ -3896,6 +3904,7 @@ impl Default for AdaptiveConfig {
             reasoning_search: SearchPolicy::Auto,
             escalate_to: None,
             decompose_embedder: None,
+            optimistic_stream: false,
         }
     }
 }
@@ -10889,6 +10898,7 @@ rpc_servers = "127.0.0.1:51001,127.0.0.1:51002"
                 reasoning_search: SearchPolicy::On,
                 escalate_to: None,
                 decompose_embedder: Some("nomic-embed".into()),
+                optimistic_stream: true,
             },
             ..Config::default()
         };
