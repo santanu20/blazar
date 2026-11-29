@@ -492,7 +492,18 @@ class RewardHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
-        self.wfile.write(payload)
+        try:
+            self.wfile.write(payload)
+        except BrokenPipeError:
+            # The caller hung up while the judge recomputed - the gateway
+            # bounds every evaluation (reasoning_prm.timeout_ms caps at 5s)
+            # and drops the connection instead of waiting. A thread-local
+            # write error must not read as a service failure.
+            log(
+                "client_gone",
+                status=status,
+                note="caller closed before the reply landed (bounded timeout)",
+            )
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - stdlib signature
         # Quiet the default access log; `log()` above carries the events.
@@ -903,6 +914,34 @@ def self_test() -> int:
             "judge down abstains",
             (status, body and "calibration_id" in body),
             (200, False),
+        )
+
+        # A caller that hangs up before the reply lands (the gateway's
+        # bounded evaluation timeout) must not take the scoring thread
+        # down with it: the next request still scores.
+        FakeJudgeHandler.replies = [
+            '{"score": 1.0, "confidence": 0.9}',  # delayed -> caller is gone
+            '{"score": 1.0, "confidence": 0.9}',  # liveness follow-up
+        ]
+        FakeJudgeHandler.delay_seconds = 0.5
+        import socket
+
+        gone = socket.create_connection(("127.0.0.1", port), timeout=5)
+        payload = json.dumps(valid).encode("utf-8")
+        gone.sendall(
+            b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
+            + payload
+        )
+        gone.close()
+        time.sleep(0.8)  # the delayed judge reply now writes to a dead socket
+        FakeJudgeHandler.delay_seconds = 0.0
+        status, body = score_request(valid)
+        expect(
+            "service survives a caller that vanished mid-score",
+            (status, body and body.get("calibration_id")),
+            (200, state.calibration_id),
         )
 
         status, body = http_request(base + "/healthz", None, method="GET")
