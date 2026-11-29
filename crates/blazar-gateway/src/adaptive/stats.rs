@@ -503,6 +503,106 @@ fn paid_of(runs: u64, gain: f64) -> u64 {
     (f64::from(u32::try_from(runs).unwrap_or(u32::MAX)) * gain).round() as u64
 }
 
+/// The class a model belongs to: the base name before the first `:`,
+/// lowercased - the `base:tag` convention where the tag carries the
+/// size and quant. Models spelled without a tag are their own class.
+/// The class is what a cold pair borrows learned evidence from: other
+/// builds of the same base model.
+#[must_use]
+pub fn model_class(model: &str) -> String {
+    model.split(':').next().unwrap_or_default().to_lowercase()
+}
+
+/// Stage evidence pooled over the builds of one model class on one
+/// task family: raw run counts and payoff counts, the same currency
+/// the per-stage cut bars consume.
+#[derive(Default)]
+struct ClassSums {
+    requests: u64,
+    search_runs: u64,
+    search_paid: u64,
+    decompose_agent_runs: u64,
+    decompose_agent_paid: u64,
+    decompose_map_runs: u64,
+    decompose_map_paid: u64,
+    parallel_runs: u64,
+    parallel_paid: u64,
+    think_runs: u64,
+    think_paid: u64,
+    escalate_runs: u64,
+    escalate_paid: u64,
+}
+
+impl ClassSums {
+    fn add(&mut self, stats: &FamilyStats) {
+        self.requests = self.requests.saturating_add(stats.requests);
+        self.search_runs = self.search_runs.saturating_add(stats.search_runs);
+        self.search_paid = self
+            .search_paid
+            .saturating_add(paid_of(stats.search_runs, stats.search_gain));
+        self.decompose_agent_runs = self
+            .decompose_agent_runs
+            .saturating_add(stats.decompose_agent_runs);
+        self.decompose_agent_paid = self.decompose_agent_paid.saturating_add(paid_of(
+            stats.decompose_agent_runs,
+            stats.decompose_agent_gain,
+        ));
+        self.decompose_map_runs = self
+            .decompose_map_runs
+            .saturating_add(stats.decompose_map_runs);
+        self.decompose_map_paid = self
+            .decompose_map_paid
+            .saturating_add(paid_of(stats.decompose_map_runs, stats.decompose_map_gain));
+        self.parallel_runs = self.parallel_runs.saturating_add(stats.parallel_runs);
+        self.parallel_paid = self.parallel_paid.saturating_add(stats.parallel_paid);
+        self.think_runs = self.think_runs.saturating_add(stats.think_runs);
+        self.think_paid = self.think_paid.saturating_add(stats.think_paid);
+        self.escalate_runs = self.escalate_runs.saturating_add(stats.escalate_runs);
+        self.escalate_paid = self.escalate_paid.saturating_add(stats.escalate_paid);
+    }
+
+    fn search_share(&self) -> Share {
+        share_of(self.search_runs, self.search_paid)
+    }
+
+    fn decompose_agent_share(&self) -> Share {
+        share_of(self.decompose_agent_runs, self.decompose_agent_paid)
+    }
+
+    fn decompose_map_share(&self) -> Share {
+        share_of(self.decompose_map_runs, self.decompose_map_paid)
+    }
+
+    fn parallel_share(&self) -> Share {
+        share_of(self.parallel_runs, self.parallel_paid)
+    }
+
+    fn think_share(&self) -> Share {
+        share_of(self.think_runs, self.think_paid)
+    }
+
+    fn escalate_share(&self) -> Share {
+        share_of(self.escalate_runs, self.escalate_paid)
+    }
+}
+
+/// The pooled share for one stage: the payoff rate read back as the
+/// gain, the exact currency the cut bars judge.
+fn share_of(runs: u64, paid: u64) -> Share {
+    #[allow(clippy::cast_precision_loss)] // a payoff rate, not a measurement
+    let gain = if runs == 0 {
+        0.0
+    } else {
+        f64::from(u32::try_from(paid).unwrap_or(u32::MAX))
+            / f64::from(u32::try_from(runs).unwrap_or(u32::MAX))
+    };
+    Share {
+        samples: runs,
+        gain,
+        paid,
+    }
+}
+
 impl AdaptiveStats {
     /// Fold one finished request into its pair's averages, creating the
     /// pair when it is new. Past [`MAX_ENTRIES`] pairs, the one updated
@@ -550,66 +650,56 @@ impl AdaptiveStats {
     /// The learned-gate reading for one pair: the request count its
     /// floors read, the reasoning lengths the streaming cutoff budgets
     /// from, and what the search, decomposition, sampling and thinking
-    /// runs each bought. `None` while the pair is a cold start - the
-    /// router then runs at full size. The lookup is exact: a pair
-    /// recorded under another family never gates this one.
+    /// runs each bought. `None` while nothing is known - the router
+    /// then runs at full size. The stage evidence pools with the
+    /// pair's class siblings - other builds of the same base model
+    /// recorded under the same task family - so a cold or still-thin
+    /// pair starts from the class record instead of blind full size,
+    /// and its own record takes over by weight of numbers as it
+    /// grows. Reasoning lengths and vote agreement stay per-model: a
+    /// small build reasons differently than a large one, and voting
+    /// agreement is the model's own habit. A family recorded under
+    /// another model class never gates this one.
     #[must_use]
     pub fn gate(&self, model: &str, task_family: &str) -> Option<LearnedGate> {
-        let entry = self.entries.get(&StatsKey {
+        let own = self.entries.get(&StatsKey {
             model: model.to_string(),
             task_family: task_family.to_string(),
-        })?;
+        });
+        let class = model_class(model);
+        let mut pool = ClassSums::default();
+        for (key, entry) in &self.entries {
+            if key.task_family == task_family && model_class(&key.model) == class {
+                pool.add(&entry.stats);
+            }
+        }
+        // Nothing of this pair and nothing of its class: a cold start.
+        if own.is_none() && pool.requests == 0 {
+            return None;
+        }
         Some(LearnedGate {
-            samples: entry.stats.requests,
+            samples: pool.requests,
             reasoning: ReasoningRead {
-                samples: entry.stats.reasoning_samples,
-                mean: entry.stats.reasoning_chars,
-                variance: entry.stats.reasoning_variance,
-                cuts: entry.stats.reasoning_cuts,
-                cut_gain: entry.stats.reasoning_cut_gain,
+                samples: own.map_or(0, |entry| entry.stats.reasoning_samples),
+                mean: own.map_or(0.0, |entry| entry.stats.reasoning_chars),
+                variance: own.map_or(0.0, |entry| entry.stats.reasoning_variance),
+                cuts: own.map_or(0, |entry| entry.stats.reasoning_cuts),
+                cut_gain: own.map_or(0.0, |entry| entry.stats.reasoning_cut_gain),
             },
             votes: VoteRead {
-                samples: entry.stats.vote_samples,
-                agreement: entry.stats.agreement.unwrap_or_default(),
+                samples: own.map_or(0, |entry| entry.stats.vote_samples),
+                agreement: own
+                    .and_then(|entry| entry.stats.agreement)
+                    .unwrap_or_default(),
             },
-            search: Share {
-                samples: entry.stats.search_runs,
-                gain: entry.stats.search_gain,
-                paid: paid_of(entry.stats.search_runs, entry.stats.search_gain),
-            },
+            search: pool.search_share(),
             decompose: DecomposeRead {
-                agent: Share {
-                    samples: entry.stats.decompose_agent_runs,
-                    gain: entry.stats.decompose_agent_gain,
-                    paid: paid_of(
-                        entry.stats.decompose_agent_runs,
-                        entry.stats.decompose_agent_gain,
-                    ),
-                },
-                map: Share {
-                    samples: entry.stats.decompose_map_runs,
-                    gain: entry.stats.decompose_map_gain,
-                    paid: paid_of(
-                        entry.stats.decompose_map_runs,
-                        entry.stats.decompose_map_gain,
-                    ),
-                },
+                agent: pool.decompose_agent_share(),
+                map: pool.decompose_map_share(),
             },
-            parallel: Share {
-                samples: entry.stats.parallel_runs,
-                gain: entry.stats.parallel_gain,
-                paid: entry.stats.parallel_paid,
-            },
-            think: Share {
-                samples: entry.stats.think_runs,
-                gain: entry.stats.think_gain,
-                paid: entry.stats.think_paid,
-            },
-            escalate: Share {
-                samples: entry.stats.escalate_runs,
-                gain: entry.stats.escalate_gain,
-                paid: entry.stats.escalate_paid,
-            },
+            parallel: pool.parallel_share(),
+            think: pool.think_share(),
+            escalate: pool.escalate_share(),
         })
     }
 
@@ -637,6 +727,8 @@ mod tests {
     #![allow(non_snake_case)] // suite convention: unit__scenario__expected
 
     use serde_json::json;
+
+    use super::super::router::learned::{MIN_GAIN, WILSON_CUT_RUNS, wilson_upper};
 
     use super::*;
 
@@ -1283,6 +1375,88 @@ mod tests {
     }
 
     #[test]
+    fn unit__model_class__strips_the_tag_to_the_base() {
+        assert_eq!(model_class("qwen3:0.6b"), "qwen3");
+        assert_eq!(model_class("Qwen3:8B"), "qwen3");
+        assert_eq!(model_class("m"), "m");
+        assert_eq!(model_class(""), "");
+    }
+
+    #[test]
+    fn unit__gate__a_cold_pair_borrows_its_class_record() {
+        // A sibling build of the same base model, measured to a
+        // confident zero-payoff vote: the cold pair starts from that
+        // record instead of blind full size.
+        let mut stats = AdaptiveStats::default();
+        for _ in 0..WILSON_CUT_RUNS {
+            stats.record(
+                pair("qwen3:0.6b", "consensus"),
+                RequestOutcome {
+                    samples: 2,
+                    ..failed(2)
+                },
+            );
+        }
+        let gate = stats
+            .gate("qwen3:8b", "consensus")
+            .expect("the class record arms the cold pair");
+        assert_eq!(gate.samples, WILSON_CUT_RUNS);
+        assert_eq!(gate.parallel.samples, WILSON_CUT_RUNS);
+        assert_eq!(gate.parallel.paid, 0);
+        // Reasoning lengths and vote agreement stay per-model.
+        assert_eq!(gate.reasoning.samples, 0);
+        assert_eq!(gate.votes.samples, 0);
+        assert!(
+            wilson_upper(gate.parallel.paid, gate.parallel.samples) < MIN_GAIN,
+            "the borrowed record clears the cut bar"
+        );
+    }
+
+    #[test]
+    fn unit__gate__a_pairs_own_record_pools_with_its_class() {
+        let mut stats = AdaptiveStats::default();
+        for _ in 0..6 {
+            stats.record(
+                pair("qwen3:0.6b", "consensus"),
+                RequestOutcome {
+                    samples: 2,
+                    ..failed(2)
+                },
+            );
+        }
+        for _ in 0..4 {
+            stats.record(
+                pair("qwen3:8b", "consensus"),
+                RequestOutcome {
+                    samples: 2,
+                    ..failed(2)
+                },
+            );
+        }
+        let gate = stats
+            .gate("qwen3:8b", "consensus")
+            .expect("the pair is held");
+        assert_eq!(gate.samples, 10);
+        assert_eq!(gate.parallel.samples, 10);
+    }
+
+    #[test]
+    fn unit__gate__another_class_or_family_never_borrows() {
+        let mut stats = AdaptiveStats::default();
+        stats.record(pair("qwen3:0.6b", "consensus"), failed(1));
+        assert_eq!(
+            stats.gate("llama3:8b", "consensus"),
+            None,
+            "another base model is a stranger"
+        );
+        assert_eq!(
+            stats.gate("qwen3:8b", "schema"),
+            None,
+            "another task family is a stranger"
+        );
+    }
+
+    #[test]
     fn unit__record__a_stage_share_is_a_plain_average_over_its_first_window_then_decays() {
         let mut stats = AdaptiveStats::default();
         // One payoff, then a window of fruitless runs: the share a stage
@@ -1307,6 +1481,9 @@ mod tests {
                 },
             );
         }
+        // The gate reads the pooled payoff rate - the same currency the
+        // cut bars judge - so the window's one payoff reads as exactly
+        // one payoff over the window's runs.
         let at_window = stats
             .gate("m", "consensus")
             .expect("the pair is held")
@@ -1314,9 +1491,12 @@ mod tests {
         assert_eq!(at_window.samples, RUN_WINDOW);
         let window = f64::from(u32::try_from(RUN_WINDOW).unwrap_or(u32::MAX));
         assert!(nearly(at_window.gain, 1.0 / window), "{}", at_window.gain);
+        assert_eq!(at_window.paid, 1);
 
         // Past the window the share decays from that average, and a
-        // payoff moves it by one step from wherever it stands.
+        // payoff moves it by one step from wherever it stands. The decay
+        // itself lives in the record's row; the gate sees it as the
+        // payoff count the decaying share still amounts to.
         stats.record(
             pair("m", "consensus"),
             RequestOutcome {
@@ -1325,11 +1505,17 @@ mod tests {
                 ..failed(3)
             },
         );
-        let past = stats
+        let decayed = stats
             .gate("m", "consensus")
             .expect("the pair is held")
             .search;
-        assert!(nearly(past.gain, DECAY / window), "{}", past.gain);
+        let row = stats
+            .snapshot()
+            .into_iter()
+            .find(|row| row.model == "m" && row.task_family == "consensus")
+            .expect("the pair is held");
+        assert!(nearly(row.stats.search_gain, DECAY / window));
+        assert_eq!(decayed.paid, 1);
         stats.record(
             pair("m", "consensus"),
             RequestOutcome {
@@ -1338,15 +1524,26 @@ mod tests {
                 ..failed(3)
             },
         );
-        let paid = stats
+        let moved = stats
             .gate("m", "consensus")
             .expect("the pair is held")
             .search;
+        let row = stats
+            .snapshot()
+            .into_iter()
+            .find(|row| row.model == "m" && row.task_family == "consensus")
+            .expect("the pair is held");
         assert!(
-            nearly(paid.gain, DECAY * (DECAY / window) + 1.0 - DECAY),
+            nearly(
+                row.stats.search_gain,
+                DECAY * (DECAY / window) + 1.0 - DECAY
+            ),
             "{}",
-            paid.gain
+            row.stats.search_gain
         );
+        // One step from wherever it stood: the decaying window was still
+        // worth one payoff after rounding, the new payoff makes two.
+        assert_eq!(moved.paid, 2);
     }
 
     #[test]

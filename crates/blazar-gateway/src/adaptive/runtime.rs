@@ -182,6 +182,38 @@ mod tests {
     }
 
     #[test]
+    fn unit__gate__a_model_swap_keeps_the_class_prior() {
+        // The identity reset drops the swapped model's own pairs, but
+        // a sibling build of the same base keeps the class armed, so a
+        // re-pulled or re-quantized model restarts warm.
+        let runtime = AdaptiveRuntime::new();
+        for _ in 0..3 {
+            runtime.record(
+                pair("qwen3:0.6b", "consensus"),
+                RequestOutcome {
+                    samples: 2,
+                    ..RequestOutcome::default()
+                },
+            );
+            runtime.record(
+                pair("qwen3:8b", "consensus"),
+                RequestOutcome {
+                    samples: 2,
+                    ..RequestOutcome::default()
+                },
+            );
+        }
+        runtime.note_model_identity("qwen3:0.6b", 7);
+        runtime.note_model_identity("qwen3:0.6b", 8);
+        let gate = runtime
+            .gate("qwen3:0.6b", "consensus")
+            .expect("the class sibling still arms the swapped model");
+        assert_eq!(gate.parallel.samples, 3, "the surviving sibling's runs");
+        let stranger = runtime.gate("llama3:8b", "consensus");
+        assert_eq!(stranger, None, "another base model stays cold");
+    }
+
+    #[test]
     fn unit__note_identity__a_changed_model_file_resets_only_that_model() {
         let runtime = AdaptiveRuntime::new();
         for _ in 0..3 {
