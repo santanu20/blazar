@@ -15,9 +15,9 @@ pass.
 |---|---|
 | Deterministic contract suite (`--self-test`, in-process fake judge) | 25/25 expectations hold, exit 0 |
 | Live battery (32 judge calls, thinking on) | separated: pairs 14/16, sign-test p=0.002, margin 0.531, abstains 0/32 |
-| Derived id | `sha256:23df31011936` |
+| Derived id | `sha256-23df31011936` |
 | Manifest-bound boot `/readyz` | `{"ready": true, "reasons": []}` |
-| Scored request echoes | `{"score": 1.0, "uncertainty": 0.0, "calibration_id": "sha256:23df31011936"}` |
+| Scored request echoes | `{"score": 1.0, "uncertainty": 0.0, "calibration_id": "sha256-23df31011936"}` |
 | Mismatched `--calibration-id` | refuses to boot (exit 2, `calibration_id_mismatch` logged) |
 | Failed-battery manifest | refuses to boot (exit 2, `manifest_rejected`) |
 | Hardening | 413 oversized (1 MiB cap, body drained), 400 non-JSON/protocol/unknown-field, 422 missing/wrong-typed fields, 503 saturated (bounded permits), 401 without bearer when `--serve-api-key-env` set, judge reply missing confidence → abstain (logged, not defaulted) |

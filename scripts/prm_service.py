@@ -198,7 +198,10 @@ def canonical_bytes(document: dict[str, object]) -> bytes:
 
 
 def derive_calibration_id(manifest: dict[str, object]) -> str:
-    return "sha256:" + hashlib.sha256(canonical_bytes(manifest)).hexdigest()[:12]
+    # Dash, not colon: the gateway's calibration_id pin accepts ASCII
+    # letters, digits, underscore, dash and dot - the id format is part
+    # of the pin contract, so it must stay pin-able.
+    return "sha256-" + hashlib.sha256(canonical_bytes(manifest)).hexdigest()[:12]
 
 
 def load_manifest(path: str) -> dict[str, object]:
@@ -775,7 +778,7 @@ def self_test() -> int:
                 0,
                 judge_url=judge_url,
                 manifest=manifest_path,
-                calibration_id="sha256:deadbeefdead",
+                calibration_id="sha256-deadbeefdead",
             )
         )
         try:
