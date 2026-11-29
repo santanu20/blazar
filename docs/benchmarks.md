@@ -299,7 +299,18 @@ base and citations for each stage of the ladder.
 streaming companion `bench-artifacts/20261129-adaptive-economics-release-stream/README.md`
 (qwen3-4b on llama.cpp, 20 runs, levels 1 and 2, release build of commit
 `9879af62`) are the first campaign judged on paired release gates and
-recorded against the server ledger. Every gate passed on the buffered
+recorded against the server ledger.
+**Weak-model recovery measurement (2026-11-29):** `bench-artifacts/20261129-adaptive-economics-0.6b/README.md`
+points the same harness at `qwen3-0.6b`, a model whose baseline fails 12% of
+the checker cases. `auto` bought 2 extra accepted answers for 4.5% more calls
+and a p95 tail it failed the gate on (the weak model's own rambling);
+`deep` bought 6 accepted answers (accuracy 0.875 to 0.925) for 2.5x the
+calls, and the recovery was 12 wins against 5 losses on the eligible pairs -
+not significant at 20 runs, resolvable at ~50. The pair ledger priced the
+stages: repair paid off on 22 of 23 runs, the vote rescued 18.8% of its 74
+runs, and decompose answered a 96k-token prompt the lane must otherwise
+refuse (400 PROMPT_TOO_LONG in `off`).
+ Every gate passed on the buffered
 requests (p50 +0.2%, p95 +1.5-2%, throughput within 1% of `off`; 0
 unproven); the streaming run left two deep cells unproven with no
 failure. `auto` cost exactly what `off` cost on a workload the model
