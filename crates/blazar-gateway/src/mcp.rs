@@ -1296,6 +1296,7 @@ pub(crate) async fn chat_via_mcp(
     framing: Option<AdaptiveFraming>,
 ) -> Result<reqwest::Response, Response> {
     let budget = std::time::Duration::from_secs(state.mcp.max_request_secs());
+    crate::adaptive::note_engine_identity(state, engine);
     match tokio::time::timeout(
         budget,
         chat_via_mcp_inner(state, engine, openai_body, sel, key, framing),

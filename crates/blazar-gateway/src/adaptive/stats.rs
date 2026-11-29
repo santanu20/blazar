@@ -520,6 +520,14 @@ impl AdaptiveStats {
         }
     }
 
+    /// Drop every pair recorded under one model. The file a lane
+    /// serves changed under the same name: the evidence describes
+    /// weights the lane no longer serves, so the pairs start cold.
+    /// A restart of the same file never calls this.
+    pub fn reset_model(&mut self, model: &str) {
+        self.entries.retain(|key, _| key.model != model);
+    }
+
     /// Every pair in (model, task family) order.
     #[must_use]
     pub fn snapshot(&self) -> Vec<FamilySnapshot> {
@@ -716,6 +724,33 @@ mod tests {
         );
         assert!(nearly(snapshot[1].stats.first_pass, three_steps));
         assert!(nearly(snapshot[0].stats.first_pass, 1.0));
+    }
+
+    #[test]
+    fn unit__reset__a_changed_model_file_drops_only_that_models_pairs() {
+        let mut stats = AdaptiveStats::default();
+        for _ in 0..3 {
+            stats.record(pair("m", "consensus"), failed(2));
+            stats.record(pair("other", "consensus"), failed(2));
+        }
+        assert!(stats.gate("m", "consensus").is_some());
+        stats.reset_model("m");
+        assert_eq!(
+            stats.gate("m", "consensus"),
+            None,
+            "the pairs under the swapped model start cold"
+        );
+        assert!(
+            stats.gate("other", "consensus").is_some(),
+            "another model's pairs are not the swapped lane's evidence"
+        );
+        stats.record(pair("m", "consensus"), passed());
+        let fresh = stats.gate("m", "consensus").expect("the pair re-arms cold");
+        assert_eq!(
+            (fresh.samples, fresh.parallel.samples),
+            (1, 0),
+            "the new record starts from zero, not from the old evidence"
+        );
     }
 
     #[test]

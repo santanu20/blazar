@@ -25,6 +25,11 @@ pub struct AdaptiveRuntime {
     /// Per lane (by instance key): whether its engine takes realtime
     /// reasoning control. Probed once, never assumed.
     reasoning_control: DashMap<String, ReasoningControl>,
+    /// The model-file fingerprint each pair's evidence was gathered
+    /// under, by pair-key model. A change resets that model's pairs: a
+    /// re-pull or file swap makes the old record evidence about weights
+    /// the lane no longer serves.
+    identities: DashMap<String, u64>,
 }
 
 impl AdaptiveRuntime {
@@ -34,6 +39,7 @@ impl AdaptiveRuntime {
             stats: Mutex::new(AdaptiveStats::default()),
             eval: Arc::new(EvalHttp::new()),
             reasoning_control: DashMap::new(),
+            identities: DashMap::new(),
         }
     }
 
@@ -75,6 +81,32 @@ impl AdaptiveRuntime {
             .lock()
             .ok()
             .and_then(|stats| stats.gate(model, task_family))
+    }
+
+    /// Note the model-file fingerprint a lane now serves under
+    /// `model`. The first sight of a model only records it; a change
+    /// against the recorded fingerprint drops that model's pairs, so
+    /// the router runs full-size while the evidence gathers again.
+    /// A restart of the same file lands here with the same
+    /// fingerprint and changes nothing.
+    pub fn note_model_identity(&self, model: &str, fingerprint: u64) {
+        let changed = if let Some(mut held) = self.identities.get_mut(model) {
+            let changed = *held != fingerprint;
+            *held = fingerprint;
+            changed
+        } else {
+            self.identities.insert(model.to_string(), fingerprint);
+            false
+        };
+        if changed {
+            if let Ok(mut stats) = self.stats.lock() {
+                stats.reset_model(model);
+            }
+            tracing::info!(
+                model,
+                "the model file changed under the lane; its learned record resets"
+            );
+        }
     }
 
     /// Whether one lane's engine takes realtime reasoning control; a
@@ -147,6 +179,51 @@ mod tests {
         assert_eq!(snapshot.len(), 1);
         assert_eq!(snapshot[0].stats.requests, 1);
         assert!(snapshot[0].stats.first_pass > 0.99);
+    }
+
+    #[test]
+    fn unit__note_identity__a_changed_model_file_resets_only_that_model() {
+        let runtime = AdaptiveRuntime::new();
+        for _ in 0..3 {
+            runtime.record(
+                pair("m", "consensus"),
+                RequestOutcome {
+                    samples: 2,
+                    ..RequestOutcome::default()
+                },
+            );
+            runtime.record(pair("other", "consensus"), RequestOutcome::default());
+        }
+        runtime.note_model_identity("m", 7);
+        runtime.note_model_identity("other", 7);
+        assert!(
+            runtime.gate("m", "consensus").is_some(),
+            "the first sight of a file only records it"
+        );
+        runtime.note_model_identity("m", 7);
+        assert!(
+            runtime.gate("m", "consensus").is_some(),
+            "the same file restamped changes nothing"
+        );
+        runtime.note_model_identity("m", 8);
+        assert_eq!(
+            runtime.gate("m", "consensus"),
+            None,
+            "a swapped file leaves the pair cold"
+        );
+        assert!(
+            runtime.gate("other", "consensus").is_some(),
+            "another model's evidence is untouched"
+        );
+        runtime.record(
+            pair("m", "consensus"),
+            RequestOutcome {
+                first_pass: true,
+                ..RequestOutcome::default()
+            },
+        );
+        let gate = runtime.gate("m", "consensus").expect("the pair re-arms");
+        assert_eq!(gate.samples, 1, "the new evidence starts from zero");
     }
 
     #[test]
