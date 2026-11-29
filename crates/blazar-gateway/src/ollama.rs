@@ -5183,6 +5183,147 @@ fn escape_label(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
+/// Append the adaptive-lane block to a `/metrics` scrape: exact
+/// lifetime totals for the fleet, then the per-pair view the learned
+/// gate itself reads. The per-pair shares are decaying averages, so
+/// they are typed as gauges and documented as such - only the fleet
+/// lines are counters. A poisoned recorder lock reads as
+/// availability 0 with the fleet totals still live.
+fn write_adaptive_metrics(out: &mut String, runtime: &crate::adaptive::runtime::AdaptiveRuntime) {
+    use crate::adaptive::stats::FamilySnapshot;
+
+    let totals = runtime.totals();
+    for (name, help, value) in [
+        (
+            "blazar_adaptive_requests_total",
+            "Terminal adaptive requests recorded",
+            totals.requests,
+        ),
+        (
+            "blazar_adaptive_first_pass_total",
+            "Requests whose first attempt passed every applicable check",
+            totals.first_pass,
+        ),
+        (
+            "blazar_adaptive_repairs_total",
+            "Repair rounds run across requests",
+            totals.repairs,
+        ),
+        (
+            "blazar_adaptive_repair_gained_total",
+            "Requests where a repair produced a passing answer",
+            totals.repair_gained,
+        ),
+        (
+            "blazar_adaptive_rescued_total",
+            "Requests a stage rescued (repair accepted or resample won)",
+            totals.rescued,
+        ),
+        (
+            "blazar_adaptive_samples_total",
+            "Extra samples issued across requests",
+            totals.samples,
+        ),
+        (
+            "blazar_adaptive_extra_calls_total",
+            "Model calls beyond the first attempt, across requests",
+            totals.extra_calls,
+        ),
+        (
+            "blazar_adaptive_think_reasks_total",
+            "Requests that ran a thinking re-ask",
+            totals.think_reasks,
+        ),
+        (
+            "blazar_adaptive_decompose_runs_total",
+            "Requests that decomposed their input",
+            totals.decompose_runs,
+        ),
+        (
+            "blazar_adaptive_search_runs_total",
+            "Requests that ran the tree search",
+            totals.search_runs,
+        ),
+        (
+            "blazar_adaptive_reasoning_cuts_total",
+            "First attempts whose reasoning was cut",
+            totals.reasoning_cuts,
+        ),
+    ] {
+        let _ = write!(
+            out,
+            "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"
+        );
+    }
+    let pairs = runtime.snapshot();
+    let _ = write!(
+        out,
+        "# HELP blazar_adaptive_stats_available 1 while the learned per-pair statistics are readable\n# TYPE blazar_adaptive_stats_available gauge\nblazar_adaptive_stats_available {}\n",
+        u8::from(pairs.is_some())
+    );
+    let Some(pairs) = pairs else {
+        return;
+    };
+    let pair_lines = |out: &mut String,
+                      name: &str,
+                      help: &str,
+                      kind: &str,
+                      value_of: &dyn Fn(&FamilySnapshot) -> String| {
+        let _ = write!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n");
+        for pair in &pairs {
+            let _ = writeln!(
+                out,
+                "{name}{{model=\"{}\",family=\"{}\"}} {}",
+                escape_label(&pair.model),
+                escape_label(&pair.task_family),
+                value_of(pair)
+            );
+        }
+    };
+    pair_lines(
+        out,
+        "blazar_adaptive_pair_requests",
+        "Requests recorded for the pair (plain total, not an average)",
+        "counter",
+        &|pair| pair.stats.requests.to_string(),
+    );
+    pair_lines(
+        out,
+        "blazar_adaptive_pair_first_pass",
+        "Decaying share of the pair's first attempts that passed every check",
+        "gauge",
+        &|pair| format!("{}", pair.stats.first_pass),
+    );
+    pair_lines(
+        out,
+        "blazar_adaptive_pair_repair_gained",
+        "Decaying share of the pair's requests where a repair produced a passing answer",
+        "gauge",
+        &|pair| format!("{}", pair.stats.repair_gained),
+    );
+    pair_lines(
+        out,
+        "blazar_adaptive_pair_gain",
+        "Decaying share of the pair's adaptive requests that a stage rescued",
+        "gauge",
+        &|pair| format!("{}", pair.stats.gain),
+    );
+    pair_lines(
+        out,
+        "blazar_adaptive_pair_extra_calls",
+        "Decaying average of the pair's extra model calls per request",
+        "gauge",
+        &|pair| format!("{}", pair.stats.extra_calls),
+    );
+    pair_lines(
+        out,
+        "blazar_adaptive_pair_search_gain",
+        "Decaying share of the pair's search runs that ended with the search's own answer",
+        "gauge",
+        &|pair| format!("{}", pair.stats.search_gain),
+    );
+}
+
 /// GET /metrics - merged children prometheus text + blazar_* gauges.
 /// Emit a poller-fed gauge iff it has been measured at least once.
 fn hint_gauge(out: &mut String, rate: Option<f64>, name: &str, help: &str) {
@@ -5434,6 +5575,10 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> Response {
         "# HELP blazar_bank_save_stuck Instances whose slot-save sweep surrendered after repeated failures\n# TYPE blazar_bank_save_stuck gauge\nblazar_bank_save_stuck {}\n",
         state.sup.bank_save_stuck()
     );
+    // Adaptive-lane effectiveness as a scrape: exact lifetime totals
+    // for the fleet, plus the learned per-pair view the router itself
+    // reads (decaying averages, so shares move with recent behavior).
+    write_adaptive_metrics(&mut merged, &state.adaptive_runtime);
     // Sentinel quality telemetry: committed records, per-code
     // detections, and the D6 verdict-cache economics - the ring's
     // content stays on /api/why; this is the scrape-time summary.
@@ -5798,6 +5943,80 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> Response {
 mod tests {
     use super::*;
     use blazar_runtime::BlazarEvent;
+
+    #[test]
+    fn unit__adaptive_metrics__zero_traffic_scrape_is_well_formed() {
+        let runtime = crate::adaptive::runtime::AdaptiveRuntime::new();
+        let mut out = String::new();
+        write_adaptive_metrics(&mut out, &runtime);
+        // Every fleet counter is present, zeroed, with its headers.
+        for name in [
+            "blazar_adaptive_requests_total",
+            "blazar_adaptive_first_pass_total",
+            "blazar_adaptive_repairs_total",
+            "blazar_adaptive_repair_gained_total",
+            "blazar_adaptive_rescued_total",
+            "blazar_adaptive_samples_total",
+            "blazar_adaptive_extra_calls_total",
+            "blazar_adaptive_think_reasks_total",
+            "blazar_adaptive_decompose_runs_total",
+            "blazar_adaptive_search_runs_total",
+            "blazar_adaptive_reasoning_cuts_total",
+        ] {
+            assert!(
+                out.contains(&format!("# TYPE {name} counter\n{name} 0\n")),
+                "{name} must render zeroed with its header"
+            );
+        }
+        // A readable empty map is available with no pair lines yet.
+        assert!(out.contains(
+            "# TYPE blazar_adaptive_stats_available gauge\nblazar_adaptive_stats_available 1\n"
+        ));
+        assert!(!out.contains("blazar_adaptive_pair_requests{"));
+    }
+
+    #[test]
+    fn unit__adaptive_metrics__counts_and_pair_lines_render_with_escaped_labels() {
+        let runtime = crate::adaptive::runtime::AdaptiveRuntime::new();
+        runtime.record(
+            crate::adaptive::stats::StatsKey {
+                model: "qwen3-0.6b:q4_0".into(),
+                task_family: "arithmetic".into(),
+            },
+            crate::adaptive::stats::RequestOutcome {
+                first_pass: false,
+                repairs: 1,
+                repair_gained: true,
+                rescued: true,
+                extra_calls: 3,
+                ..crate::adaptive::stats::RequestOutcome::default()
+            },
+        );
+        let mut out = String::new();
+        write_adaptive_metrics(&mut out, &runtime);
+        assert!(out.contains("blazar_adaptive_requests_total 1\n"));
+        assert!(out.contains("blazar_adaptive_repairs_total 1\n"));
+        assert!(out.contains("blazar_adaptive_repair_gained_total 1\n"));
+        assert!(out.contains("blazar_adaptive_extra_calls_total 3\n"));
+        assert!(
+            out.contains(
+                "blazar_adaptive_pair_requests{model=\"qwen3-0.6b:q4_0\",family=\"arithmetic\"} 1"
+            ),
+            "the pair line must carry the escaped model and family labels"
+        );
+        // Six pair metrics, headers emitted once each.
+        for name in [
+            "blazar_adaptive_pair_requests",
+            "blazar_adaptive_pair_first_pass",
+            "blazar_adaptive_pair_repair_gained",
+            "blazar_adaptive_pair_gain",
+            "blazar_adaptive_pair_extra_calls",
+            "blazar_adaptive_pair_search_gain",
+        ] {
+            let headers = out.matches(&format!("# TYPE {name}")).count();
+            assert_eq!(headers, 1, "{name} header must appear exactly once");
+        }
+    }
 
     #[tokio::test]
     async fn unit__pull_ndjson__bus_closed_emits_terminal_error_frame() {
