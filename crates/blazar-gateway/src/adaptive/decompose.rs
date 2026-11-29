@@ -405,14 +405,15 @@ impl ContextStore {
         hits
     }
 
-    fn search(&self, query: &str, max_results: usize) -> String {
+    /// The rendered search hit per matching chunk: its scored header
+    /// line followed by the lines it matched, best first. The search
+    /// tool concatenates them as-is; the final-answer fallback folds
+    /// them to the prompt's edges.
+    fn search_hit_blocks(&self, query: &str, max_results: usize) -> Vec<String> {
         let take = max_results.clamp(1, SEARCH_MAX_RESULTS);
         let hits = self.lexical_hits(query, take);
-        if hits.is_empty() {
-            return "no chunk matched the query words".to_string();
-        }
         let words = tokenize(query);
-        let mut out = format!("{} matching chunks:\n", hits.len());
+        let mut blocks = Vec::with_capacity(hits.len());
         for (id, score) in hits {
             let chunk = self
                 .chunks
@@ -420,8 +421,21 @@ impl ContextStore {
                 .find(|chunk| chunk.id == id)
                 .expect("hit ids come from the store");
             let head: String = chunk.text.chars().take(120).collect();
-            let _ = writeln!(out, "chunk {} (bm25 {score:.1}): {}", chunk.id, head.trim());
-            out.push_str(&matching_lines(&chunk.text, &words));
+            let mut block = format!("chunk {} (bm25 {score:.1}): {}\n", chunk.id, head.trim());
+            block.push_str(&matching_lines(&chunk.text, &words));
+            blocks.push(block);
+        }
+        blocks
+    }
+
+    fn search(&self, query: &str, max_results: usize) -> String {
+        let blocks = self.search_hit_blocks(query, max_results);
+        if blocks.is_empty() {
+            return "no chunk matched the query words".to_string();
+        }
+        let mut out = format!("{} matching chunks:\n", blocks.len());
+        for block in blocks {
+            out.push_str(&block);
         }
         capped(&out)
     }
@@ -463,10 +477,11 @@ impl ContextStore {
         }
     }
 
-    /// The `limit` chunks most likely to answer `question`, in document
-    /// order, ranked by the store's BM25 index. The extract budget a
-    /// map-reduce run can afford picks chunks by where the answer sits,
-    /// not by where the document begins.
+    /// The `limit` chunks most likely to answer `question`, best first
+    /// by BM25 rank, document order among equals. A question that
+    /// shares no term with any chunk leaves the document order
+    /// untouched. The rank order is what the reduce prompt's edge
+    /// placement consumes.
     fn chunks_by_relevance(&self, question: &str, limit: usize) -> Vec<&Chunk> {
         let ranked = self.lexical_hits(question, limit);
         if ranked.is_empty() {
@@ -474,13 +489,9 @@ impl ContextStore {
             // document order untouched.
             return self.chunks.iter().take(limit).collect();
         }
-        let mut picked: Vec<usize> = ranked
+        ranked
             .iter()
             .map(|(id, _)| usize::try_from(*id).unwrap_or(usize::MAX))
-            .collect();
-        picked.sort_unstable();
-        picked
-            .into_iter()
             .map(|index| &self.chunks[index])
             .collect()
     }
@@ -1084,6 +1095,7 @@ impl RunContext<'_> {
     }
 }
 
+#[allow(clippy::too_many_lines)] // extract pool plus the ranked, edge-folded reduce assembly
 async fn map_reduce(
     transport: &dyn ChatRound,
     request: &Value,
@@ -1124,16 +1136,16 @@ async fn map_reduce(
     // concurrency is bounded no matter how many chunks the store holds.
     let extracts = crate::burst::issue(parallel, |offset| {
         let offset = offset as usize;
-        let chunk_texts: Vec<String> = (offset..usable_chunks.len())
+        let chunk_texts: Vec<(usize, String)> = (offset..usable_chunks.len())
             .step_by(parallel as usize)
-            .filter_map(|i| usable_chunks.get(i).map(|c| c.text.clone()))
+            .filter_map(|i| usable_chunks.get(i).map(|c| (i, c.text.clone())))
             .collect();
         // The pool calls this closure once per worker, so the shared hint
         // must be cloned per future instead of moved out of the FnMut.
         let question = question.clone();
         async move {
-            let mut notes = Vec::new();
-            for text in chunk_texts {
+            let mut notes: Vec<(usize, String)> = Vec::new();
+            for (rank, text) in chunk_texts {
                 let mut extract_request = json!({
                     "messages": [
                         {"role": "user", "content": format!(
@@ -1147,7 +1159,7 @@ async fn map_reduce(
                 match bounded_round(transport, &extract_request, deadline).await {
                     Ok(response) if response.status.is_success() => {
                         let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
-                        notes.push(response_content(&body));
+                        notes.push((rank, response_content(&body)));
                     }
                     Ok(_) => {} // a failed extract skips its chunk's notes
                     Err(failure) => return Err(failure),
@@ -1158,17 +1170,29 @@ async fn map_reduce(
     })
     .await;
 
-    let mut all_notes: Vec<String> = Vec::new();
+    // Each extract carries the rank of its chunk so the notes can be
+    // re-ordered best-first no matter which worker produced them.
+    let mut all_notes: Vec<(usize, String)> = Vec::new();
     for result in extracts {
         match result {
             Ok(notes) => all_notes.extend(notes),
             Err(failure) => return Err(failure),
         }
     }
+    all_notes.sort_by_key(|(rank, _)| *rank);
+    let ranked_notes: Vec<String> = all_notes.into_iter().map(|(_, note)| note).collect();
     let mut calls = u32::try_from(usable_chunks.len()).unwrap_or(u32::MAX);
 
+    // The notes that survive the cap are the best-ranked ones, and they
+    // are dealt to the prompt's edges: strongest note first, runner-up
+    // last, weakest in the middle where attention is lowest.
     let notes_cap = notes_char_cap(usable_context_tokens);
-    let notes = cap_notes(&all_notes, notes_cap);
+    let folded = fold_to_edges(&cap_notes(&ranked_notes, notes_cap));
+    let notes = if folded.is_empty() {
+        "(no extract notes were produced)".to_string()
+    } else {
+        folded.join("\n")
+    };
     let joined = format!("{notes}\n{GROUNDED_ANSWER_NOW}");
 
     let mut reduce_request = json!({
@@ -1253,24 +1277,42 @@ fn notes_char_cap(usable_tokens: u32) -> usize {
     usable_tokens.saturating_sub(NOTES_HEADROOM_TOKENS).max(256) as usize * 4
 }
 
-/// Notes lose the oldest material first: later chunks usually carry the
-/// answer-relevant tail of the prompt.
-fn cap_notes(notes: &[String], cap: usize) -> String {
+/// Deal a best-first ranking onto the two edges of a prompt: the best
+/// item opens the block, the second best closes it, and the weakest
+/// material lands mid-list where attention is lowest - the U-shaped
+/// attention profile long contexts show (Liu et al. 2023, "Lost in the
+/// Middle"). Rank `r` ends up `ceil(r / 2)` slots from an edge. Only
+/// the final-assembly prompts fold; tool output keeps its ranked order
+/// because it rides the conversation history chronologically.
+fn fold_to_edges<T: Clone>(items: &[T]) -> Vec<T> {
+    let mut head: Vec<T> = Vec::with_capacity(items.len());
+    let mut tail: Vec<T> = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        if index % 2 == 0 {
+            head.push(item.clone());
+        } else {
+            tail.push(item.clone());
+        }
+    }
+    tail.reverse();
+    head.extend(tail);
+    head
+}
+
+/// The best-fitting prefix of a rank-ordered note list: the ranking
+/// that picked the chunks also decides what survives the cap, so the
+/// notes the reduce prompt keeps are the ones most likely to answer.
+fn cap_notes(notes: &[String], cap: usize) -> Vec<&str> {
     let mut kept: Vec<&str> = Vec::new();
     let mut used = 0;
-    for note in notes.iter().rev() {
+    for note in notes {
         if used + note.len() > cap {
             break;
         }
         used += note.len();
-        kept.push(note);
+        kept.push(note.as_str());
     }
-    kept.reverse();
-    let joined = kept.join("\n");
-    if joined.is_empty() {
-        return "(no extract notes were produced)".to_string();
-    }
-    joined
+    kept
 }
 
 fn stub_user_message(question: &str) -> String {
@@ -1364,7 +1406,30 @@ fn final_instruction(store: &ContextStore, question: &str, tool_rounds: u32) -> 
         return "Provide the final answer now based on what you have gathered; do not call tools."
             .to_string();
     }
-    let excerpt = store.tool_result(TOOL_SEARCH, &json!({"query": question}));
+    // An empty question keeps the tool's own complaint: the fallback
+    // quotes what the search would say, not a silent no-match.
+    if question.trim().is_empty() {
+        let excerpt = store.tool_result(TOOL_SEARCH, &json!({"query": question}));
+        return format!(
+            "The system searched the stored task material for the original request and found:\n\n\
+{excerpt}\n\n\
+Answer the original request using this material; do not call tools."
+        );
+    }
+    // The no-tool fallback quotes the search hits the way the tool
+    // would, but deals them to the prompt's edges: the strongest hit
+    // opens the excerpt, the runner-up closes it, the weakest sits
+    // mid-list where attention is lowest.
+    let blocks = store.search_hit_blocks(question, SEARCH_DEFAULT_RESULTS);
+    let excerpt = if blocks.is_empty() {
+        "no chunk matched the query words".to_string()
+    } else {
+        capped(&format!(
+            "{} matching chunks:\n{}",
+            blocks.len(),
+            fold_to_edges(&blocks).concat()
+        ))
+    };
     format!(
         "The system searched the stored task material for the original request and found:\n\n\
 {excerpt}\n\n\
@@ -1701,12 +1766,28 @@ mod tests {
     }
 
     #[test]
-    fn unit__cap_notes__drops_oldest_notes_first() {
-        let notes = vec!["old note".to_string(), "new note".to_string()];
-        let out = cap_notes(&notes, "new note".len());
-        assert!(out.contains("new note"));
-        assert!(!out.contains("old note"));
-        assert_ne!(cap_notes(&[], 100), String::new());
+    fn unit__cap_notes__keeps_the_strongest_notes_under_the_cap() {
+        // The input arrives rank-ordered, best first.
+        let notes = vec!["best note".to_string(), "weakest note".to_string()];
+        let kept = cap_notes(&notes, "best note".len());
+        assert_eq!(kept, vec!["best note"]);
+        // An oversized best note still opens the prompt rather than
+        // leaving it empty; the placeholder is the caller's concern.
+        assert_eq!(cap_notes(&[], 100), [] as [&str; 0]);
+        assert_eq!(
+            cap_notes(&["a very long note".to_string()], 4),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn unit__fold_to_edges__deals_the_best_to_the_prompt_edges() {
+        let ranked = ["1", "2", "3", "4", "5", "6"];
+        assert_eq!(fold_to_edges(&ranked), ["1", "3", "5", "6", "4", "2"]);
+        // The best opens, the runner-up closes, the worst sits mid-list.
+        assert_eq!(fold_to_edges(&["a", "b"]), ["a", "b"]);
+        assert_eq!(fold_to_edges(&["a"]), ["a"]);
+        assert_eq!(fold_to_edges::<&str>(&[]), [] as [&str; 0]);
     }
 
     struct MockRound {
@@ -1777,6 +1858,66 @@ mod tests {
         assert_eq!(outcome.selection, "map_reduce");
         assert_eq!(outcome.calls as usize, requests.len());
         assert!(outcome.chunk_count >= 2);
+    }
+
+    #[tokio::test]
+    async fn unit__map_reduce__places_the_strongest_notes_at_the_prompt_edges() {
+        // Three equally sized chunks whose only differing term is the
+        // fruit: the BM25 rank is the term-frequency order 3, 2, 1.
+        let para = |hits: usize| "fruit ".repeat(hits) + &"x".repeat(60 - 6 * hits);
+        let text = format!("{}\n\n{}\n\n{}", para(3), para(2), para(1));
+        let request = json!({
+            "messages": [{"role": "user", "content": "Question: name the fruit?"}]
+        });
+        let store = ContextStore::new(&text, 16);
+        let transport = MockRound::new(vec![
+            json!({"choices": [{"message": {"content": "best note"}}]}),
+            json!({"choices": [{"message": {"content": "second note"}}]}),
+            json!({"choices": [{"message": {"content": "third note"}}]}),
+            json!({"choices": [{"message": {"content": "Answer: ripe\nEvidence: best note"}}]}),
+        ]);
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let outcome = map_reduce(&transport, &request, &store, 4096, 1, 8, deadline)
+            .await
+            .unwrap();
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 4, "three extracts and one reduce");
+        let reduce = requests.last().unwrap();
+        let content = reduce["messages"]
+            .as_array()
+            .and_then(|turns| turns.last())
+            .and_then(|turn| turn["content"].as_str())
+            .expect("the reduce request carries the notes");
+        // The fold deals rank 1 to the head, rank 2 to the tail, rank 3
+        // to the middle: the runner-up closes the notes block.
+        assert!(
+            content.contains("best note\nthird note\nsecond note\n\n\nWrite the reply"),
+            "the notes arrive edge-folded, best first and runner-up last: {content}"
+        );
+        assert!(outcome.grounded);
+        assert_eq!(outcome.calls, 4);
+    }
+
+    #[test]
+    fn unit__final_instruction__folds_the_excerpt_hits_to_the_prompt_edges() {
+        let para = |hits: usize| "fruit ".repeat(hits) + &"x".repeat(60 - 6 * hits);
+        let text = format!("{}\n\n{}\n\n{}", para(3), para(2), para(1));
+        let store = ContextStore::new(&text, 16);
+        let instruction = final_instruction(&store, "name the fruit", 0);
+        let position = |needle: &str| instruction.find(needle).expect(needle);
+        // Hit order in the folded excerpt: chunk 0 (best) opens, chunk 2
+        // (rank 3) sits mid-list, chunk 1 (runner-up) closes it.
+        assert!(position("chunk 0 (bm25") < position("chunk 2 (bm25"));
+        assert!(position("chunk 2 (bm25") < position("chunk 1 (bm25"));
+        assert!(instruction.contains("3 matching chunks:"));
+        // A run that already used tools is told to answer, not search.
+        assert_eq!(
+            final_instruction(&store, "name the fruit", 1),
+            "Provide the final answer now based on what you have gathered; do not call tools."
+        );
+        // An empty question keeps the search tool's own complaint
+        // instead of a silent no-match.
+        assert!(final_instruction(&store, "", 0).contains("error: search requires"));
     }
 
     #[tokio::test]
@@ -1970,18 +2111,9 @@ mod tests {
         assert!(needle >= 2, "the needle must sit beyond the first chunks");
         let picked = store.chunks_by_relevance("where does the mango ripen", 2);
         assert_eq!(picked.len(), 2);
-        assert!(picked.iter().any(|chunk| chunk.text.contains("mango")));
-        let order: Vec<usize> = picked
-            .iter()
-            .map(|chunk| {
-                store
-                    .chunks
-                    .iter()
-                    .position(|other| std::ptr::eq(other, *chunk))
-                    .unwrap()
-            })
-            .collect();
-        assert!(order.windows(2).all(|pair| pair[0] < pair[1]));
+        // Best first now: the needle the question asks about opens the
+        // extract list instead of keeping its document position.
+        assert!(picked[0].text.contains("mango"));
 
         let untouched = store.chunks_by_relevance("zzz qqq", 3);
         assert!(
