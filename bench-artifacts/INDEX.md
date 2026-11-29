@@ -60,3 +60,5 @@
 | 20261128-adaptive-fu-qwen3-4b | 20261128 | adaptive,quality,followups,llamacpp | 84 | 54b8df8c (0.34.3) |
 | 20261129-9b-reasoning-battery | 20261129 | adaptive,quality,reasoning-wave,hybrid-thinking,llamacpp | 30 | 74d315b5 (0.34.3) |
 | 20261129-recursion-live-gate | 20261129 | adaptive,decompose,recursion,llamacpp | 2 | tree (recursion commit) |
+| 20261129-adaptive-economics-release | 20261129 | adaptive,economics,admission,release-gates,llamacpp | 42 | 9879af62 (0.34.3) |
+| 20261129-adaptive-economics-release-stream | 20261129 | adaptive,economics,streaming,release-gates,llamacpp | 21 | 9879af62 (0.34.3) |

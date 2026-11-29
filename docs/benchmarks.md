@@ -294,6 +294,24 @@ per-domain ablations and confidence intervals. The design record
 (`docs/research/2026-11-26-adaptive-inference-v2.md`) documents the evidence
 base and citations for each stage of the ladder.
 
+**Release-build measurement (2026-11-29):** the buffered run
+`bench-artifacts/20261129-adaptive-economics-release/README.md` and its
+streaming companion `bench-artifacts/20261129-adaptive-economics-release-stream/README.md`
+(qwen3-4b on llama.cpp, 20 runs, levels 1 and 2, release build of commit
+`9879af62`) are the first campaign judged on paired release gates and
+recorded against the server ledger. Every gate passed on the buffered
+requests (p50 +0.2%, p95 +1.5-2%, throughput within 1% of `off`; 0
+unproven); the streaming run left two deep cells unproven with no
+failure. `auto` cost exactly what `off` cost on a workload the model
+answers on the first attempt (1.167 calls per accepted answer in both);
+`deep` spent 1.24x the calls for zero quality change, and its own ledger
+shows why (`parallel_gain 0.0`): the referee vote was cut after the
+pair's first 30 fruitless runs and kept alive only by the 1-in-4 probe.
+The receipts also record the streaming trade-off of a trusted check
+(JSON-schema answers are delivered buffered-then-synthesized, so
+time-to-first-token equals answer latency while `off` streams from
+15 ms).
+
 **Process-reward status:** the tree-search stage consumes a
 `ProcessRewardModel` HTTP adapter (`[reasoning_prm]`: `url`, optional
 `api_key_env`, optional `calibration_id`, `timeout_ms` 100–5,000; protocol
