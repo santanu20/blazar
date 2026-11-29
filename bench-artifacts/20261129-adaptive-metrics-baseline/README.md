@@ -58,9 +58,13 @@ scrapeable alongside the existing gateway gauges.
    `crates/blazar-gateway/src/adaptive/arithmetic.rs` treats any ask verb as
    arming and never inspects the words after the expression; a
    unit-qualified expression with a second unit in the ask is a conversion,
-   not a bare compute. Fix follows in the next commit (abstain on
-   unit-conversion shapes; bare unit-qualified counts like
-   "compute 5 * 5 apples" keep arming).
+   not a bare compute. **Fixed in the same wave**: the arming boundary now
+   abstains on unit-conversion shapes (`UNIT_WORDS` in arithmetic.rs; bare
+   unit-qualified counts like "compute 5 * 5 apples" keep arming). The
+   after-fix probe receipt is `unit-case-after-fix.headers`: the same
+   prompt rides `route=direct route_reason=no_trusted_check checks=contract
+   calls=1 stop=first_pass` — the correct first attempt passes untouched,
+   and three repeated answers all state 60 minutes.
 2. **deep mode on a 0.6b at C>=4 shows 9 transport/gateway errors vs off's 1**
    (0.107 vs 0.012). Deep is the big-model lane by design (see the two-lane
    guidance in docs/9.USAGE.md); on a 0.6b it spends rounds the deadline then

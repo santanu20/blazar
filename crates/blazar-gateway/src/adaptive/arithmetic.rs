@@ -50,6 +50,108 @@ const MAGNITUDE_CAP: f64 = 1e15;
 /// `270` must pass.
 const RELATIVE_TOLERANCE: f64 = 1e-9;
 
+/// Base forms of the measurement words that mark a unit-qualified
+/// expression. When one of these follows the expression and a different
+/// one appears in the ask, the task converts units ("60 * 60 seconds in
+/// minutes?" wants 60, not 3600) and no computed value can judge it. The
+/// set deliberately covers the common conversions; an exotic unit
+/// qualifier falls back to arming, where the battery's paired gate would
+/// surface any resulting regression.
+const UNIT_WORDS: [&str; 44] = [
+    "second",
+    "sec",
+    "minute",
+    "min",
+    "hour",
+    "hr",
+    "day",
+    "week",
+    "month",
+    "year",
+    "meter",
+    "metre",
+    "kilometer",
+    "kilometre",
+    "km",
+    "centimeter",
+    "centimetre",
+    "millimeter",
+    "millimetre",
+    "mile",
+    "yard",
+    "foot",
+    "inch",
+    "gram",
+    "kilogram",
+    "kg",
+    "pound",
+    "lb",
+    "ounce",
+    "ton",
+    "liter",
+    "litre",
+    "milliliter",
+    "millilitre",
+    "gallon",
+    "quart",
+    "pint",
+    "cup",
+    "celsius",
+    "fahrenheit",
+    "kelvin",
+    "byte",
+    "bit",
+    "mb",
+];
+
+/// The base form of a unit word, if `word` is one: a trailing plural `s`
+/// is folded before the lookup.
+fn base_unit(word: &str) -> Option<&'static str> {
+    let singular = word.strip_suffix('s').unwrap_or(word);
+    UNIT_WORDS
+        .iter()
+        .copied()
+        .find(|unit| *unit == word || *unit == singular)
+}
+
+/// The measurement word that immediately follows a run, if any. The run
+/// scanner stops at the first non-run byte, so `at` is already positioned
+/// there; the following word must be purely alphabetic.
+fn unit_word_after(task: &str, at: usize) -> Option<&'static str> {
+    let bytes = task.as_bytes();
+    let mut end = at;
+    while end < bytes.len() && bytes[end].is_ascii_lowercase() {
+        end += 1;
+    }
+    if end == at {
+        return None;
+    }
+    base_unit(&task[at..end])
+}
+
+/// Whether the task mentions a unit different from the one qualifying
+/// the expression: the conversion target of a unit-conversion ask.
+fn names_other_unit(task: &str, source: &str) -> bool {
+    let bytes = task.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at].is_ascii_lowercase() {
+            let start = at;
+            while at < bytes.len() && bytes[at].is_ascii_lowercase() {
+                at += 1;
+            }
+            if let Some(unit) = base_unit(&task[start..at])
+                && unit != source
+            {
+                return true;
+            }
+        } else {
+            at += 1;
+        }
+    }
+    false
+}
+
 /// Derive the deterministic expectation from the task text, if the task
 /// is a single bare arithmetic ask.
 pub(crate) fn expected_answer(task: &str) -> Option<Expected> {
@@ -69,6 +171,15 @@ pub(crate) fn expected_answer(task: &str) -> Option<Expected> {
             }
             let raw = &lowered[start..index];
             if let Some((expression, ask)) = clean_run(raw) {
+                // A unit word glued to the expression's tail marks a
+                // quantity, and a second unit in the ask marks a
+                // conversion: "60 * 60 seconds in minutes?" is judged by
+                // no computed value.
+                let conversion = unit_word_after(&lowered, index)
+                    .is_some_and(|source| names_other_unit(&lowered, source));
+                if conversion {
+                    return None;
+                }
                 candidates.push((expression, ask));
             }
         } else {
@@ -426,6 +537,29 @@ mod tests {
             expected("A price rises from 80 to 100. What is the percentage increase?"),
             None
         );
+    }
+
+    #[test]
+    fn unit__expected_answer__unit_conversion_asks_never_arm() {
+        // The ask converts the expression's unit; the computed value of
+        // the expression itself is the wrong answer. Found live by the
+        // 2026-11-29 battery: the correct "60" was failed against 3600.
+        assert_eq!(
+            expected("What is 60 * 60 seconds in minutes? Reply with the number of minutes only."),
+            None
+        );
+        assert_eq!(expected("how many minutes is 2 * 60 seconds?"), None);
+        assert_eq!(expected("how much is 90 * 60 seconds in minutes?"), None);
+        assert_eq!(expected("what is 3 * 1000 meters in kilometers?"), None);
+        assert_eq!(expected("convert for me: 2 * 500 grams in kg?"), None);
+    }
+
+    #[test]
+    fn unit__expected_answer__unit_qualified_count_still_arms() {
+        // One unit word alone qualifies the quantity; the ask still wants
+        // the bare count, which the parsed answer carries.
+        assert_eq!(expected("compute 5 * 5 apples"), Some(25.0));
+        assert_eq!(expected("what is 60 * 60 seconds?"), Some(3600.0));
     }
 
     #[test]

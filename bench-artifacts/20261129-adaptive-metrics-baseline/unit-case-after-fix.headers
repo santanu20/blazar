@@ -1,0 +1,6 @@
+x-blazar-adaptive-result: mode=auto route=direct route_reason=no_trusted_check budget_source=headroom checks=contract calls=1 parallel=0 stage=direct selection=first_attempt gain=n/a stop=first_pass elapsed_ms=255
+# After-fix probes: 2026-11-29, isolated instance rebuilt on the fix commit,
+# prompt = battery unit_seconds_to_minutes verbatim, temp 0.9, thinking off.
+run1 answer tail: ...'\n\nSo, 60 * 60 seconds is **60 minutes**.'
+run2 answer tail: ...'* 60 seconds is equal to **60 minutes**.'
+run3 answer tail: ...'0 \\text{ minutes} $\n\nSo, **60 minutes**.'
