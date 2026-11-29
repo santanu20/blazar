@@ -183,7 +183,7 @@ pub fn is_non_answer(content: &str, finish: Option<&str>) -> bool {
 /// the failure detail quotes the expression, its value and the answer's
 /// number so one repair round converges.
 #[must_use]
-pub fn arithmetic(expected: &super::arithmetic::Expected, answer: &str) -> Verdict {
+pub(crate) fn arithmetic(expected: &super::arithmetic::Expected, answer: &str) -> Verdict {
     match super::arithmetic::compare(expected, answer) {
         Some((true, _)) => Verdict::passed_by(Check::Arithmetic),
         Some((false, detail)) => Verdict::failed_by(Check::Arithmetic, detail),

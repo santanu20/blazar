@@ -11,6 +11,7 @@
 //! calibrates aborts the search back to the ladder (v2 §6).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use serde_json::Value;
@@ -65,7 +66,8 @@ pub(crate) async fn search_stage(
 ) -> Result<SearchStageOutcome, axum::response::Response> {
     let remaining_calls = max_calls.saturating_sub(calls_before);
     let expansions = usize::try_from(remaining_calls.max(1)).unwrap_or(1);
-    let value_model = configured_value_model(state);
+    let prm_calls = Arc::new(AtomicU64::new(0));
+    let value_model = CountingValueModel::wrap(configured_value_model(state), &prm_calls);
     let pin_configured = state
         .cfg()
         .reasoning_prm
@@ -154,7 +156,7 @@ pub(crate) async fn search_stage(
                 state,
                 schema_request,
                 verifier,
-                value_model.as_ref(),
+                value_model.as_value_model(),
                 task,
                 &parent_state,
                 &expansion_body,
@@ -231,7 +233,7 @@ pub(crate) async fn search_stage(
     let receipt = format!(
         "algorithm=prefix_puct value_source={} prior_source=generator_proposal_heuristic \
          verified={verified_answer} nodes={} expansions={} depth={} estimated_state_tokens={} \
-         duplicate_states={} prm_evaluated_nodes={} prm_calibrated_nodes={} \
+         duplicate_states={} prm_evaluated_nodes={} prm_calibrated_nodes={} prm_calls={} \
          parallel={} corroborated={} agreement_values={} best_value={:.3} uncertainty={:.3} stop={}",
         value_model.source(),
         tree_stats.nodes,
@@ -241,6 +243,7 @@ pub(crate) async fn search_stage(
         tree_stats.duplicate_states,
         tree_stats.prm_evaluated_nodes,
         tree_stats.prm_calibrated_nodes,
+        prm_calls.load(Ordering::Relaxed),
         widest_round,
         tree_stats.corroborated_terminals,
         agreement_values,
@@ -286,6 +289,46 @@ fn configured_value_model(state: &Arc<AppState>) -> Box<dyn ProcessRewardModel> 
             tracing::warn!(%error, "configured process-reward model unavailable; using uncalibrated fallback");
             Box::new(UncalibratedValueModel)
         }
+    }
+}
+
+/// A value model that counts its estimates for the search receipt. The
+/// tree's node statistics count what the search *scored*; this counts
+/// what scoring *cost* - one increment per estimate call, failed
+/// transports included, so a dead or slow judge shows up as calls with
+/// no calibrated nodes instead of invisible latency.
+struct CountingValueModel {
+    inner: Box<dyn ProcessRewardModel>,
+    calls: Arc<AtomicU64>,
+}
+
+impl CountingValueModel {
+    fn wrap(inner: Box<dyn ProcessRewardModel>, calls: &Arc<AtomicU64>) -> Self {
+        Self {
+            inner,
+            calls: Arc::clone(calls),
+        }
+    }
+
+    /// The `&dyn` the proposal parser scores with.
+    fn as_value_model(&self) -> &dyn ProcessRewardModel {
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl ProcessRewardModel for CountingValueModel {
+    async fn evaluate(
+        &self,
+        task: &str,
+        partial_state: &str,
+    ) -> crate::reasoning_search::ValueEstimate {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.evaluate(task, partial_state).await
+    }
+
+    fn source(&self) -> &'static str {
+        self.inner.source()
     }
 }
 

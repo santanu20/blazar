@@ -500,6 +500,13 @@ pub(crate) struct AdaptiveReceipt {
     gain: &'static str,
     stop: &'static str,
     elapsed_ms: u64,
+    /// Stage-end marks as (stage, cumulative elapsed ms at its end),
+    /// recorded when the ladder moves on from a stage. The renderer
+    /// derives each stage's own wall time from the gaps between marks
+    /// and the total - the incremental cost of every strategy the
+    /// request actually ran. Empty on a single-stage request, which
+    /// renders no `stages=` at all.
+    stage_marks: Vec<(&'static str, u64)>,
 }
 
 impl AdaptiveReceipt {
@@ -554,6 +561,7 @@ impl AdaptiveReceipt {
             gain: "n/a",
             stop,
             elapsed_ms,
+            stage_marks: Vec::new(),
         }
     }
 
@@ -591,7 +599,35 @@ impl AdaptiveReceipt {
             " gain={} stop={} elapsed_ms={}",
             self.gain, self.stop, self.elapsed_ms
         );
+        if !self.stage_marks.is_empty() {
+            // Each mark closes a stage; the gaps between marks (and the
+            // run's total) are the stages' own wall times. A run that
+            // never left its first stage renders nothing here.
+            let mut prior = 0_u64;
+            let mut trail = String::new();
+            for (label, cumulative) in &self.stage_marks {
+                let _ = write!(trail, "{label}:{}", cumulative.saturating_sub(prior));
+                trail.push(',');
+                prior = *cumulative;
+            }
+            let _ = write!(
+                trail,
+                "{}:{}",
+                self.stage,
+                self.elapsed_ms.saturating_sub(prior)
+            );
+            let _ = write!(out, " stages={trail}");
+        }
         out
+    }
+
+    /// Close the stage the receipt is currently in: the ladder is about
+    /// to move on, so the stage's cumulative end time is recorded for
+    /// the renderer to derive its span from. Called at every route
+    /// transition, before the new stage is named.
+    fn close_stage(&mut self, started: Instant) {
+        let cumulative = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.stage_marks.push((self.stage, cumulative));
     }
 }
 
@@ -943,6 +979,7 @@ pub(crate) async fn run(
         gain,
         stop: Stop::FirstPass.as_str(),
         elapsed_ms: 0,
+        stage_marks: Vec::new(),
     };
 
     // ---- first attempt: the adapter's existing buffered round, or the ----
@@ -1408,6 +1445,7 @@ pub(crate) async fn run(
                 calls = calls.saturating_add(1);
                 receipt.calls = calls;
                 repairs = 1;
+                receipt.close_stage(started);
                 receipt.route.push("repair");
                 receipt.stage = "repair";
                 let index = samples.len();
@@ -1460,6 +1498,7 @@ pub(crate) async fn run(
                 calls = calls.saturating_add(1);
                 receipt.calls = calls;
                 think_used = true;
+                receipt.close_stage(started);
                 receipt.route.push("think");
                 receipt.stage = "think";
                 let index = samples.len();
@@ -1510,6 +1549,7 @@ pub(crate) async fn run(
                 // pool; the first response stays the baseline (v2 §6).
             }
             Move::Samples { count } => {
+                receipt.close_stage(started);
                 receipt.route.push("parallel");
                 receipt.stage = "parallel";
                 receipt.parallel = receipt.parallel.max(count);
@@ -1706,6 +1746,7 @@ pub(crate) async fn run(
                 .await?;
                 calls = outcome.calls;
                 receipt.calls = calls;
+                receipt.close_stage(started);
                 receipt.route.push("search");
                 receipt.stage = "search";
                 search_receipt = Some(outcome.receipt);
@@ -3430,6 +3471,7 @@ pub(crate) mod tests {
             gain: "yes",
             stop: "resampled",
             elapsed_ms: 42,
+            stage_marks: vec![("direct", 10), ("repair", 20)],
         };
         let rendered = receipt.render();
         for expected in [
@@ -3447,6 +3489,7 @@ pub(crate) mod tests {
             "gain=yes",
             "stop=resampled",
             "elapsed_ms=42",
+            "stages=direct:10,repair:10,parallel:22",
         ] {
             assert!(
                 rendered.contains(expected),
@@ -3467,6 +3510,13 @@ pub(crate) mod tests {
             ..without
         };
         assert!(!plain.render().contains("tool_rounds="));
+        // Stage spans are omitted when the run never left its first
+        // stage - a first-pass receipt stays byte-identical.
+        let unmarked = AdaptiveReceipt {
+            stage_marks: Vec::new(),
+            ..plain
+        };
+        assert!(!unmarked.render().contains("stages="));
     }
 
     #[test]
