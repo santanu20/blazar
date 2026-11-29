@@ -183,6 +183,9 @@ async fn start_env_inner(config: Config, stub_env: &[(&str, &str)]) -> TestServe
         Arc::new(engine),
     );
     s.reaper_interval = Duration::from_hours(1);
+    // The host label otherwise follows the build box's free memory; a
+    // pinned `normal` keeps every admission verdict hermetic.
+    s.pin_host_pressure(Some(0));
     let sup = Arc::new(s);
     let reaper = sup.spawn_reaper();
     let state = Arc::new(AppState::new(

@@ -500,6 +500,8 @@ async fn request_log(
         // per-model EWMA (see `pools::score_members_core`). Cloned
         // here because the finalize closure below owns its world.
         let ttft_map = std::sync::Arc::clone(&state.ttft_ewma_local);
+        // The first-token average is stamped by line-framed streams only.
+        let first_token_map = std::sync::Arc::clone(&state.ttft_first_token_local);
         // Stage timing: same ownership rule - the finalize closure runs
         // on the connection task, past the request's task-local scope,
         // so it observes the captured trace handle directly.
@@ -547,18 +549,25 @@ async fn request_log(
                 }
                 // Stamp the measured TTFT under the same identities
                 // usage attribution uses (requested alias + effective
-                // member): advisory telemetry, poison-tolerant.
-                if let Some(ms) = ttft_ms
-                    && let Ok(mut ewma) = ttft_map.lock()
-                {
-                    for name in std::iter::once(model_name.as_str())
-                        .chain(effective_model.iter().map(String::as_str))
+                // member): advisory telemetry, poison-tolerant. The
+                // first-token average takes line-framed streams only: a
+                // buffered body's first byte is the whole answer.
+                if let Some(ms) = ttft_ms {
+                    for map in std::iter::once(&ttft_map)
+                        .chain(std::iter::once(&first_token_map).filter(|_| tap.count_frames))
                     {
-                        let entry = ewma
-                            .entry(name.to_string())
-                            .or_insert((ms, std::time::Instant::now()));
-                        entry.0 = crate::hint_ewma(Some(entry.0), ms);
-                        entry.1 = std::time::Instant::now();
+                        let Ok(mut ewma) = map.lock() else {
+                            continue;
+                        };
+                        for name in std::iter::once(model_name.as_str())
+                            .chain(effective_model.iter().map(String::as_str))
+                        {
+                            let entry = ewma
+                                .entry(name.to_string())
+                                .or_insert((ms, std::time::Instant::now()));
+                            entry.0 = crate::hint_ewma(Some(entry.0), ms);
+                            entry.1 = std::time::Instant::now();
+                        }
                     }
                 }
                 // Stream-lane requests skip the mid-handler observe;

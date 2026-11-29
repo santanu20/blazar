@@ -28,7 +28,7 @@ use super::budget::BudgetCeilings;
 use super::checks::{self, Check, SchemaRequest, Verdict};
 use super::cost::{RoundTally, RunCost, Tokens};
 use super::router::features;
-use super::router::headroom::Headroom;
+use super::router::headroom::{self, Admission, Headroom};
 use super::router::learned::LearnedGate;
 use super::router::{
     self, Decomposition, FirstAttempt, ModelCapabilities, RouteContext, RoutePlan, Stage,
@@ -201,6 +201,10 @@ pub(crate) struct TurnState {
     /// the reasoning re-ask runs before the search budget is
     /// spent on it.
     pub(crate) contested: bool,
+    /// Admission refused an optional stage: the lane read red when the
+    /// stage was about to spend. No optional stage runs after that;
+    /// a repair round still may, it only rewrites what was asked.
+    pub(crate) refused: bool,
     /// Wall clock left, in milliseconds. Zero means the deadline hit.
     pub(crate) remaining_ms: u64,
 }
@@ -217,6 +221,7 @@ impl TurnState {
             think_used: false,
             referee: false,
             contested: false,
+            refused: false,
             remaining_ms: u64::MAX,
         }
     }
@@ -301,7 +306,7 @@ pub(crate) fn next_move(plan: &RoutePlan, state: &TurnState) -> Move {
                 // (the router draws it after a contract failure under
                 // a trusted check, or for reasoning-like `deep` work
                 // without one; a settled consensus is terminal).
-                if state.think_used || (!state.failing && !state.contested) {
+                if state.refused || state.think_used || (!state.failing && !state.contested) {
                     continue;
                 }
                 if no_calls_left {
@@ -324,7 +329,7 @@ pub(crate) fn next_move(plan: &RoutePlan, state: &TurnState) -> Move {
                 // (`referee`): a plurality may replace a wrong first
                 // answer that merely looked complete. A vote is terminal
                 // unless a drawn search takes over a split one.
-                if (!state.failing && !state.referee) || state.resampled {
+                if (!state.failing && !state.referee) || state.resampled || state.refused {
                     continue;
                 }
                 if no_calls_left {
@@ -337,7 +342,7 @@ pub(crate) fn next_move(plan: &RoutePlan, state: &TurnState) -> Move {
             Stage::Search => {
                 // A referee vote that split hands the still-passing
                 // answer to the search: the request is the uncertain one.
-                if !state.failing && !(state.referee && state.resampled) {
+                if state.refused || !(state.failing || (state.referee && state.resampled)) {
                     continue;
                 }
                 if no_calls_left {
@@ -388,6 +393,61 @@ pub(crate) fn burst_size(plan: &RoutePlan, calls_spent: u32) -> u32 {
         .saturating_sub(calls_spent)
         .saturating_sub(search_reserve(plan));
     plan.budget.max_parallel.min(left.max(1))
+}
+
+/// Keep the more restrictive of two admission verdicts: the receipt names
+/// the verdict that shaped the request most, so a later, kinder reading
+/// never loosens what an earlier one already tightened.
+fn tighten_admission(
+    current: &mut Option<(Admission, Option<&'static str>)>,
+    seen: (Admission, Option<&'static str>),
+) {
+    if current.is_none_or(|(band, _)| seen.0 > band) {
+        *current = Some(seen);
+    }
+}
+
+/// The reading an optional stage takes before it spends, folded into the
+/// receipt; false when the lane read red and the stage steps aside. A
+/// red reading also refuses every optional stage behind this one.
+fn stage_admitted(
+    live: Option<Headroom>,
+    refused: &mut bool,
+    receipt: &mut AdaptiveReceipt,
+) -> bool {
+    let Some(reading) = live else {
+        return true;
+    };
+    tighten_admission(&mut receipt.admission, (reading.admission, reading.reason));
+    if reading.admission == Admission::Red {
+        *refused = true;
+        return false;
+    }
+    true
+}
+
+/// The width a burst may run at right now, and the claim it holds until
+/// it completes. A lane that reports no live headroom (a remote, with no
+/// local slots to count) runs at the plan's width and claims nothing.
+/// A green reading claims every extra seat the ceiling asks for; an
+/// amber one claims none, so the burst runs one call at a time. The
+/// claim is returned and must outlive the rounds it pays for.
+fn admitted_width(
+    state: &Arc<AppState>,
+    model: &str,
+    reading: Option<Headroom>,
+    ceiling: u32,
+) -> (u32, Option<blazar_runtime::BurstClaim>) {
+    let Some(live) = reading else {
+        return (ceiling, None);
+    };
+    let extra = if live.admission == Admission::Green {
+        ceiling.saturating_sub(1)
+    } else {
+        0
+    };
+    let claim = state.sup.claim_burst_slots(model, extra);
+    (ceiling.min(claim.slots().saturating_add(1)), Some(claim))
 }
 
 /// The outcome of one consensus vote over everything the request
@@ -511,6 +571,11 @@ pub(crate) struct AdaptiveReceipt {
     engine_ms: Option<u64>,
     /// Whether the run ended in an answer the lane stands behind.
     accepted: bool,
+    /// The most restrictive admission verdict that shaped this request:
+    /// the plan-time reading, tightened by every later reading an
+    /// optional stage took before it spent. Absent where no reading
+    /// was taken (a tail recovery).
+    admission: Option<(Admission, Option<&'static str>)>,
 }
 
 impl AdaptiveReceipt {
@@ -573,6 +638,7 @@ impl AdaptiveReceipt {
             open: None,
             engine_ms: None,
             accepted,
+            admission: None,
         }
     }
 
@@ -609,13 +675,18 @@ impl AdaptiveReceipt {
         } else {
             self.checks.join(",")
         };
+        let admission = match self.admission {
+            Some((band, reason)) => headroom::verdict_label(band, reason),
+            None => "n/a".to_string(),
+        };
         let _ = write!(
             out,
-            "mode={} route={} route_reason={} budget_source={} checks={} calls={} parallel={} stage={} selection={}",
+            "mode={} route={} route_reason={} budget_source={} admission={} checks={} calls={} parallel={} stage={} selection={}",
             self.mode,
             route,
             reasons,
             self.budget_source,
+            admission,
             checks,
             self.calls,
             self.parallel,
@@ -971,6 +1042,7 @@ pub(crate) async fn run(
         open: None,
         engine_ms: None,
         accepted: false,
+        admission: Some((headroom.admission, headroom.reason)),
     };
     // Every round the run issues is counted at the lane, whichever stage
     // issues it: the stage ledger and the run's statistics read the tally.
@@ -1348,6 +1420,9 @@ pub(crate) async fn run(
     let mut turn = TurnState::after_first(trusted_check, failing);
     let mut resampled = false;
     let mut contested = false;
+    // Set once an optional stage found the lane red; every optional
+    // stage behind it steps aside without another reading.
+    let mut refused = false;
     // Live receipt 2026-11-28: a reasoning prompt was answered `03:47`
     // (the right time is 03:45) at the first attempt and went out as
     // `stop=first_pass` - nothing could vouch for it, so nothing voted.
@@ -1368,6 +1443,7 @@ pub(crate) async fn run(
         // over.
         turn.referee = referee_due && samples.first().is_some_and(|sample| sample.key.is_some());
         turn.contested = contested;
+        turn.refused = refused;
         turn.remaining_ms = remaining_ms(deadline);
         match next_move(&plan, &turn) {
             Move::Repair => {
@@ -1493,6 +1569,10 @@ pub(crate) async fn run(
                 // (v2 §6); the repair answer joins the vote pool.
             }
             Move::Think => {
+                let live = transport.live_headroom();
+                if !stage_admitted(live, &mut refused, &mut receipt) {
+                    continue;
+                }
                 receipt.open_stage("think", &tally);
                 let stage_request = think_request(request, think_allowance);
                 let rethinked = match round_within(transport, &stage_request, deadline).await {
@@ -1563,15 +1643,21 @@ pub(crate) async fn run(
                 // pool; the first response stays the baseline (v2 §6).
             }
             Move::Samples { count } => {
+                let live = transport.live_headroom();
+                if !stage_admitted(live, &mut refused, &mut receipt) {
+                    continue;
+                }
                 receipt.open_stage("parallel", &tally);
                 receipt.route.push("parallel");
                 receipt.stage = "parallel";
-                receipt.parallel = receipt.parallel.max(count);
                 if trusted_check {
                     // Resample: one burst; the first candidate to pass
-                    // every applicable check wins (v2 §6).
+                    // every applicable check wins (v2 §6). The burst
+                    // claims the seats it uses beyond the request's own.
+                    let (width, _claim) = admitted_width(state, model, live, count);
+                    receipt.parallel = receipt.parallel.max(width);
                     let burst =
-                        match issue_burst(transport, request, deadline, extra_samples, count).await
+                        match issue_burst(transport, request, deadline, extra_samples, width).await
                         {
                             Burst::Rounds(burst) => burst,
                             Burst::Deadline => {
@@ -1670,16 +1756,19 @@ pub(crate) async fn run(
                 let vote_ceiling = plan.budget.max_calls.saturating_sub(search_reserve(&plan));
                 while calls < vote_ceiling {
                     let size = burst_size(&plan, calls);
-                    let burst = match issue_burst(transport, request, deadline, extra_samples, size)
-                        .await
-                    {
-                        Burst::Rounds(burst) => burst,
-                        Burst::Deadline => {
-                            stop = Stop::Deadline;
-                            break;
-                        }
-                    };
-                    receipt.parallel = receipt.parallel.max(size);
+                    // Every round of the vote claims its seats afresh: the
+                    // lane may have filled up since the last one.
+                    let (width, _claim) = admitted_width(state, model, live, size);
+                    let burst =
+                        match issue_burst(transport, request, deadline, extra_samples, width).await
+                        {
+                            Burst::Rounds(burst) => burst,
+                            Burst::Deadline => {
+                                stop = Stop::Deadline;
+                                break;
+                            }
+                        };
+                    receipt.parallel = receipt.parallel.max(width);
                     let number_base = extra_samples;
                     extra_samples = extra_samples.saturating_add(burst.attempts);
                     calls = calls.saturating_add(burst.attempts);
@@ -1741,7 +1830,14 @@ pub(crate) async fn run(
                 break;
             }
             Move::Search => {
+                let live = transport.live_headroom();
+                if !stage_admitted(live, &mut refused, &mut receipt) {
+                    continue;
+                }
                 receipt.open_stage("search", &tally);
+                // The search's per-round fan-out holds its width for the
+                // whole stage, the way a burst holds its seats.
+                let (width, _claim) = admitted_width(state, model, live, plan.budget.max_parallel);
                 let outcome = super::search::search_stage(
                     state,
                     transport,
@@ -1751,7 +1847,7 @@ pub(crate) async fn run(
                     &task,
                     deadline,
                     plan.budget.max_calls,
-                    plan.budget.max_parallel,
+                    width,
                     calls,
                     &mut usage_total,
                 )
@@ -2805,6 +2901,7 @@ pub(crate) mod tests {
             think_used: false,
             referee: false,
             contested: false,
+            refused: false,
             remaining_ms: 60_000,
         }
     }
@@ -2820,6 +2917,7 @@ pub(crate) mod tests {
             think_used: false,
             referee: false,
             contested: false,
+            refused: false,
             remaining_ms: 60_000,
         }
     }
@@ -3509,10 +3607,12 @@ pub(crate) mod tests {
             open: None,
             engine_ms: None,
             accepted: true,
+            admission: Some((Admission::Amber, Some("ttft"))),
         };
         let rendered = receipt.render();
         for expected in [
             "mode=auto",
+            "budget_source=header admission=amber:ttft checks=schema,contract",
             "route=direct>repair>parallel",
             "route_reason=trusted_check",
             "budget_source=header",
@@ -3551,6 +3651,12 @@ pub(crate) mod tests {
         // measured; the acceptance is always stated.
         assert!(!rendered.contains("stages="));
         assert!(!rendered.contains("engine_ms="));
+        // A run that took no reading (a tail recovery) says so.
+        let un_read = AdaptiveReceipt {
+            admission: None,
+            ..plain
+        };
+        assert!(un_read.render().contains("admission=n/a"));
     }
 
     /// A receipt as `run` holds it after the first attempt passed: no
@@ -3575,6 +3681,7 @@ pub(crate) mod tests {
             open: None,
             engine_ms: None,
             accepted,
+            admission: None,
         }
     }
 
@@ -3731,6 +3838,71 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn unit__next_move__a_refused_turn_runs_no_optional_stage_but_still_repairs() {
+        let plan = search_plan(7);
+        let mut failing = turn(true, true, 1, false);
+        failing.refused = true;
+        // The repair round only rewrites what was asked: it still runs.
+        assert_eq!(next_move(&plan, &failing), Move::Repair);
+        // Behind it every optional stage steps aside.
+        let mut repaired = turn(true, true, 2, true);
+        repaired.refused = true;
+        assert_eq!(next_move(&plan, &repaired), Move::Finish(Stop::NoCandidate));
+        // The thinking re-ask steps aside like the rest.
+        assert_eq!(
+            next_move(&think_plan(7), &repaired),
+            Move::Finish(Stop::NoCandidate)
+        );
+        // A passing answer owed the vote; the refusal settles it as it is.
+        let mut owed = turn(false, false, 1, false);
+        owed.referee = true;
+        owed.refused = true;
+        assert_eq!(next_move(&plan, &owed), Move::Finish(Stop::FirstPass));
+    }
+
+    #[test]
+    fn unit__tighten_admission__keeps_the_verdict_that_restrained_the_request_most() {
+        let mut verdict = None;
+        tighten_admission(&mut verdict, (Admission::Green, None));
+        assert_eq!(verdict, Some((Admission::Green, None)));
+        tighten_admission(&mut verdict, (Admission::Amber, Some("ttft")));
+        assert_eq!(verdict, Some((Admission::Amber, Some("ttft"))));
+        // A later, kinder reading loosens nothing.
+        tighten_admission(&mut verdict, (Admission::Green, None));
+        assert_eq!(verdict, Some((Admission::Amber, Some("ttft"))));
+        tighten_admission(&mut verdict, (Admission::Red, Some("queue")));
+        assert_eq!(verdict, Some((Admission::Red, Some("queue"))));
+        // The first red reading names the refusal.
+        tighten_admission(&mut verdict, (Admission::Red, Some("host_pressure")));
+        assert_eq!(verdict, Some((Admission::Red, Some("queue"))));
+    }
+
+    #[test]
+    fn unit__stage_admitted__a_red_lane_refuses_the_stage_and_every_one_behind_it() {
+        let mut refused = false;
+        let mut receipt = ledger_receipt(true);
+        // A lane that reports nothing (a remote) is never refused.
+        assert!(stage_admitted(None, &mut refused, &mut receipt));
+        assert_eq!(receipt.admission, None);
+        // An amber lane is noted and the stage runs, one call at a time.
+        let amber = headroom::derive(0, 4, 1, None, "degraded");
+        assert!(stage_admitted(Some(amber), &mut refused, &mut receipt));
+        assert!(!refused);
+        assert_eq!(
+            receipt.admission,
+            Some((Admission::Amber, Some("host_degraded")))
+        );
+        // A red lane refuses the stage, and the refusal stays.
+        let red = headroom::derive(2, 4, 1, None, "normal");
+        assert!(!stage_admitted(Some(red), &mut refused, &mut receipt));
+        assert!(refused);
+        assert_eq!(receipt.admission, Some((Admission::Red, Some("queue"))));
+        assert!(stage_admitted(None, &mut refused, &mut receipt));
+        assert!(refused);
+        assert_eq!(receipt.admission, Some((Admission::Red, Some("queue"))));
+    }
+
+    #[test]
     fn unit__family_for__names_the_statistic_pairs() {
         use super::CheckFamily;
         assert_eq!(family_for(Mode::Auto, CheckFamily::Schema), "schema");
@@ -3823,6 +3995,7 @@ pub(crate) mod tests {
                 queue_depth: 0,
                 ttft: None,
                 host_pressure: "normal",
+                admission: Admission::Green,
                 parallel: 4,
                 reason: None,
             },

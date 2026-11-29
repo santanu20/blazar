@@ -3021,8 +3021,8 @@ async fn e2e__ollama_streaming_without_adaptive_delivers_the_ramble_untouched() 
 
 /// 21. The pass-B skip: `headroom::snapshot` reads live state off a
 /// real `AppState` - an idle gateway has no resident instance, no queue
-/// and no TTFT sample; a warmed lane reports its free slots and a fresh
-/// TTFT.
+/// and no first-token sample; a buffered answer leaves none either, and
+/// a streamed one leaves the sample the admission verdict reads.
 #[tokio::test]
 async fn e2e__headroom_snapshot_reads_live_state_off_the_app_state() {
     let ts = start(config_with_keys()).await;
@@ -3035,12 +3035,12 @@ async fn e2e__headroom_snapshot_reads_live_state_off_the_app_state() {
     assert_eq!(idle.ttft, None, "no sample yet");
     assert_eq!(idle.request_load, 0);
 
-    // One warm (legacy-path) request: a TTFT sample lands and the
-    // lane's readings stay coherent. The instance idles to `Sleeping`
-    // once the response drained, and `slot_headroom` counts `Ready`
-    // replicas only (a sleeping one must be woken before it serves) -
-    // so the warm reading stays 0 while the TTFT the burst sizer reads
-    // is now live.
+    // A buffered warm request leaves no first-token sample: its first
+    // byte is its whole answer, which measures answer length, not
+    // responsiveness. The instance idles to `Sleeping` once the
+    // response drained, and `slot_headroom` counts `Ready` replicas
+    // only (a sleeping one must be woken before it serves), so the warm
+    // reading stays 0.
     let outcome = chat(
         &ts.base,
         &json!({
@@ -3051,8 +3051,27 @@ async fn e2e__headroom_snapshot_reads_live_state_off_the_app_state() {
         &[],
     )
     .await;
-    ts.state.sup.shutdown_all().await.unwrap();
     assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    let buffered = blazar_gateway::adaptive::router::headroom::snapshot(&ts.state, "m1");
+    assert_eq!(
+        buffered.ttft, None,
+        "a buffered answer measures no first token: {buffered:?}"
+    );
+
+    // A streamed request does: its first frame lands at the first-token
+    // latency the admission verdict reads.
+    let streamed = chat_stream(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "stream": true,
+            "messages": [{"role": "user", "content": "warm the lane"}],
+        }),
+        &[],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(streamed.status, reqwest::StatusCode::OK);
     let warm = blazar_gateway::adaptive::router::headroom::snapshot(&ts.state, "m1");
     assert_eq!(warm.queue_depth, 0);
     assert_eq!(
@@ -3061,7 +3080,9 @@ async fn e2e__headroom_snapshot_reads_live_state_off_the_app_state() {
     );
     assert_eq!(warm.parallel, 0);
     assert_eq!(warm.reason, Some("headroom"));
-    let ttft = warm.ttft.expect("the warm request left a TTFT sample");
+    let ttft = warm
+        .ttft
+        .expect("the streamed request left a first-token sample");
     assert!(
         ttft.within_target(),
         "the stub answers inside the target: {ttft:?}"
@@ -3069,6 +3090,98 @@ async fn e2e__headroom_snapshot_reads_live_state_off_the_app_state() {
     // The structural fields survive the round trip.
     assert_eq!(warm.host_pressure, "normal");
     assert_eq!(warm.request_load, 0, "the request finished");
+}
+
+/// 21b. Admission at spend time, on a lane whose capacity is known. A
+/// schema request nothing can answer runs the resample burst; its width
+/// is the live free slots (the request's own seat excluded) up to the
+/// plan's ceiling, and the receipt names the verdict. A host under
+/// pressure refuses the burst outright; a degraded host, like a lane
+/// with one seat to spare, runs it one call at a time.
+#[tokio::test]
+async fn e2e__admission_sizes_the_burst_to_the_live_lane_and_names_the_verdict() {
+    async fn resample(slots: u32, host: Option<u8>) -> Outcome {
+        let mut cfg = auto_config();
+        cfg.slots = slots;
+        let ts = start_env(cfg, &[("STUB_SCHEMA_VIOLATION", "1")]).await;
+        if let Some(level) = host {
+            ts.state.sup.pin_host_pressure(Some(level));
+        }
+        let request = json!({
+            "model": "m1",
+            "stream": false,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "city", "schema": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                }}
+            },
+            "messages": [{"role": "user", "content": "Name one city."}],
+        });
+        let outcome = chat(&ts.base, &request, &[]).await;
+        ts.state.sup.shutdown_all().await.unwrap();
+        outcome
+    }
+    fn admits(outcome: &Outcome, expected: &[&str]) {
+        assert_eq!(outcome.status, reqwest::StatusCode::OK, "{}", outcome.body);
+        for expected in expected {
+            assert!(
+                outcome.receipt.contains(expected),
+                "receipt must contain {expected}: {}",
+                outcome.receipt
+            );
+        }
+    }
+
+    // Four slots, the request's own among them: a three-wide burst.
+    admits(
+        &resample(4, None).await,
+        &[
+            "route=direct>repair>parallel",
+            "budget_source=headroom admission=green",
+            "parallel=3",
+            "calls=5",
+        ],
+    );
+    // Two slots leave one free: no burst fits beside the request.
+    admits(
+        &resample(2, None).await,
+        &[
+            "route=direct>repair>parallel",
+            "admission=amber:headroom",
+            "parallel=1",
+            "calls=3",
+        ],
+    );
+    // A pressed host refuses the burst: the repair still ran, nothing
+    // optional did.
+    let pressed = resample(4, Some(2)).await;
+    admits(
+        &pressed,
+        &[
+            "route=direct>repair ",
+            "admission=red:host_pressure",
+            "parallel=0",
+            "calls=2",
+        ],
+    );
+    assert!(
+        !pressed.receipt.contains("parallel>"),
+        "no optional stage ran: {}",
+        pressed.receipt
+    );
+    // A degraded host admits the resample one call at a time.
+    admits(
+        &resample(4, Some(1)).await,
+        &[
+            "route=direct>repair>parallel",
+            "admission=amber:host_degraded",
+            "parallel=1",
+            "calls=3",
+        ],
+    );
 }
 
 /// 22. Learned gating end to end (v3 §2): a pair whose every request

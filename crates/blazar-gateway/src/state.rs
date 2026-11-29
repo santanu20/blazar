@@ -304,6 +304,15 @@ pub struct AppState {
     pub ttft_ewma_local: std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, (f64, std::time::Instant)>>,
     >,
+    /// Time to the first token of a streamed response, per model
+    /// (milliseconds), stamped only for line-framed streams. A buffered
+    /// response's first byte is its whole body, so that time measures
+    /// answer length rather than responsiveness; adaptive admission reads
+    /// this map so its TTFT band means what it says. Same tuple shape as
+    /// `ttft_ewma_local`.
+    pub ttft_first_token_local: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, (f64, std::time::Instant)>>,
+    >,
     /// Per-prefix cache affinity for adaptive pools: conversation
     /// opener hash -> (member effective string, when it served).
     /// Consulted and recorded by `pools::expand_request`; bounded and
@@ -701,6 +710,7 @@ impl AppState {
             pools_sticky: std::sync::Arc::default(),
             service_ewma_local: std::sync::Arc::default(),
             ttft_ewma_local: std::sync::Arc::default(),
+            ttft_first_token_local: std::sync::Arc::default(),
             pools_affinity: std::sync::Arc::default(),
             pools_ops: std::sync::Arc::default(),
             pools_affinity_hits: std::sync::Arc::default(),

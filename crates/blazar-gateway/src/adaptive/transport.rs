@@ -32,6 +32,12 @@ pub(crate) trait ChatRound: Send + Sync {
     /// as the gateway's error response; a non-2xx status inside the
     /// `Ok` is an upstream answer the controller judges.
     async fn round(&self, request: &Value) -> Result<BufferedResponse, axum::response::Response>;
+
+    /// The lane's live headroom right now. `None` where the lane has no
+    /// local slots to read (a remote), so the plan's width stands.
+    fn live_headroom(&self) -> Option<super::router::headroom::Headroom> {
+        None
+    }
 }
 
 /// A lane's rounds, counted: every round that comes back is added to the
@@ -50,6 +56,10 @@ impl ChatRound for CountedRounds<'_> {
         let response = self.lane.round(request).await?;
         self.tally.add(&response.body);
         Ok(response)
+    }
+
+    fn live_headroom(&self) -> Option<super::router::headroom::Headroom> {
+        self.lane.live_headroom()
     }
 }
 
@@ -118,6 +128,13 @@ impl ChatRound for LocalRounds<'_> {
         )
         .await;
         buffer(response).await
+    }
+
+    fn live_headroom(&self) -> Option<super::router::headroom::Headroom> {
+        Some(super::router::headroom::snapshot(
+            self.state,
+            &self.engine.name,
+        ))
     }
 }
 

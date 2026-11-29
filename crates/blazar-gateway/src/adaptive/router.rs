@@ -524,6 +524,7 @@ mod tests {
             queue_depth: 0,
             ttft: None,
             host_pressure: "normal",
+            admission: super::headroom::Admission::Green,
             parallel: 4,
             reason: None,
         }
@@ -1404,6 +1405,7 @@ mod tests {
         let ctx = RouteContext {
             headroom: Headroom {
                 slot_headroom: 0,
+                admission: super::headroom::Admission::Amber,
                 parallel: 0,
                 reason: Some("headroom"),
                 ..idle_headroom()
