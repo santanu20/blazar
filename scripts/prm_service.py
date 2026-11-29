@@ -30,7 +30,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -213,7 +212,7 @@ class RewardHandler(BaseHTTPRequestHandler):
     judge: JudgeClient
     calibration_id: str
 
-    def do_POST(self) -> None:  # noqa: N802 - http.server API name
+    def do_POST(self) -> None:
         try:
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length) if length else b""
@@ -253,7 +252,7 @@ class RewardHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - stdlib signature
+    def log_message(self, format: str, *args: object) -> None:
         # Quiet the default access log; `log()` above carries the events.
         return
 
