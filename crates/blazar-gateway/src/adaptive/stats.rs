@@ -101,6 +101,8 @@ pub struct RequestOutcome {
     /// Engine time over the run's rounds that reported timings, in
     /// milliseconds; rounds that reported none are not part of it.
     pub engine_ms: u64,
+    /// What each optional stage spent on this request.
+    pub stage_spend: super::cost::StageSpendLedger,
 }
 
 /// Averages of one pair.
@@ -195,10 +197,14 @@ pub struct FamilyStats {
     /// milliseconds. A plain total since the daemon started; engines that
     /// report none leave it at zero.
     pub engine_ms: u64,
+    /// What each optional stage has cost the pair since the daemon
+    /// started, filed apart so it can be read beside the stage's gain
+    /// share.
+    pub stage_spend: super::cost::StageSpendLedger,
 }
 
 impl FamilyStats {
-    fn observe(&mut self, outcome: RequestOutcome) {
+    fn observe(&mut self, outcome: &RequestOutcome) {
         let flag = |on: bool| f64::from(u8::from(on));
         // The first sample seeds every average. Starting from zero would
         // read as a poor pair until the decay forgot the zero.
@@ -237,6 +243,7 @@ impl FamilyStats {
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 engine_ms: 0,
+                stage_spend: super::cost::StageSpendLedger::default(),
             };
             self.observe_stages(outcome);
             return;
@@ -265,7 +272,7 @@ impl FamilyStats {
     /// totals. A run-based share counts a request only when it ran the
     /// stage, so each one is the payoff of the stage itself, whatever the
     /// pair's other traffic.
-    fn observe_stages(&mut self, outcome: RequestOutcome) {
+    fn observe_stages(&mut self, outcome: &RequestOutcome) {
         self.observe_repair(outcome);
         self.observe_parallel(outcome);
         self.observe_think(outcome);
@@ -279,7 +286,7 @@ impl FamilyStats {
     /// Add the run's cost to the pair's totals. Plain sums since the
     /// daemon started: a decayed average would weigh yesterday's traffic
     /// out of a cost per accepted answer that an operator reads today.
-    fn observe_cost(&mut self, outcome: RequestOutcome) {
+    fn observe_cost(&mut self, outcome: &RequestOutcome) {
         self.calls += u64::from(outcome.extra_calls) + 1;
         self.accepted += u64::from(outcome.accepted);
         self.prompt_tokens = self.prompt_tokens.saturating_add(outcome.prompt_tokens);
@@ -287,10 +294,11 @@ impl FamilyStats {
             .completion_tokens
             .saturating_add(outcome.completion_tokens);
         self.engine_ms = self.engine_ms.saturating_add(outcome.engine_ms);
+        self.stage_spend.add(outcome.stage_spend);
     }
 
     /// Fold one repair round into its count and its gain share.
-    fn observe_repair(&mut self, outcome: RequestOutcome) {
+    fn observe_repair(&mut self, outcome: &RequestOutcome) {
         if outcome.repairs == 0 {
             return;
         }
@@ -304,7 +312,7 @@ impl FamilyStats {
     /// Fold one sampling run into its count and its gain share: the
     /// request issued extra samples, and the stage paid off when its own
     /// candidate replaced the first answer.
-    fn observe_parallel(&mut self, outcome: RequestOutcome) {
+    fn observe_parallel(&mut self, outcome: &RequestOutcome) {
         if outcome.samples == 0 {
             return;
         }
@@ -316,7 +324,7 @@ impl FamilyStats {
     }
 
     /// Fold one thinking re-ask into its count and its gain share.
-    fn observe_think(&mut self, outcome: RequestOutcome) {
+    fn observe_think(&mut self, outcome: &RequestOutcome) {
         if !outcome.think_used {
             return;
         }
@@ -331,7 +339,7 @@ impl FamilyStats {
     /// requests that ran the search are counted, so the share is the
     /// rescue rate of the search itself, whatever the pair's other
     /// traffic.
-    fn observe_search(&mut self, outcome: RequestOutcome) {
+    fn observe_search(&mut self, outcome: &RequestOutcome) {
         if !outcome.search_used {
             return;
         }
@@ -345,7 +353,7 @@ impl FamilyStats {
     /// Fold one decomposition into its mode's count and gain share: the
     /// two modes are measured apart, because the router chooses between
     /// them on exactly these numbers.
-    fn observe_decompose(&mut self, outcome: RequestOutcome) {
+    fn observe_decompose(&mut self, outcome: &RequestOutcome) {
         if !outcome.decompose_used {
             return;
         }
@@ -365,7 +373,7 @@ impl FamilyStats {
     }
 
     /// Fold one cut into its count and its gain share.
-    fn observe_cut(&mut self, outcome: RequestOutcome) {
+    fn observe_cut(&mut self, outcome: &RequestOutcome) {
         if !outcome.reasoning_cut {
             return;
         }
@@ -457,7 +465,7 @@ impl AdaptiveStats {
         let stamp = self.clock;
         let pairs_before = self.entries.len();
         let entry = self.entries.entry(key).or_default();
-        entry.stats.observe(outcome);
+        entry.stats.observe(&outcome);
         entry.last_update = stamp;
         let arrived = self.entries.len() > pairs_before;
         if arrived && self.entries.len() > MAX_ENTRIES {
@@ -803,6 +811,7 @@ mod tests {
                 "samples",
                 "search_gain",
                 "search_runs",
+                "stage_spend",
                 "task_family",
                 "think_gain",
                 "think_runs",
@@ -1259,5 +1268,54 @@ mod tests {
             rescue_share < super::super::router::learned::MIN_GAIN,
             "{rescue_share}"
         );
+    }
+
+    #[test]
+    fn unit__record__stage_spend_accumulates_per_stage_since_start() {
+        use super::super::cost::{StageCost, StageSpend, Tokens};
+        let mut stats = AdaptiveStats::default();
+        let key = pair("m", "schema");
+
+        let mut repaired = passed();
+        repaired.stage_spend.charge(&StageCost {
+            name: "repair",
+            ms: 40,
+            tokens: Some(Tokens {
+                prompt: 30,
+                completion: 2,
+            }),
+            engine_ms: Some(25),
+        });
+        stats.record(key, repaired);
+
+        let mut sampled = passed();
+        sampled.stage_spend.charge(&StageCost {
+            name: "parallel",
+            ms: 90,
+            tokens: None,
+            engine_ms: None,
+        });
+        stats.record(pair("m", "schema"), sampled);
+
+        let snapshot = &stats.snapshot()[0].stats.stage_spend;
+        assert_eq!(
+            snapshot.repair,
+            StageSpend {
+                runs: 1,
+                prompt_tokens: 30,
+                completion_tokens: 2,
+                engine_ms: 25,
+                wall_ms: 40,
+            }
+        );
+        assert_eq!(
+            snapshot.parallel,
+            StageSpend {
+                runs: 1,
+                wall_ms: 90,
+                ..StageSpend::default()
+            }
+        );
+        assert_eq!(snapshot.think, StageSpend::default());
     }
 }

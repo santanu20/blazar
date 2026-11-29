@@ -54,7 +54,7 @@ use crate::state::AppState;
 use super::Mode;
 use super::checks;
 use super::controller::{self, AdaptiveReceipt};
-use super::cost::{RoundTally, RunCost};
+use super::cost::{RoundTally, RunCost, StageSpendLedger};
 use super::reasoning_control::ReasoningEnd;
 use super::router::RoutePlan;
 use super::router::learned;
@@ -299,7 +299,7 @@ async fn recover_task<S, E>(
     // an uncut pass teaches the learned budget.
     let reasoning_chars = (matches!(outcome, TailOutcome::Passed) && cut.is_none())
         .then(|| characters_in(&forwarder.answer.reasoning_content));
-    record_outcome(&arm, &arm.model, outcome, reasoning_chars, cut, &tally);
+    record_outcome(&arm, &arm.model, outcome, reasoning_chars, cut, &cost);
     // A passing tail is the legacy stream, byte for byte: no comment,
     // no synthesized framing. The receipt rides only on a tail the
     // recovery actually touched — an SSE comment line after [DONE],
@@ -952,6 +952,7 @@ async fn repair_and_stream(
     };
     let round_started = Instant::now();
     let tokens_before = cost.tally.tokens();
+    let engine_before = cost.tally.engine_ms();
     let revised = match repair_round(arm, repair_request, started).await {
         Ok(revised) => revised,
         Err(message) => {
@@ -979,6 +980,11 @@ async fn repair_and_stream(
             .tally
             .tokens()
             .map(|after| after.since(tokens_before.unwrap_or_default())),
+        engine_ms: cost
+            .tally
+            .engine_ms()
+            .zip(engine_before)
+            .map(|(after, before)| after.saturating_sub(before)),
     });
     let inspection = arm
         .state
@@ -1062,13 +1068,13 @@ fn record_outcome(
     outcome: TailOutcome,
     reasoning_chars: Option<u32>,
     cut: Option<Cut>,
-    tally: &RoundTally,
+    cost: &RecoveryCost,
 ) {
     let repair_ran = !matches!(outcome, TailOutcome::Passed);
     let rescued = matches!(outcome, TailOutcome::Repaired);
     let cut = cut.is_some();
-    let cost = RunCost::of(
-        tally,
+    let run_cost = RunCost::of(
+        cost.tally,
         matches!(outcome, TailOutcome::Passed | TailOutcome::Repaired),
     );
     arm.state.adaptive_runtime.record(
@@ -1096,10 +1102,13 @@ fn record_outcome(
             reasoning_cut_gained: cut && !matches!(outcome, TailOutcome::Unrepaired),
             search_used: false,
             search_gained: false,
-            accepted: cost.accepted,
-            prompt_tokens: cost.tokens.prompt,
-            completion_tokens: cost.tokens.completion,
-            engine_ms: cost.engine_ms,
+            accepted: run_cost.accepted,
+            prompt_tokens: run_cost.tokens.prompt,
+            completion_tokens: run_cost.tokens.completion,
+            engine_ms: run_cost.engine_ms,
+            stage_spend: cost.repair.as_ref().map_or_else(Default::default, |stage| {
+                StageSpendLedger::from_stages(std::slice::from_ref(stage))
+            }),
         },
     );
 }

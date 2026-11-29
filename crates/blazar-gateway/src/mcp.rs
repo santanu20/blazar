@@ -1825,6 +1825,8 @@ fn record_adaptive_outcome(
             prompt_tokens: cost.tokens.prompt,
             completion_tokens: cost.tokens.completion,
             engine_ms: cost.engine_ms,
+            // Tool rounds are the caller's loop, not an adaptive stage.
+            stage_spend: crate::adaptive::cost::StageSpendLedger::default(),
         },
     );
 }

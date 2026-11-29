@@ -14,7 +14,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The prompt and completion tokens one round, one stage or one run
@@ -139,12 +139,15 @@ fn engine_ms(timings: &ReportedTimings) -> u64 {
 }
 
 /// What one finished stage charged itself: its wall time from opening to
-/// closing, and the tokens its rounds reported.
+/// closing, the tokens its rounds reported, and the engine time over the
+/// rounds that reported timings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StageCost {
     pub(crate) name: &'static str,
     pub(crate) ms: u64,
     pub(crate) tokens: Option<Tokens>,
+    /// None when none of the stage's rounds reported timings.
+    pub(crate) engine_ms: Option<u64>,
 }
 
 impl StageCost {
@@ -181,6 +184,87 @@ impl RunCost {
             tokens: tally.tokens().unwrap_or_default(),
             engine_ms: tally.engine_ms().unwrap_or(0),
         }
+    }
+}
+
+/// What one optional stage has cost a pair since the daemon started. Read
+/// beside the stage's gain share it prices a rescue: spend divided by the
+/// runs that paid off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct StageSpend {
+    /// Finished runs of the stage.
+    pub runs: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    /// Over the runs that reported timings; a lane without timings stays at
+    /// zero here while its wall time still counts.
+    pub engine_ms: u64,
+    /// Wall time from the stage opening to closing, over every run.
+    pub wall_ms: u64,
+}
+
+impl StageSpend {
+    pub(crate) fn charge(&mut self, cost: &StageCost) {
+        self.runs += 1;
+        if let Some(tokens) = cost.tokens {
+            self.prompt_tokens = self.prompt_tokens.saturating_add(tokens.prompt);
+            self.completion_tokens = self.completion_tokens.saturating_add(tokens.completion);
+        }
+        if let Some(engine_ms) = cost.engine_ms {
+            self.engine_ms = self.engine_ms.saturating_add(engine_ms);
+        }
+        self.wall_ms = self.wall_ms.saturating_add(cost.ms);
+    }
+
+    pub fn add(&mut self, other: Self) {
+        self.runs = self.runs.saturating_add(other.runs);
+        self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(other.completion_tokens);
+        self.engine_ms = self.engine_ms.saturating_add(other.engine_ms);
+        self.wall_ms = self.wall_ms.saturating_add(other.wall_ms);
+    }
+}
+
+/// Every optional stage's spend, each filed apart. The first attempt is not
+/// an optional stage and is not listed: it is the cost every request pays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct StageSpendLedger {
+    pub repair: StageSpend,
+    pub think: StageSpend,
+    pub parallel: StageSpend,
+    pub search: StageSpend,
+    pub decompose: StageSpend,
+}
+
+impl StageSpendLedger {
+    pub(crate) fn charge(&mut self, cost: &StageCost) {
+        match cost.name {
+            "repair" => self.repair.charge(cost),
+            "think" => self.think.charge(cost),
+            "parallel" => self.parallel.charge(cost),
+            "search" => self.search.charge(cost),
+            "decompose" => self.decompose.charge(cost),
+            _ => {}
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn from_stages(stages: &[StageCost]) -> Self {
+        let mut ledger = Self::default();
+        for stage in stages {
+            ledger.charge(stage);
+        }
+        ledger
+    }
+
+    pub fn add(&mut self, other: Self) {
+        self.repair.add(other.repair);
+        self.think.add(other.think);
+        self.parallel.add(other.parallel);
+        self.search.add(other.search);
+        self.decompose.add(other.decompose);
     }
 }
 
@@ -357,6 +441,7 @@ mod tests {
             name: "first",
             ms: 83,
             tokens: None,
+            engine_ms: None,
         };
         assert_eq!(wall_only.label(), "first:83");
 
@@ -367,6 +452,7 @@ mod tests {
                 prompt: 80,
                 completion: 30,
             }),
+            engine_ms: Some(9),
         };
         assert_eq!(counted.label(), "repair:12/80/30");
     }
@@ -394,5 +480,129 @@ mod tests {
                 engine_ms: 16,
             }
         );
+    }
+
+    #[test]
+    fn unit__stage_spend__prices_a_stage_and_leaves_an_untimed_round_at_zero_engine_time() {
+        let mut spend = StageSpend::default();
+        spend.charge(&StageCost {
+            name: "repair",
+            ms: 40,
+            tokens: Some(Tokens {
+                prompt: 30,
+                completion: 2,
+            }),
+            engine_ms: Some(25),
+        });
+        assert_eq!(
+            spend,
+            StageSpend {
+                runs: 1,
+                prompt_tokens: 30,
+                completion_tokens: 2,
+                engine_ms: 25,
+                wall_ms: 40,
+            }
+        );
+
+        spend.charge(&StageCost {
+            name: "repair",
+            ms: 7,
+            tokens: None,
+            engine_ms: None,
+        });
+        assert_eq!(
+            spend,
+            StageSpend {
+                runs: 2,
+                prompt_tokens: 30,
+                completion_tokens: 2,
+                engine_ms: 25,
+                wall_ms: 47,
+            }
+        );
+    }
+
+    #[test]
+    fn unit__stage_spend_ledger__files_each_stage_apart_and_skips_the_first_attempt() {
+        let first = StageCost {
+            name: "first",
+            ms: 100,
+            tokens: Some(Tokens {
+                prompt: 10,
+                completion: 5,
+            }),
+            engine_ms: Some(90),
+        };
+        let repair = StageCost {
+            name: "repair",
+            ms: 20,
+            tokens: Some(Tokens {
+                prompt: 80,
+                completion: 30,
+            }),
+            engine_ms: Some(18),
+        };
+        let parallel = StageCost {
+            name: "parallel",
+            ms: 50,
+            tokens: None,
+            engine_ms: None,
+        };
+
+        let ledger = StageSpendLedger::from_stages(&[first, repair, parallel]);
+        assert_eq!(ledger.repair.runs, 1);
+        assert_eq!(ledger.repair.prompt_tokens, 80);
+        assert_eq!(ledger.repair.engine_ms, 18);
+        assert_eq!(ledger.parallel.runs, 1);
+        assert_eq!(ledger.parallel.wall_ms, 50);
+        assert_eq!(ledger.parallel.engine_ms, 0);
+        assert_eq!(ledger.think, StageSpend::default());
+        assert_eq!(ledger.search, StageSpend::default());
+        assert_eq!(ledger.decompose, StageSpend::default());
+    }
+
+    #[test]
+    fn unit__stage_spend_ledger__adds_two_ledgers_field_by_field() {
+        let mut mine = StageSpendLedger::default();
+        mine.charge(&StageCost {
+            name: "think",
+            ms: 10,
+            tokens: Some(Tokens {
+                prompt: 14,
+                completion: 100,
+            }),
+            engine_ms: Some(9),
+        });
+        let mut theirs = StageSpendLedger::default();
+        theirs.charge(&StageCost {
+            name: "think",
+            ms: 30,
+            tokens: Some(Tokens {
+                prompt: 6,
+                completion: 40,
+            }),
+            engine_ms: Some(11),
+        });
+        theirs.charge(&StageCost {
+            name: "search",
+            ms: 5,
+            tokens: None,
+            engine_ms: None,
+        });
+
+        mine.add(theirs);
+        assert_eq!(
+            mine.think,
+            StageSpend {
+                runs: 2,
+                prompt_tokens: 20,
+                completion_tokens: 140,
+                engine_ms: 20,
+                wall_ms: 40,
+            }
+        );
+        assert_eq!(mine.search.runs, 1);
+        assert_eq!(mine.repair, StageSpend::default());
     }
 }

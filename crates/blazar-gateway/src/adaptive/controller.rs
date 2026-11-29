@@ -563,9 +563,10 @@ pub(crate) struct AdaptiveReceipt {
     elapsed_ms: u64,
     /// What every finished stage charged itself, in running order.
     stages: Vec<super::cost::StageCost>,
-    /// The stage now running: its name, when it opened and the tokens
-    /// spent by then, so it is charged only what it spent itself.
-    open: Option<(&'static str, Instant, Option<Tokens>)>,
+    /// The stage now running: its name, when it opened, and the tokens
+    /// and engine time spent by then, so it is charged only what it spent
+    /// itself.
+    open: Option<(&'static str, Instant, Option<Tokens>, Option<u64>)>,
     /// Engine time over every round whose engine reported timings; absent
     /// when none did.
     engine_ms: Option<u64>,
@@ -636,7 +637,13 @@ impl AdaptiveReceipt {
             gain: "n/a",
             stop,
             elapsed_ms,
-            stages: repair.into_iter().cloned().collect(),
+            stages: repair
+                .into_iter()
+                .map(|stage| super::cost::StageCost {
+                    engine_ms,
+                    ..stage.clone()
+                })
+                .collect(),
             open: None,
             engine_ms,
             accepted,
@@ -648,23 +655,34 @@ impl AdaptiveReceipt {
     /// is charged from here to the next opening or to the settle.
     pub(crate) fn open_stage(&mut self, name: &'static str, tally: &RoundTally) {
         self.close_stage(tally);
-        self.open = Some((name, Instant::now(), tally.tokens()));
+        self.open = Some((name, Instant::now(), tally.tokens(), tally.engine_ms()));
     }
 
     /// Charges the open stage its wall time and the tokens spent since it
     /// opened; with none open there is nothing to charge.
     pub(crate) fn close_stage(&mut self, tally: &RoundTally) {
-        let Some((name, started, before)) = self.open.take() else {
+        let Some((name, started, before, engine_before)) = self.open.take() else {
             return;
         };
-        let tokens = tally
-            .tokens()
-            .map(|after| after.since(before.unwrap_or_default()));
-        self.stages.push(super::cost::StageCost {
-            name,
-            ms: elapsed_ms(started),
-            tokens,
-        });
+        self.stages
+            .push(stage_charge(name, started, before, engine_before, tally));
+    }
+
+    /// What every optional stage has cost so far. The stage still open is
+    /// charged at its running total: the record is filed before the settle
+    /// closes it.
+    pub(crate) fn spend(&self, tally: &RoundTally) -> super::cost::StageSpendLedger {
+        let mut ledger = super::cost::StageSpendLedger::from_stages(&self.stages);
+        if let Some((name, started, before, engine_before)) = &self.open {
+            ledger.charge(&stage_charge(
+                name,
+                *started,
+                *before,
+                *engine_before,
+                tally,
+            ));
+        }
+        ledger
     }
 
     pub(crate) fn render(&self) -> String {
@@ -1138,6 +1156,7 @@ pub(crate) async fn run(
                         false,
                         false,
                         RunCost::of(&tally, false),
+                        receipt.spend(&tally),
                     );
                     return Err(super::error(
                         axum::http::StatusCode::BAD_GATEWAY,
@@ -1164,6 +1183,7 @@ pub(crate) async fn run(
                     false,
                     false,
                     RunCost::of(&tally, false),
+                    receipt.spend(&tally),
                 );
                 return Err(*response);
             }
@@ -1185,6 +1205,7 @@ pub(crate) async fn run(
                     false,
                     false,
                     RunCost::of(&tally, false),
+                    receipt.spend(&tally),
                 );
                 return Err(super::error(
                     axum::http::StatusCode::GATEWAY_TIMEOUT,
@@ -1214,6 +1235,7 @@ pub(crate) async fn run(
                     false,
                     false,
                     RunCost::of(&tally, false),
+                    receipt.spend(&tally),
                 );
                 return Err(response);
             }
@@ -1235,6 +1257,7 @@ pub(crate) async fn run(
                     false,
                     false,
                     RunCost::of(&tally, false),
+                    receipt.spend(&tally),
                 );
                 return Err(super::error(
                     axum::http::StatusCode::GATEWAY_TIMEOUT,
@@ -1285,6 +1308,7 @@ pub(crate) async fn run(
             false,
             false,
             RunCost::of(&tally, false),
+            receipt.spend(&tally),
         );
         return Ok(RunOutcome {
             response: first,
@@ -1888,6 +1912,7 @@ pub(crate) async fn run(
                         // The search hands back an answer it verified, or
                         // one two independent branches reached.
                         RunCost::of(&tally, true),
+                        receipt.spend(&tally),
                     );
                     return Ok(settle_with_answer(
                         state,
@@ -1993,6 +2018,7 @@ fn record_terminal(
     search_used: bool,
     search_gained: bool,
     cost: RunCost,
+    spend: super::cost::StageSpendLedger,
 ) {
     let first_pass = stop == Stop::FirstPass;
     let agreement = match stop {
@@ -2011,6 +2037,7 @@ fn record_terminal(
             prompt_tokens: cost.tokens.prompt,
             completion_tokens: cost.tokens.completion,
             engine_ms: cost.engine_ms,
+            stage_spend: spend,
             first_pass,
             repairs,
             repair_gained,
@@ -2146,6 +2173,7 @@ fn settle_and_record(
         search_receipt.is_some(),
         selection == Selection::Search,
         RunCost::of(tally, accepted),
+        receipt.spend(tally),
     );
     if settled.response.status.is_success() && answer_is_blank(&settled.body) {
         return Err(blank_answer_error(settled, stop, selection));
@@ -2215,6 +2243,28 @@ fn applicable_checks(schema: bool, verifier: bool) -> Vec<&'static str> {
         checks.push("verifier");
     }
     checks
+}
+
+/// One stage's charge from what the tally read when the stage opened to
+/// what it reads now.
+fn stage_charge(
+    name: &'static str,
+    started: Instant,
+    tokens_before: Option<Tokens>,
+    engine_before: Option<u64>,
+    tally: &RoundTally,
+) -> super::cost::StageCost {
+    super::cost::StageCost {
+        name,
+        ms: elapsed_ms(started),
+        tokens: tally
+            .tokens()
+            .map(|after| after.since(tokens_before.unwrap_or_default())),
+        engine_ms: tally
+            .engine_ms()
+            .zip(engine_before)
+            .map(|(after, before)| after.saturating_sub(before)),
+    }
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -3739,6 +3789,57 @@ pub(crate) mod tests {
         assert!(rendered.contains(",repair:"), "{rendered}");
         assert!(rendered.contains(" engine_ms=15 "), "{rendered}");
         assert!(rendered.contains(" accepted=yes"), "{rendered}");
+    }
+
+    #[test]
+    fn unit__receipt__spend_counts_the_open_stage_at_its_running_total() {
+        use super::super::cost::{StageSpend, StageSpendLedger};
+        let mut receipt = ledger_receipt(true);
+        let tally = RoundTally::default();
+        receipt.open_stage("first", &tally);
+        tally.add(
+            round_body(
+                5,
+                20,
+                Some(r#","timings":{"prompt_ms":10.0,"predicted_ms":5.0}"#),
+            )
+            .as_bytes(),
+        );
+        receipt.open_stage("repair", &tally);
+        tally.add(
+            round_body(
+                80,
+                30,
+                Some(r#","timings":{"prompt_ms":8.0,"predicted_ms":6.0}"#),
+            )
+            .as_bytes(),
+        );
+
+        // The repair is still open when the record is filed: it is read at
+        // its running total, and the first attempt is not an optional stage.
+        let spend = receipt.spend(&tally);
+        assert_eq!(
+            spend.repair,
+            StageSpend {
+                runs: 1,
+                prompt_tokens: 80,
+                completion_tokens: 30,
+                engine_ms: 14,
+                wall_ms: spend.repair.wall_ms,
+            }
+        );
+        assert_eq!(spend.think, StageSpend::default());
+        assert_eq!(spend.parallel.runs, 0);
+
+        // Closing the stage files the same tokens and engine time; its wall
+        // time can only have grown since.
+        receipt.close_stage(&tally);
+        let closed = StageSpendLedger::from_stages(&receipt.stages).repair;
+        assert_eq!(closed.runs, spend.repair.runs);
+        assert_eq!(closed.prompt_tokens, spend.repair.prompt_tokens);
+        assert_eq!(closed.completion_tokens, spend.repair.completion_tokens);
+        assert_eq!(closed.engine_ms, spend.repair.engine_ms);
+        assert!(closed.wall_ms >= spend.repair.wall_ms);
     }
 
     #[test]

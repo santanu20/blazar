@@ -1864,6 +1864,22 @@ async fn e2e__receipt_ledgers_each_stage_with_its_own_time_tokens_and_engine_tim
     ] {
         assert_eq!(pair[key], json!(expected), "{key} of {pair}");
     }
+    // The repair round alone is priced apart, at its own tokens and
+    // engine time; the first attempt is every request's cost, not a stage.
+    let repair = &pair["stage_spend"]["repair"];
+    for (key, expected) in [
+        ("runs", 1),
+        ("prompt_tokens", 30),
+        ("completion_tokens", 2),
+        ("engine_ms", 14),
+    ] {
+        assert_eq!(repair[key], json!(expected), "{key} of {repair}");
+    }
+    assert!(
+        repair["wall_ms"].is_u64(),
+        "the repair's wall time is counted: {repair}"
+    );
+    assert_eq!(pair["stage_spend"]["think"]["runs"], json!(0));
 }
 
 /// 11c. A run the lane cannot stand behind is not an accepted answer,
