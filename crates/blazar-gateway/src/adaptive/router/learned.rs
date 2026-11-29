@@ -14,6 +14,11 @@ pub const MIN_SAMPLES: u64 = 30;
 /// sampling and thinking stages, [`DECOMPOSE_MIN_SAMPLES`] for a
 /// decomposition.
 pub const MIN_GAIN: f64 = 0.05;
+
+/// Zero-payoff runs whose Wilson 95 percent upper bound sits under
+/// [`MIN_GAIN`]: the least evidence a cut needs. 72 runs leave the
+/// bound a hair above the bar, 73 puts it under.
+pub const WILSON_CUT_RUNS: u64 = 73;
 /// Runs one decomposition needs before its gain may overrule the fit
 /// rule. Decompositions are rare next to ordinary traffic, so this sits
 /// far below [`MIN_SAMPLES`].
@@ -90,6 +95,9 @@ pub struct Share {
     pub samples: u64,
     /// Share of the runs that ended with the stage's own answer.
     pub gain: f64,
+    /// Runs that paid off. The raw count behind the confidence bar a
+    /// cut answers to; the gain is the same story, smoothed.
+    pub paid: u64,
 }
 
 /// The decompose runs of one pair, one reading per mode.
@@ -300,7 +308,28 @@ pub fn decompose(
 /// unmeasured stage is never cut.
 #[must_use]
 pub fn measured_fruitless(share: Share) -> bool {
-    share.samples >= MIN_SAMPLES && share.gain < MIN_GAIN
+    share.samples >= MIN_SAMPLES && wilson_upper(share.paid, share.samples) < MIN_GAIN
+}
+
+/// The normal quantile behind the 95 percent confidence bound.
+pub const WILSON_Z: f64 = 1.96;
+
+/// The Wilson score interval's upper bound for the share of runs that
+/// paid off. With no payoffs at all it takes 73 runs for the bound to
+/// fall under [`MIN_GAIN`], and one payoff among 75 keeps the stage.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn wilson_upper(paid: u64, samples: u64) -> f64 {
+    if samples == 0 {
+        return 1.0;
+    }
+    let n = f64::from(u32::try_from(samples).unwrap_or(u32::MAX));
+    let k = f64::from(u32::try_from(paid).unwrap_or(u32::MAX));
+    let z2 = WILSON_Z * WILSON_Z;
+    let denominator = 1.0 + z2 / n;
+    let centre = (k / n + z2 / (2.0 * n)) / denominator;
+    let spread = WILSON_Z * (k * (n - k) / (n * n) + z2 / (4.0 * n * n)).sqrt() / denominator;
+    centre + spread
 }
 
 /// Whether this request is the pair's explore slot: every
@@ -393,6 +422,13 @@ mod tests {
     }
 
     /// The statistics of a pair that answered so many requests.
+    /// Runs that paid off, read back from the smoothed share a test
+    /// hands in.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn paid_of(runs: u64, gain: f64) -> u64 {
+        (f64::from(u32::try_from(runs).unwrap_or(u32::MAX)) * gain).round() as u64
+    }
+
     fn reading(samples: u64) -> LearnedGate {
         LearnedGate {
             samples,
@@ -402,11 +438,13 @@ mod tests {
 
     /// A pair whose sampling stage ran so many times, the share given as
     /// `(runs, gain)`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn sampled(runs: u64, gain: f64, samples: u64) -> LearnedGate {
         LearnedGate {
             parallel: Share {
                 samples: runs,
                 gain,
+                paid: paid_of(runs, gain),
             },
             ..reading(samples)
         }
@@ -418,6 +456,7 @@ mod tests {
             think: Share {
                 samples: runs,
                 gain,
+                paid: paid_of(runs, gain),
             },
             ..reading(samples)
         }
@@ -425,13 +464,22 @@ mod tests {
 
     /// A pair whose sampling and thinking stages both ran enough times
     /// and never paid off, after answering so many requests.
-    fn fruitless(samples: u64) -> LearnedGate {
+    /// Both optional stages ran the given count of runs without one
+    /// payoff - enough to clear the confidence bar once it reaches the
+    /// Wilson threshold.
+    fn fruitless(runs: u64, samples: u64) -> LearnedGate {
         LearnedGate {
             think: Share {
-                samples: MIN_SAMPLES,
+                samples: runs,
                 gain: 0.0,
+                paid: 0,
             },
-            ..sampled(MIN_SAMPLES, 0.0, samples)
+            parallel: Share {
+                samples: runs,
+                gain: 0.0,
+                paid: 0,
+            },
+            ..reading(samples)
         }
     }
 
@@ -443,10 +491,12 @@ mod tests {
             agent: Share {
                 samples: agent.0,
                 gain: agent.1,
+                paid: paid_of(agent.0, agent.1),
             },
             map: Share {
                 samples: map.0,
                 gain: map.1,
+                paid: paid_of(map.0, map.1),
             },
         };
         gate
@@ -697,16 +747,31 @@ mod tests {
             !cut(Some(sampled(MIN_SAMPLES - 1, 0.0, 10_000))),
             "one sampling run short of the floor"
         );
-        assert!(cut(Some(sampled(MIN_SAMPLES, 0.0, 10_000))), "at the floor");
         assert!(
-            !cut(Some(sampled(MIN_SAMPLES, MIN_GAIN, 10_000))),
-            "exactly the minimum gain is not below it"
+            !cut(Some(sampled(MIN_SAMPLES, 0.0, 10_000))),
+            "a thirty-run zero streak is thin evidence, not a verdict"
         );
         assert!(
-            cut(Some(sampled(MIN_SAMPLES, MIN_GAIN.next_down(), 10_000))),
-            "one representable step below the gain edge"
+            cut(Some(sampled(WILSON_CUT_RUNS, 0.0, 10_000))),
+            "a zero-payoff record long enough for the bound to fall under the bar"
+        );
+        assert!(
+            !cut(Some(sampled(75, 1.0 / 75.0, 10_000))),
+            "one payoff in seventy-five keeps the stage"
         );
         assert!(!cut(Some(sampled(10_000, 0.4, 10_000))), "a healthy gain");
+    }
+
+    #[test]
+    fn unit__wilson_upper__the_bound_a_cut_answers_to() {
+        // Zero payoffs: the bound crosses MIN_GAIN between 72 and 73 runs.
+        assert!(wilson_upper(0, 72) > MIN_GAIN);
+        assert!(wilson_upper(0, 73) < MIN_GAIN);
+        assert!(wilson_upper(0, MIN_SAMPLES) > MIN_GAIN);
+        // One payoff in seventy-five sits above the bar.
+        assert!(wilson_upper(1, 75) > MIN_GAIN);
+        // No runs at all: nothing is known, the bound stays at one.
+        assert_eq!(wilson_upper(0, 0), 1.0);
     }
 
     #[test]
@@ -726,14 +791,17 @@ mod tests {
             !cut(Some(reasked(MIN_SAMPLES - 1, 0.0, 10_000))),
             "one re-ask short of the floor"
         );
-        assert!(cut(Some(reasked(MIN_SAMPLES, 0.0, 10_000))), "at the floor");
         assert!(
-            !cut(Some(reasked(MIN_SAMPLES, MIN_GAIN, 10_000))),
-            "exactly the minimum gain is not below it"
+            !cut(Some(reasked(MIN_SAMPLES, 0.0, 10_000))),
+            "a thirty-run zero streak is thin evidence, not a verdict"
         );
         assert!(
-            cut(Some(reasked(MIN_SAMPLES, MIN_GAIN.next_down(), 10_000))),
-            "one representable step below the gain edge"
+            cut(Some(reasked(WILSON_CUT_RUNS, 0.0, 10_000))),
+            "a zero-payoff record long enough for the bound to fall under the bar"
+        );
+        assert!(
+            !cut(Some(reasked(75, 1.0 / 75.0, 10_000))),
+            "one payoff in seventy-five keeps the stage"
         );
         assert!(!cut(Some(reasked(10_000, 0.4, 10_000))), "a healthy gain");
     }
@@ -754,6 +822,7 @@ mod tests {
             think: Share {
                 samples: 2,
                 gain: 0.0,
+                paid: 0,
             },
             ..sampled(4, 0.5, 100)
         };
@@ -768,7 +837,11 @@ mod tests {
     fn unit__search_pays_off__only_a_measured_fruitless_search_is_switched_off() {
         let searched = |gain: f64, samples: u64| {
             let mut gate = reading(10_000);
-            gate.search = Share { samples, gain };
+            gate.search = Share {
+                samples,
+                gain,
+                paid: paid_of(samples, gain),
+            };
             Some(gate)
         };
         assert!(search_pays_off(None), "no statistics: cold start");
@@ -798,7 +871,7 @@ mod tests {
                 Stage::Think,
                 Stage::Search,
             ]),
-            Some(fruitless(MIN_SAMPLES)),
+            Some(fruitless(WILSON_CUT_RUNS, MIN_SAMPLES)),
         );
         assert_eq!(
             gated.ladder,
@@ -834,8 +907,9 @@ mod tests {
             drawn(&[Stage::Direct, Stage::Repair, Stage::Parallel, Stage::Think]),
             Some(LearnedGate {
                 think: Share {
-                    samples: MIN_SAMPLES,
+                    samples: WILSON_CUT_RUNS,
                     gain: 0.0,
+                    paid: 0,
                 },
                 ..sampled(10_000, 0.5, 10_000)
             }),
@@ -864,7 +938,10 @@ mod tests {
     fn unit__adjust__a_cut_pair_probes_the_removed_stages_every_fourth_request() {
         let everything = drawn(&[Stage::Direct, Stage::Repair, Stage::Think, Stage::Parallel]);
         for (requests, probes) in [(43_u64, true), (44, false), (47, true), (48, false)] {
-            let gated = adjust(everything.clone(), Some(fruitless(requests)));
+            let gated = adjust(
+                everything.clone(),
+                Some(fruitless(WILSON_CUT_RUNS, requests)),
+            );
             assert_eq!(
                 gated.ladder.contains(&Stage::Parallel),
                 probes,

@@ -507,6 +507,11 @@ fn append_search(ctx: &RouteContext, reasons: &mut Vec<&'static str>, ladder: &m
 mod tests {
     #![allow(non_snake_case)] // suite convention: unit__scenario__expected
 
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn paid_of(runs: u64, gain: f64) -> u64 {
+        (f64::from(u32::try_from(runs).unwrap_or(u32::MAX)) * gain).round() as u64
+    }
+
     use super::*;
     use features::inspect;
     use serde_json::json;
@@ -932,10 +937,12 @@ mod tests {
                 agent: learned::Share {
                     samples: agent.0,
                     gain: agent.1,
+                    paid: paid_of(agent.0, agent.1),
                 },
                 map: learned::Share {
                     samples: map.0,
                     gain: map.1,
+                    paid: paid_of(map.0, map.1),
                 },
             },
             ..LearnedGate::default()
@@ -1176,12 +1183,14 @@ mod tests {
         let gated = RouteContext {
             learned: Some(LearnedGate {
                 parallel: learned::Share {
-                    samples: learned::MIN_SAMPLES,
+                    samples: learned::WILSON_CUT_RUNS,
                     gain: 0.0,
+                    paid: 0,
                 },
                 think: learned::Share {
-                    samples: learned::MIN_SAMPLES,
+                    samples: learned::WILSON_CUT_RUNS,
                     gain: 0.0,
+                    paid: 0,
                 },
                 ..LearnedGate::default()
             }),
@@ -1308,6 +1317,7 @@ mod tests {
             search: learned::Share {
                 samples: learned::MIN_SAMPLES,
                 gain: 0.0,
+                paid: paid_of(learned::MIN_SAMPLES, 0.0),
             },
             ..LearnedGate::default()
         };
@@ -1396,6 +1406,7 @@ mod tests {
             search: learned::Share {
                 samples: learned::MIN_SAMPLES,
                 gain: learned::SEARCH_MIN_GAIN,
+                paid: paid_of(learned::MIN_SAMPLES, learned::SEARCH_MIN_GAIN),
             },
             ..LearnedGate::default()
         };
@@ -1404,6 +1415,7 @@ mod tests {
             search: learned::Share {
                 samples: learned::MIN_SAMPLES,
                 gain: 0.0,
+                paid: paid_of(learned::MIN_SAMPLES, 0.0),
             },
             ..LearnedGate::default()
         };
@@ -1443,8 +1455,9 @@ mod tests {
             [Stage::Direct, Stage::Repair, Stage::Think, Stage::Parallel]
         );
         let fruitless = learned::Share {
-            samples: learned::MIN_SAMPLES,
+            samples: learned::WILSON_CUT_RUNS,
             gain: 0.0,
+            paid: 0,
         };
         let no_gain = RouteContext {
             learned: Some(LearnedGate {
@@ -1511,6 +1524,7 @@ mod tests {
                 parallel: learned::Share {
                     samples: 4,
                     gain: 0.5,
+                    paid: 2,
                 },
                 ..LearnedGate::default()
             }),
@@ -1543,6 +1557,7 @@ mod tests {
                 parallel: learned::Share {
                     samples: learned::MIN_SAMPLES,
                     gain: 0.375,
+                    paid: paid_of(learned::MIN_SAMPLES, 0.375),
                 },
                 ..LearnedGate::default()
             }),
@@ -1561,10 +1576,12 @@ mod tests {
             learned::Share {
                 samples: learned::MIN_SAMPLES - 1,
                 gain: 0.0,
+                paid: paid_of(learned::MIN_SAMPLES - 1, 0.0),
             },
             learned::Share {
                 samples: 0,
                 gain: 0.0,
+                paid: 0,
             },
         ] {
             let cold = RouteContext {

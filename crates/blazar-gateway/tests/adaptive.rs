@@ -3446,7 +3446,11 @@ async fn e2e__learned_gating_cuts_a_fruitless_vote_and_probes_every_fourth_reque
         "x-blazar-adaptive-budget",
         "max_calls=4;max_parallel=3;deadline_ms=5000",
     )];
-    let floor = usize::try_from(blazar_gateway::adaptive::router::learned::MIN_SAMPLES).unwrap();
+    // The vote must run past the Wilson bar before the pair is allowed
+    // to cut it: 73 zero-payoff runs put its 95 percent bound under the
+    // minimum gain.
+    let floor =
+        usize::try_from(blazar_gateway::adaptive::router::learned::WILSON_CUT_RUNS).unwrap();
     let every = usize::try_from(blazar_gateway::adaptive::router::learned::EXPLORE_EVERY).unwrap();
     for _ in 0..floor {
         let outcome = chat(&ts.base, &plain_request("Pick a number."), &budget).await;
@@ -3482,6 +3486,7 @@ async fn e2e__learned_gating_cuts_a_fruitless_vote_and_probes_every_fourth_reque
         ("requests", json!(floor)),
         ("parallel_runs", json!(floor)),
         ("parallel_gain", json!(0.0)),
+        ("parallel_paid", json!(0)),
     ] {
         assert_eq!(
             pair[key], value,
