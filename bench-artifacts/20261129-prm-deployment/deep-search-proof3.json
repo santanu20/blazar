@@ -1,0 +1,31 @@
+{
+  "model": "qwen3.5-9b",
+  "driver": "no-think contested arithmetic, thinking disabled for parseable expansion rounds",
+  "calibration_id": "qwen3-0.6b-judge-20261129",
+  "rows": [
+    {
+      "case": "hard_mult",
+      "status": 200,
+      "elapsed_s": 53.6,
+      "content": "335412",
+      "adaptive_result": "mode=deep route=direct>parallel>think route_reason=no_trusted_check,deep_consensus,reasoning_like,search budget_source=headroom checks=contract calls=6 parallel=1 stage=think selection=think agreement=3/5 gain=n/a stop=think elapsed_ms=53592",
+      "search_receipt": ""
+    },
+    {
+      "case": "hard_mult2",
+      "status": 200,
+      "elapsed_s": 0.5,
+      "content": "317463",
+      "adaptive_result": "mode=deep route=direct>parallel route_reason=no_trusted_check,deep_consensus,reasoning_like,search budget_source=headroom checks=contract calls=2 parallel=1 stage=parallel selection=first_attempt agreement=2/2 gain=n/a stop=consensus elapsed_ms=471",
+      "search_receipt": ""
+    },
+    {
+      "case": "hard_mix",
+      "status": 200,
+      "elapsed_s": 20.6,
+      "content": "7917",
+      "adaptive_result": "mode=deep route=direct>parallel>think route_reason=no_trusted_check,deep_consensus,reasoning_like,search budget_source=headroom checks=contract calls=6 parallel=1 stage=think selection=think agreement=1/5 gain=n/a stop=think elapsed_ms=20642",
+      "search_receipt": ""
+    }
+  ]
+}

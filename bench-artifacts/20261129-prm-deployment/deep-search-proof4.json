@@ -1,0 +1,24 @@
+{
+  "model": "qwen3.5-9b",
+  "driver": "calendar-class starved think, caller thinking-off",
+  "adaptive_budget": "max_extra_calls=12 deadline_secs=600",
+  "calibration_id": "qwen3-0.6b-judge-20261129",
+  "rows": [
+    {
+      "case": "calendar_45d",
+      "status": 200,
+      "elapsed_s": 6.3,
+      "content": "April 17",
+      "adaptive_result": "mode=deep route=direct>parallel route_reason=no_trusted_check,deep_consensus,reasoning_like,search budget_source=headroom checks=contract calls=2 parallel=1 stage=parallel selection=first_attempt agreement=2/2 gain=n/a stop=consensus elapsed_ms=538",
+      "search_receipt": ""
+    },
+    {
+      "case": "calendar_90d",
+      "status": 200,
+      "elapsed_s": 38.2,
+      "content": "April 21st",
+      "adaptive_result": "mode=deep route=direct>parallel>think route_reason=no_trusted_check,deep_consensus,reasoning_like,search budget_source=headroom checks=contract calls=12 parallel=1 stage=think selection=think agreement=5/11 gain=n/a stop=think elapsed_ms=38201",
+      "search_receipt": ""
+    }
+  ]
+}
