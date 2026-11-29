@@ -40,6 +40,16 @@ const CUT_GAIN_FLOOR: f64 = 0.5;
 /// on requests the rest of the ladder already failed, so even a modest
 /// rescue rate is pure gain; under this it spends calls for nothing.
 pub const SEARCH_MIN_GAIN: f64 = 0.1;
+/// Votes a pair needs before its flip rate may arm the referee. Votes
+/// cost whole bursts, so they arrive far slower than requests; ten of
+/// them is a measured read, not a streak.
+pub const VOTE_MIN_SAMPLES: u64 = 10;
+/// Agreement share under which a measured pair owes the referee: when
+/// more than one vote in ten splits, the plurality has a real chance of
+/// beating the first answer, and the burst that buys it pays for
+/// itself. Above it the pair's answers are stable and the vote would
+/// re-confirm what the first attempt already said.
+pub const REFEREE_AGREEMENT_FLOOR: f64 = 0.9;
 
 /// What the statistics of one (model, task family) pair measured.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -51,6 +61,9 @@ pub struct LearnedGate {
     /// The pair's reasoning lengths: what a passing first attempt
     /// needed, and what cutting the others bought.
     pub reasoning: ReasoningRead,
+    /// The pair's consensus votes: how often independent samples of the
+    /// same request agreed with each other.
+    pub votes: VoteRead,
     /// What the pair's search runs bought.
     pub search: Share,
     /// What the pair's decompositions bought, per mode.
@@ -88,6 +101,17 @@ pub struct ReasoningRead {
     pub cuts: u64,
     /// Share of the cuts that ended with a passing answer.
     pub cut_gain: f64,
+}
+
+/// The consensus votes one pair took.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VoteRead {
+    /// Votes the agreement share rests on. A plain total, so the floor
+    /// reads it directly; votes are rarer than requests, which is why
+    /// their floor sits far below [`MIN_SAMPLES`].
+    pub samples: u64,
+    /// Share of the votes that agreed; 0 until one is taken.
+    pub agreement: f64,
 }
 
 /// The reasoning budget of one pair, in characters: a streaming first
@@ -145,6 +169,20 @@ pub fn think_allowance(configured: u32, gate: Option<LearnedGate>) -> u32 {
 /// Characters the allowance reads per token: the wide average across
 /// chat templates, good enough for a clamped scale-up.
 const CHARS_PER_TOKEN: f64 = 4.0;
+
+/// Whether a measured flip rate pays for the answer-level vote: the
+/// referee costs a burst of extra calls, so it is armed for the `auto`
+/// policy only when the pair's own votes disagree often enough that a
+/// plurality has a real chance of replacing the first answer. A cold or
+/// stable pair keeps the plain first-pass settle; the `deep` policy
+/// votes on its own reasoning-like evidence regardless of this gate.
+#[must_use]
+pub fn referee_pays_off(gate: Option<LearnedGate>) -> bool {
+    let Some(votes) = gate.map(|gate| gate.votes) else {
+        return false;
+    };
+    votes.samples >= VOTE_MIN_SAMPLES && votes.agreement < REFEREE_AGREEMENT_FLOOR
+}
 
 /// A measured length in whole characters. The value is non-negative and
 /// far below the integer range; the clamp only states it.
@@ -301,6 +339,7 @@ mod tests {
             gain,
             samples,
             reasoning: ReasoningRead::default(),
+            votes: VoteRead::default(),
             search: Share::default(),
             decompose: DecomposeRead::default(),
         }
@@ -390,6 +429,39 @@ mod tests {
         assert_eq!(
             think_allowance(4096, Some(measured(80_000.0, 0.0, 0, 0.0))),
             8192
+        );
+    }
+
+    /// A pair whose votes split often enough that the plurality could
+    /// beat the first answer.
+    fn flipping(samples: u64, agreement: f64) -> LearnedGate {
+        LearnedGate {
+            votes: VoteRead { samples, agreement },
+            ..reading(1.0, 10_000)
+        }
+    }
+
+    #[test]
+    fn unit__referee_pays_off__only_a_measured_flip_rate_arms_the_vote() {
+        assert!(!referee_pays_off(None), "no statistics: cold start");
+        assert!(
+            !referee_pays_off(Some(flipping(VOTE_MIN_SAMPLES, 1.0))),
+            "a unanimous pair's vote would only re-confirm the first answer"
+        );
+        assert!(
+            !referee_pays_off(Some(flipping(VOTE_MIN_SAMPLES, REFEREE_AGREEMENT_FLOOR))),
+            "exactly at the floor the votes are stable enough to skip"
+        );
+        assert!(
+            referee_pays_off(Some(flipping(
+                VOTE_MIN_SAMPLES,
+                REFEREE_AGREEMENT_FLOOR - 0.01
+            ))),
+            "one flip in ten pays for the second opinion"
+        );
+        assert!(
+            !referee_pays_off(Some(flipping(VOTE_MIN_SAMPLES - 1, 0.0))),
+            "one vote short of the floor is a streak, not a measurement"
         );
     }
 

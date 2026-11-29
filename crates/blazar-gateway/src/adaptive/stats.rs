@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use super::router::learned::{DecomposeRead, LearnedGate, ReasoningRead, Share};
+use super::router::learned::{DecomposeRead, LearnedGate, ReasoningRead, Share, VoteRead};
 
 /// Pairs kept before the oldest one leaves.
 pub const MAX_ENTRIES: usize = 256;
@@ -93,6 +93,9 @@ pub struct FamilyStats {
     pub samples: f64,
     /// Share of votes that agreed; `None` until the pair takes one.
     pub agreement: Option<f64>,
+    /// Votes the agreement share rests on. A plain total: it is the
+    /// sample count the referee gate's floor reads.
+    pub vote_samples: u64,
     /// Gain derivation: the share of adaptive requests that a stage
     /// rescued - the repair was accepted, or a resample replaced the
     /// baseline (a passing sample, or a consensus plurality) - divided
@@ -148,6 +151,7 @@ impl FamilyStats {
                 repair_gained: flag(outcome.repair_gained),
                 samples: f64::from(outcome.samples),
                 agreement: outcome.agreement.map(flag),
+                vote_samples: u64::from(outcome.agreement.is_some()),
                 gain: flag(outcome.rescued),
                 think_used: flag(outcome.think_used),
                 decompose_used: flag(outcome.decompose_used),
@@ -181,6 +185,7 @@ impl FamilyStats {
                 Some(previous) => step(previous, sample),
                 None => sample,
             });
+            self.vote_samples += 1;
         }
         self.gain = step(self.gain, flag(outcome.rescued));
         self.think_used = step(self.think_used, flag(outcome.think_used));
@@ -365,6 +370,10 @@ impl AdaptiveStats {
                 variance: entry.stats.reasoning_variance,
                 cuts: entry.stats.reasoning_cuts,
                 cut_gain: entry.stats.reasoning_cut_gain,
+            },
+            votes: VoteRead {
+                samples: entry.stats.vote_samples,
+                agreement: entry.stats.agreement.unwrap_or_default(),
             },
             search: Share {
                 samples: entry.stats.search_runs,
@@ -561,6 +570,29 @@ mod tests {
         };
         stats.record(pair("m", "consensus"), agreed);
         assert!(nearly(agreement_of(&stats), 1.0 - DECAY));
+        // The count the referee gate reads: only the requests that took a
+        // vote shape it, whatever the pair's other traffic.
+        assert_eq!(stats.snapshot()[0].stats.vote_samples, 2);
+    }
+
+    #[test]
+    fn unit__gate__carries_the_vote_count_and_share_to_the_learned_gate() {
+        let mut stats = AdaptiveStats::default();
+        for agreement in [true, true, false, false, false] {
+            stats.record(
+                pair("m", "consensus"),
+                RequestOutcome {
+                    agreement: Some(agreement),
+                    ..passed()
+                },
+            );
+        }
+        let gate = stats.gate("m", "consensus").expect("the pair is recorded");
+        assert_eq!(gate.votes.samples, 5);
+        // The decayed share, not the plain mean: a unanimous start keeps
+        // DECAY^n after three later splits - the average remembers recent
+        // votes stronger than old ones, exactly as every other field does.
+        assert!(nearly(gate.votes.agreement, DECAY * DECAY * DECAY));
     }
 
     #[test]
@@ -617,6 +649,7 @@ mod tests {
                 "search_runs",
                 "task_family",
                 "think_used",
+                "vote_samples",
             ]
         );
         assert_eq!(first["model"], "a");

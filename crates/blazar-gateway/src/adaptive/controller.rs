@@ -258,17 +258,26 @@ fn enable_thinking_and_raise(request: &mut Value, allowance: u32) {
 /// Whether a PASSING first answer still owes the consensus vote. Live
 /// receipt 2026-11-28: a wrong arrival time (`03:47`) left the `deep`
 /// ladder at the first attempt because it only looked complete. The
-/// vote is owed when the turn reads as reasoning-like, no schema or
-/// verifier can vouch for the answer, the ladder drew the consensus
-/// stage, and the budget leaves room for at least one more opinion.
-pub(crate) fn referee_due(trusted_check: bool, plan: &RoutePlan) -> bool {
-    !trusted_check
-        && plan.ladder.contains(&Stage::Parallel)
-        && plan
-            .reasons
-            .iter()
-            .any(|r| *r == super::router::reason::REASONING_LIKE)
-        && plan.budget.max_calls >= 3
+/// vote is owed when no schema or verifier can vouch for the answer,
+/// the ladder drew the consensus stage, and the budget leaves room for
+/// at least one more opinion. Two roads lead there: the turn itself
+/// reads as reasoning-like (`deep` traffic, any cold pair), or the
+/// pair's own measured votes disagree often enough that a plurality has
+/// a real chance of beating the first answer - the learned flip rate
+/// arming the vote for `auto` traffic that never read as
+/// reasoning-like.
+pub(crate) fn referee_due(
+    trusted_check: bool,
+    plan: &RoutePlan,
+    learned: Option<super::router::learned::LearnedGate>,
+) -> bool {
+    if trusted_check || !plan.ladder.contains(&Stage::Parallel) || plan.budget.max_calls < 3 {
+        return false;
+    }
+    plan.reasons
+        .iter()
+        .any(|r| *r == super::router::reason::REASONING_LIKE)
+        || super::router::learned::referee_pays_off(learned)
 }
 
 /// The decision table: given the plan and where the run stands, what
@@ -1257,7 +1266,7 @@ pub(crate) async fn run(
     // `stop=first_pass` - nothing could vouch for it, so nothing voted.
     // With no trusted check the drawn consensus stage therefore also
     // judges a passing answer whenever the turn reads as reasoning-like.
-    let referee_due = referee_due(trusted_check, &plan);
+    let referee_due = referee_due(trusted_check, &plan, learned);
     loop {
         turn.failing = failing;
         turn.calls = calls;
@@ -2592,19 +2601,59 @@ pub(crate) mod tests {
     fn unit__referee_due__only_an_unvouched_reasoning_turn_owes_the_vote() {
         let mut plan = consensus_plan(7, 4);
         assert!(
-            !referee_due(false, &plan),
+            !referee_due(false, &plan, None),
             "a turn that does not read as reasoning owes nothing"
         );
         plan.reasons.push(router::reason::REASONING_LIKE);
-        assert!(referee_due(false, &plan));
+        assert!(referee_due(false, &plan, None));
         assert!(
-            !referee_due(true, &plan),
+            !referee_due(true, &plan, None),
             "a passing schema or verifier verdict is the vouch"
         );
         let crowded = consensus_plan(2, 4);
         assert!(
-            !referee_due(false, &crowded),
+            !referee_due(false, &crowded, None),
             "no room for a second opinion after the first answer"
+        );
+    }
+
+    #[test]
+    fn unit__referee_due__a_measured_flip_rate_arms_the_vote_without_the_reasoning_read() {
+        let plan = consensus_plan(7, 4);
+        // The same turn as above: no reasoning-like reason, no vouch - and
+        // a pair whose votes split more than one time in ten.
+        let flipping = super::router::learned::LearnedGate {
+            votes: super::router::learned::VoteRead {
+                samples: 10,
+                agreement: 0.7,
+            },
+            ..Default::default()
+        };
+        assert!(
+            referee_due(false, &plan, Some(flipping)),
+            "a measured flip rate pays for the second opinion"
+        );
+        let agreeing = super::router::learned::LearnedGate {
+            votes: super::router::learned::VoteRead {
+                samples: 10,
+                agreement: 0.95,
+            },
+            ..Default::default()
+        };
+        assert!(
+            !referee_due(false, &plan, Some(agreeing)),
+            "a stable pair's vote would only re-confirm the first answer"
+        );
+        let streaky = super::router::learned::LearnedGate {
+            votes: super::router::learned::VoteRead {
+                samples: 3,
+                agreement: 0.0,
+            },
+            ..Default::default()
+        };
+        assert!(
+            !referee_due(false, &plan, Some(streaky)),
+            "three votes are a streak, not a measurement"
         );
     }
 
