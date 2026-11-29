@@ -108,6 +108,21 @@ pub(crate) struct FanOutAdmission {
     squeeze: Option<SlotSqueeze>,
 }
 
+impl FanOutAdmission {
+    /// Seats claimed beyond the request's own, held for the fan-out's life.
+    fn held_seats(&self) -> u32 {
+        self.claim
+            .as_ref()
+            .map_or(0, blazar_runtime::BurstClaim::slots)
+    }
+
+    /// Whether the child was too small for the ask, which the reaper
+    /// hears about for as long as the fan-out runs.
+    fn squeezed(&self) -> bool {
+        self.squeeze.is_some()
+    }
+}
+
 /// A note in the admission-pressure gauge that lasts exactly as long as
 /// the fan-out it describes. That gauge is a LEVEL of requests parked in
 /// the admission queue: a note without its release reads as one request
@@ -276,6 +291,16 @@ pub(crate) async fn fan_out(
     // its claim holds the candidates' seats and its squeeze note ends
     // with the fan-out it describes.
     let admitted = admit_fan_out(state, &engine.name, want);
+    tracing::debug!(
+        target: "blazar::bestof",
+        model = %engine.name,
+        asked = want,
+        admitted = admitted.n,
+        seats = admitted.held_seats(),
+        squeezed = admitted.squeezed(),
+        reason = admitted.reason.unwrap_or("none"),
+        "fan-out admitted"
+    );
     let (n, reason) = (admitted.n, admitted.reason);
     if n < 2 {
         return match reason {
