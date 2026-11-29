@@ -1076,10 +1076,10 @@ pub(crate) async fn run(
     // must carry it instead of resetting the receipt to first_attempt.
     let mut decompose_selection: Option<&'static str> = None;
     let first = if let Some(Stage::Decompose(decomposition)) = plan.ladder.first().copied() {
-        // The verified stage wraps the plain one: an unverified answer
-        // recurses once into two half-material analyses whose agreement
+        // The recursing stage wraps the plain one: an answer that quotes
+        // nothing recurses once into two half-material analyses whose agreement
         // settles it, inside the same budget and deadline.
-        match super::recurse::verified(
+        match super::recurse::until_grounded(
             transport,
             request,
             // Realistic context sizes are far below u32::MAX tokens; a

@@ -4934,8 +4934,8 @@ async fn e2e__oversized_remote_prompt_decomposes_into_extracts_and_a_reduce_call
 }
 
 /// A grounded map-reduce answer - one that quotes the material it was
-/// shown - returns from the verified stage without spending a single
-/// extra call: the recursion only exists for unverified answers.
+/// shown - returns from the recursing stage without spending a single
+/// extra call: the recursion only exists for unquoted answers.
 #[tokio::test]
 async fn e2e__grounded_decompose_answer_returns_without_recursion() {
     let remote = spawn_scripted(vec![
@@ -4987,17 +4987,17 @@ async fn e2e__grounded_decompose_answer_returns_without_recursion() {
 }
 
 /// The three-chunk material keeps the call arithmetic exact: six extracts
-/// and one reduce above, three extracts, one reduce and one unverified
-/// retry here. The budget leaves two calls, which the verified stage
+/// and one reduce above, three extracts, one reduce and one unquoted
+/// retry here. The budget leaves two calls, which the recursing stage
 /// spends on one analysis per half; agreeing halves settle the answer.
 #[tokio::test]
-async fn e2e__unverified_decompose_recurses_into_agreeing_halves() {
+async fn e2e__unquoted_decompose_recurses_into_agreeing_halves() {
     let remote = spawn_scripted(vec![
         Reply::completion("note one"),
         Reply::completion("note two"),
         Reply::completion("note three"),
-        // Reduce and its unverified retry: no evidence line, so the
-        // first answer stands unverified and the recursion fires.
+        // Reduce and its unquoted retry: no evidence line, so the
+        // first answer stands unquoted and the recursion fires.
         Reply::completion("110"),
         Reply::completion("110"),
         // One single-round analysis per half, agreeing on the answer.
@@ -5015,7 +5015,7 @@ async fn e2e__unverified_decompose_recurses_into_agreeing_halves() {
     cfg.adaptive.decompose_mode = blazar_core::DecomposeMode::MapReduce;
     let ts = start(cfg).await;
     // repeat(60) is about three chunks at this context size, so the plain
-    // stage spends five calls (three extracts, reduce, unverified retry)
+    // stage spends five calls (three extracts, reduce, unquoted retry)
     // and the budget header leaves exactly two for the halves.
     let prompt = format!(
         "{}\n\nWhat is the quota?",
@@ -5060,7 +5060,7 @@ async fn e2e__unverified_decompose_recurses_into_agreeing_halves() {
     }
 }
 
-/// Three distinct answers - the unverified first attempt and two halves
+/// Three distinct answers - the unquoted first attempt and two halves
 /// that disagree - go to one arbitration round, which re-derives and
 /// picks the candidate whose answer it repeats.
 #[tokio::test]
@@ -5069,7 +5069,7 @@ async fn e2e__disagreeing_halves_go_to_one_arbitration_round() {
         Reply::completion("note one"),
         Reply::completion("note two"),
         Reply::completion("note three"),
-        // The reduce and its unverified retry.
+        // The reduce and its unquoted retry.
         Reply::completion("110"),
         Reply::completion("110"),
         // The halves disagree...
@@ -5134,7 +5134,7 @@ async fn e2e__disagreeing_halves_go_to_one_arbitration_round() {
 }
 
 /// Without two calls left there is nothing to recurse with: the
-/// unverified first attempt stands, and the receipt carries exactly the
+/// unquoted first attempt stands, and the receipt carries exactly the
 /// plain stage's cost.
 #[tokio::test]
 async fn e2e__no_recursion_without_budget_for_two_halves() {
@@ -5142,7 +5142,7 @@ async fn e2e__no_recursion_without_budget_for_two_halves() {
         Reply::completion("note one"),
         Reply::completion("note two"),
         Reply::completion("note three"),
-        // The reduce and its unverified retry spend the whole budget.
+        // The reduce and its unquoted retry spend the whole budget.
         Reply::completion("110"),
         Reply::completion("110"),
     ]);
