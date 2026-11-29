@@ -62,3 +62,4 @@
 | 20261129-recursion-live-gate | 20261129 | adaptive,decompose,recursion,llamacpp | 2 | tree (recursion commit) |
 | 20261129-prm-deployment | 20261129 | adaptive,prm,calibration,search,llamacpp | 8 | tree (max-potential commits) |
 | 20261129-deterministic-check | 20261129 | adaptive,quality,arithmetic,llamacpp | 2 | tree (deterministic-check commit) |
+| 20261129-prm-manifest | 20261129 | adaptive,prm,calibration,security,llamacpp | 3 | tree (prm-manifest commit) |
