@@ -821,6 +821,7 @@ impl Sample {
 pub(crate) enum CheckFamily {
     Schema,
     Verifier,
+    Code,
     None,
 }
 
@@ -847,6 +848,7 @@ pub(crate) fn family_for(mode: Mode, check: CheckFamily) -> &'static str {
     match check {
         CheckFamily::Schema => "schema",
         CheckFamily::Verifier => "verifier",
+        CheckFamily::Code => "code",
         CheckFamily::None if mode == Mode::Deep => "consensus",
         CheckFamily::None => "plain",
     }
@@ -867,6 +869,7 @@ fn pending_context<'a>(
     features: &'a features::RequestFeatures,
     capabilities: ModelCapabilities,
     verifier_configured: bool,
+    code_checker_armed: bool,
     headroom: Headroom,
     learned: Option<LearnedGate>,
 ) -> RouteContext<'a> {
@@ -880,6 +883,7 @@ fn pending_context<'a>(
         learned,
         first_attempt: FirstAttempt::Pending,
         verifier_configured,
+        code_checker_armed,
         prm_calibrated: config
             .reasoning_prm
             .as_ref()
@@ -909,6 +913,7 @@ fn gate_for(
 /// engine's name for a local lane, the remote key otherwise - never the
 /// request's own spelling, so every lane of one model feeds one learned
 /// pair however the caller spelled it.
+#[allow(clippy::too_many_arguments)] // one routing fact per arm; a bag would hide the contract
 pub(crate) fn pre_answer_plan(
     state: &Arc<AppState>,
     mode: Mode,
@@ -916,6 +921,7 @@ pub(crate) fn pre_answer_plan(
     request: &Value,
     ceilings: Option<BudgetCeilings>,
     verifier_configured: bool,
+    code_checker_armed: bool,
     headroom: Headroom,
 ) -> RoutePlan {
     let features = features::inspect(request);
@@ -927,6 +933,8 @@ pub(crate) fn pre_answer_plan(
         CheckFamily::Schema
     } else if verifier_configured {
         CheckFamily::Verifier
+    } else if code_checker_armed {
+        CheckFamily::Code
     } else {
         CheckFamily::None
     };
@@ -938,6 +946,7 @@ pub(crate) fn pre_answer_plan(
         &features,
         super::capabilities::resolve(state, model),
         verifier_configured,
+        code_checker_armed,
         headroom,
         learned,
     );
@@ -1002,6 +1011,7 @@ pub(crate) fn direct_only_plan(
         request,
         ceilings,
         verifier_configured,
+        state.adaptive_runtime.code_checker().is_some(),
         router::headroom::Headroom::unbounded(),
     )
 }
@@ -1103,15 +1113,18 @@ pub(crate) async fn run(
         }
         None => None,
     };
-    let trusted_check = schema_request.is_some() || verifier.is_some();
+    let code_armed = state.adaptive_runtime.code_checker().is_some();
+    let trusted_check = schema_request.is_some() || verifier.is_some() || code_armed;
     // The statistics family (v3 §5): the schema check outranks the
-    // verifier when both apply. Same derivation `pre_answer_plan`
-    // uses, so the pair the gate reads is the pair the outcome files
-    // under.
+    // verifier, which outranks the code checker when several apply.
+    // Same derivation `pre_answer_plan` uses, so the pair the gate
+    // reads is the pair the outcome files under.
     let check_family = if schema_request.is_some() {
         CheckFamily::Schema
     } else if verifier.is_some() {
         CheckFamily::Verifier
+    } else if code_armed {
+        CheckFamily::Code
     } else {
         CheckFamily::None
     };
@@ -1130,6 +1143,7 @@ pub(crate) async fn run(
         &features,
         capabilities,
         verifier.is_some(),
+        code_armed,
         headroom,
         learned,
     );
@@ -1151,7 +1165,11 @@ pub(crate) async fn run(
         route: vec!["direct"],
         route_reason: plan.reasons.clone(),
         budget_source: plan.budget_source,
-        checks: applicable_checks(schema_request.is_some(), verifier.is_some()),
+        checks: applicable_checks(
+            schema_request.is_some(),
+            verifier.is_some(),
+            state.adaptive_runtime.code_checker().is_some(),
+        ),
         calls: 1,
         parallel: 0,
         stage: "direct",
@@ -2529,12 +2547,15 @@ fn blank_answer_error(
     )
 }
 
-fn applicable_checks(schema: bool, verifier: bool) -> Vec<&'static str> {
-    let mut checks = Vec::with_capacity(3);
+fn applicable_checks(schema: bool, verifier: bool, code_armed: bool) -> Vec<&'static str> {
+    let mut checks = Vec::with_capacity(4);
     if schema {
         checks.push("schema");
     }
     checks.push("contract");
+    if code_armed {
+        checks.push("code");
+    }
     if verifier {
         checks.push("verifier");
     }
@@ -2898,7 +2919,10 @@ async fn push_sample(
 }
 
 /// Evaluate every applicable trusted check on one buffered answer, in
-/// receipt order (schema, contract, verifier).
+/// receipt order (schema, contract, code, verifier). The code check
+/// runs before the HTTP verifier - local execution before any egress -
+/// and reads its runner off the adaptive runtime, so every site that
+/// buffers a sample inherits it without carrying a parameter.
 async fn evaluate(
     state: &Arc<AppState>,
     ctx: &crate::sentinel::RequestCtx,
@@ -2914,6 +2938,14 @@ async fn evaluate(
         verdicts.push(checks::schema(&state.sentinel, schema, &inspection));
     }
     verdicts.push(checks::contract(&inspection));
+    if let Some(runner) = state.adaptive_runtime.code_checker() {
+        // A tool handoff is not code to run.
+        let answer = body
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        verdicts.push(runner.check(answer).await);
+    }
     if let Some(verifier) = verifier {
         // A tool handoff is not an answer to verify.
         let answer = body
@@ -4534,6 +4566,8 @@ pub(crate) mod tests {
         assert_eq!(family_for(Mode::Auto, CheckFamily::Schema), "schema");
         assert_eq!(family_for(Mode::Deep, CheckFamily::Schema), "schema");
         assert_eq!(family_for(Mode::Auto, CheckFamily::Verifier), "verifier");
+        assert_eq!(family_for(Mode::Auto, CheckFamily::Code), "code");
+        assert_eq!(family_for(Mode::Deep, CheckFamily::Code), "code");
         assert_eq!(family_for(Mode::Deep, CheckFamily::Verifier), "verifier");
         // A schema check outranks the verifier when both apply.
         assert_eq!(
@@ -4629,6 +4663,7 @@ pub(crate) mod tests {
             learned: None,
             first_attempt: FirstAttempt::Pending,
             verifier_configured: false,
+            code_checker_armed: false,
             prm_calibrated: false,
         };
         let plan = router::plan(&ctx);

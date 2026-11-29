@@ -678,6 +678,13 @@ impl AppState {
         let requests = std::sync::Arc::new(crate::requests::RequestRuntime::new());
         // Usage meter opens its own WAL connection before `dirs` moves.
         let usage = std::sync::Arc::new(crate::usage::UsageMeter::new(&dirs));
+        // The code checker arms before the first request: the runtime
+        // reads it per buffered sample, so no request-path plumbing
+        // carries it.
+        let mut adaptive_runtime = Arc::new(crate::adaptive::runtime::AdaptiveRuntime::new());
+        if let Some(runner) = Arc::get_mut(&mut adaptive_runtime) {
+            runner.configure_code_checker(config.code_checker.as_ref());
+        }
         Self {
             dirs,
             sup,
@@ -733,7 +740,7 @@ impl AppState {
             mcp,
             usage,
             admission: Arc::new(AdmissionAccuracy::default()),
-            adaptive_runtime: Arc::new(crate::adaptive::runtime::AdaptiveRuntime::new()),
+            adaptive_runtime,
             singleflight: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),

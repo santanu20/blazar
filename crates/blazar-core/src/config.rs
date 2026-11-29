@@ -1078,6 +1078,12 @@ pub struct Config {
     /// read from the named environment variable and is never persisted.
     #[serde(default)]
     pub reasoning_verifier: Option<ReasoningVerifierConfig>,
+    /// Optional code-execution checker (`[code_checker]`): runs the
+    /// fenced Python blocks an answer carries in an isolated child
+    /// process with a wall-clock budget. Section presence arms it; the
+    /// default runs nothing.
+    #[serde(default)]
+    pub code_checker: Option<CodeCheckerConfig>,
     /// Adaptive inference router (`[adaptive]`): server ceilings and
     /// stage switches for spending extra model calls on one request.
     /// The default leaves every lane on its legacy path.
@@ -3714,6 +3720,42 @@ impl Default for ReasoningVerifierConfig {
     }
 }
 
+/// `[code_checker]`: the trusted check that runs the fenced Python
+/// blocks an answer carries in an isolated child process and fails the
+/// answer when any block exits non-zero or outruns the budget. Section
+/// presence arms the check; without it no code is ever executed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodeCheckerConfig {
+    /// Interpreter invoked as `<interpreter> -I -B -`. An absolute path
+    /// or a bare name resolved from `PATH`; a name the host cannot
+    /// resolve leaves the check abstaining, never failing.
+    #[serde(default = "CodeCheckerConfig::default_interpreter")]
+    pub interpreter: String,
+    /// Wall-clock budget per fenced block, in milliseconds.
+    #[serde(default = "CodeCheckerConfig::default_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+impl CodeCheckerConfig {
+    fn default_interpreter() -> String {
+        "python3".into()
+    }
+
+    fn default_timeout_ms() -> u64 {
+        5_000
+    }
+}
+
+impl Default for CodeCheckerConfig {
+    fn default() -> Self {
+        Self {
+            interpreter: Self::default_interpreter(),
+            timeout_ms: Self::default_timeout_ms(),
+        }
+    }
+}
+
 /// `[adaptive]` `mode`: the router switch for every chat request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -4625,6 +4667,7 @@ impl Default for Config {
             remotes: Vec::new(),
             reasoning_prm: None,
             reasoning_verifier: None,
+            code_checker: None,
             adaptive: AdaptiveConfig::default(),
             cache_type: String::new(),
             cache_type_k: String::new(),
@@ -6045,6 +6088,18 @@ impl Config {
                             .into(),
                     ));
                 }
+            }
+        }
+        if let Some(checker) = &self.code_checker {
+            if checker.interpreter.trim().is_empty() {
+                return Err(CoreError::Config(
+                    "code_checker.interpreter must be a non-empty interpreter path or name".into(),
+                ));
+            }
+            if !(100..=30_000).contains(&checker.timeout_ms) {
+                return Err(CoreError::Config(
+                    "code_checker.timeout_ms must be in 100..=30000".into(),
+                ));
             }
         }
         let adaptive = &self.adaptive;
@@ -10611,6 +10666,72 @@ rpc_servers = "127.0.0.1:51001,127.0.0.1:51002"
             Config::from_toml("port = 11435\n").expect("config without [reasoning_verifier]");
         assert!(legacy.reasoning_verifier.is_none());
         assert!(Config::default().reasoning_verifier.is_none());
+    }
+
+    #[test]
+    fn unit__validation__code_checker_round_trip_and_toml_defaults() {
+        let cfg =
+            Config::from_toml("[code_checker]\ninterpreter = \"python3.12\"\ntimeout_ms = 2500\n")
+                .expect("[code_checker] parses");
+        let checker = cfg
+            .code_checker
+            .clone()
+            .expect("section presence arms the check");
+        assert_eq!(checker.interpreter, "python3.12");
+        assert_eq!(checker.timeout_ms, 2_500);
+        cfg.validate().expect("explicit values validate");
+
+        let encoded = toml::to_string(&cfg).expect("serialize config");
+        let decoded: Config = toml::from_str(&encoded).expect("deserialize config");
+        assert_eq!(decoded.code_checker.as_ref(), Some(&checker));
+
+        let bare = Config::from_toml("[code_checker]\n").expect("every key has a default");
+        assert_eq!(
+            bare.code_checker,
+            Some(CodeCheckerConfig {
+                interpreter: "python3".into(),
+                timeout_ms: 5_000,
+            })
+        );
+
+        let legacy = Config::from_toml("port = 11435\n").expect("config without the section");
+        assert!(legacy.code_checker.is_none());
+        assert!(Config::default().code_checker.is_none());
+    }
+
+    #[test]
+    fn unit__validation__code_checker_rejects_empty_interpreter_and_out_of_range_timeout() {
+        let empty_interpreter = Config {
+            code_checker: Some(CodeCheckerConfig {
+                interpreter: "   ".into(),
+                ..CodeCheckerConfig::default()
+            }),
+            ..Config::default()
+        };
+        let err = empty_interpreter
+            .validate()
+            .expect_err("an empty interpreter cannot arm a checker");
+        assert!(err.to_string().contains("code_checker.interpreter"));
+
+        let out_of_range = |timeout_ms: u64| Config {
+            code_checker: Some(CodeCheckerConfig {
+                timeout_ms,
+                ..CodeCheckerConfig::default()
+            }),
+            ..Config::default()
+        };
+        assert!(out_of_range(99).validate().is_err());
+        assert!(out_of_range(30_001).validate().is_err());
+        assert!(out_of_range(100).validate().is_ok());
+        assert!(out_of_range(30_000).validate().is_ok());
+    }
+
+    #[test]
+    fn unit__validation__code_checker_unknown_field_rejected() {
+        let err =
+            Config::from_toml("[code_checker]\ninterpreter = \"python3\"\nsandbox = \"docker\"\n")
+                .expect_err("deny_unknown_fields holds for the section");
+        assert!(err.to_string().contains("unknown field"));
     }
 
     #[test]

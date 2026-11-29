@@ -30,6 +30,9 @@ pub struct AdaptiveRuntime {
     /// re-pull or file swap makes the old record evidence about weights
     /// the lane no longer serves.
     identities: DashMap<String, u64>,
+    /// The code-execution checker, armed at boot when `[code_checker]`
+    /// is configured. `None` runs nothing - the default.
+    code: Option<super::code::CodeRunner>,
 }
 
 impl AdaptiveRuntime {
@@ -40,7 +43,22 @@ impl AdaptiveRuntime {
             eval: Arc::new(EvalHttp::new()),
             reasoning_control: DashMap::new(),
             identities: DashMap::new(),
+            code: None,
         }
+    }
+
+    /// Arm the code-execution checker from the validated
+    /// `[code_checker]` section. Called once at gateway boot, before
+    /// the first request; the runtime keeps the default (nothing
+    /// armed) when the section is absent.
+    pub fn configure_code_checker(&mut self, config: Option<&blazar_core::CodeCheckerConfig>) {
+        self.code = config.map(super::code::CodeRunner::from_config);
+    }
+
+    /// The armed code checker, if the gateway booted with one.
+    #[must_use]
+    pub(crate) fn code_checker(&self) -> Option<&super::code::CodeRunner> {
+        self.code.as_ref()
     }
 
     /// The shared evaluator base, for adapters that need the pooled

@@ -996,6 +996,78 @@ async fn e2e__schema_violation_is_repaired_once_with_the_detail_quoted() {
     assert!(snapshot[0].stats.repair_gained >= 0.99);
 }
 
+/// 3b. Code checker: the first answer fences Python that crashes, the
+/// repair round quotes the traceback tail, the second answer runs
+/// clean. Where the host has no python3 the check abstains and the
+/// first attempt stands - asserted, not skipped.
+#[tokio::test]
+async fn e2e__code_checker__a_crashing_block_is_repaired_once_with_the_tail_quoted() {
+    let python3 = std::process::Command::new("python3")
+        .arg("-I")
+        .arg("-B")
+        .arg("-c")
+        .arg("pass")
+        .output()
+        .is_ok_and(|probe| probe.status.success());
+    let remote = spawn_scripted(vec![
+        Reply::completion("Here it is:\n```python\nraise ValueError('the units are wrong')\n```"),
+        Reply::completion("Fixed:\n```python\nprint(42)\n```"),
+    ]);
+    let mut cfg = auto_config();
+    cfg.code_checker = Some(blazar_core::CodeCheckerConfig::default());
+    let cfg = with_remote(cfg, "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(&ts.base, &plain_request("Write a Python one-liner."), &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    if python3 {
+        assert_eq!(remote.calls(), 2, "one attempt plus one targeted repair");
+        assert_eq!(outcome.content(), "Fixed:\n```python\nprint(42)\n```");
+        let repair_turn = last_user_message(&remote.request(1));
+        assert!(
+            repair_turn.contains("python block 1"),
+            "the repair request quotes the failing block: {repair_turn}"
+        );
+        assert!(
+            repair_turn.contains("the units are wrong"),
+            "the repair request quotes the traceback tail: {repair_turn}"
+        );
+        for expected in [
+            "mode=auto",
+            "route=direct>repair",
+            "route_reason=trusted_check",
+            "checks=contract,code",
+            "calls=2",
+            "stage=repair",
+            "selection=repair",
+            "stop=repaired",
+        ] {
+            assert!(
+                outcome.receipt.contains(expected),
+                "receipt must contain {expected}: {}",
+                outcome.receipt
+            );
+        }
+        let snapshot = ts
+            .state
+            .adaptive_runtime
+            .snapshot()
+            .expect("statistics are readable");
+        let pair = snapshot
+            .iter()
+            .find(|pair| pair.model == "far:m1" && pair.task_family == "code")
+            .expect("the code-checker family records its own pair");
+        assert!((pair.stats.repairs - 1.0).abs() < 1e-9);
+    } else {
+        assert_eq!(remote.calls(), 1, "an abstained check never repairs");
+        assert!(
+            outcome.receipt.contains("route=direct"),
+            "no repair without a verdict: {}",
+            outcome.receipt
+        );
+    }
+}
+
 /// 4. Schema request, the repair fails, the parallel resample: a
 /// passing sample wins.
 #[tokio::test]

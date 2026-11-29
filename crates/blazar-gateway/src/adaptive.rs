@@ -22,6 +22,7 @@ use blazar_core::AdaptiveMode;
 pub mod budget;
 pub mod capabilities;
 pub mod checks;
+pub mod code;
 pub mod controller;
 pub mod cost;
 pub mod decompose;
@@ -471,6 +472,7 @@ pub(crate) async fn execute_chat(
             openai_body,
             context.budget_ceilings,
             false,
+            state.adaptive_runtime.code_checker().is_some(),
             router::headroom::snapshot(state, &engine.name),
         );
         let framing = crate::mcp::AdaptiveFraming {

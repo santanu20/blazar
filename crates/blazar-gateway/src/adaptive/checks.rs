@@ -20,6 +20,9 @@ pub enum Check {
     Contract,
     /// The configured verifier endpoint passed the answer.
     Verifier,
+    /// The fenced Python code an answer carries ran clean in the
+    /// isolated child process.
+    Code,
 }
 
 impl Check {
@@ -30,6 +33,7 @@ impl Check {
             Self::Schema => "schema",
             Self::Contract => "contract",
             Self::Verifier => "verifier",
+            Self::Code => "code",
         }
     }
 }

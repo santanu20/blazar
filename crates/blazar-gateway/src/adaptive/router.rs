@@ -262,6 +262,9 @@ pub struct RouteContext<'a> {
     pub first_attempt: FirstAttempt,
     /// A verifier endpoint is configured, so its verdict is a trusted check.
     pub verifier_configured: bool,
+    /// The code-execution checker is armed, so a fenced-block failure
+    /// is a trusted check.
+    pub code_checker_armed: bool,
     /// A process-reward model with a calibration pin is configured, so
     /// search has a value signal.
     pub prm_calibrated: bool,
@@ -399,7 +402,7 @@ fn decomposition(
 /// Rules 3 to 5, after the optional decomposition.
 fn escalation(ctx: &RouteContext, reasons: &mut Vec<&'static str>) -> Vec<Stage> {
     let mut ladder = vec![Stage::Direct];
-    if ctx.features.schema_requested() || ctx.verifier_configured {
+    if ctx.features.schema_requested() || ctx.verifier_configured || ctx.code_checker_armed {
         reasons.push(reason::TRUSTED_CHECK);
         if ctx.server.repair {
             ladder.push(Stage::Repair);
@@ -563,6 +566,7 @@ mod tests {
             learned: None,
             first_attempt: FirstAttempt::Pending,
             verifier_configured: false,
+            code_checker_armed: false,
             prm_calibrated: false,
         }
     }
@@ -607,6 +611,7 @@ mod tests {
         let ctx = RouteContext {
             mode: AdaptiveMode::Deep,
             verifier_configured: true,
+            code_checker_armed: false,
             ..context(&f)
         };
         assert_eq!(plan(&ctx).ladder, [Stage::Direct]);
@@ -1008,6 +1013,7 @@ mod tests {
             let ctx = RouteContext {
                 mode: AdaptiveMode::Auto,
                 verifier_configured: true,
+                code_checker_armed: false,
                 ..context(features)
             };
             assert_eq!(
@@ -1018,10 +1024,26 @@ mod tests {
             );
             assert_eq!(reasons_of(&ctx), [reason::TRUSTED_CHECK]);
         }
+        // The armed code checker is a trusted check too: an answer
+        // whose fenced code crashes owes a repair round like a schema
+        // violation does.
+        let plain = ask("What is 2 + 2?");
+        let code_checker_only = RouteContext {
+            mode: AdaptiveMode::Auto,
+            verifier_configured: false,
+            code_checker_armed: true,
+            ..context(&plain)
+        };
+        assert_eq!(
+            plan(&code_checker_only).ladder,
+            [Stage::Direct, Stage::Repair, Stage::Parallel]
+        );
+        assert_eq!(reasons_of(&code_checker_only), [reason::TRUSTED_CHECK]);
         // The schema alone is a trusted check too.
         let schema_only = RouteContext {
             mode: AdaptiveMode::Auto,
             verifier_configured: false,
+            code_checker_armed: false,
             ..context(&schema)
         };
         assert_eq!(
@@ -1034,6 +1056,7 @@ mod tests {
         let deep = RouteContext {
             mode: AdaptiveMode::Deep,
             verifier_configured: false,
+            code_checker_armed: false,
             ..context(&schema)
         };
         assert_eq!(
@@ -1289,6 +1312,7 @@ mod tests {
                 },
                 prm_calibrated: prm,
                 verifier_configured: verifier,
+                code_checker_armed: false,
                 learned,
                 ..context(&f)
             };
@@ -1635,6 +1659,7 @@ mod tests {
                                 server: server.clone(),
                                 first_attempt,
                                 verifier_configured: verifier,
+                                code_checker_armed: false,
                                 prm_calibrated: prm,
                                 ..context(features)
                             };
