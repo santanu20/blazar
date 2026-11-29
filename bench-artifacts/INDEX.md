@@ -65,3 +65,4 @@
 | 20261129-prm-manifest | 20261129 | adaptive,prm,calibration,security,llamacpp | 3 | tree (prm-manifest commit) |
 | 20261129-cost-correlation | 20261129 | adaptive,observability,cancellation,llamacpp | 2 | tree (cost-correlation amendment) |
 | 20261129-suspend-hardening | 20261129 | reliability,heartbeat,suspend,session-bank,observability,llamacpp | 2 | tree (suspend-hardening commit) |
+| 20261129-prm-live-search | 20261129 | adaptive,prm,search,calibration,verifier,llamacpp | 2 | tree (prm-live-search commit) |

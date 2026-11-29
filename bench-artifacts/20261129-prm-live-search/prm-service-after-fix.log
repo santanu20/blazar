@@ -1,0 +1,3 @@
+[2026-11-29T20:14:15] manifest_bound path=/tmp/opencode/prm-live/prm-calibration-manifest.json calibration_id=sha256-23df31011936 battery_sha256=86774df7beb04743 rubric_version=2
+[2026-11-29T20:14:16] serving host=127.0.0.1 port=11598 judge_model=qwen3-0.6b:q4_0 calibration_id=sha256-23df31011936 manifest_verified=True max_concurrency=8
+[2026-11-29T20:14:29] reward verdict=scored score=1.000 elapsed_ms=2878 task_head=A printing factory produces exactly 583471 pages

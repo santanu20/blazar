@@ -1,0 +1,13 @@
+HTTP/1.1 200 OK
+server: llama.cpp
+access-control-allow-origin: 
+content-type: application/json; charset=utf-8
+x-blazar-adaptive-result: mode=deep route=direct>repair>parallel>search route_reason=trusted_check,search budget_source=headroom checks=contract,verifier calls=4 parallel=1 stage=search selection=first_attempt agreement=2/3 gain=n/a stop=search_aborted elapsed_ms=8872 stages=direct:1264,repair:364,parallel:1353,search:5891
+x-blazar-adaptive-search: algorithm=prefix_puct value_source=configured_http_prm prior_source=generator_proposal_heuristic verified=false nodes=3 expansions=1 depth=1 estimated_state_tokens=77 duplicate_states=1 prm_evaluated_nodes=0 prm_calibrated_nodes=0 prm_calls=3 parallel=1 corroborated=0 agreement_values=0 best_value=0.000 uncertainty=1.000 stop=search_aborted
+x-blazar-request-id: req_18ec8ac3787c66ec_2
+vary: origin
+access-control-expose-headers: x-blazar-trace-id
+x-blazar-trace-id: plm-1a227c185f1-3
+transfer-encoding: chunked
+date: Sun, 29 Nov 2026 14:42:12 GMT
+
