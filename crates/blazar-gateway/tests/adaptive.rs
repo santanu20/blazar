@@ -3273,6 +3273,103 @@ async fn e2e__admission_sizes_the_burst_to_the_live_lane_and_names_the_verdict()
     );
 }
 
+/// 21a. The ladder exhausted and still failing hands the ask to the
+/// warm sibling the operator named: one call, its own stage in the
+/// ledger, and the pair's own learned share carries the outcome. A
+/// sibling that is not warm is named in the receipt and the ladder
+/// stands as it ran.
+#[tokio::test]
+async fn e2e__escalation_hands_a_failed_ask_to_the_warm_sibling() {
+    let mut cfg = auto_config();
+    cfg.adaptive.escalate_to = Some("m2".into());
+    cfg.adaptive.repair = false;
+    cfg.adaptive.parallel = false;
+    let ts = start_env(cfg, &[("STUB_FAIL_UNLESS_MODEL", "m2")]).await;
+    ts.state.sup.ensure("m2").await.unwrap();
+    let request = json!({
+        "model": "m1",
+        "stream": false,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "city", "schema": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }}
+        },
+        "messages": [{"role": "user", "content": "{\"city\": \"Paris\"}"}],
+    });
+    let outcome = chat(&ts.base, &request, &[]).await;
+    let pairs = stats_pairs(&ts.base).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK, "{}", outcome.body);
+    assert!(
+        outcome.receipt.contains("route=direct>escalate"),
+        "receipt must show the escalation: {}",
+        outcome.receipt
+    );
+    for expected in [
+        "selection=escalated",
+        "stop=escalated",
+        "accepted=yes",
+        "calls=2",
+        "stage=escalate",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+    let pair = pairs
+        .iter()
+        .find(|pair| pair["model"] == "m1" && pair["task_family"] == "schema")
+        .expect("the escalated run is filed under its own pair");
+    assert_eq!(pair["escalate_runs"], json!(1), "{pair}");
+    assert_eq!(pair["escalate_gain"], json!(1.0), "{pair}");
+}
+
+#[tokio::test]
+async fn e2e__a_cold_sibling_is_named_and_the_ladder_stands() {
+    let mut cfg = auto_config();
+    cfg.adaptive.escalate_to = Some("m2".into());
+    cfg.adaptive.repair = false;
+    cfg.adaptive.parallel = false;
+    let ts = start_env(cfg, &[("STUB_FAIL_UNLESS_MODEL", "m2")]).await;
+    let request = json!({
+        "model": "m1",
+        "stream": false,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "city", "schema": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }}
+        },
+        "messages": [{"role": "user", "content": "Name one city."}],
+    });
+    let outcome = chat(&ts.base, &request, &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK, "{}", outcome.body);
+    assert!(
+        outcome.receipt.contains("escalate_target_cold"),
+        "receipt must name the cold sibling: {}",
+        outcome.receipt
+    );
+    assert!(
+        !outcome.receipt.contains("route=direct>escalate"),
+        "no escalation fired: {}",
+        outcome.receipt
+    );
+    assert!(outcome.receipt.contains("calls=1"), "{}", outcome.receipt);
+    assert!(
+        outcome.receipt.contains("accepted=no"),
+        "{}",
+        outcome.receipt
+    );
+}
+
 /// 22. Learned gating end to end (v3 §2): a pair whose every request
 /// passes on the first attempt never runs its vote, so the vote has no
 /// record of its own and stays in the ladder - however many requests

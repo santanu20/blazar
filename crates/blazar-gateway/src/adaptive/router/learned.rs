@@ -74,6 +74,9 @@ pub struct LearnedGate {
     /// What the pair's thinking re-asks bought, read apart for the same
     /// reason.
     pub think: Share,
+    /// What the pair's terminal escalations to a warm sibling model
+    /// bought, read apart for the same reason.
+    pub escalate: Share,
     /// What the pair's search runs bought.
     pub search: Share,
     /// What the pair's decompositions bought, per mode.

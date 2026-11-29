@@ -1811,6 +1811,8 @@ fn record_adaptive_outcome(
             rescued,
             parallel_gained: false,
             think_used: false,
+            escalate_used: false,
+            escalate_gained: false,
             think_gained: false,
             decompose_used: false,
             decompose_agent: false,

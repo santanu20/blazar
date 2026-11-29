@@ -3794,7 +3794,7 @@ pub enum SearchPolicy {
 /// router. They bound what one request may spend; a request still runs
 /// the stages only when it opted in (its header, an explicit `mode`,
 /// or the local-lane default an unset `mode` resolves to).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 // One switch per stage is the product surface, not an accident to pack
 // into a bitfield.
@@ -3824,6 +3824,11 @@ pub struct AdaptiveConfig {
     pub decompose_mode: DecomposeMode,
     /// When the tree search may join the ladder.
     pub reasoning_search: SearchPolicy,
+    /// Model to hand a checker-failing ask to, once, when that model's
+    /// lane is already warm. A cold target is skipped (spawning it
+    /// mid-request would cost more than the ask); `blazar warm` arms the
+    /// ladder. `None` leaves the ladder as it is.
+    pub escalate_to: Option<String>,
 }
 
 impl Default for AdaptiveConfig {
@@ -3840,6 +3845,7 @@ impl Default for AdaptiveConfig {
             decompose: true,
             decompose_mode: DecomposeMode::Auto,
             reasoning_search: SearchPolicy::Auto,
+            escalate_to: None,
         }
     }
 }
@@ -10752,6 +10758,7 @@ rpc_servers = "127.0.0.1:51001,127.0.0.1:51002"
                 decompose: true,
                 decompose_mode: DecomposeMode::Agent,
                 reasoning_search: SearchPolicy::On,
+                escalate_to: None,
             },
             ..Config::default()
         };

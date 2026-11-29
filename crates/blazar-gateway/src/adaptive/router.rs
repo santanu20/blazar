@@ -40,7 +40,7 @@ use learned::LearnedGate;
 /// drawn from, echoed verbatim in the receipt's `route_reason=`.
 pub mod reason {
     /// Every reason, for receipts and for tests that check membership.
-    pub const ALL: [&str; 25] = [
+    pub const ALL: [&str; 28] = [
         MODE_OFF,
         CALLER_TOOLS,
         MULTI_COMPLETION,
@@ -64,6 +64,9 @@ pub mod reason {
         SEARCH,
         LEARNED_NO_GAIN,
         LEARNED_THINK_NO_GAIN,
+        ESCALATE_TARGET_COLD,
+        ESCALATE_TARGET_SATURATED,
+        ESCALATE_NO_GAIN,
         REASONING_CUT_ENGINE,
         REASONING_CUT_ABORT,
     ];
@@ -122,6 +125,14 @@ pub mod reason {
     /// The pair's thinking re-asks measured no gain, so the thinking
     /// stage is skipped.
     pub const LEARNED_THINK_NO_GAIN: &str = "learned_think_no_gain";
+    /// The escalation target's lane is not warm, so the ask stays on
+    /// this model's own ladder.
+    pub const ESCALATE_TARGET_COLD: &str = "escalate_target_cold";
+    /// The escalation target's lane is busy with its own work.
+    pub const ESCALATE_TARGET_SATURATED: &str = "escalate_target_saturated";
+    /// The pair's escalation runs measured no gain, so the ask stays on
+    /// this model's own ladder.
+    pub const ESCALATE_NO_GAIN: &str = "escalate_no_gain";
     /// A streamed first attempt's reasoning outran the pair's learned
     /// budget; the engine ended it and answered in the same stream.
     pub const REASONING_CUT_ENGINE: &str = "reasoning_cut_engine";
@@ -230,7 +241,7 @@ pub struct ModelCapabilities {
 }
 
 /// Everything the router needs for one request.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RouteContext<'a> {
     /// The request's mode: its header's, else the server switch.
     pub mode: AdaptiveMode,
@@ -713,7 +724,7 @@ mod tests {
                 usable_context_tokens: None,
                 ..ctx.capabilities
             },
-            ..ctx
+            ..ctx.clone()
         };
         assert_eq!(plan(&unknown).ladder, [Stage::Direct]);
     }
@@ -841,7 +852,7 @@ mod tests {
                 max_parallel: 2,
                 deadline_ms: 60_000,
             }),
-            ..ctx
+            ..ctx.clone()
         };
         assert_eq!(
             plan(&tight).ladder,
@@ -898,7 +909,7 @@ mod tests {
         // A model without tools loses nothing when the budget covers.
         let covered_plain = RouteContext {
             capabilities: without_tools.capabilities,
-            ..ctx
+            ..ctx.clone()
         };
         assert_eq!(
             reasons_of(&covered_plain),
@@ -1046,7 +1057,7 @@ mod tests {
                 can_think: false,
                 ..failed.capabilities
             },
-            ..failed
+            ..failed.clone()
         };
         assert_eq!(
             plan(&cannot_think).ladder,
@@ -1065,7 +1076,7 @@ mod tests {
                 think: false,
                 ..AdaptiveConfig::default()
             },
-            ..failed
+            ..failed.clone()
         };
         assert_eq!(
             reasons_of(&think_off),
@@ -1139,7 +1150,7 @@ mod tests {
                 repair: false,
                 ..AdaptiveConfig::default()
             },
-            ..failed
+            ..failed.clone()
         };
         assert_eq!(plan(&repair_off).ladder, [Stage::Direct]);
         assert_eq!(
@@ -1153,7 +1164,7 @@ mod tests {
         // `deep` gets the repair round ahead of its consensus vote.
         let deep = RouteContext {
             mode: AdaptiveMode::Deep,
-            ..failed
+            ..failed.clone()
         };
         assert_eq!(
             plan(&deep).ladder,
@@ -1217,7 +1228,7 @@ mod tests {
                 can_think: false,
                 ..ctx.capabilities
             },
-            ..ctx
+            ..ctx.clone()
         };
         assert_eq!(plan(&cannot_think).ladder, [Stage::Direct, Stage::Parallel]);
         assert_eq!(
@@ -1235,7 +1246,7 @@ mod tests {
                 think: false,
                 ..AdaptiveConfig::default()
             },
-            ..ctx
+            ..ctx.clone()
         };
         assert_eq!(
             reasons_of(&think_off),
@@ -1252,7 +1263,7 @@ mod tests {
                 parallel: false,
                 ..AdaptiveConfig::default()
             },
-            ..ctx
+            ..ctx.clone()
         };
         assert_eq!(plan(&no_parallel).ladder, [Stage::Direct, Stage::Think]);
     }
@@ -1441,7 +1452,7 @@ mod tests {
                 think: fruitless,
                 ..LearnedGate::default()
             }),
-            ..failed
+            ..failed.clone()
         };
         let gated = plan(&no_gain);
         assert_eq!(gated.ladder, [Stage::Direct, Stage::Repair]);
@@ -1464,7 +1475,7 @@ mod tests {
                 think: fruitless,
                 ..LearnedGate::default()
             }),
-            ..failed
+            ..failed.clone()
         };
         let think_cut = plan(&think_only);
         assert_eq!(
@@ -1503,7 +1514,7 @@ mod tests {
                 },
                 ..LearnedGate::default()
             }),
-            ..failed
+            ..failed.clone()
         };
         let kept = plan(&strong);
         assert_eq!(
@@ -1535,7 +1546,7 @@ mod tests {
                 },
                 ..LearnedGate::default()
             }),
-            ..failed
+            ..failed.clone()
         };
         let scaled = plan(&some_gain);
         assert_eq!(
@@ -1562,7 +1573,7 @@ mod tests {
                     parallel: cold_read,
                     ..LearnedGate::default()
                 }),
-                ..failed
+                ..failed.clone()
             };
             let cold_plan = plan(&cold);
             assert_eq!(cold_plan.budget_source, budget::source::STATIC);
@@ -1604,7 +1615,7 @@ mod tests {
                         for (verifier, prm) in [(false, false), (true, false), (false, true)] {
                             let ctx = RouteContext {
                                 mode,
-                                server,
+                                server: server.clone(),
                                 first_attempt,
                                 verifier_configured: verifier,
                                 prm_calibrated: prm,

@@ -29,7 +29,7 @@ use super::checks::{self, Check, SchemaRequest, Verdict};
 use super::cost::{RoundTally, RunCost, Tokens};
 use super::router::features;
 use super::router::headroom::{self, Admission, Headroom};
-use super::router::learned::LearnedGate;
+use super::router::learned::{LearnedGate, explores, measured_fruitless};
 use super::router::{
     self, Decomposition, FirstAttempt, ModelCapabilities, RouteContext, RoutePlan, Stage,
 };
@@ -65,6 +65,8 @@ pub(crate) enum Stop {
     Consensus,
     /// The thinking re-ask settled the answer.
     Think,
+    /// The escalation to the warm sibling model settled the answer.
+    Escalated,
     /// The vote split without a strict plurality.
     NoConsensus,
     /// The resample ran and nothing passed; the consensus fallback
@@ -99,6 +101,7 @@ impl Stop {
             Self::Resampled => "resampled",
             Self::Consensus => "consensus",
             Self::Think => "think",
+            Self::Escalated => "escalated",
             Self::NoConsensus => "no_consensus",
             Self::NoCandidate => "no_candidate_passed",
             Self::NoTrustedCheck => "no_trusted_check",
@@ -125,6 +128,8 @@ enum Selection {
     Consensus,
     /// The answer that came back from the thinking re-ask.
     Think,
+    /// The answer the warm sibling model produced.
+    Escalated,
     /// The answer a decomposition stage produced (`map_reduce` or `agent`).
     Decompose(&'static str),
     Search,
@@ -150,6 +155,7 @@ impl Selection {
             Self::Sample(index) => format!("sample_{index}"),
             Self::Consensus => "consensus".into(),
             Self::Think => "think".into(),
+            Self::Escalated => "escalated".into(),
             Self::Decompose(mode) => (*mode).into(),
             Self::Search => "search".into(),
         }
@@ -167,6 +173,8 @@ pub(crate) enum Move {
     Samples { count: u32 },
     /// The search stage.
     Search,
+    /// One terminal escalation to the warm sibling model.
+    Escalate,
     /// The run is settled or cannot continue.
     Finish(Stop),
 }
@@ -205,6 +213,8 @@ pub(crate) struct TurnState {
     /// stage was about to spend. No optional stage runs after that;
     /// a repair round still may, it only rewrites what was asked.
     pub(crate) refused: bool,
+    /// The terminal escalation was already decided - fired or skipped.
+    pub(crate) escalated: bool,
     /// Wall clock left, in milliseconds. Zero means the deadline hit.
     pub(crate) remaining_ms: u64,
 }
@@ -222,6 +232,7 @@ impl TurnState {
             referee: false,
             contested: false,
             refused: false,
+            escalated: false,
             remaining_ms: u64::MAX,
         }
     }
@@ -377,6 +388,13 @@ pub(crate) fn next_move(plan: &RoutePlan, state: &TurnState) -> Move {
     // not settle it either (a `deep` consensus vote settles its request
     // inside its own stage unless a drawn search takes over a vote that
     // settled nothing).
+    // The ladder is exhausted and the ask is still failing: one
+    // escalation to the warm sibling the operator named. Decided
+    // here so `next_move` stays pure; the run loop fires it or
+    // skips it with its reason, and both mark the decision made.
+    if state.failing && !state.escalated && !state.refused {
+        return Move::Escalate;
+    }
     Move::Finish(if !state.failing {
         Stop::FirstPass
     } else if state.trusted_check {
@@ -852,7 +870,7 @@ fn pending_context<'a>(
 ) -> RouteContext<'a> {
     RouteContext {
         mode: AdaptiveMode::from(mode),
-        server: config.adaptive,
+        server: config.adaptive.clone(),
         header: ceilings,
         features,
         capabilities,
@@ -1176,6 +1194,7 @@ pub(crate) async fn run(
                         false,
                         RunCost::of(&tally, false),
                         receipt.spend(&tally),
+                        false,
                     );
                     return Err(super::error(
                         axum::http::StatusCode::BAD_GATEWAY,
@@ -1203,6 +1222,7 @@ pub(crate) async fn run(
                     false,
                     RunCost::of(&tally, false),
                     receipt.spend(&tally),
+                    false,
                 );
                 return Err(*response);
             }
@@ -1225,6 +1245,7 @@ pub(crate) async fn run(
                     false,
                     RunCost::of(&tally, false),
                     receipt.spend(&tally),
+                    false,
                 );
                 return Err(super::error(
                     axum::http::StatusCode::GATEWAY_TIMEOUT,
@@ -1255,6 +1276,7 @@ pub(crate) async fn run(
                     false,
                     RunCost::of(&tally, false),
                     receipt.spend(&tally),
+                    false,
                 );
                 return Err(response);
             }
@@ -1277,6 +1299,7 @@ pub(crate) async fn run(
                     false,
                     RunCost::of(&tally, false),
                     receipt.spend(&tally),
+                    false,
                 );
                 return Err(super::error(
                     axum::http::StatusCode::GATEWAY_TIMEOUT,
@@ -1328,6 +1351,7 @@ pub(crate) async fn run(
             false,
             RunCost::of(&tally, false),
             receipt.spend(&tally),
+            false,
         );
         return Ok(RunOutcome {
             response: first,
@@ -1382,6 +1406,7 @@ pub(crate) async fn run(
             decompose,
             calls,
             0,
+            false,
         );
     }
     if !samples[0].response.status.is_success() {
@@ -1409,6 +1434,7 @@ pub(crate) async fn run(
             decompose,
             calls,
             0,
+            false,
         );
     }
 
@@ -1453,6 +1479,7 @@ pub(crate) async fn run(
             decompose,
             calls,
             0,
+            false,
         );
     }
 
@@ -1470,6 +1497,11 @@ pub(crate) async fn run(
     // Set once an optional stage found the lane red; every optional
     // stage behind it steps aside without another reading.
     let mut refused = false;
+    // The terminal escalation is decided once: `escalated` marks the
+    // decision made (fired or skipped), `escalate_used` that a round
+    // was actually issued on the sibling lane.
+    let mut escalated = false;
+    let mut escalate_used = false;
     // Live receipt 2026-11-28: a reasoning prompt was answered `03:47`
     // (the right time is 03:45) at the first attempt and went out as
     // `stop=first_pass` - nothing could vouch for it, so nothing voted.
@@ -1491,6 +1523,7 @@ pub(crate) async fn run(
         turn.referee = referee_due && samples.first().is_some_and(|sample| sample.key.is_some());
         turn.contested = contested;
         turn.refused = refused;
+        turn.escalated = escalated;
         turn.remaining_ms = remaining_ms(deadline);
         match next_move(&plan, &turn) {
             Move::Repair => {
@@ -1955,6 +1988,7 @@ pub(crate) async fn run(
                         // one two independent branches reached.
                         RunCost::of(&tally, true),
                         receipt.spend(&tally),
+                        false,
                     );
                     return Ok(settle_with_answer(
                         state,
@@ -1973,6 +2007,98 @@ pub(crate) async fn run(
                     ));
                 }
                 break;
+            }
+            Move::Escalate => {
+                // The ladder is exhausted and the ask still fails. One
+                // hand-off to the warm sibling the operator named; the
+                // run loop owns the live checks (warm lane, saturation,
+                // budget, deadline, the pair's own gate) so `next_move`
+                // stays pure. Firing and skipping both mark the decision
+                // made. A request pinned off never reaches this code.
+                let Some(target_name) = config.adaptive.escalate_to.as_deref() else {
+                    escalated = true;
+                    continue;
+                };
+                let Some(target) = state
+                    .sup
+                    .live_http_endpoints()
+                    .into_iter()
+                    .find(|engine| engine.name == target_name)
+                else {
+                    escalated = true;
+                    receipt
+                        .route_reason
+                        .push(router::reason::ESCALATE_TARGET_COLD);
+                    continue;
+                };
+                if state.sup.slot_headroom(&target.name) == 0 {
+                    escalated = true;
+                    receipt
+                        .route_reason
+                        .push(router::reason::ESCALATE_TARGET_SATURATED);
+                    continue;
+                }
+                if calls + 1 > plan.budget.max_calls || Instant::now() >= deadline {
+                    escalated = true;
+                    continue;
+                }
+                if let Some(gate) = learned
+                    && !explores(gate.samples)
+                    && measured_fruitless(gate.escalate)
+                {
+                    escalated = true;
+                    receipt.route_reason.push(router::reason::ESCALATE_NO_GAIN);
+                    continue;
+                }
+                // Fire: one call on the sibling lane, tallied into the
+                // same ledger as every other round of this request.
+                escalated = true;
+                escalate_used = true;
+                receipt.open_stage("escalate", &tally);
+                receipt.route.push("escalate");
+                receipt.stage = "escalate";
+                // The call is spent when it is issued, like every burst.
+                calls = calls.saturating_add(1);
+                receipt.calls = calls;
+                let mut escalate_request = request.clone();
+                escalate_request["model"] = Value::String(target.name.clone());
+                // A fresh JSON round on a different lane: the child needs
+                // the content type, while the caller's own headers are
+                // not this round's to replay. Child auth is stamped from
+                // the target engine's own secret.
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("application/json"),
+                );
+                let escalation_lane =
+                    super::transport::LocalRounds::new(state, &target, &headers, None);
+                let escalation = CountedRounds {
+                    lane: &escalation_lane,
+                    tally: &tally,
+                };
+                if let Ok(response) = escalation.round(&escalate_request).await {
+                    push_sample(
+                        state,
+                        &request_ctx,
+                        schema_request,
+                        verifier.as_ref(),
+                        &task,
+                        response,
+                        &mut usage_total,
+                        &mut samples,
+                        0,
+                    )
+                    .await;
+                    if let Some(index) = samples.len().checked_sub(1)
+                        && samples[index].checks_passed
+                    {
+                        winner = index;
+                        stop = Stop::Escalated;
+                        selection = Selection::Escalated;
+                        break;
+                    }
+                }
             }
             Move::Finish(reason) => {
                 stop = reason;
@@ -2003,6 +2129,7 @@ pub(crate) async fn run(
         decompose,
         calls,
         extra_samples,
+        escalate_used,
     )
 }
 
@@ -2061,6 +2188,7 @@ fn record_terminal(
     search_gained: bool,
     cost: RunCost,
     spend: super::cost::StageSpendLedger,
+    escalate_used: bool,
 ) {
     let first_pass = stop == Stop::FirstPass;
     let agreement = match stop {
@@ -2089,6 +2217,8 @@ fn record_terminal(
             parallel_gained: samples_issued > 0 && parallel_gained_by(stop, selection),
             think_used,
             think_gained: think_gained_by(selection),
+            escalate_used,
+            escalate_gained: selection == Selection::Escalated,
             decompose_used: decompose != DecomposeRun::Absent,
             decompose_agent: matches!(
                 decompose,
@@ -2128,7 +2258,7 @@ fn first_attempt_reasoning(samples: &[Sample], stop: Stop) -> Option<u32> {
 /// rescued the request when the repair was accepted, or when the
 /// sampling stage's own candidate replaced the first answer.
 fn rescued_by(stop: Stop, repair_gained: bool, selection: Selection) -> bool {
-    repair_gained || parallel_gained_by(stop, selection)
+    repair_gained || parallel_gained_by(stop, selection) || selection == Selection::Escalated
 }
 
 /// Whether the sampling stage's own candidate is the caller's answer: a
@@ -2174,6 +2304,7 @@ fn settle_and_record(
     mut decompose: DecomposeRun,
     calls: u32,
     extra_samples: u32,
+    escalate_used: bool,
 ) -> Result<RunOutcome, axum::response::Response> {
     // The decomposition's answer passed every check and settled the run,
     // on its own or by a 2/2 agreement: it is the caller's answer.
@@ -2216,6 +2347,7 @@ fn settle_and_record(
         selection == Selection::Search,
         RunCost::of(tally, accepted),
         receipt.spend(tally),
+        escalate_used,
     );
     if settled.response.status.is_success() && answer_is_blank(&settled.body) {
         return Err(blank_answer_error(settled, stop, selection));
@@ -3007,6 +3139,7 @@ pub(crate) mod tests {
             referee: false,
             contested: false,
             refused: false,
+            escalated: false,
             remaining_ms: 60_000,
         }
     }
@@ -3023,6 +3156,7 @@ pub(crate) mod tests {
             referee: false,
             contested: false,
             refused: false,
+            escalated: false,
             remaining_ms: 60_000,
         }
     }
@@ -3161,12 +3295,13 @@ pub(crate) mod tests {
             Move::Samples { count: 4 },
             "the vote rescues a failing first answer"
         );
-        // Once the vote ran its burst, the ladder is spent.
+        // Once the vote ran its burst, the ladder is spent - and the
+        // ask escalates once rather than repeating the vote.
         let spent = turn_resampled(false, true, 6);
         assert_eq!(
             next_move(&plan, &spent),
-            Move::Finish(Stop::NoTrustedCheck),
-            "the vote does not repeat"
+            Move::Escalate,
+            "the vote does not repeat - the ask escalates once"
         );
     }
 
@@ -3256,8 +3391,10 @@ pub(crate) mod tests {
             budget_source: super::super::budget::source::STATIC,
             reasons: vec![router::reason::NO_TRUSTED_CHECK],
         };
+        let mut decided = turn(false, true, 1, false);
+        decided.escalated = true;
         assert_eq!(
-            next_move(&auto_plain, &turn(false, true, 1, false)),
+            next_move(&auto_plain, &decided),
             Move::Finish(Stop::NoTrustedCheck)
         );
         // With a trusted check, the same exhaustion is the resample
@@ -3272,10 +3409,9 @@ pub(crate) mod tests {
             budget_source: super::super::budget::source::STATIC,
             reasons: vec![router::reason::TRUSTED_CHECK],
         };
-        assert_eq!(
-            next_move(&plan, &turn_resampled(true, true, 2)),
-            Move::Finish(Stop::NoCandidate)
-        );
+        let mut decided = turn_resampled(true, true, 2);
+        decided.escalated = true;
+        assert_eq!(next_move(&plan, &decided), Move::Finish(Stop::NoCandidate));
         // The consensus vote is terminal inside its own stage: the
         // loop breaks out of it, so an exhausted deep plan never asks
         // `next_move` again (covered end-to-end in tests/adaptive.rs).
@@ -3983,6 +4119,14 @@ pub(crate) mod tests {
         assert!(rescued_by(Stop::Repaired, true, Selection::Repair));
         assert!(rescued_by(Stop::Resampled, false, Selection::Sample(2)));
         assert!(rescued_by(Stop::Consensus, false, Selection::Consensus));
+        assert!(
+            rescued_by(Stop::Escalated, false, Selection::Escalated),
+            "a settled escalation rescued the request"
+        );
+        // The escalation's win is its own: it never credits the sampling
+        // or thinking shares.
+        assert!(!parallel_gained_by(Stop::Escalated, Selection::Escalated));
+        assert!(!think_gained_by(Selection::Escalated));
         // A first answer that stands, a split vote, a search answer, or
         // an outright failure is never a rescue.
         assert!(!rescued_by(Stop::FirstPass, false, Selection::FirstAttempt));
@@ -4040,6 +4184,26 @@ pub(crate) mod tests {
                 "{other:?} is another stage's answer"
             );
         }
+    }
+
+    #[test]
+    fn unit__next_move__a_decided_escalation_finishes_the_ladder() {
+        let plan = consensus_plan(7, 4);
+        let mut spent = turn_resampled(true, true, 6);
+        spent.escalated = true;
+        // The decision is made - fired or skipped - so the ladder ends
+        // where it ended, instead of proposing the escalation again.
+        assert!(matches!(
+            next_move(&plan, &spent),
+            Move::Finish(Stop::NoCandidate)
+        ));
+        assert!(
+            matches!(
+                next_move(&plan, &turn_resampled(true, true, 6)),
+                Move::Escalate
+            ),
+            "the undecided spent turn proposes the escalation once"
+        );
     }
 
     #[test]

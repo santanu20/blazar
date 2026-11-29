@@ -718,12 +718,37 @@ fn stall_body_response() -> axum::response::Response {
 fn stub_knob_text(state: &AppState, req: &ChatRequest) -> String {
     if let Some(pass) = think_pass_reply(req) {
         pass
+    } else if let Some(reply) = fail_unless_model_reply(req) {
+        reply
     } else if env_flag("STUB_EMPTY") {
         String::new()
     } else if env_flag("STUB_SCHEMA_VIOLATION") {
         "not json at all".to_string()
     } else {
         reply_text(state, &req.messages)
+    }
+}
+
+/// `STUB_FAIL_UNLESS_MODEL=<model>` reply: every model other than the
+/// named one answers `not json at all`; the named one answers with the
+/// last user message verbatim, so a schema prompt that carries its own
+/// JSON is answered exactly. Keyed on the request's model, never on a
+/// round index, so warmup rounds and concurrent bursts cannot shift
+/// which reply lands where.
+fn fail_unless_model_reply(req: &ChatRequest) -> Option<String> {
+    let expected = std::env::var("STUB_FAIL_UNLESS_MODEL").ok()?;
+    let asked = req.model.as_deref().unwrap_or_default();
+    if asked == expected {
+        let last_user = req
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .map(|m| content_text(&m.content))
+            .unwrap_or_default();
+        Some(last_user)
+    } else {
+        Some("not json at all".to_string())
     }
 }
 

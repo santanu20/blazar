@@ -66,6 +66,10 @@ pub struct RequestOutcome {
     pub think_used: bool,
     /// The thinking re-ask's own answer settled the run.
     pub think_gained: bool,
+    /// The request escalated to a warm sibling model.
+    pub escalate_used: bool,
+    /// The escalation's own answer settled the run.
+    pub escalate_gained: bool,
     /// The request decomposed its input.
     pub decompose_used: bool,
     /// The decomposition was the agent loop, not map-reduce.
@@ -150,6 +154,12 @@ pub struct FamilyStats {
     /// Share of the thinking runs whose own answer settled the request;
     /// 0 until one runs.
     pub think_gain: f64,
+    /// Requests that escalated to a warm sibling model. A plain total:
+    /// it is the sample count the escalation choice's floor reads.
+    pub escalate_runs: u64,
+    /// Share of the escalations whose own answer settled the request; 0
+    /// until one runs.
+    pub escalate_gain: f64,
     /// Share of requests that decomposed their input.
     pub decompose_used: f64,
     /// Requests the agent loop decomposed. A plain total: it is the
@@ -225,6 +235,8 @@ impl FamilyStats {
                 think_used: flag(outcome.think_used),
                 think_runs: 0,
                 think_gain: 0.0,
+                escalate_runs: 0,
+                escalate_gain: 0.0,
                 decompose_used: flag(outcome.decompose_used),
                 decompose_agent_runs: 0,
                 decompose_agent_gain: 0.0,
@@ -276,6 +288,7 @@ impl FamilyStats {
         self.observe_repair(outcome);
         self.observe_parallel(outcome);
         self.observe_think(outcome);
+        self.observe_escalate(outcome);
         self.observe_reasoning(outcome.reasoning_chars);
         self.observe_cut(outcome);
         self.observe_search(outcome);
@@ -332,6 +345,18 @@ impl FamilyStats {
             &mut self.think_runs,
             &mut self.think_gain,
             outcome.think_gained,
+        );
+    }
+
+    /// Fold one terminal escalation into its count and its gain share.
+    fn observe_escalate(&mut self, outcome: &RequestOutcome) {
+        if !outcome.escalate_used {
+            return;
+        }
+        fold_run(
+            &mut self.escalate_runs,
+            &mut self.escalate_gain,
+            outcome.escalate_gained,
         );
     }
 
@@ -538,6 +563,10 @@ impl AdaptiveStats {
             think: Share {
                 samples: entry.stats.think_runs,
                 gain: entry.stats.think_gain,
+            },
+            escalate: Share {
+                samples: entry.stats.escalate_runs,
+                gain: entry.stats.escalate_gain,
             },
         })
     }
@@ -791,6 +820,8 @@ mod tests {
                 "decompose_map_runs",
                 "decompose_used",
                 "engine_ms",
+                "escalate_gain",
+                "escalate_runs",
                 "extra_calls",
                 "first_pass",
                 "gain",
