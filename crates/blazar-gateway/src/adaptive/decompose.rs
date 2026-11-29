@@ -89,6 +89,8 @@ pub(crate) struct DecomposeOutcome {
     pub(crate) tool_rounds: u32,
     pub(crate) chunk_count: u32,
     /// Whether the answer quoted a line the model was shown in this stage.
+    /// That is provenance: the quoted line appears in the material. It is
+    /// not a finding that the line supports the answer.
     pub(crate) grounded: bool,
 }
 
@@ -524,7 +526,7 @@ const GROUNDED_ANSWER_NOW: &str = "\n\nWrite the reply as exactly two lines:\nAn
 
 const GROUNDED_ANSWER_WHEN_READY: &str = "\n\nWhen you give the final answer, write it as exactly two lines:\nAnswer: <the answer, or unknown>\nEvidence: <one line copied word for word from the material above that supports it>";
 
-const UNVERIFIED_REPLY: &str = "That reply quoted nothing from the material you were shown. Answer again from it and copy the supporting line after Evidence:";
+const UNQUOTED_REPLY: &str = "That reply quoted nothing from the material you were shown. Answer again from it and copy the supporting line after Evidence:";
 
 /// The `limit` chunks most likely to answer `question`, in document order.
 ///
@@ -641,8 +643,9 @@ fn parse_grounded_reply(content: &str) -> GroundedReply {
 }
 
 /// Whether the reply's evidence quotes a passage of the `material` it was
-/// written from.
-fn evidence_is_verified(reply: &GroundedReply, material: &str) -> bool {
+/// written from. A quotation shows where the line came from; whether the
+/// line supports the answer is a judgement this check does not make.
+fn evidence_is_quoted(reply: &GroundedReply, material: &str) -> bool {
     reply
         .evidence
         .as_deref()
@@ -681,7 +684,7 @@ fn answer_only(response: BufferedResponse, reply: &GroundedReply) -> BufferedRes
 }
 /// Run the reduce and check that its reply quotes the notes. A reply that
 /// quotes nothing is asked once more while the budget allows; a retry that
-/// fails leaves the first reply, unverified. The reply comes back reduced
+/// fails leaves the first reply, unquoted. The reply comes back reduced
 /// to its answer, with whether that answer is grounded.
 async fn reduce_with_evidence(
     transport: &dyn ChatRound,
@@ -695,7 +698,7 @@ async fn reduce_with_evidence(
     *calls = calls.saturating_add(1);
     let written = stage_content(&response);
     let mut reply = parse_grounded_reply(&written);
-    let mut grounded = evidence_is_verified(&reply, notes);
+    let mut grounded = evidence_is_quoted(&reply, notes);
     let mut response = answer_only(response, &reply);
     if grounded || *calls >= budget {
         return Ok((response, grounded));
@@ -707,13 +710,13 @@ async fn reduce_with_evidence(
         .and_then(Value::as_array_mut)
     {
         turns.push(json!({"role": "assistant", "content": written}));
-        turns.push(json!({"role": "user", "content": UNVERIFIED_REPLY}));
+        turns.push(json!({"role": "user", "content": UNQUOTED_REPLY}));
     }
     *calls += 1;
     match bounded_round(transport, reduce_request, deadline).await {
         Ok(again) if again.status.is_success() => {
             let again_reply = parse_grounded_reply(&stage_content(&again));
-            grounded = evidence_is_verified(&again_reply, notes);
+            grounded = evidence_is_quoted(&again_reply, notes);
             if again_reply.answer.is_some() || grounded {
                 reply = again_reply;
                 response = answer_only(again, &reply);
@@ -722,13 +725,13 @@ async fn reduce_with_evidence(
         Ok(again) => {
             tracing::warn!(
                 status = %again.status,
-                "the unverified reduce retry was refused; the first reply stands"
+                "the unquoted reduce retry was refused; the first reply stands"
             );
         }
         Err(failure) => {
             tracing::warn!(
                 error = ?failure,
-                "the unverified reduce retry failed; the first reply stands"
+                "the unquoted reduce retry failed; the first reply stands"
             );
         }
     }
@@ -739,12 +742,12 @@ async fn reduce_with_evidence(
 /// passage of `material`.
 fn checked_answer(response: BufferedResponse, material: &str) -> (BufferedResponse, bool) {
     let reply = parse_grounded_reply(&stage_content(&response));
-    let grounded = evidence_is_verified(&reply, material);
+    let grounded = evidence_is_quoted(&reply, material);
     (answer_only(response, &reply), grounded)
 }
 
 /// The reply as the caller's answer, when it quotes a line of `material`.
-fn verified_answer(response: BufferedResponse, material: &str) -> Option<BufferedResponse> {
+fn quoted_answer(response: BufferedResponse, material: &str) -> Option<BufferedResponse> {
     let (answer, grounded) = checked_answer(response, material);
     grounded.then_some(answer)
 }
@@ -1142,7 +1145,7 @@ async fn agent(
                 // reply ends the run only when it quotes a line the tools
                 // returned; otherwise it is replayed with a correction and
                 // the loop asks again inside the same budget.
-                if let Some(answer) = verified_answer(response, &seen) {
+                if let Some(answer) = quoted_answer(response, &seen) {
                     return Ok(DecomposeOutcome {
                         response: Some(answer),
                         calls,
@@ -1154,7 +1157,7 @@ async fn agent(
                     });
                 }
                 replay_assistant(&body, &mut messages);
-                messages.push(json!({"role": "user", "content": UNVERIFIED_REPLY}));
+                messages.push(json!({"role": "user", "content": UNQUOTED_REPLY}));
                 continue;
             }
             // Round one answered without looking: the reply has seen none
@@ -1816,11 +1819,11 @@ mod tests {
             turns[turns.len() - 2]["content"],
             json!("Answer: 03:45\nEvidence: the boat departs at noon")
         );
-        assert_eq!(turns[turns.len() - 1]["content"], json!(UNVERIFIED_REPLY));
+        assert_eq!(turns[turns.len() - 1]["content"], json!(UNQUOTED_REPLY));
     }
 
     #[tokio::test]
-    async fn unit__map_reduce__a_reduce_that_never_quotes_keeps_its_answer_unverified() {
+    async fn unit__map_reduce__a_reduce_that_never_quotes_keeps_its_answer_ungrounded() {
         let request = json!({"messages": [{"role": "user", "content": "para.\n\nQuestion: when does the train arrive?"}]});
         let store = lookup_store("when does the train arrive?");
         let extracts = store.chunks.len();
@@ -1886,6 +1889,6 @@ mod tests {
         assert_eq!(content_of(&outcome), "42");
         let requests = transport.requests();
         let third = requests[2]["messages"].as_array().unwrap();
-        assert_eq!(third.last().unwrap()["content"], json!(UNVERIFIED_REPLY));
+        assert_eq!(third.last().unwrap()["content"], json!(UNQUOTED_REPLY));
     }
 }
