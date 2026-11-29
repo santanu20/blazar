@@ -2610,6 +2610,129 @@ async fn stats_pairs(base: &str) -> Vec<Value> {
     stats["pairs"].as_array().expect("pairs is a list").clone()
 }
 
+/// 20d. A caller that vanishes mid-delivery leaves no orphaned work:
+/// the run finishes server-side, the pair stats record it, and the
+/// very next request is served as if nothing happened. This is the
+/// healthy-path half of the long-stall evidence: a dropped client is
+/// a delivery failure, never a daemon wedge, and every internal round
+/// stays correlatable in the log by its run id.
+#[tokio::test]
+async fn e2e__a_midstream_client_disconnect_is_recorded_and_does_not_wedge_the_gateway() {
+    // The first reply streams a partial answer and then stalls for
+    // three seconds before its connection closes (a cut-off stream);
+    // the reply after it repairs cleanly.
+    let stalling = Reply::stream_of(
+        &[json!({"content": "partial answer"})],
+        None,
+        Some(Duration::from_secs(3)),
+    );
+    let script = vec![stalling, Reply::completion("next answer")];
+    let remote = spawn_scripted(script);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+
+    // A raw socket plays the real client: ask for a stream, read until
+    // the first SSE frame is on the wire, then hang up on the gateway.
+    let addr: SocketAddr = ts
+        .base
+        .trim_start_matches("http://")
+        .parse()
+        .expect("the test gateway binds a loopback host:port");
+    let mut request = plain_request("why is the sky blue?");
+    request["stream"] = json!(true);
+    let body = serde_json::to_string(&request).expect("the request serializes");
+    let ask = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\n\
+         Authorization: Bearer plm_admin\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nx-blazar-adaptive: auto\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    // The raw client runs as blocking work off the async runtime: a
+    // current-thread test runtime cannot serve the very request a
+    // blocked caller is waiting on, so the socket dance is awaited
+    // through `spawn_blocking` and the runtime stays free to answer.
+    let addr_string = addr.to_string();
+    let vanished = tokio::task::spawn_blocking(move || {
+        let result = (|| {
+            let mut caller =
+                TcpStream::connect(addr_string).map_err(|e| format!("connect: {e}"))?;
+            caller
+                .write_all(ask.as_bytes())
+                .map_err(|e| format!("send: {e}"))?;
+            caller
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .map_err(|e| format!("timeout: {e}"))?;
+            let mut seen = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !seen.windows(6).any(|window| window == b"data: ") {
+                match caller.read(&mut byte) {
+                    Ok(1) => seen.push(byte[0]),
+                    Ok(_) => {
+                        return Err(format!(
+                            "the stream ended before its first frame: {}",
+                            String::from_utf8_lossy(&seen)
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(format!(
+                            "reading the first frame failed after {} bytes: {error}",
+                            seen.len()
+                        ));
+                    }
+                }
+            }
+            let seen = seen.len();
+            caller
+                .shutdown(Shutdown::Both)
+                .map_err(|e| format!("shutdown: {e}"))?;
+            Ok(seen)
+        })();
+        result
+    });
+    vanished
+        .await
+        .expect("the raw client task completes")
+        .expect("the raw client saw a stream frame and vanished");
+
+    // The dropped run still terminates server-side: the pair stats
+    // record it once the stalled reply finishes (a bounded wait - a
+    // hang here is exactly the wedge this test exists to catch).
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let pairs = stats_pairs(&ts.base).await;
+        let recorded = pairs
+            .first()
+            .and_then(|pair| pair.get("requests"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if recorded >= 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the dropped request never terminated: {pairs:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // The next request is served exactly as if nothing happened. The
+    // framing is not the contract here - recovery is - so the answer is
+    // asserted on the raw body whichever framing the lane chose.
+    let outcome = stream_auto(&ts.base).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert!(
+        outcome.raw.contains("next answer"),
+        "the follow-up is answered: {}",
+        outcome.raw
+    );
+    assert_eq!(
+        remote.calls(),
+        2,
+        "the dropped attempt and the follow-up are the only child calls"
+    );
+}
+
 /// 20b. A first attempt that reasons past the learned budget and then
 /// stalls is cut: the gateway hangs up on the stream, re-asks with the
 /// reasoning mode off, and appends the answer as the tail long before

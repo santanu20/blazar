@@ -34,6 +34,21 @@ pub(crate) trait ChatRound: Send + Sync {
     async fn round(&self, request: &Value) -> Result<BufferedResponse, axum::response::Response>;
 }
 
+/// Sequence source for adaptive run ids: one counter per process keeps
+/// every run's rounds distinguishable in the daemon log across restarts
+/// (the log's own timestamps carry the restart).
+static RUN_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The correlation id one adaptive run shares across all its rounds.
+/// Internal rounds bypass the HTTP request log (they call the proxy
+/// pipeline directly), so without this line nothing ties a child call to
+/// the run that issued it - the exact evidence gap that left the long
+/// stall autopsy blind. Shaped `ar-N` (adaptive round run).
+fn new_run_id() -> String {
+    let seq = RUN_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("ar-{seq}")
+}
+
 /// Local rounds: Blazar's own proxy pipeline with the adaptive direct
 /// single-flight gate, so every internal call still participates in key
 /// budget reservation, usage sniffing, Sentinel and telemetry. The
@@ -44,6 +59,7 @@ pub(crate) struct LocalRounds<'a> {
     engine: &'a blazar_runtime::EngineRef,
     headers: &'a HeaderMap,
     key: Option<&'a crate::keys::KeyCtx>,
+    run_id: String,
 }
 
 impl<'a> LocalRounds<'a> {
@@ -58,6 +74,7 @@ impl<'a> LocalRounds<'a> {
             engine,
             headers,
             key,
+            run_id: new_run_id(),
         }
     }
 }
@@ -75,6 +92,7 @@ impl ChatRound for LocalRounds<'_> {
         let body = axum::body::Bytes::from(
             serde_json::to_vec(request).expect("a JSON value always serializes"),
         );
+        let began = std::time::Instant::now();
         // Intermediate drafts must not create completion metadata cards;
         // the controller persists one card for the final answer. The
         // round body's pre-parse rides along so per-request model
@@ -98,7 +116,31 @@ impl ChatRound for LocalRounds<'_> {
             None,
         )
         .await;
-        buffer(response).await
+        let buffered = buffer(response).await;
+        // One line per internal round: the run it belongs to, the child
+        // engine it hit, and how it ended. This is the correlation seam
+        // between the adaptive ladder's model calls and the child
+        // servers' own per-request logs.
+        match &buffered {
+            Ok(answer) => tracing::info!(
+                run = %self.run_id,
+                engine = %self.engine.name,
+                status = answer.status.as_u16(),
+                elapsed_ms = began.elapsed().as_millis() as u64,
+                "adaptive_round"
+            ),
+            Err(failure) => {
+                let status = failure.status().as_u16();
+                tracing::info!(
+                    run = %self.run_id,
+                    engine = %self.engine.name,
+                    status,
+                    elapsed_ms = began.elapsed().as_millis() as u64,
+                    "adaptive_round"
+                );
+            }
+        }
+        buffered
     }
 }
 
@@ -112,6 +154,7 @@ pub(crate) struct RemoteRounds<'a> {
     method: &'a axum::http::Method,
     path_query: &'a str,
     headers: &'a HeaderMap,
+    run_id: String,
 }
 
 impl<'a> RemoteRounds<'a> {
@@ -128,6 +171,7 @@ impl<'a> RemoteRounds<'a> {
             method,
             path_query,
             headers,
+            run_id: new_run_id(),
         }
     }
 }
@@ -142,6 +186,7 @@ impl ChatRound for RemoteRounds<'_> {
         // A `Value` is always serializable and the Vec writer never
         // fails; an empty round body would silently fail at the remote.
         let bytes = serde_json::to_vec(request).expect("a JSON value always serializes");
+        let began = std::time::Instant::now();
         let response = crate::remotes::forward_with_health(
             self.state,
             self.model,
@@ -151,6 +196,14 @@ impl ChatRound for RemoteRounds<'_> {
             axum::body::Bytes::from(bytes),
         )
         .await;
+        tracing::info!(
+            run = %self.run_id,
+            remote = %self.model,
+            path = %self.path_query,
+            status = response.status().as_u16(),
+            elapsed_ms = began.elapsed().as_millis() as u64,
+            "adaptive_round"
+        );
         let (parts, body) = response.into_parts();
         let bytes = axum::body::to_bytes(body, MAX_ADAPTIVE_RESPONSE_BYTES)
             .await
