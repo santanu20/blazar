@@ -125,6 +125,10 @@ pub(crate) struct RecoverArm {
     /// The toggle variables the model's chat template reads to turn
     /// thinking off; the retry of a non-answer states them.
     pub(crate) toggles: &'static [&'static str],
+    /// The task family this request's shape files under: the pair the
+    /// tail recovery's record and gate reads key on, derived once from
+    /// the request the same way the controller derives it.
+    pub(crate) family: &'static str,
     /// The reasoning budget in characters this lane learned for the
     /// request's pair; `None` leaves the reasoning watch disarmed.
     pub(crate) reasoning: Option<u32>,
@@ -141,15 +145,14 @@ impl RecoverArm {
     /// a passing first attempt reasons.
     pub(crate) fn reasoning_budget(
         state: &AppState,
-        mode: Mode,
         model: &str,
+        family: &str,
         can_repair: bool,
         can_end_in_place: bool,
     ) -> Option<u32> {
         if !can_repair && !can_end_in_place {
             return None;
         }
-        let family = controller::family_for(mode, controller::CheckFamily::None);
         learned::reasoning_budget(state.adaptive_runtime.gate(model, family))
     }
 
@@ -180,6 +183,9 @@ impl RecoverArm {
             request["reasoning_control"] = Value::Bool(true);
         }
         let can_repair = state.cfg().adaptive.repair && plan.budget.max_calls >= 2;
+        let features = super::router::features::inspect(request);
+        let family =
+            controller::family_for(state, model, mode, controller::CheckFamily::None, &features);
         let arm = RecoverArm {
             state: Arc::clone(state),
             lane: Lane::Local(engine.clone()),
@@ -193,8 +199,9 @@ impl RecoverArm {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             plan,
+            family,
             toggles: capabilities.thinking_toggles,
-            reasoning: Self::reasoning_budget(state, mode, model, can_repair, control.is_some()),
+            reasoning: Self::reasoning_budget(state, model, family, can_repair, control.is_some()),
             control,
         };
         let armed = arm.control.is_some();
@@ -1119,8 +1126,7 @@ fn record_outcome(
     arm.state.adaptive_runtime.record(
         StatsKey {
             model: model.to_string(),
-            task_family: controller::family_for(arm.mode, controller::CheckFamily::None)
-                .to_string(),
+            task_family: arm.family.to_string(),
         },
         RequestOutcome {
             first_pass: !repair_ran,

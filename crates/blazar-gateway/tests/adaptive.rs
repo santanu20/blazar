@@ -2696,7 +2696,7 @@ async fn e2e__streaming_direct_only_files_the_usage_frame_in_the_pair_totals() {
     let pairs = stats_pairs(&ts.base).await;
     let pair = pairs
         .iter()
-        .find(|pair| pair["model"] == "m1" && pair["task_family"] == "plain")
+        .find(|pair| pair["model"] == "m1" && pair["task_family"] == "chat")
         .expect("the streamed request is filed under its pair");
     assert_eq!(pair["requests"], json!(1), "{pair}");
     assert_eq!(pair["calls"], json!(1), "{pair}");
@@ -2874,7 +2874,7 @@ async fn e2e__one_model_under_two_spellings_feeds_one_learned_pair() {
     assert_eq!(pairs.len(), 1, "one model, one pair: {pairs:?}");
     assert_eq!(pairs[0]["model"], json!("m1"));
     assert_eq!(pairs[0]["requests"], json!(2));
-    assert_eq!(pairs[0]["task_family"], json!("plain"));
+    assert_eq!(pairs[0]["task_family"], json!("chat"));
 }
 
 /// The headers of a streaming `auto` request in the reasoning-cut tests.
@@ -3813,7 +3813,7 @@ async fn e2e__mcp_adaptive_stamps_the_budget_receipt_and_legacy_does_not() {
         .expect("statistics are readable");
     assert_eq!(snapshot.len(), 1, "one (model, family) pair: {snapshot:?}");
     assert_eq!(snapshot[0].model, "m1");
-    assert_eq!(snapshot[0].task_family, "plain");
+    assert_eq!(snapshot[0].task_family, "tools");
     assert_eq!(snapshot[0].stats.requests, 1);
     assert!((snapshot[0].stats.first_pass - 1.0).abs() < 1e-12);
 
@@ -4754,7 +4754,7 @@ async fn e2e__anthropic_config_switch_drives_adaptive_budget_and_receipts() {
     assert!(
         snapshot
             .iter()
-            .any(|pair| pair.model == "m1" && pair.task_family == "plain"),
+            .any(|pair| pair.model == "m1" && pair.task_family == "chat"),
         "the anthropic request was recorded: {snapshot:?}"
     );
 }
@@ -4941,7 +4941,8 @@ async fn e2e__cancelled_burst_leaks_no_tasks_and_the_lane_serves_after() {
 /// usable verifier configured, `schema` and `verifier` pairs; without
 /// one, `schema`, `consensus` and `plain`.
 #[tokio::test]
-async fn e2e__stats_task_family_vocabulary_is_schema_verifier_consensus_plain() {
+#[allow(clippy::too_many_lines)]
+async fn e2e__stats_task_family_vocabulary_keys_on_request_shape() {
     // With a usable verifier: a plain request lands under `verifier`
     // (its only trusted check), a schema request under `schema`.
     let verifier = spawn_scripted(vec![Reply::json(
@@ -4994,8 +4995,12 @@ async fn e2e__stats_task_family_vocabulary_is_schema_verifier_consensus_plain() 
         "with a usable verifier: {families:?}"
     );
 
-    // Without a verifier: deep votes land under `consensus`, a
-    // header-driven auto request under `plain`, schema under `schema`.
+    // Without a verifier: deep votes land under `consensus`, an auto
+    // reasoning-shaped ask under `reasoning`, an auto plain chat under
+    // `chat`, and a schema request under `schema`. A tools-carrying
+    // body stays on the legacy lane here (the router never admits
+    // caller tools); the mediated MCP loop files those under `tools`,
+    // pinned by the MCP stamp test.
     let ts = start(deep_config()).await;
     let deep = chat(
         &ts.base,
@@ -5013,6 +5018,16 @@ async fn e2e__stats_task_family_vocabulary_is_schema_verifier_consensus_plain() 
             "model": "m1",
             "stream": false,
             "messages": [{"role": "user", "content": "hello plain"}],
+        }),
+        &[("x-blazar-adaptive", "auto")],
+    )
+    .await;
+    let reasoning = chat(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "stream": false,
+            "messages": [{"role": "user", "content": "What is 2 + 2?"}],
         }),
         &[("x-blazar-adaptive", "auto")],
     )
@@ -5038,13 +5053,15 @@ async fn e2e__stats_task_family_vocabulary_is_schema_verifier_consensus_plain() 
     ts.state.sup.shutdown_all().await.unwrap();
     assert_eq!(deep.status, reqwest::StatusCode::OK);
     assert_eq!(auto.status, reqwest::StatusCode::OK);
+    assert_eq!(reasoning.status, reqwest::StatusCode::OK);
     assert_eq!(schema.status, reqwest::StatusCode::OK);
     let families = stats_families(&ts.base).await;
     assert_eq!(
         families,
         vec![
+            "chat".to_string(),
             "consensus".to_string(),
-            "plain".to_string(),
+            "reasoning".to_string(),
             "schema".to_string(),
         ],
         "without a verifier: {families:?}"
@@ -5628,7 +5645,10 @@ async fn e2e__auto_decompose_hands_an_input_map_reduce_cannot_cover_to_the_agent
 
 /// A prompt just past the fit ratio is one chunk, so a cold pair runs the
 /// fitted map-reduce; every fourth recorded request explores the other mode
-/// so the pair learns which decomposition actually answers.
+/// so the pair learns which decomposition actually answers. The task family
+/// keys on the request's shape, so the warm-ups are overflowing requests
+/// too - each one runs the fitted map-reduce and grounds in two calls - to
+/// file under the same `context` pair the explored request counts against.
 #[tokio::test]
 async fn e2e__auto_decompose_explores_the_other_mode_every_fourth_request() {
     let just_over = format!(
@@ -5679,20 +5699,18 @@ async fn e2e__auto_decompose_explores_the_other_mode_every_fourth_request() {
     );
 
     let remote = spawn_scripted(vec![
-        Reply::completion("fine"),
-        Reply::completion("fine"),
-        Reply::completion("fine"),
+        Reply::completion("note one"),
+        Reply::completion("Answer: reduce answer\nEvidence: note one"),
+        Reply::completion("note two"),
+        Reply::completion("Answer: reduce answer\nEvidence: note two"),
+        Reply::completion("note three"),
+        Reply::completion("Answer: reduce answer\nEvidence: note three"),
         tool_call_reply(),
         Reply::quoting_tool_result("final answer"),
     ]);
     let ts = start(pin(&remote.base)).await;
     for _ in 0..3 {
-        let warm = chat(
-            &ts.base,
-            &plain_request("What is the capital of France?"),
-            &headers,
-        )
-        .await;
+        let warm = chat(&ts.base, &overflow, &headers).await;
         assert_eq!(warm.status, reqwest::StatusCode::OK, "{}", warm.body);
     }
     let explored = chat(&ts.base, &overflow, &headers).await;
@@ -5702,8 +5720,8 @@ async fn e2e__auto_decompose_explores_the_other_mode_every_fourth_request() {
     assert_eq!(explored.content(), "final answer");
     assert_eq!(
         remote.calls(),
-        5,
-        "three warm-ups, a tool round and a plain answer: {}",
+        8,
+        "three fitted warm-ups, a tool round and a plain answer: {}",
         explored.receipt
     );
     assert!(

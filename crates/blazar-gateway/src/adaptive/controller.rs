@@ -840,17 +840,60 @@ impl CheckFamily {
 /// The task family a request runs under: the vocabulary the statistics
 /// and the learned gate key on (v3 §5). Derived from the request's
 /// shape - never from its outcome - so one pair's numbers stay
-/// comparable. `schema` pairs carry a schema check, `verifier` pairs
-/// are guarded by the configured verifier alone, `consensus` pairs are
-/// deep votes without a trusted check, `plain` pairs are everything
-/// else.
-pub(crate) fn family_for(mode: Mode, check: CheckFamily) -> &'static str {
+/// comparable. A trusted check names its own family (`schema`,
+/// `verifier`, `code`); a deep vote without one is `consensus`. The
+/// rest split by the shape the ladder treats differently: a request
+/// whose input does not fit the model's context (`context`, where the
+/// decompose stage is the rescue), a request carrying tool definitions
+/// (`tools`), a short reasoning-shaped question (`reasoning`), and
+/// `chat` for everything else. The split keeps a pair's stage
+/// economics from averaging across request classes that rescue
+/// differently.
+pub(crate) fn family_for(
+    state: &Arc<AppState>,
+    model: &str,
+    mode: Mode,
+    check: CheckFamily,
+    features: &super::router::features::RequestFeatures,
+) -> &'static str {
+    // The same fit estimate the decompose rule runs on: a request the
+    // estimate puts above FIT_PERCENT of usable context is the request
+    // class decompose answers, so it learns on its own pair. A model
+    // whose usable context is unknown never files under `context` -
+    // the family never claims a fit judgement nobody can make.
+    let usable = super::capabilities::resolve(state, model).usable_context_tokens;
+    let overflows = usable.is_some_and(|usable| {
+        u128::from(features.prompt_tokens) * 100 > u128::from(usable) * super::router::FIT_PERCENT
+    });
+    family_of(
+        mode,
+        check,
+        features.reasoning_like,
+        features.caller_tools,
+        overflows,
+    )
+}
+
+/// The pure shape classifier behind [`family_for`], testable without a
+/// state: `overflows` is the caller's resolved context-fit reading.
+fn family_of(
+    mode: Mode,
+    check: CheckFamily,
+    reasoning_like: bool,
+    caller_tools: bool,
+    overflows: bool,
+) -> &'static str {
     match check {
         CheckFamily::Schema => "schema",
         CheckFamily::Verifier => "verifier",
         CheckFamily::Code => "code",
         CheckFamily::None if mode == Mode::Deep => "consensus",
-        CheckFamily::None => "plain",
+        // An input that cannot fit runs the decompose stage whatever
+        // else it is; its economics belong with the other overflows.
+        CheckFamily::None if overflows => "context",
+        CheckFamily::None if caller_tools => "tools",
+        CheckFamily::None if reasoning_like => "reasoning",
+        CheckFamily::None => "chat",
     }
 }
 
@@ -899,8 +942,11 @@ fn gate_for(
     model: &str,
     mode: Mode,
     check: CheckFamily,
+    features: &super::router::features::RequestFeatures,
 ) -> Option<LearnedGate> {
-    state.adaptive_runtime.gate(model, family_for(mode, check))
+    state
+        .adaptive_runtime
+        .gate(model, family_for(state, model, mode, check, features))
 }
 
 /// Draw the pre-answer plan for one request exactly the way the
@@ -938,7 +984,7 @@ pub(crate) fn pre_answer_plan(
     } else {
         CheckFamily::None
     };
-    let learned = gate_for(state, model, mode, check);
+    let learned = gate_for(state, model, mode, check, &features);
     let ctx = pending_context(
         &state.cfg(),
         mode,
@@ -1128,7 +1174,7 @@ pub(crate) async fn run(
     } else {
         CheckFamily::None
     };
-    let learned = gate_for(state, model, mode, check_family);
+    let learned = gate_for(state, model, mode, check_family, &features);
     // The governed thinking allowance: the configured floor, scaled by
     // the pair's measured reasoning need. One reading feeds both
     // thinking consumers - the Think stage's re-ask and a starved
@@ -1288,6 +1334,7 @@ pub(crate) async fn run(
                         model,
                         mode,
                         check_family,
+                        &features,
                         Stop::RoundError,
                         0,
                         false,
@@ -1316,6 +1363,7 @@ pub(crate) async fn run(
                     model,
                     mode,
                     check_family,
+                    &features,
                     Stop::RoundError,
                     0,
                     false,
@@ -1339,6 +1387,7 @@ pub(crate) async fn run(
                     model,
                     mode,
                     check_family,
+                    &features,
                     Stop::Deadline,
                     0,
                     false,
@@ -1372,6 +1421,7 @@ pub(crate) async fn run(
                     model,
                     mode,
                     check_family,
+                    &features,
                     Stop::RoundError,
                     0,
                     false,
@@ -1395,6 +1445,7 @@ pub(crate) async fn run(
                     model,
                     mode,
                     check_family,
+                    &features,
                     Stop::Deadline,
                     0,
                     false,
@@ -1447,6 +1498,7 @@ pub(crate) async fn run(
             model,
             mode,
             check_family,
+            &features,
             Stop::InvalidResponse,
             0,
             false,
@@ -2099,6 +2151,7 @@ pub(crate) async fn run(
                         model,
                         mode,
                         check_family,
+                        &features,
                         stop,
                         repairs,
                         repair_gained,
@@ -2315,6 +2368,7 @@ fn record_terminal(
     model: &str,
     mode: Mode,
     check_family: CheckFamily,
+    features: &super::router::features::RequestFeatures,
     stop: Stop,
     repairs: u32,
     repair_gained: bool,
@@ -2336,7 +2390,7 @@ fn record_terminal(
         Stop::NoConsensus | Stop::NoCandidate => Some(false),
         _ => None,
     };
-    let task_family = family_for(mode, check_family);
+    let task_family = family_for(state, model, mode, check_family, features);
     state.adaptive_runtime.record(
         StatsKey {
             model: model.to_string(),
@@ -2446,6 +2500,7 @@ fn settle_and_record(
     extra_samples: u32,
     escalate_used: bool,
 ) -> Result<RunOutcome, axum::response::Response> {
+    let features = features::inspect(request);
     // The decomposition's answer passed every check and settled the run,
     // on its own or by a 2/2 agreement: it is the caller's answer.
     if matches!(stop, Stop::FirstPass | Stop::Consensus)
@@ -2467,6 +2522,7 @@ fn settle_and_record(
         model,
         mode,
         check_family,
+        &features,
         stop,
         repairs,
         repair_gained,
@@ -4571,21 +4627,60 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn unit__family_for__names_the_statistic_pairs() {
+    fn unit__family_of__names_the_statistic_pairs() {
         use super::CheckFamily;
-        assert_eq!(family_for(Mode::Auto, CheckFamily::Schema), "schema");
-        assert_eq!(family_for(Mode::Deep, CheckFamily::Schema), "schema");
-        assert_eq!(family_for(Mode::Auto, CheckFamily::Verifier), "verifier");
-        assert_eq!(family_for(Mode::Auto, CheckFamily::Code), "code");
-        assert_eq!(family_for(Mode::Deep, CheckFamily::Code), "code");
-        assert_eq!(family_for(Mode::Deep, CheckFamily::Verifier), "verifier");
-        // A schema check outranks the verifier when both apply.
         assert_eq!(
-            family_for(Mode::Deep, CheckFamily::schema_when(true)),
+            family_of(Mode::Auto, CheckFamily::Schema, true, true, true),
             "schema"
         );
-        assert_eq!(family_for(Mode::Deep, CheckFamily::None), "consensus");
-        assert_eq!(family_for(Mode::Auto, CheckFamily::None), "plain");
+        assert_eq!(
+            family_of(Mode::Deep, CheckFamily::Verifier, false, false, false),
+            "verifier"
+        );
+        assert_eq!(
+            family_of(Mode::Auto, CheckFamily::Code, false, false, false),
+            "code"
+        );
+        // A schema check outranks the verifier when both apply.
+        assert_eq!(
+            family_of(
+                Mode::Deep,
+                CheckFamily::schema_when(true),
+                false,
+                false,
+                false
+            ),
+            "schema"
+        );
+        // A deep vote without a trusted check stays one family: its
+        // economics are the vote's, whatever the request shape.
+        assert_eq!(
+            family_of(Mode::Deep, CheckFamily::None, true, true, true),
+            "consensus"
+        );
+        // The plain split, by the ladder's own boundaries.
+        assert_eq!(
+            family_of(Mode::Auto, CheckFamily::None, false, false, false),
+            "chat"
+        );
+        assert_eq!(
+            family_of(Mode::Auto, CheckFamily::None, true, false, false),
+            "reasoning"
+        );
+        assert_eq!(
+            family_of(Mode::Auto, CheckFamily::None, false, true, false),
+            "tools"
+        );
+        // An input that cannot fit outranks the tool and reasoning
+        // shapes: decompose is the rescue it runs.
+        assert_eq!(
+            family_of(Mode::Auto, CheckFamily::None, true, true, true),
+            "context"
+        );
+        assert_eq!(
+            family_of(Mode::Auto, CheckFamily::None, true, false, true),
+            "context"
+        );
     }
 
     #[test]

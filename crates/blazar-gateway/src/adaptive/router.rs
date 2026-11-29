@@ -278,7 +278,7 @@ pub fn effective_mode(header: Option<AdaptiveMode>, configured: AdaptiveMode) ->
 }
 
 /// An input above this share of the usable context does not fit.
-const FIT_PERCENT: u128 = 85;
+pub(crate) const FIT_PERCENT: u128 = 85;
 
 /// Draw the plan for one request from what is known right now.
 #[must_use]

@@ -1019,6 +1019,13 @@ pub async fn openai_proxy(
                     budget_ceilings,
                 );
                 let can_repair = state.cfg().adaptive.repair && plan.budget.max_calls >= 2;
+                let family = crate::adaptive::controller::family_for(
+                    &state,
+                    &model,
+                    mode,
+                    crate::adaptive::controller::CheckFamily::None,
+                    &crate::adaptive::router::features::inspect(request),
+                );
                 let arm = crate::adaptive::stream_recover::RecoverArm {
                     state: state.clone(),
                     lane: crate::adaptive::stream_recover::Lane::Remote {
@@ -1035,13 +1042,14 @@ pub async fn openai_proxy(
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false),
                     plan,
+                    family,
                     // chat_template_kwargs is not an OpenAI field: a remote
                     // retry is a plain re-ask.
                     toggles: &[],
                     // A remote engine takes no reasoning control: a cut
                     // can only be answered by a repair round.
                     reasoning: crate::adaptive::stream_recover::RecoverArm::reasoning_budget(
-                        &state, mode, &model, can_repair, false,
+                        &state, &model, family, can_repair, false,
                     ),
                     control: None,
                 };

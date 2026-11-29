@@ -1823,8 +1823,14 @@ fn record_adaptive_outcome(
     state.adaptive_runtime.record(
         crate::adaptive::stats::StatsKey {
             model: model.to_string(),
-            task_family: crate::adaptive::controller::family_for(framing.mode, check_family)
-                .to_string(),
+            task_family: crate::adaptive::controller::family_for(
+                state,
+                model,
+                framing.mode,
+                check_family,
+                &crate::adaptive::router::features::inspect(openai_body),
+            )
+            .to_string(),
         },
         crate::adaptive::stats::RequestOutcome {
             first_pass,
