@@ -10311,19 +10311,19 @@ drop them from rpc_servers in config.toml",
             self.bank_save_failures_total
                 .fetch_add(u64::from(failed), Ordering::Relaxed);
             let streak = inst.bank_save_streak.fetch_add(1, Ordering::SeqCst) + 1;
-            if streak >= Self::BANK_SAVE_SURRENDER_STREAK {
-                if !inst.bank_save_surrendered.swap(true, Ordering::SeqCst) {
-                    // Escalate exactly once per surrender epoch: the
-                    // every-sweep WARN below is the heartbeat of the
-                    // failure; this ERROR is the "it is not transient"
-                    // line an operator greps for.
-                    tracing::error!(
-                        target: "blazar::bank",
-                        model = %inst.name,
-                        streak,
-                        "slot saves failed {streak} sweeps straight - bank surrendering, those sessions restore cold; new traffic re-arms the sweep"
-                    );
-                }
+            if streak >= Self::BANK_SAVE_SURRENDER_STREAK
+                && !inst.bank_save_surrendered.swap(true, Ordering::SeqCst)
+            {
+                // Escalate exactly once per surrender epoch: the
+                // every-sweep WARN below is the heartbeat of the
+                // failure; this ERROR is the "it is not transient"
+                // line an operator greps for.
+                tracing::error!(
+                    target: "blazar::bank",
+                    model = %inst.name,
+                    streak,
+                    "slot saves failed {streak} sweeps straight - bank surrendering, those sessions restore cold; new traffic re-arms the sweep"
+                );
             }
             tracing::warn!(
                 target: "blazar::bank",
@@ -10376,6 +10376,10 @@ drop them from rpc_servers in config.toml",
     /// child that recovered re-banks on its next idle window instead
     /// of staying cold until eviction replaces it.
     fn mark_bank_dirty(&self, i: &Instance) {
+        // `self` is unused on purpose: the re-arm reads as a
+        // supervisor action at the call sites (`sup.mark_bank_dirty`)
+        // so the lane's bookkeeping stays one story.
+        let _ = self;
         i.bank_dirty.store(true, Ordering::SeqCst);
         i.bank_save_surrendered.store(false, Ordering::SeqCst);
         i.bank_save_streak.store(0, Ordering::SeqCst);
@@ -10448,10 +10452,12 @@ drop them from rpc_servers in config.toml",
     /// the clocks agree or the wall clock stepped backwards.
     #[must_use]
     fn suspend_gap_ms(wall_delta: std::time::Duration, mono_delta: std::time::Duration) -> u64 {
-        let wall_ms = u128::from(wall_delta.as_millis());
-        let mono_ms = u128::from(mono_delta.as_millis()) + u128::from(Self::HOST_SUSPEND_REPORT_MS);
+        let wall_ms = wall_delta.as_millis();
+        let mono_ms = mono_delta.as_millis() + u128::from(Self::HOST_SUSPEND_REPORT_MS);
         if wall_ms > mono_ms {
-            (wall_ms - mono_ms) as u64
+            // Saturate rather than truncate: a u64 of milliseconds is
+            // 584 million years of host sleep.
+            u64::try_from(wall_ms - mono_ms).unwrap_or(u64::MAX)
         } else {
             0
         }
@@ -10521,7 +10527,7 @@ drop them from rpc_servers in config.toml",
                     // ticks: drain now so the reshape lands at quiesce
                     // instead of up to a full tick later. Same task as
                     // the tick body, so the two drains never overlap.
-                    _ = mgr.reshape_nudge.notified() => {
+                    () = mgr.reshape_nudge.notified() => {
                         mgr.drain_reshape_queue().await;
                     }
                 }

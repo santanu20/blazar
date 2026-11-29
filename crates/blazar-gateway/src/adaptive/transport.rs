@@ -126,7 +126,7 @@ impl ChatRound for LocalRounds<'_> {
                 run = %self.run_id,
                 engine = %self.engine.name,
                 status = answer.status.as_u16(),
-                elapsed_ms = began.elapsed().as_millis() as u64,
+                elapsed_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "adaptive_round"
             ),
             Err(failure) => {
@@ -135,7 +135,7 @@ impl ChatRound for LocalRounds<'_> {
                     run = %self.run_id,
                     engine = %self.engine.name,
                     status,
-                    elapsed_ms = began.elapsed().as_millis() as u64,
+                    elapsed_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
                     "adaptive_round"
                 );
             }
@@ -201,7 +201,7 @@ impl ChatRound for RemoteRounds<'_> {
             remote = %self.model,
             path = %self.path_query,
             status = response.status().as_u16(),
-            elapsed_ms = began.elapsed().as_millis() as u64,
+            elapsed_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
             "adaptive_round"
         );
         let (parts, body) = response.into_parts();
