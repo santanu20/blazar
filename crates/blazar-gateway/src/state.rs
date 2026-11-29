@@ -295,12 +295,15 @@ pub struct AppState {
     pub service_ewma_local: std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, (f64, std::time::Instant)>>,
     >,
-    /// Local-lane time-to-first-token EWMA per model (milliseconds),
-    /// stamped by the usage tap at the first observed stream byte and
-    /// consumed by pool scoring: local members multiply their queue
-    /// waves by this measured TTFT instead of the declared default.
-    /// Same tuple shape as `service_ewma_local` so staleness decay
-    /// applies uniformly.
+    /// Local-lane time-to-first-byte EWMA per model (milliseconds):
+    /// request entry to the first body chunk the client receives,
+    /// stamped for every response. On a token stream that is the
+    /// user-felt time to first token; on a buffered response the first
+    /// chunk is the whole answer, so the sample carries the answer's
+    /// length as much as the lane's responsiveness. Consumed by pool
+    /// scoring: local members multiply their queue waves by this
+    /// measured value instead of the declared default. Same tuple shape
+    /// as `service_ewma_local` so staleness decay applies uniformly.
     pub ttft_ewma_local: std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, (f64, std::time::Instant)>>,
     >,
