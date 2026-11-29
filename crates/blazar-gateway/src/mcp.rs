@@ -1439,6 +1439,17 @@ async fn chat_via_mcp_inner(
         None
     };
 
+    // The mediated loop's schema prefill fallback: a lane whose decoder
+    // ignores `response_format` (the kind gate) gets the schema's
+    // opening token as a trailing assistant turn on every round, and
+    // the answer side rejoins it only when the join repairs the parse.
+    // Lanes with request-side grammar, and a loop without a schema
+    // demand, never see a seed.
+    let schema_prefill = openai_body
+        .get("response_format")
+        .and_then(crate::adaptive::checks::SchemaRequest::from_response_format)
+        .filter(|_| !crate::adaptive::capabilities::kind_constrains_decoding(engine.kind))
+        .and_then(crate::adaptive::checks::schema_seed);
     let url = format!(
         "{}/v1/chat/completions",
         crate::proxy::child_base(&engine.endpoint)
@@ -1456,6 +1467,12 @@ async fn chat_via_mcp_inner(
     // cover the mediated lane like the controller's ladder.
     let tally = crate::adaptive::cost::RoundTally::default();
     loop {
+        if let Some(seed) = schema_prefill.as_deref() {
+            // Idempotent per round: the retain-strip drops the previous
+            // round's seed, tool results and repair turns keep their
+            // order, and the fresh seed rides last at generation time.
+            crate::adaptive::checks::apply_schema_prefill(openai_body, seed);
+        }
         let bytes = serde_json::to_vec(openai_body).unwrap_or_default();
         let send = crate::proxy::child_auth(
             client
@@ -1475,7 +1492,7 @@ async fn chat_via_mcp_inner(
         };
         let status = resp.status();
         let headers = resp.headers().clone();
-        let body_bytes = resp
+        let mut body_bytes = resp
             .bytes()
             .await
             .map_err(|e| teaching_error(StatusCode::BAD_GATEWAY, &format!("engine body: {e}")))?;
@@ -1518,7 +1535,13 @@ async fn chat_via_mcp_inner(
                 },
             ));
         }
-        let parsed: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+        let mut parsed: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+        if let Some(seed) = schema_prefill.as_deref()
+            && crate::adaptive::checks::rejoin_schema_prefill(&mut parsed, seed)
+            && let Ok(mended) = serde_json::to_vec(&parsed)
+        {
+            body_bytes = axum::body::Bytes::from(mended);
+        }
         let calls = parsed
             .pointer("/choices/0/message/tool_calls")
             .and_then(Value::as_array)

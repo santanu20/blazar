@@ -1082,6 +1082,15 @@ pub(crate) async fn run(
     let schema_request = request
         .get("response_format")
         .and_then(SchemaRequest::from_response_format);
+    // A schema demand on a lane whose decoder ignores `response_format`
+    // gets the prefill fallback: the schema's opening token rides a
+    // trailing assistant turn (every round of this run re-seeds), and
+    // the answer side rejoins it only when the join repairs the parse
+    // - an engine that honors the request-side grammar, or ignores the
+    // seed and answers whole, is never touched.
+    let schema_prefill = schema_request
+        .filter(|_| !super::capabilities::lane_constrains_decoding(state, model))
+        .and_then(checks::schema_seed);
     let verifier = match config.reasoning_verifier.as_ref() {
         Some(verifier_config) => {
             match HttpVerifier::from_config(verifier_config, state.adaptive_runtime.eval()) {
@@ -1335,7 +1344,9 @@ pub(crate) async fn run(
             }
         }
     } else {
-        let response = match round_within(transport, request, deadline).await {
+        let response = match round_within(transport, request, deadline, schema_prefill.as_deref())
+            .await
+        {
             Round::Response(response) => response,
             Round::Lane(response) => {
                 record_terminal(
@@ -1680,7 +1691,14 @@ pub(crate) async fn run(
                         }
                     }
                 }
-                let revised = match round_within(transport, &repair_request, deadline).await {
+                let revised = match round_within(
+                    transport,
+                    &repair_request,
+                    deadline,
+                    schema_prefill.as_deref(),
+                )
+                .await
+                {
                     Round::Response(response) => response,
                     Round::Lane(_) => {
                         tracing::warn!(
@@ -1736,7 +1754,14 @@ pub(crate) async fn run(
                 }
                 receipt.open_stage("think", &tally);
                 let stage_request = think_request(request, think_allowance);
-                let rethinked = match round_within(transport, &stage_request, deadline).await {
+                let rethinked = match round_within(
+                    transport,
+                    &stage_request,
+                    deadline,
+                    schema_prefill.as_deref(),
+                )
+                .await
+                {
                     Round::Response(response) => response,
                     Round::Lane(_) => {
                         tracing::warn!(
@@ -1824,6 +1849,7 @@ pub(crate) async fn run(
                         extra_samples,
                         width,
                         think_allowance,
+                        schema_prefill.as_deref(),
                     )
                     .await
                     {
@@ -1893,6 +1919,7 @@ pub(crate) async fn run(
                     extra_samples,
                     1,
                     think_allowance,
+                    schema_prefill.as_deref(),
                 )
                 .await
                 {
@@ -1942,6 +1969,7 @@ pub(crate) async fn run(
                         extra_samples,
                         width,
                         think_allowance,
+                        schema_prefill.as_deref(),
                     )
                     .await
                     {
@@ -2157,7 +2185,21 @@ pub(crate) async fn run(
                     lane: &escalation_lane,
                     tally: &tally,
                 };
+                // The escalated lane is its own gate: a target with a
+                // grammar decoder never sees a seed, an unconstrained
+                // sibling gets the same prefill every round of this run
+                // had.
+                let escalation_seed = schema_request
+                    .filter(|_| !super::capabilities::kind_constrains_decoding(target.kind))
+                    .and_then(checks::schema_seed);
+                if let Some(seed) = escalation_seed.as_deref() {
+                    checks::apply_schema_prefill(&mut escalate_request, seed);
+                }
                 if let Ok(response) = escalation.round(&escalate_request).await {
+                    let response = match escalation_seed.as_deref() {
+                        Some(seed) => rejoin_round(response, seed),
+                        None => response,
+                    };
                     push_sample(
                         state,
                         &request_ctx,
@@ -2607,13 +2649,48 @@ enum Round {
     Deadline,
 }
 
-async fn round_within(transport: &dyn ChatRound, request: &Value, deadline: Instant) -> Round {
+async fn round_within(
+    transport: &dyn ChatRound,
+    request: &Value,
+    deadline: Instant,
+    seed: Option<&str>,
+) -> Round {
     let remaining = deadline.saturating_duration_since(Instant::now());
-    match tokio::time::timeout(remaining, transport.round(request)).await {
-        Ok(Ok(response)) => Round::Response(response),
+    // The seed rides a copy, never the caller's request: every stage
+    // builds its own re-ask from the untouched original.
+    let seeded = seed.map(|seed| {
+        let mut seeded = request.clone();
+        checks::apply_schema_prefill(&mut seeded, seed);
+        seeded
+    });
+    let sent = seeded.as_ref().unwrap_or(request);
+    match tokio::time::timeout(remaining, transport.round(sent)).await {
+        Ok(Ok(response)) => {
+            let rejoined = match seed {
+                Some(seed) => rejoin_round(response, seed),
+                None => response,
+            };
+            Round::Response(rejoined)
+        }
         Ok(Err(response)) => Round::Lane(response),
         Err(_) => Round::Deadline,
     }
+}
+
+/// Rejoin one buffered round's answer with the prefill seed: the
+/// continuation an engine that honored the prefill returned parses
+/// once the seed goes back on the front, and anything else ships
+/// verbatim (the rejoin never invents an answer). Cost tallies and
+/// metadata read the raw bytes the lane produced; only the JSON
+/// choices' content is mended.
+fn rejoin_round(mut response: BufferedResponse, seed: &str) -> BufferedResponse {
+    if let Ok(mut body) = serde_json::from_slice::<Value>(&response.body)
+        && checks::rejoin_schema_prefill(&mut body, seed)
+        && let Ok(bytes) = serde_json::to_vec(&body)
+    {
+        response.body = axum::body::Bytes::from(bytes);
+    }
+    response
 }
 
 /// One concurrent burst of varied samples. Every round is individually
@@ -2638,6 +2715,7 @@ async fn issue_burst(
     sample_base: u32,
     count: u32,
     reask_bound: u32,
+    seed: Option<&str>,
 ) -> Burst {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -2647,10 +2725,16 @@ async fn issue_burst(
     // every round is built from its issue index (sample numbering and
     // varied sampling included) and all of them run together.
     let sends = crate::burst::issue(count, |offset| {
-        let sample = varied_request(request, sample_base + 1 + offset, reask_bound);
+        let mut sample = varied_request(request, sample_base + 1 + offset, reask_bound);
+        if let Some(seed) = seed {
+            checks::apply_schema_prefill(&mut sample, seed);
+        }
         async move {
             match tokio::time::timeout(remaining, transport.round(&sample)).await {
-                Ok(Ok(response)) => Some(response),
+                Ok(Ok(response)) => Some(match seed {
+                    Some(seed) => rejoin_round(response, seed),
+                    None => response,
+                }),
                 Ok(Err(_)) | Err(_) => None,
             }
         }
@@ -3048,6 +3132,99 @@ pub(crate) mod tests {
     use super::*;
     use blazar_core::{AdaptiveConfig, AdaptiveMode};
     use serde_json::json;
+
+    /// One lane that records every request it served and answers the
+    /// same canned content - enough to drive the round seam end to end.
+    struct CannedRound {
+        sent: std::sync::Mutex<Vec<Value>>,
+        content: String,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatRound for CannedRound {
+        async fn round(
+            &self,
+            request: &Value,
+        ) -> Result<BufferedResponse, axum::response::Response> {
+            self.sent
+                .lock()
+                .expect("sent log uncontended")
+                .push(request.clone());
+            let body = json!({
+                "choices": [{
+                    "message": {"role": "assistant", "content": self.content},
+                    "finish_reason": "stop"
+                }]
+            });
+            Ok(BufferedResponse {
+                status: reqwest::StatusCode::OK,
+                headers: reqwest::header::HeaderMap::new(),
+                body: axum::body::Bytes::from(serde_json::to_vec(&body).expect("body serializes")),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn unit__round_within__seeds_the_prefill_and_rejoins_the_continuation() {
+        let lane = CannedRound {
+            sent: std::sync::Mutex::new(Vec::new()),
+            // The engine honored the trailing assistant seed and
+            // returned only the continuation of the object.
+            content: "\"city\": \"Paris\"}".to_string(),
+        };
+        let request = json!({
+            "messages": [{"role": "user", "content": "Name the city as JSON."}],
+            "response_format": {"type": "json_object"}
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let round = round_within(&lane, &request, deadline, Some("{")).await;
+        let Round::Response(response) = round else {
+            panic!("the canned lane answers");
+        };
+        let sent = lane.sent.lock().expect("sent log").clone();
+        assert_eq!(sent.len(), 1, "one round, one request");
+        assert_eq!(
+            sent[0]["messages"].as_array().expect("messages").last(),
+            Some(&json!({"role": "assistant", "content": "{"})),
+            "the seed rides the last turn of the sent copy"
+        );
+        assert_eq!(
+            sent[0]["messages"].as_array().expect("messages").len(),
+            request["messages"].as_array().expect("messages").len() + 1,
+            "the caller's request is cloned, never mutated"
+        );
+        let body: Value = serde_json::from_slice(&response.body).expect("round body parses");
+        assert_eq!(
+            body["choices"][0]["message"]["content"],
+            json!("{\"city\": \"Paris\"}"),
+            "the continuation ships with the seed rejoined"
+        );
+    }
+
+    #[tokio::test]
+    async fn unit__round_within__without_a_seed_the_round_is_verbatim() {
+        let lane = CannedRound {
+            sent: std::sync::Mutex::new(Vec::new()),
+            content: "{\"city\": \"Paris\"}".to_string(),
+        };
+        let request = json!({
+            "messages": [{"role": "user", "content": "Name the city as JSON."}],
+            "response_format": {"type": "json_object"}
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let round = round_within(&lane, &request, deadline, None).await;
+        let Round::Response(response) = round else {
+            panic!("the canned lane answers");
+        };
+        let sent = lane.sent.lock().expect("sent log").clone();
+        assert_eq!(sent[0], request, "no seed: the request rides as-is");
+        let body: Value = serde_json::from_slice(&response.body).expect("round body parses");
+        assert_eq!(
+            body["choices"][0]["message"]["content"],
+            json!("{\"city\": \"Paris\"}"),
+            "a whole answer never gets a prefix"
+        );
+    }
 
     /// A routable plan drawn the way the controller draws it for a
     /// schema request: [Direct, Repair, Parallel] (thinking and

@@ -184,6 +184,94 @@ fn json_kind(value: &Value) -> &'static str {
     }
 }
 
+/// The opening token a schema request's answer continues from when the
+/// serving lane's decoder cannot constrain itself to the requested
+/// shape (mlx and mistralrs lanes decorate or drift off JSON; the
+/// gate lives in the callers). `json_object` roots at an object; a
+/// `json_schema` seeds from its root `type` - anything the JSON
+/// vocabulary cannot open (`integer`, `string`, missing or exotic
+/// roots) declines to seed rather than guess.
+#[must_use]
+pub fn schema_seed(request: SchemaRequest<'_>) -> Option<String> {
+    let root = match request {
+        SchemaRequest::JsonObject => "object",
+        SchemaRequest::JsonSchema(schema) => {
+            let kind = schema.get("type")?;
+            match kind {
+                Value::String(name) => name.as_str(),
+                // A union root (`["object", "null"]`) seeds from its
+                // first arm: a null-rooted answer needs no help.
+                Value::Array(arms) => arms.iter().find_map(Value::as_str)?,
+                _ => return None,
+            }
+        }
+    };
+    match root {
+        "object" => Some("{".to_string()),
+        "array" => Some("[".to_string()),
+        _ => None,
+    }
+}
+
+/// Seed the request with the schema's opening token as a trailing
+/// assistant turn, so a decoder that ignores `response_format` still
+/// continues from inside the JSON it owes. Idempotent: a seed turn the
+/// body already carries (a re-ask built from a seeded request, with
+/// repair turns or tool results appended after it) is dropped before
+/// the fresh one lands, keeping the seed the last message at
+/// generation time. A prior turn whose entire content equals the seed
+/// is the seed - a real assistant message that is exactly one opening
+/// brace carries nothing to lose. A body without a messages array is
+/// left alone; the lane that cannot carry a conversation cannot carry
+/// a prefill either.
+pub fn apply_schema_prefill(body: &mut Value, seed: &str) {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    messages.retain(|message| {
+        !(message.get("role") == Some(&Value::String("assistant".into()))
+            && message.get("content") == Some(&Value::String(seed.to_string())))
+    });
+    messages.push(serde_json::json!({"role": "assistant", "content": seed}));
+}
+
+/// Rejoin a prefilled answer: an engine that honored the prefill
+/// returns only the continuation, so the seed goes back on the front -
+/// but only when it repairs the parse. A continuation that already
+/// parses (the model echoed the whole JSON, or answered a new turn
+/// after the seed's) and one no prefix can salvage both ship verbatim:
+/// the join must fix the answer or leave it alone, never invent one.
+/// Returns whether the content changed.
+pub fn rejoin_schema_prefill(body: &mut Value, seed: &str) -> bool {
+    let Some(choices) = body.get_mut("choices").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut rejoined = false;
+    for choice in choices.iter_mut() {
+        let Some(content) = choice
+            .get_mut("message")
+            .and_then(|message| message.get_mut("content"))
+            .and_then(|content| content.as_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let joined = format!("{seed}{content}");
+        let mended = if serde_json::from_str::<Value>(content.trim()).is_ok() {
+            continue;
+        } else if serde_json::from_str::<Value>(joined.trim()).is_ok() {
+            joined
+        } else {
+            continue;
+        };
+        if let Some(message) = choice.get_mut("message") {
+            message["content"] = Value::String(mended);
+            rejoined = true;
+        }
+    }
+    rejoined
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(non_snake_case)] // suite convention: unit__scenario__expected
@@ -220,6 +308,106 @@ mod tests {
 
     fn judged(inspection: &Inspection, request: SchemaRequest<'_>) -> Verdict {
         schema(&Sentinel::new(true, 0, None), request, inspection)
+    }
+
+    #[test]
+    fn unit__schema_seed__opens_the_root_the_schema_declares() {
+        assert_eq!(
+            schema_seed(SchemaRequest::JsonObject),
+            Some("{".to_string()),
+            "a json_object demand roots at an object"
+        );
+        assert_eq!(
+            schema_seed(SchemaRequest::JsonSchema(&object_schema())),
+            Some("{".to_string())
+        );
+        let array_root = json!({"type": "array", "items": {"type": "number"}});
+        assert_eq!(
+            schema_seed(SchemaRequest::JsonSchema(&array_root)),
+            Some("[".to_string())
+        );
+        // A union root seeds from its first arm.
+        let union_root = json!({"type": ["object", "null"]});
+        assert_eq!(
+            schema_seed(SchemaRequest::JsonSchema(&union_root)),
+            Some("{".to_string())
+        );
+        // Roots a brace cannot open decline instead of guessing.
+        for unopenable in [
+            json!({"type": "string"}),
+            json!({"type": ["integer", "null"]}),
+            json!({}),
+        ] {
+            assert_eq!(
+                schema_seed(SchemaRequest::JsonSchema(&unopenable)),
+                None,
+                "no seed for root {unopenable}"
+            );
+        }
+    }
+
+    #[test]
+    fn unit__apply_schema_prefill__seeds_the_last_turn_and_reapplies_cleanly() {
+        let mut body = json!({
+            "messages": [
+                {"role": "user", "content": "Name the city."},
+                {"role": "assistant", "content": "Paris, obviously."},
+                {"role": "user", "content": "Now as JSON."}
+            ]
+        });
+        apply_schema_prefill(&mut body, "{");
+        assert_eq!(
+            body["messages"][3],
+            json!({"role": "assistant", "content": "{"}),
+            "the seed rides as the final turn"
+        );
+        // A re-ask built from the seeded body gains a repair turn after
+        // the old seed; reapplying drops exactly the stale seed and
+        // keeps the repair in place, seed still last.
+        body["messages"]
+            .as_array_mut()
+            .expect("messages")
+            .push(json!({"role": "user", "content": "The answer must be JSON."}));
+        apply_schema_prefill(&mut body, "{");
+        let messages = body["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), 5, "one stale seed dropped, one fresh added");
+        assert_eq!(
+            messages.last(),
+            Some(&json!({"role": "assistant", "content": "{"}))
+        );
+        // A body with no conversation to seed is left alone.
+        let mut bare = json!({"model": "m"});
+        apply_schema_prefill(&mut bare, "{");
+        assert_eq!(bare, json!({"model": "m"}));
+    }
+
+    #[test]
+    fn unit__rejoin_schema_prefill__repairs_only_what_the_seed_fixes() {
+        let round = |content: &str| json!({"choices": [{"message": {"role": "assistant", "content": content}}]});
+        // A continuation the prefill left open parses once seeded.
+        let mut continuation = round("\"city\": \"Paris\"}");
+        assert!(rejoin_schema_prefill(&mut continuation, "{"));
+        assert_eq!(
+            continuation["choices"][0]["message"]["content"],
+            json!("{\"city\": \"Paris\"}")
+        );
+        // A complete echo (the model rewrote the whole object after the
+        // seed) is untouched.
+        let mut complete = round("{\"city\": \"Paris\"}");
+        assert!(!rejoin_schema_prefill(&mut complete, "{"));
+        // Prose no prefix can salvage ships verbatim.
+        let mut prose = round("The city is Paris, France.");
+        assert!(!rejoin_schema_prefill(&mut prose, "{"));
+        assert_eq!(
+            prose["choices"][0]["message"]["content"],
+            json!("The city is Paris, France.")
+        );
+        // An empty continuation is an empty object once seeded.
+        let mut empty = round("");
+        assert!(!rejoin_schema_prefill(&mut empty, "{"));
+        // Bodies with no choices change nothing.
+        let mut bare = json!({"model": "m"});
+        assert!(!rejoin_schema_prefill(&mut bare, "{"));
     }
 
     /// What the sentinel itself says about the answer, straight from its
