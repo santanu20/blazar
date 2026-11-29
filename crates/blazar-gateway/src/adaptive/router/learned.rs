@@ -115,6 +115,37 @@ pub fn reasoning_budget(gate: Option<LearnedGate>) -> Option<u32> {
     Some(characters_of(chars))
 }
 
+/// The thinking allowance one request's re-asks carry, in tokens: the
+/// configured floor, scaled up to at most double once the pair's
+/// passing first attempts measured a longer reasoning need (four
+/// characters to the token, the wide average across templates). A cold
+/// pair keeps the configured allowance: an unmeasured scale-up would
+/// be a guess, and a wrong guess costs answers. The ceiling keeps the
+/// raise a bounded concession; the caller's own completion cap is
+/// never lowered - the allowance only ever adds to it, exactly as the
+/// thinking re-ask always has.
+#[must_use]
+pub fn think_allowance(configured: u32, gate: Option<LearnedGate>) -> u32 {
+    let Some(reasoning) = gate.map(|gate| gate.reasoning) else {
+        return configured;
+    };
+    if reasoning.samples < MIN_SAMPLES {
+        return configured;
+    }
+    let ceiling = configured.saturating_mul(2);
+    let measured = reasoning.mean / CHARS_PER_TOKEN;
+    let scaled = measured.clamp(f64::from(configured), f64::from(ceiling));
+    // The value is bounded by the clamp above; the round only settles
+    // which side of a half token it lands on.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let scaled = scaled.round() as u32;
+    scaled.clamp(configured, ceiling)
+}
+
+/// Characters the allowance reads per token: the wide average across
+/// chat templates, good enough for a clamped scale-up.
+const CHARS_PER_TOKEN: f64 = 4.0;
+
 /// A measured length in whole characters. The value is non-negative and
 /// far below the integer range; the clamp only states it.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -304,6 +335,62 @@ mod tests {
             },
             ..reading(1.0, MIN_SAMPLES)
         }
+    }
+
+    #[test]
+    fn unit__think_allowance__stays_at_the_configured_floor_until_measured() {
+        assert_eq!(think_allowance(2048, None), 2048, "cold pair");
+        let almost = LearnedGate {
+            reasoning: ReasoningRead {
+                samples: MIN_SAMPLES - 1,
+                mean: 40_000.0,
+                ..ReasoningRead::default()
+            },
+            ..reading(1.0, 10_000)
+        };
+        assert_eq!(
+            think_allowance(2048, Some(almost)),
+            2048,
+            "one sample short of the floor"
+        );
+    }
+
+    #[test]
+    fn unit__think_allowance__scales_with_the_measured_need_within_the_clamps() {
+        for (mean_chars, expected) in [
+            // Four characters to the token, between the configured
+            // floor and double it; shorter needs keep the floor.
+            (8_192.0, 2048),
+            (10_755.0, 2689),
+            (16_384.0, 4096),
+            (40_000.0, 4096),
+            (1_000.0, 2048),
+        ] {
+            assert_eq!(
+                think_allowance(2048, Some(measured(mean_chars, 0.0, 0, 0.0))),
+                expected,
+                "mean {mean_chars} chars"
+            );
+        }
+    }
+
+    #[test]
+    fn unit__think_allowance__a_higher_configured_floor_raises_the_whole_window() {
+        // The window travels with the configuration: a floor of 4096
+        // scales between 4096 and 8192, never below the operator's
+        // setting.
+        assert_eq!(
+            think_allowance(4096, Some(measured(10_755.0, 0.0, 0, 0.0))),
+            4096
+        );
+        assert_eq!(
+            think_allowance(4096, Some(measured(20_000.0, 0.0, 0, 0.0))),
+            5000
+        );
+        assert_eq!(
+            think_allowance(4096, Some(measured(80_000.0, 0.0, 0, 0.0))),
+            8192
+        );
     }
 
     #[test]

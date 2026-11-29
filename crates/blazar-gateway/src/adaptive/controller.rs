@@ -222,29 +222,37 @@ impl TurnState {
 }
 
 /// The thinking re-ask: the same request with thinking explicitly
-/// enabled and the generation cap raised by the configured allowance,
+/// enabled and the generation cap raised by the governed allowance,
 /// so a lane that defaults thinking off (small GPUs) can still be
 /// asked to reason once. Only caps that already exist are raised - an
 /// absent cap stays absent (the engine default applies).
 pub(crate) fn think_request(request: &Value, allowance: u32) -> Value {
     let mut out = request.clone();
+    enable_thinking_and_raise(&mut out, allowance);
+    out
+}
+
+/// The mutations every thinking re-ask applies to a request the caller
+/// already holds: thinking explicitly on and the generation caps
+/// raised by the allowance. One core so the Think stage's clone and a
+/// starved repair's re-ask can never drift apart.
+fn enable_thinking_and_raise(request: &mut Value, allowance: u32) {
     // Overwrite rather than merge: the lane may have injected
     // `enable_thinking: false` as this model's default lane.
-    let mut kwargs = out
+    let mut kwargs = request
         .get("chat_template_kwargs")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
     kwargs.insert("enable_thinking".into(), Value::Bool(true));
-    out["chat_template_kwargs"] = Value::Object(kwargs);
-    let raise = |out: &mut Value, key: &str| {
-        if let Some(cap) = out.get(key).and_then(Value::as_u64) {
-            out[key] = Value::from(cap.saturating_add(u64::from(allowance)));
+    request["chat_template_kwargs"] = Value::Object(kwargs);
+    let raise = |request: &mut Value, key: &str| {
+        if let Some(cap) = request.get(key).and_then(Value::as_u64) {
+            request[key] = Value::from(cap.saturating_add(u64::from(allowance)));
         }
     };
-    raise(&mut out, "max_tokens");
-    raise(&mut out, "max_completion_tokens");
-    out
+    raise(request, "max_tokens");
+    raise(request, "max_completion_tokens");
 }
 
 /// Whether a PASSING first answer still owes the consensus vote. Live
@@ -850,6 +858,12 @@ pub(crate) async fn run(
         CheckFamily::None
     };
     let learned = gate_for(state, model, mode, check_family);
+    // The governed thinking allowance: the configured floor, scaled by
+    // the pair's measured reasoning need. One reading feeds both
+    // thinking consumers - the Think stage's re-ask and a starved
+    // repair's raised cap - so one measurement moves both.
+    let think_allowance =
+        super::router::learned::think_allowance(config.adaptive.think_max_tokens, learned);
     let capabilities = super::capabilities::resolve(state, model);
     let ctx = pending_context(
         &config,
@@ -862,7 +876,7 @@ pub(crate) async fn run(
         learned,
     );
     let mut plan = router::plan(&ctx);
-    let deadline = started + Duration::from_millis(plan.budget.deadline_ms);
+    let mut deadline = started + Duration::from_millis(plan.budget.deadline_ms);
 
     // The receipt's gain flag (v3 §4): `yes` only when the learned gate
     // bound the budget, `no` when the pair was measured and its full
@@ -1016,7 +1030,7 @@ pub(crate) async fn run(
             }
         }
     } else {
-        match round_within(transport, request, deadline).await {
+        let response = match round_within(transport, request, deadline).await {
             Round::Response(response) => response,
             Round::Lane(response) => {
                 record_terminal(
@@ -1065,7 +1079,20 @@ pub(crate) async fn run(
                     ),
                 ));
             }
-        }
+        };
+        // The budget's wall clock bounds what adaptive ADDS to the
+        // request, not the caller's own baseline generation: the plain
+        // first attempt is the round an off-mode request would have
+        // served anyway. Once it lands, the ladder's rescue rounds
+        // (repair, think, parallel, search) get the full budget again
+        // instead of the leftovers of a long thinking burn - a
+        // 4096-token starved round must not foreclose the repair that
+        // would rescue it. The first attempt itself stays bounded from
+        // request start, so a hanging upstream still times out at the
+        // configured ceiling; a decomposition lead is adaptive work
+        // already and keeps the original clock.
+        deadline = Instant::now() + Duration::from_millis(plan.budget.deadline_ms);
+        response
     };
     let mut usage_total = None;
     if serde_json::from_slice::<Value>(&first.body).is_err() {
@@ -1260,18 +1287,11 @@ pub(crate) async fn run(
                     .pointer("/choices/0/message")
                     .cloned()
                     .unwrap_or_else(|| serde_json::json!({"role": "assistant", "content": ""}));
-                append_revision_prompt(&mut repair_request, &assistant, Some(&detail)).map_err(
-                    |error| {
-                        super::error(
-                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                            "the adaptive repair turn could not be built",
-                            &format!("stage=repair: {error}"),
-                        )
-                    },
-                )?;
-                // An objective non-answer gets the retry with the
-                // template's thinking mode off: the ramble that caused
-                // it must not eat the second budget too.
+                // How the re-ask is steered comes from what the failed
+                // attempt was. A starved think is not a bad draft: the
+                // token limit stopped a reasoning run mid-thought, so
+                // the retry keeps thinking with the cap raised by the
+                // governed allowance and steers toward the conclusion.
                 let failed_answer = samples[winner]
                     .body
                     .pointer("/choices/0/message/content")
@@ -1281,8 +1301,50 @@ pub(crate) async fn run(
                     .body
                     .pointer("/choices/0/finish_reason")
                     .and_then(Value::as_str);
-                if checks::is_non_answer(failed_answer, failed_finish) {
-                    retry_without_thinking(&mut repair_request, capabilities.thinking_toggles);
+                let failed_reasoning = samples[winner]
+                    .body
+                    .pointer("/choices/0/message/reasoning_content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let class = repair_class(
+                    failed_answer,
+                    failed_finish,
+                    failed_reasoning,
+                    capabilities.thinking_toggles.len(),
+                    thinking_explicitly_off(request, capabilities.thinking_toggles),
+                );
+                match class {
+                    RepairClass::StarvedThink => {
+                        append_starvation_prompt(&mut repair_request, &assistant, &detail)
+                            .map_err(|error| {
+                                super::error(
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    "the adaptive repair turn could not be built",
+                                    &format!("stage=repair: {error}"),
+                                )
+                            })?;
+                        enable_thinking_and_raise(&mut repair_request, think_allowance);
+                    }
+                    class => {
+                        append_revision_prompt(&mut repair_request, &assistant, Some(&detail))
+                            .map_err(|error| {
+                                super::error(
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    "the adaptive repair turn could not be built",
+                                    &format!("stage=repair: {error}"),
+                                )
+                            })?;
+                        // An objective non-answer gets the retry with
+                        // the template's thinking mode off: the ramble
+                        // that caused it must not eat the second budget
+                        // too.
+                        if matches!(class, RepairClass::NonAnswer) {
+                            retry_without_thinking(
+                                &mut repair_request,
+                                capabilities.thinking_toggles,
+                            );
+                        }
+                    }
                 }
                 let revised = match round_within(transport, &repair_request, deadline).await {
                     Round::Response(response) => response,
@@ -1334,7 +1396,7 @@ pub(crate) async fn run(
                 // (v2 §6); the repair answer joins the vote pool.
             }
             Move::Think => {
-                let stage_request = think_request(request, state.cfg().adaptive.think_max_tokens);
+                let stage_request = think_request(request, think_allowance);
                 let rethinked = match round_within(transport, &stage_request, deadline).await {
                     Round::Response(response) => response,
                     Round::Lane(_) => {
@@ -2269,6 +2331,61 @@ pub(crate) fn patch_usage(body: &mut Value, usage: Option<Value>) {
     }
 }
 
+/// How a repair re-ask is steered, from what the failed attempt was.
+/// Live battery 2026-11-28 (Qwen3.5-9B, 4096-token cap): two of six
+/// requests spent the whole budget thinking and answered nothing, and
+/// the bare "produce a complete answer" retry - thinking off - came
+/// back shallow and wrong (225 where 270 was right). The classes keep
+/// the two failures apart: a starved think needed more room, not less.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepairClass {
+    /// The token limit stopped a real reasoning run mid-thought. The
+    /// retry keeps thinking, raises the cap by the governed allowance
+    /// and steers toward the conclusion.
+    StarvedThink,
+    /// An objective non-answer (empty, truncated or withheld). The
+    /// retry re-asks with the template's thinking mode off, so the
+    /// ramble that caused it cannot eat the second budget too.
+    NonAnswer,
+    /// A present draft that failed a check. The retry quotes the
+    /// defect and asks for the corrected answer.
+    Draft,
+}
+
+/// Classify a failed attempt for the repair re-ask. A starved think is
+/// the finish cut (`length`) on an attempt that really reasoned, on a
+/// model whose template has a thinking switch the caller left at its
+/// default: an explicitly stated `off` is a preference the gateway
+/// keeps, so that attempt is an ordinary non-answer instead.
+fn repair_class(
+    content: &str,
+    finish: Option<&str>,
+    reasoning: &str,
+    toggles: usize,
+    thinking_explicitly_off: bool,
+) -> RepairClass {
+    if finish == Some("length") && !reasoning.is_empty() && toggles > 0 && !thinking_explicitly_off
+    {
+        return RepairClass::StarvedThink;
+    }
+    if checks::is_non_answer(content, finish) {
+        return RepairClass::NonAnswer;
+    }
+    RepairClass::Draft
+}
+
+/// Whether the request states a thinking switch as explicitly off.
+/// `retry_without_thinking` honors stated preferences; the starved
+/// retry must too, or it would fight the caller's own setting.
+fn thinking_explicitly_off(request: &Value, toggles: &[&str]) -> bool {
+    let Some(kwargs) = request.get("chat_template_kwargs") else {
+        return false;
+    };
+    toggles
+        .iter()
+        .any(|toggle| kwargs.get(*toggle) == Some(&Value::Bool(false)))
+}
+
 /// Append the assistant answer and one user turn that quotes the failed
 /// check's detail and asks for a corrected answer. The turn itself
 /// never contains an answer (v2 §6). One shared builder for every
@@ -2300,6 +2417,40 @@ pub(crate) fn append_revision_prompt(
          the final answer."
             .to_string()
     };
+    messages.push(serde_json::json!({"role": "user", "content": prompt}));
+    Ok(())
+}
+
+/// Append the failed attempt and one user turn for a starved think:
+/// the token limit stopped a real reasoning run mid-thought, so the
+/// re-ask keeps thinking with the cap already raised, and steers the
+/// retry toward the conclusion instead of a fresh ramble. The turn
+/// itself never contains an answer (v2 §6); the quoted check detail is
+/// the same evidence the ordinary revision prompt carries.
+fn append_starvation_prompt(
+    request: &mut Value,
+    assistant_message: &Value,
+    detail: &str,
+) -> Result<(), String> {
+    let messages = request
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "adaptive chat request lost its messages array".to_string())?;
+    let mut assistant = assistant_message.clone();
+    assistant["role"] = Value::String("assistant".into());
+    messages.push(assistant);
+    let evidence = if detail.is_empty() {
+        String::new()
+    } else {
+        format!(" The gateway's check reported: {detail}")
+    };
+    let prompt = format!(
+        "The previous attempt spent its entire completion budget on reasoning \
+         without reaching an answer.{evidence} Reason again more concisely: carry out \
+         only the steps the question needs, verify each computation as you go, and \
+         state the final answer well within the token budget. Return only the final \
+         answer."
+    );
     messages.push(serde_json::json!({"role": "user", "content": prompt}));
     Ok(())
 }
@@ -3022,6 +3173,132 @@ pub(crate) mod tests {
         // The repair turn itself never contains an answer: the only
         // answer text in the working copy is the assistant turn.
         assert!(!repair.contains("not json"), "{repair}");
+    }
+
+    #[test]
+    fn unit__repair_class__a_budget_starved_think_is_its_own_class() {
+        use super::RepairClass::*;
+        // The live battery shape: the token limit stopped a real
+        // reasoning run, on a template with a thinking switch.
+        assert_eq!(
+            repair_class("", Some("length"), "the derivation so far", 1, false),
+            StarvedThink
+        );
+        // Truncated mid-answer with reasoning behind it - still a
+        // starved think: the thought was cut, not the draft judged.
+        assert_eq!(
+            repair_class("The capital of", Some("length"), "reasoning", 1, false),
+            StarvedThink
+        );
+        // No thinking switch the retry could keep: an ordinary
+        // non-answer.
+        assert_eq!(
+            repair_class("", Some("length"), "the derivation so far", 0, false),
+            NonAnswer
+        );
+        // An explicitly stated off is the caller's preference: the
+        // retry keeps honoring it.
+        assert_eq!(
+            repair_class("", Some("length"), "the derivation so far", 1, true),
+            NonAnswer
+        );
+        // Nothing reasoned - the empty class the retry has always
+        // re-asked with thinking off.
+        assert_eq!(repair_class("", Some("length"), "", 1, false), NonAnswer);
+        assert_eq!(repair_class("   ", Some("stop"), "", 1, false), NonAnswer);
+        // A present draft that failed a check is a correction target.
+        assert_eq!(repair_class("not json", Some("stop"), "", 1, false), Draft);
+        assert_eq!(
+            repair_class("a draft", Some("stop"), "and its reasoning", 1, false),
+            Draft
+        );
+    }
+
+    #[test]
+    fn unit__thinking_explicitly_off__reads_only_stated_false_values() {
+        assert!(thinking_explicitly_off(
+            &json!({"chat_template_kwargs": {"enable_thinking": false}}),
+            &["enable_thinking"]
+        ));
+        assert!(thinking_explicitly_off(
+            &json!({"chat_template_kwargs": {"thinking": false}}),
+            &["enable_thinking", "thinking"]
+        ));
+        // On, unset, and absent are all "not off" - only a stated
+        // false is a preference.
+        assert!(!thinking_explicitly_off(
+            &json!({"chat_template_kwargs": {"enable_thinking": true}}),
+            &["enable_thinking"]
+        ));
+        assert!(!thinking_explicitly_off(
+            &json!({"chat_template_kwargs": {}}),
+            &["enable_thinking"]
+        ));
+        assert!(!thinking_explicitly_off(
+            &json!({"messages": []}),
+            &["enable_thinking"]
+        ));
+    }
+
+    #[test]
+    fn unit__append_starvation_prompt__quotes_the_check_and_steers_to_conclude() {
+        let mut working = json!({
+            "messages": [{"role": "user", "content": "What is 250 * 1.2 * 0.9?"}],
+            "max_tokens": 4096
+        });
+        let assistant = json!({"role": "assistant", "content": ""});
+        append_starvation_prompt(
+            &mut working,
+            &assistant,
+            "finish=length at 4096 completion tokens (reasoning consumed the budget)",
+        )
+        .expect("working context should accept a starved repair turn");
+        let messages = working["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[2]["role"], "user");
+        let steer = messages[2]["content"].as_str().unwrap();
+        assert!(
+            steer.contains("spent its entire completion budget on reasoning"),
+            "{steer}"
+        );
+        assert!(
+            steer.contains("finish=length at 4096 completion tokens"),
+            "the turn quotes the check's evidence: {steer}"
+        );
+        assert!(
+            steer.contains("verify each computation"),
+            "the turn steers toward a verified conclusion: {steer}"
+        );
+        // An absent check detail leaves the evidence sentence out.
+        let mut terse = json!({"messages": [{"role": "user", "content": "hi"}]});
+        append_starvation_prompt(&mut terse, &assistant, "")
+            .expect("working context should accept a starved repair turn");
+        let terse_steer = terse["messages"][2]["content"].as_str().unwrap();
+        assert!(!terse_steer.contains("check reported"), "{terse_steer}");
+    }
+
+    #[test]
+    fn unit__enable_thinking_and_raise__works_on_a_request_the_caller_holds() {
+        // The starved repair applies the thinking re-ask's mutations
+        // in place: same flip, same raise, so the two paths can never
+        // drift apart.
+        let mut request = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"enable_thinking": false},
+            "max_tokens": 4096
+        });
+        enable_thinking_and_raise(&mut request, 2689);
+        assert_eq!(
+            request.pointer("/chat_template_kwargs/enable_thinking"),
+            Some(&json!(true))
+        );
+        assert_eq!(request["max_tokens"], json!(6785));
+        // An absent cap stays absent - the engine default applies.
+        let mut uncapped = json!({"messages": []});
+        enable_thinking_and_raise(&mut uncapped, 2048);
+        assert!(uncapped.get("max_tokens").is_none());
+        assert!(uncapped.get("max_completion_tokens").is_none());
     }
 
     #[test]

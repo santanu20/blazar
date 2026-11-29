@@ -3910,6 +3910,90 @@ async fn e2e__openai_stream_legacy_off_relays_the_child_500_verbatim() {
     );
 }
 
+/// 31f. A buffered first attempt that burns its whole completion budget
+/// on reasoning - the hybrid-thinking starvation shape (live battery
+/// 2026-11-28: two of six Qwen3.5-9B requests, and the bare
+/// "produce a complete answer" retry came back shallow and wrong) -
+/// repairs by KEEPING thinking on with the cap raised by the governed
+/// allowance and a steering nudge, not by silencing the reasoning. The
+/// stub's starve knob keys on the missing think control, so the re-ask
+/// that flips it serves the normal reply: the deterministic trigger is
+/// the control the stage under test flips.
+#[tokio::test]
+async fn e2e__starved_first_attempt_repairs_with_thinking_and_a_raised_budget() {
+    let pass = std::env::temp_dir().join(format!("adaptive-thinkpass-{}.txt", std::process::id()));
+    std::fs::write(&pass, "270").unwrap();
+    let diag =
+        std::env::temp_dir().join(format!("adaptive-starve-diag-{}.log", std::process::id()));
+    let _ = std::fs::remove_file(&diag);
+    let ts = start_env(
+        auto_config(),
+        &[
+            ("STUB_STARVE_ON", "stub-starve"),
+            ("STUB_THINK_PASS_FILE", pass.to_str().unwrap_or_default()),
+            ("STUB_DIAG_FILE", diag.to_str().unwrap_or_default()),
+        ],
+    )
+    .await;
+    let outcome = chat(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "max_tokens": 4096,
+            "messages": [{
+                "role": "user",
+                "content": "stub-starve: what is 250 * 1.2 * 0.9?"
+            }],
+        }),
+        &[],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    let _ = std::fs::remove_file(&pass);
+
+    assert_eq!(
+        outcome.status,
+        reqwest::StatusCode::OK,
+        "the starved repair answers: {}",
+        outcome.body
+    );
+    assert_eq!(
+        outcome.content(),
+        "270",
+        "the thinking re-ask reaches the conclusion: {}",
+        outcome.body
+    );
+    for expected in ["mode=auto", "stage=repair", "stop=repaired", "calls=2"] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+    // The re-ask kept thinking: the diag records the think controls of
+    // every chat round the child served.
+    let diag_text = std::fs::read_to_string(&diag).unwrap_or_default();
+    let _ = std::fs::remove_file(&diag);
+    let rounds: Vec<&str> = diag_text
+        .lines()
+        .filter(|line| line.contains("chat [think-reflect"))
+        .collect();
+    assert!(
+        rounds.len() >= 2,
+        "the starved attempt and its repair both ran: {diag_text}"
+    );
+    let first = rounds[0];
+    let last = rounds[rounds.len() - 1];
+    assert!(
+        first.contains("kwargs=unset"),
+        "the first attempt asked for no thinking: {diag_text}"
+    );
+    assert!(
+        last.contains("kwargs=on"),
+        "the repair re-ask kept thinking on: {diag_text}"
+    );
+}
+
 /// 32. The anthropic lane: the config switch drives adaptive with no
 /// header (v3 §1), the receipt lands on the translated anthropic body,
 /// the budget header is wired into the plan, and a malformed one is a

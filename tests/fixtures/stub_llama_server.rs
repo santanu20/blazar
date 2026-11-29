@@ -43,6 +43,14 @@
 //!                      and no answer (`finish_reason: length`); a
 //!                      buffered request with the marker answers normally
 //!                      (streamed tail-recovery pins)
+//!   `STUB_STARVE_ON`   a BUFFERED chat request whose text carries this
+//!                      marker and does not ask the child to think
+//!                      answers with a long `reasoning_content`, no
+//!                      answer and `finish_reason: length` - the
+//!                      hybrid-thinking budget-starvation shape the
+//!                      buffered controller repair steers; a request
+//!                      that asks to think serves the normal reply
+//!                      (starved-repair pins)
 //!   `STUB_THINK_PASS_FILE` when set, a request that asks the child to think
 //!                       (top-level `enable_thinking` or
 //!                       `chat_template_kwargs.enable_thinking`) is answered
@@ -725,14 +733,7 @@ fn stub_knob_text(state: &AppState, req: &ChatRequest) -> String {
 /// shift which reply lands where.
 fn think_pass_reply(req: &ChatRequest) -> Option<String> {
     static PASS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let asked_to_think = req.enable_thinking == Some(true)
-        || req
-            .chat_template_kwargs
-            .as_ref()
-            .and_then(|kwargs| kwargs.get("enable_thinking"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-    if !asked_to_think {
+    if !asks_to_think(req) {
         return None;
     }
     PASS.get_or_init(|| {
@@ -742,6 +743,19 @@ fn think_pass_reply(req: &ChatRequest) -> Option<String> {
             .map(|text| text.trim_end_matches('\n').to_string())
     })
     .clone()
+}
+
+/// Whether the request asks the child to think: a top-level
+/// `enable_thinking` or the `chat_template_kwargs` pair, the two
+/// controls the gateway's thinking re-asks flip.
+fn asks_to_think(req: &ChatRequest) -> bool {
+    req.enable_thinking == Some(true)
+        || req
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|kwargs| kwargs.get("enable_thinking"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
 }
 
 /// `STUB_THINK_WRAP` shapes the reply as a thinking-capable model would:
@@ -990,6 +1004,43 @@ async fn chat_completions(
         // buffered request has no headers to deliver early.
         if should_hang_busy(&req_text) || should_hang(&req_text) {
             std::future::pending::<()>().await;
+        }
+        // `STUB_STARVE_ON`: a buffered chat request whose text carries
+        // the marker and does NOT ask the child to think answers the
+        // way a hybrid-thinking model runs out of room - a long
+        // `reasoning_content`, no answer, cut off by the token limit.
+        // The gateway's starved repair re-asks WITH thinking on, which
+        // flips the request past this knob into the normal reply path:
+        // the deterministic trigger is the control the stage under
+        // test flips (same doctrine as `STUB_THINK_PASS_FILE`).
+        if let Ok(marker) = std::env::var("STUB_STARVE_ON")
+            && !marker.is_empty()
+            && req_text.contains(&marker)
+            && !asks_to_think(&req)
+        {
+            let reasoning = "thinking ".repeat(750);
+            let reasoning_tokens = count_tokens(&reasoning);
+            let starved = serde_json::json!({
+                "id": format!("chatcmpl-stub-{}", std::process::id()),
+                "object": "chat.completion",
+                "created": 0_u64,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "reasoning_content": reasoning,
+                    },
+                    "finish_reason": "length",
+                }],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": reasoning_tokens,
+                    "total_tokens": prompt_tokens + reasoning_tokens,
+                },
+            });
+            return axum::Json(starved).into_response();
         }
         // Choice fan-out for the n-choices contract: the gateway verifies
         // the engine honored `n`. Tests select the returned count via
