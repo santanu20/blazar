@@ -1,0 +1,12 @@
+HTTP/1.1 200 OK
+server: llama.cpp
+access-control-allow-origin: 
+content-type: application/json; charset=utf-8
+x-blazar-adaptive-result: mode=auto route=direct>repair route_reason=trusted_check budget_source=headroom checks=contract,arithmetic calls=2 parallel=0 stage=repair selection=repair gain=n/a stop=repaired elapsed_ms=647 stages=direct:583,repair:64
+x-blazar-request-id: req_18ec86970e3fd43c_1
+vary: origin
+access-control-expose-headers: x-blazar-trace-id
+x-blazar-trace-id: plm-1a22775822d-2
+transfer-encoding: chunked
+date: Sun, 29 Nov 2026 13:19:04 GMT
+

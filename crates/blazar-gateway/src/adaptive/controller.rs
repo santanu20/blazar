@@ -1355,6 +1355,13 @@ pub(crate) async fn run(
         turn.remaining_ms = remaining_ms(deadline);
         match next_move(&plan, &turn) {
             Move::Repair => {
+                // The stage clock closes what came before the moment
+                // the ladder commits a round to repair; the round that
+                // follows bills to `repair`, whether it answers or
+                // dies at the transport level.
+                receipt.close_stage(started);
+                receipt.route.push("repair");
+                receipt.stage = "repair";
                 let detail = samples[winner]
                     .repair_detail()
                     .unwrap_or_default()
@@ -1445,9 +1452,6 @@ pub(crate) async fn run(
                 calls = calls.saturating_add(1);
                 receipt.calls = calls;
                 repairs = 1;
-                receipt.close_stage(started);
-                receipt.route.push("repair");
-                receipt.stage = "repair";
                 let index = samples.len();
                 push_sample(
                     state,
@@ -1478,6 +1482,11 @@ pub(crate) async fn run(
                 // (v2 §6); the repair answer joins the vote pool.
             }
             Move::Think => {
+                // Same clock discipline as repair: the mark closes the
+                // prior stage at the commit, the re-ask bills to `think`.
+                receipt.close_stage(started);
+                receipt.route.push("think");
+                receipt.stage = "think";
                 let stage_request = think_request(request, think_allowance);
                 let rethinked = match round_within(transport, &stage_request, deadline).await {
                     Round::Response(response) => response,
@@ -1498,9 +1507,6 @@ pub(crate) async fn run(
                 calls = calls.saturating_add(1);
                 receipt.calls = calls;
                 think_used = true;
-                receipt.close_stage(started);
-                receipt.route.push("think");
-                receipt.stage = "think";
                 let index = samples.len();
                 push_sample(
                     state,
@@ -1730,6 +1736,11 @@ pub(crate) async fn run(
                 break;
             }
             Move::Search => {
+                // Same clock discipline: the search's rounds bill to
+                // `search` from the commit on.
+                receipt.close_stage(started);
+                receipt.route.push("search");
+                receipt.stage = "search";
                 let outcome = super::search::search_stage(
                     state,
                     transport,
@@ -1746,9 +1757,6 @@ pub(crate) async fn run(
                 .await?;
                 calls = outcome.calls;
                 receipt.calls = calls;
-                receipt.close_stage(started);
-                receipt.route.push("search");
-                receipt.stage = "search";
                 search_receipt = Some(outcome.receipt);
                 stop = outcome.stop;
                 if outcome.answer.is_some() {

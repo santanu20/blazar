@@ -1514,6 +1514,11 @@ async fn e2e__auto_search_ranks_a_plain_request_with_a_calibrated_prm() {
         "the PRM scored the nodes: {}",
         outcome.search
     );
+    assert!(
+        outcome.search.contains("prm_calls="),
+        "the receipt counts the PRM estimate calls: {}",
+        outcome.search
+    );
     assert!(prm.calls() >= 1, "the PRM was consulted");
     assert_eq!(
         remote.calls(),
