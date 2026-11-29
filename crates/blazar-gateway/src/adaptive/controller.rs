@@ -588,10 +588,12 @@ impl AdaptiveReceipt {
         budget_source: &'static str,
         outcome: TailOutcome,
         elapsed_ms: u64,
+        repair: Option<&super::cost::StageCost>,
+        engine_ms: Option<u64>,
     ) -> Self {
-        // A streamed round's tokens reach the statistics through its
-        // usage frame, not through this receipt, which carries no stage
-        // ledger: the streamed attempt was never a stage of this run.
+        // The streamed attempt was never a stage of this run: its tokens
+        // reach the statistics through its usage frame. The ledger
+        // carries the repair round, the one call the recovery made.
         let accepted = matches!(outcome, TailOutcome::Passed | TailOutcome::Repaired);
         let (route, calls, stage, selection, stop) = match outcome {
             TailOutcome::Passed => (
@@ -634,9 +636,9 @@ impl AdaptiveReceipt {
             gain: "n/a",
             stop,
             elapsed_ms,
-            stages: Vec::new(),
+            stages: repair.into_iter().cloned().collect(),
             open: None,
-            engine_ms: None,
+            engine_ms,
             accepted,
             admission: None,
         }

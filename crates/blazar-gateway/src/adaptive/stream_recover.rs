@@ -284,7 +284,11 @@ async fn recover_task<S, E>(
         forwarder.flush_remainder().await;
     }
     let tally = RoundTally::default();
-    let outcome = judge_and_repair(&arm, &mut forwarder, started, dropped, &tally).await;
+    let mut cost = RecoveryCost {
+        tally: &tally,
+        repair: None,
+    };
+    let outcome = judge_and_repair(&arm, &mut forwarder, started, dropped, &mut cost).await;
     // A streamed attempt reports its usage only when the caller asked for
     // usage frames; one that did not is still counted by its calls.
     if let Some(usage) = &forwarder.answer.usage {
@@ -307,6 +311,8 @@ async fn recover_task<S, E>(
             arm.plan.budget_source,
             outcome,
             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            cost.repair.as_ref(),
+            cost.tally.engine_ms(),
         );
         let comment = receipt.render();
         // The same record in the log: a lane whose framing has no room
@@ -817,6 +823,14 @@ enum Judgment {
     Failed(String),
 }
 
+/// What the recovery spent, kept for its receipt and its record: the
+/// tally every round feeds, and the repair round's own charge once it
+/// answered - the one stage this recovery ledgers.
+struct RecoveryCost<'a> {
+    tally: &'a RoundTally,
+    repair: Option<super::cost::StageCost>,
+}
+
 /// Run the objective contract check on the assembled answer and, when
 /// it failed, one bounded repair round. The held bytes decide the
 /// delivery: released untouched for anything but a repaired answer. A
@@ -827,7 +841,7 @@ async fn judge_and_repair(
     forwarder: &mut Forwarder<'_>,
     started: Instant,
     dropped: bool,
-    tally: &RoundTally,
+    cost: &mut RecoveryCost<'_>,
 ) -> TailOutcome {
     let body = forwarder.answer.as_body(&arm.model);
     let request_bytes = serde_json::to_vec(&arm.request).unwrap_or_default();
@@ -893,7 +907,7 @@ async fn judge_and_repair(
         &ctx,
         started,
         dropped,
-        tally,
+        cost,
     )
     .await
 }
@@ -928,7 +942,7 @@ async fn repair_and_stream(
     ctx: &crate::sentinel::RequestCtx,
     started: Instant,
     dropped: bool,
-    tally: &RoundTally,
+    cost: &mut RecoveryCost<'_>,
 ) -> TailOutcome {
     let unrepaired = |message: String| {
         tracing::warn!(
@@ -936,6 +950,8 @@ async fn repair_and_stream(
             "stream tail recovery released the held tail: {message}"
         );
     };
+    let round_started = Instant::now();
+    let tokens_before = cost.tally.tokens();
     let revised = match repair_round(arm, repair_request, started).await {
         Ok(revised) => revised,
         Err(message) => {
@@ -955,7 +971,15 @@ async fn repair_and_stream(
         }
     };
     // The round answered, so it was spent whatever the check says next.
-    tally.add(&revised.body);
+    cost.tally.add(&revised.body);
+    cost.repair = Some(super::cost::StageCost {
+        name: "repair",
+        ms: u64::try_from(round_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        tokens: cost
+            .tally
+            .tokens()
+            .map(|after| after.since(tokens_before.unwrap_or_default())),
+    });
     let inspection = arm
         .state
         .sentinel

@@ -2227,6 +2227,8 @@ async fn e2e__streaming_auto_repairs_a_rambling_first_attempt_in_the_tail() {
             "checks=contract",
             "calls=2",
             "selection=repair",
+            "stages=repair:",
+            "accepted=yes",
             "stop=repaired",
         ],
     );
