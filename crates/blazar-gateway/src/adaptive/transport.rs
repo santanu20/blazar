@@ -34,6 +34,25 @@ pub(crate) trait ChatRound: Send + Sync {
     async fn round(&self, request: &Value) -> Result<BufferedResponse, axum::response::Response>;
 }
 
+/// A lane's rounds, counted: every round that comes back is added to the
+/// run's tally before the caller sees it. Wrapping the lane once around a
+/// whole run charges every stage for what it issued - bursts, search
+/// expansions, decomposition sub-calls - without threading a counter
+/// through each of them.
+pub(crate) struct CountedRounds<'a> {
+    pub(crate) lane: &'a dyn ChatRound,
+    pub(crate) tally: &'a super::cost::RoundTally,
+}
+
+#[async_trait::async_trait]
+impl ChatRound for CountedRounds<'_> {
+    async fn round(&self, request: &Value) -> Result<BufferedResponse, axum::response::Response> {
+        let response = self.lane.round(request).await?;
+        self.tally.add(&response.body);
+        Ok(response)
+    }
+}
+
 /// Local rounds: Blazar's own proxy pipeline with the adaptive direct
 /// single-flight gate, so every internal call still participates in key
 /// budget reservation, usage sniffing, Sentinel and telemetry. The

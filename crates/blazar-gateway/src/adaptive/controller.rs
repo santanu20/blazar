@@ -26,6 +26,7 @@ use crate::state::AppState;
 
 use super::budget::BudgetCeilings;
 use super::checks::{self, Check, SchemaRequest, Verdict};
+use super::cost::{RoundTally, RunCost, Tokens};
 use super::router::features;
 use super::router::headroom::Headroom;
 use super::router::learned::LearnedGate;
@@ -34,7 +35,7 @@ use super::router::{
 };
 use super::stats::{RequestOutcome, StatsKey};
 use super::stream_recover::TailOutcome;
-use super::transport::{BufferedResponse, ChatRound};
+use super::transport::{BufferedResponse, ChatRound, CountedRounds};
 use super::verifier::HttpVerifier;
 
 use crate::adaptive::Mode;
@@ -500,6 +501,16 @@ pub(crate) struct AdaptiveReceipt {
     gain: &'static str,
     stop: &'static str,
     elapsed_ms: u64,
+    /// What every finished stage charged itself, in running order.
+    stages: Vec<super::cost::StageCost>,
+    /// The stage now running: its name, when it opened and the tokens
+    /// spent by then, so it is charged only what it spent itself.
+    open: Option<(&'static str, Instant, Option<Tokens>)>,
+    /// Engine time over every round whose engine reported timings; absent
+    /// when none did.
+    engine_ms: Option<u64>,
+    /// Whether the run ended in an answer the lane stands behind.
+    accepted: bool,
 }
 
 impl AdaptiveReceipt {
@@ -513,6 +524,10 @@ impl AdaptiveReceipt {
         outcome: TailOutcome,
         elapsed_ms: u64,
     ) -> Self {
+        // A streamed round's tokens reach the statistics through its
+        // usage frame, not through this receipt, which carries no stage
+        // ledger: the streamed attempt was never a stage of this run.
+        let accepted = matches!(outcome, TailOutcome::Passed | TailOutcome::Repaired);
         let (route, calls, stage, selection, stop) = match outcome {
             TailOutcome::Passed => (
                 vec!["direct"],
@@ -554,7 +569,34 @@ impl AdaptiveReceipt {
             gain: "n/a",
             stop,
             elapsed_ms,
+            stages: Vec::new(),
+            open: None,
+            engine_ms: None,
+            accepted,
         }
+    }
+
+    /// Charges the stage now open, if any, then opens the next: a stage
+    /// is charged from here to the next opening or to the settle.
+    pub(crate) fn open_stage(&mut self, name: &'static str, tally: &RoundTally) {
+        self.close_stage(tally);
+        self.open = Some((name, Instant::now(), tally.tokens()));
+    }
+
+    /// Charges the open stage its wall time and the tokens spent since it
+    /// opened; with none open there is nothing to charge.
+    pub(crate) fn close_stage(&mut self, tally: &RoundTally) {
+        let Some((name, started, before)) = self.open.take() else {
+            return;
+        };
+        let tokens = tally
+            .tokens()
+            .map(|after| after.since(before.unwrap_or_default()));
+        self.stages.push(super::cost::StageCost {
+            name,
+            ms: elapsed_ms(started),
+            tokens,
+        });
     }
 
     pub(crate) fn render(&self) -> String {
@@ -580,15 +622,28 @@ impl AdaptiveReceipt {
             self.stage,
             self.selection
         );
+        if !self.stages.is_empty() {
+            let stages = self
+                .stages
+                .iter()
+                .map(super::cost::StageCost::label)
+                .collect::<Vec<_>>()
+                .join(",");
+            let _ = write!(out, " stages={stages}");
+        }
+        if let Some(engine_ms) = self.engine_ms {
+            let _ = write!(out, " engine_ms={engine_ms}");
+        }
         if let Some((votes, samples)) = self.agreement {
             let _ = write!(out, " agreement={votes}/{samples}");
         }
         if let Some(rounds) = self.tool_rounds {
             let _ = write!(out, " tool_rounds={rounds}");
         }
+        let accepted = if self.accepted { "yes" } else { "no" };
         let _ = write!(
             out,
-            " gain={} stop={} elapsed_ms={}",
+            " gain={} stop={} elapsed_ms={} accepted={accepted}",
             self.gain, self.stop, self.elapsed_ms
         );
         out
@@ -912,7 +967,24 @@ pub(crate) async fn run(
         gain,
         stop: Stop::FirstPass.as_str(),
         elapsed_ms: 0,
+        stages: Vec::new(),
+        open: None,
+        engine_ms: None,
+        accepted: false,
     };
+    // Every round the run issues is counted at the lane, whichever stage
+    // issues it: the stage ledger and the run's statistics read the tally.
+    let tally = RoundTally::default();
+    let transport: &dyn ChatRound = &CountedRounds {
+        lane: transport,
+        tally: &tally,
+    };
+    let lead = if matches!(plan.ladder.first(), Some(Stage::Decompose(_))) {
+        "decompose"
+    } else {
+        "first"
+    };
+    receipt.open_stage(lead, &tally);
 
     // ---- first attempt: the adapter's existing buffered round, or the ----
     // ---- decomposition lead in its place ----
@@ -989,6 +1061,7 @@ pub(crate) async fn run(
                         None,
                         false,
                         false,
+                        RunCost::of(&tally, false),
                     );
                     return Err(super::error(
                         axum::http::StatusCode::BAD_GATEWAY,
@@ -1014,6 +1087,7 @@ pub(crate) async fn run(
                     None,
                     false,
                     false,
+                    RunCost::of(&tally, false),
                 );
                 return Err(*response);
             }
@@ -1034,6 +1108,7 @@ pub(crate) async fn run(
                     None,
                     false,
                     false,
+                    RunCost::of(&tally, false),
                 );
                 return Err(super::error(
                     axum::http::StatusCode::GATEWAY_TIMEOUT,
@@ -1062,6 +1137,7 @@ pub(crate) async fn run(
                     None,
                     false,
                     false,
+                    RunCost::of(&tally, false),
                 );
                 return Err(response);
             }
@@ -1082,6 +1158,7 @@ pub(crate) async fn run(
                     None,
                     false,
                     false,
+                    RunCost::of(&tally, false),
                 );
                 return Err(super::error(
                     axum::http::StatusCode::GATEWAY_TIMEOUT,
@@ -1112,6 +1189,8 @@ pub(crate) async fn run(
         // Nothing to judge or patch: the raw bytes go back with the
         // receipt saying the body was unreadable.
         receipt.stop = Stop::InvalidResponse.as_str();
+        receipt.close_stage(&tally);
+        receipt.engine_ms = tally.engine_ms();
         receipt.elapsed_ms = elapsed_ms(started);
         record_terminal(
             state,
@@ -1129,6 +1208,7 @@ pub(crate) async fn run(
             None,
             false,
             false,
+            RunCost::of(&tally, false),
         );
         return Ok(RunOutcome {
             response: first,
@@ -1171,6 +1251,7 @@ pub(crate) async fn run(
             0,
             usage_total,
             receipt,
+            &tally,
             started,
             Stop::ToolHandoff,
             initial_selection,
@@ -1197,6 +1278,7 @@ pub(crate) async fn run(
             0,
             usage_total,
             receipt,
+            &tally,
             started,
             Stop::UpstreamError,
             initial_selection,
@@ -1240,6 +1322,7 @@ pub(crate) async fn run(
             0,
             usage_total,
             receipt,
+            &tally,
             started,
             Stop::FirstPass,
             initial_selection,
@@ -1288,6 +1371,7 @@ pub(crate) async fn run(
         turn.remaining_ms = remaining_ms(deadline);
         match next_move(&plan, &turn) {
             Move::Repair => {
+                receipt.open_stage("repair", &tally);
                 let detail = samples[winner]
                     .repair_detail()
                     .unwrap_or_default()
@@ -1409,6 +1493,7 @@ pub(crate) async fn run(
                 // (v2 §6); the repair answer joins the vote pool.
             }
             Move::Think => {
+                receipt.open_stage("think", &tally);
                 let stage_request = think_request(request, think_allowance);
                 let rethinked = match round_within(transport, &stage_request, deadline).await {
                     Round::Response(response) => response,
@@ -1478,6 +1563,7 @@ pub(crate) async fn run(
                 // pool; the first response stays the baseline (v2 §6).
             }
             Move::Samples { count } => {
+                receipt.open_stage("parallel", &tally);
                 receipt.route.push("parallel");
                 receipt.stage = "parallel";
                 receipt.parallel = receipt.parallel.max(count);
@@ -1655,6 +1741,7 @@ pub(crate) async fn run(
                 break;
             }
             Move::Search => {
+                receipt.open_stage("search", &tally);
                 let outcome = super::search::search_stage(
                     state,
                     transport,
@@ -1698,6 +1785,9 @@ pub(crate) async fn run(
                         None,
                         true,
                         true,
+                        // The search hands back an answer it verified, or
+                        // one two independent branches reached.
+                        RunCost::of(&tally, true),
                     );
                     return Ok(settle_with_answer(
                         state,
@@ -1707,6 +1797,7 @@ pub(crate) async fn run(
                         body,
                         usage_total,
                         receipt,
+                        &tally,
                         started,
                         stop,
                         selection,
@@ -1733,6 +1824,7 @@ pub(crate) async fn run(
         winner,
         usage_total,
         receipt,
+        &tally,
         started,
         stop,
         selection,
@@ -1800,6 +1892,7 @@ fn record_terminal(
     reasoning_chars: Option<u32>,
     search_used: bool,
     search_gained: bool,
+    cost: RunCost,
 ) {
     let first_pass = stop == Stop::FirstPass;
     let agreement = match stop {
@@ -1814,6 +1907,10 @@ fn record_terminal(
             task_family: task_family.to_string(),
         },
         RequestOutcome {
+            accepted: cost.accepted,
+            prompt_tokens: cost.tokens.prompt,
+            completion_tokens: cost.tokens.completion,
+            engine_ms: cost.engine_ms,
             first_pass,
             repairs,
             repair_gained,
@@ -1895,7 +1992,8 @@ fn settle_and_record(
     samples: Vec<Sample>,
     winner: usize,
     usage_total: Option<Value>,
-    receipt: AdaptiveReceipt,
+    mut receipt: AdaptiveReceipt,
+    tally: &RoundTally,
     started: Instant,
     stop: Stop,
     selection: Selection,
@@ -1918,6 +2016,12 @@ fn settle_and_record(
             run => run,
         };
     }
+    // The lane stands behind an answer that passed every applicable
+    // check, or a tool handoff it passes on untouched.
+    let settled = &samples[winner];
+    let accepted = settled.response.status.is_success()
+        && (settled.checks_passed || stop == Stop::ToolHandoff);
+    receipt.accepted = accepted;
     record_terminal(
         state,
         model,
@@ -1941,8 +2045,8 @@ fn settle_and_record(
         },
         search_receipt.is_some(),
         selection == Selection::Search,
+        RunCost::of(tally, accepted),
     );
-    let settled = &samples[winner];
     if settled.response.status.is_success() && answer_is_blank(&settled.body) {
         return Err(blank_answer_error(settled, stop, selection));
     }
@@ -1954,6 +2058,7 @@ fn settle_and_record(
         winner,
         usage_total,
         receipt,
+        tally,
         started,
         stop,
         selection,
@@ -2032,6 +2137,7 @@ fn settle(
     winner: usize,
     usage_total: Option<Value>,
     receipt: AdaptiveReceipt,
+    tally: &RoundTally,
     started: Instant,
     stop: Stop,
     selection: Selection,
@@ -2047,6 +2153,7 @@ fn settle(
         sample.body,
         usage_total,
         receipt,
+        tally,
         started,
         stop,
         selection,
@@ -2064,6 +2171,7 @@ fn settle_with_answer(
     mut body: Value,
     usage_total: Option<Value>,
     mut receipt: AdaptiveReceipt,
+    tally: &RoundTally,
     started: Instant,
     stop: Stop,
     selection: Selection,
@@ -2073,6 +2181,8 @@ fn settle_with_answer(
     receipt.stop = stop.as_str();
     receipt.selection = selection.as_str();
     receipt.agreement = agreement;
+    receipt.close_stage(tally);
+    receipt.engine_ms = tally.engine_ms();
     receipt.elapsed_ms = elapsed_ms(started);
     patch_usage(&mut body, usage_total);
     response.body = axum::body::Bytes::from(
@@ -3395,6 +3505,10 @@ pub(crate) mod tests {
             gain: "yes",
             stop: "resampled",
             elapsed_ms: 42,
+            stages: Vec::new(),
+            open: None,
+            engine_ms: None,
+            accepted: true,
         };
         let rendered = receipt.render();
         for expected in [
@@ -3412,6 +3526,7 @@ pub(crate) mod tests {
             "gain=yes",
             "stop=resampled",
             "elapsed_ms=42",
+            "accepted=yes",
         ] {
             assert!(
                 rendered.contains(expected),
@@ -3432,6 +3547,121 @@ pub(crate) mod tests {
             ..without
         };
         assert!(!plain.render().contains("tool_rounds="));
+        // The ledger and the engine time are omitted when nothing was
+        // measured; the acceptance is always stated.
+        assert!(!rendered.contains("stages="));
+        assert!(!rendered.contains("engine_ms="));
+    }
+
+    /// A receipt as `run` holds it after the first attempt passed: no
+    /// stage ledger yet, the acceptance already decided.
+    fn ledger_receipt(accepted: bool) -> AdaptiveReceipt {
+        AdaptiveReceipt {
+            mode: "auto",
+            route: vec!["direct"],
+            route_reason: vec!["trusted_check"],
+            budget_source: "header",
+            checks: vec!["schema"],
+            calls: 1,
+            parallel: 0,
+            stage: "direct",
+            selection: "first_attempt".into(),
+            tool_rounds: None,
+            agreement: None,
+            gain: "n/a",
+            stop: "first_pass",
+            elapsed_ms: 0,
+            stages: Vec::new(),
+            open: None,
+            engine_ms: None,
+            accepted,
+        }
+    }
+
+    fn round_body(prompt_tokens: u64, completion_tokens: u64, timings: Option<&str>) -> String {
+        let timings = timings.unwrap_or("");
+        format!(
+            "{{\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens}}}{timings}}}"
+        )
+    }
+
+    #[test]
+    fn unit__receipt__charges_each_stage_its_own_wall_time_and_tokens() {
+        let mut receipt = ledger_receipt(true);
+        let tally = RoundTally::default();
+        receipt.open_stage("first", &tally);
+        tally.add(
+            round_body(
+                5,
+                20,
+                Some(r#","timings":{"prompt_ms":10.0,"predicted_ms":5.0}"#),
+            )
+            .as_bytes(),
+        );
+        // Opening the next stage is what closes the one before it.
+        receipt.open_stage("repair", &tally);
+        tally.add(round_body(80, 30, None).as_bytes());
+        receipt.close_stage(&tally);
+        receipt.engine_ms = tally.engine_ms();
+
+        let labels: Vec<String> = receipt
+            .stages
+            .iter()
+            .map(super::super::cost::StageCost::label)
+            .collect();
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert!(
+            labels[0].starts_with("first:") && labels[0].ends_with("/5/20"),
+            "{}",
+            labels[0]
+        );
+        assert!(
+            labels[1].starts_with("repair:") && labels[1].ends_with("/80/30"),
+            "{}",
+            labels[1]
+        );
+        let rendered = receipt.render();
+        assert!(
+            rendered.contains("selection=first_attempt stages=first:"),
+            "{rendered}"
+        );
+        assert!(rendered.contains(",repair:"), "{rendered}");
+        assert!(rendered.contains(" engine_ms=15 "), "{rendered}");
+        assert!(rendered.contains(" accepted=yes"), "{rendered}");
+    }
+
+    #[test]
+    fn unit__receipt__a_stage_that_reported_nothing_is_charged_time_alone() {
+        let mut receipt = ledger_receipt(false);
+        let tally = RoundTally::default();
+        receipt.open_stage("first", &tally);
+        assert!(receipt.open.is_some());
+        receipt.close_stage(&tally);
+        assert!(receipt.open.is_none(), "closing clears the open stage");
+        // Closing again charges nothing twice.
+        receipt.close_stage(&tally);
+        assert_eq!(receipt.stages.len(), 1);
+
+        let first = &receipt.stages[0];
+        assert_eq!(first.name, "first");
+        assert_eq!(first.tokens, None);
+        assert!(first.ms < 1_000, "an instant stage costs no visible time");
+        let rendered = receipt.render();
+        assert!(rendered.contains(" stages=first:"), "{rendered}");
+        assert!(!rendered.contains(" engine_ms="), "{rendered}");
+        assert!(rendered.contains(" accepted=no"), "{rendered}");
+        // A stage opened before any usage was reported charges the usage
+        // that arrives during it in full.
+        receipt.open_stage("repair", &tally);
+        tally.add(round_body(12, 3, None).as_bytes());
+        receipt.close_stage(&tally);
+        assert_eq!(
+            receipt.stages[1].tokens,
+            Some(Tokens {
+                prompt: 12,
+                completion: 3
+            })
+        );
     }
 
     #[test]

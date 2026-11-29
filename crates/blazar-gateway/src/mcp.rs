@@ -1451,6 +1451,9 @@ async fn chat_via_mcp_inner(
     let mut tool_calls_total = 0usize;
     let mut verification_retries = 0usize;
     let mut schema_verified = None;
+    // Every round the loop sends is counted, so the pair's cost totals
+    // cover the mediated lane like the controller's ladder.
+    let tally = crate::adaptive::cost::RoundTally::default();
     loop {
         let bytes = serde_json::to_vec(openai_body).unwrap_or_default();
         let send = crate::proxy::child_auth(
@@ -1475,6 +1478,7 @@ async fn chat_via_mcp_inner(
             .bytes()
             .await
             .map_err(|e| teaching_error(StatusCode::BAD_GATEWAY, &format!("engine body: {e}")))?;
+        tally.add(&body_bytes);
         if !status.is_success() {
             crate::metadata_card::persist_from_response(
                 state,
@@ -1494,6 +1498,8 @@ async fn chat_via_mcp_inner(
                     rounds,
                     verification_retries,
                     schema_verified,
+                    &tally,
+                    false,
                 );
             }
             return Ok(rebuild(
@@ -1593,6 +1599,8 @@ async fn chat_via_mcp_inner(
                     rounds,
                     verification_retries,
                     schema_verified,
+                    &tally,
+                    true,
                 );
             }
             return Ok(rebuild(
@@ -1637,6 +1645,8 @@ async fn chat_via_mcp_inner(
                     rounds,
                     verification_retries,
                     schema_verified,
+                    &tally,
+                    false,
                 );
             }
             return Err(teaching_error(StatusCode::BAD_GATEWAY, &hint));
@@ -1765,6 +1775,7 @@ async fn chat_via_mcp_inner(
 /// `model` is the resolved pair identity (the engine's name), never the
 /// request's spelling. The family keys on the loop's own trusted check
 /// - the schema it verifies - never on the outcome.
+#[allow(clippy::too_many_arguments)] // one outcome assembly, like the controller's own; a struct would only relocate it
 fn record_adaptive_outcome(
     state: &Arc<AppState>,
     model: &str,
@@ -1773,6 +1784,8 @@ fn record_adaptive_outcome(
     rounds: usize,
     repairs: usize,
     schema_verified: Option<bool>,
+    tally: &crate::adaptive::cost::RoundTally,
+    answered: bool,
 ) {
     let schema_requested = openai_body
         .pointer("/response_format/json_schema/schema")
@@ -1782,6 +1795,7 @@ fn record_adaptive_outcome(
     let calls = u32::try_from(rounds + repairs + 1).unwrap_or(u32::MAX);
     let first_pass = repairs == 0 && schema_verified != Some(false);
     let rescued = repairs > 0 && schema_verified == Some(true);
+    let cost = crate::adaptive::cost::RunCost::of(tally, answered && (first_pass || rescued));
     state.adaptive_runtime.record(
         crate::adaptive::stats::StatsKey {
             model: model.to_string(),
@@ -1807,6 +1821,10 @@ fn record_adaptive_outcome(
             reasoning_cut_gained: false,
             search_used: false,
             search_gained: false,
+            accepted: cost.accepted,
+            prompt_tokens: cost.tokens.prompt,
+            completion_tokens: cost.tokens.completion,
+            engine_ms: cost.engine_ms,
         },
     );
 }

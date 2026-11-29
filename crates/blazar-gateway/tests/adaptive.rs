@@ -1742,6 +1742,155 @@ async fn e2e__usage_is_the_sum_over_every_call() {
     assert_eq!(outcome.body["usage"]["total_tokens"], json!(30));
 }
 
+/// A scripted completion with the usage and the llama-server `timings`
+/// the cost ledger reads.
+fn costed_reply(
+    content: &str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    prompt_ms: f64,
+    predicted_ms: f64,
+) -> Reply {
+    Reply::json(
+        "200 OK",
+        json!({
+            "id": "chatcmpl-scripted",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "m1",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "logprobs": null,
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens},
+            "timings": {"prompt_ms": prompt_ms, "predicted_ms": predicted_ms}
+        })
+        .to_string(),
+    )
+}
+
+/// 11b. The receipt carries a cost ledger: every stage is charged its
+/// own wall time and the tokens its rounds reported, the engine time
+/// sums the rounds whose engine reported timings, and the run states
+/// whether the lane stands behind its answer. The pair's statistics
+/// total the same cost, so the cost per accepted answer can be read off
+/// the stats endpoint.
+#[tokio::test]
+async fn e2e__receipt_ledgers_each_stage_with_its_own_time_tokens_and_engine_time() {
+    // Each round reports its own usage. First attempt: 100/7 tokens,
+    // 12.4 + 3.2 = 15.6 ms of engine time. Repair: 30/2 tokens, 14 ms.
+    let remote = spawn_scripted(vec![
+        costed_reply("not json", 100, 7, 12.4, 3.2),
+        costed_reply(r#"{"city": "Oslo"}"#, 30, 2, 8.0, 6.0),
+    ]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(&ts.base, &schema_request("Name one city."), &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(remote.calls(), 2);
+    let receipt = &outcome.receipt;
+    for expected in [
+        "calls=2",
+        "route=direct>repair",
+        "stop=repaired",
+        "accepted=yes",
+    ] {
+        assert!(
+            receipt.contains(expected),
+            "{receipt} must contain {expected}"
+        );
+    }
+    let stages = receipt
+        .split_whitespace()
+        .find(|field| field.starts_with("stages="))
+        .unwrap_or_else(|| panic!("no stage ledger: {receipt}"));
+    let stages: Vec<&str> = stages.trim_start_matches("stages=").split(',').collect();
+    assert_eq!(stages.len(), 2, "{stages:?}");
+    assert!(
+        stages[0].starts_with("first:") && stages[0].ends_with("/100/7"),
+        "{}",
+        stages[0]
+    );
+    assert!(
+        stages[1].starts_with("repair:") && stages[1].ends_with("/30/2"),
+        "{receipt}"
+    );
+    // 16 ms (15.6 rounded) + 14 ms.
+    assert!(receipt.contains(" engine_ms=30 "), "{receipt}");
+    // The client-visible usage stays the returned answer's own.
+    assert_eq!(outcome.body["usage"]["prompt_tokens"], json!(130));
+    assert_eq!(outcome.body["usage"]["completion_tokens"], json!(9));
+
+    let pairs = stats_pairs(&ts.base).await;
+    let pair = pairs
+        .iter()
+        .find(|pair| pair["model"] == "far:m1" && pair["task_family"] == "schema")
+        .unwrap_or_else(|| panic!("no pair for far:m1/schema: {pairs:?}"));
+    for (key, expected) in [
+        ("requests", 1),
+        ("calls", 2),
+        ("accepted", 1),
+        ("prompt_tokens", 130),
+        ("completion_tokens", 9),
+        ("engine_ms", 30),
+    ] {
+        assert_eq!(pair[key], json!(expected), "{key} of {pair}");
+    }
+}
+
+/// 11c. A run the lane cannot stand behind is not an accepted answer,
+/// though its cost is still totalled: the receipt says so, and the
+/// pair's accepted count stays at zero while every round the ladder
+/// spent - the first attempt, the repair and the sampling burst - is
+/// counted exactly once.
+#[tokio::test]
+async fn e2e__a_run_that_never_passes_is_costed_but_not_accepted() {
+    let remote = spawn_scripted(vec![Reply::completion("not json")]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(&ts.base, &schema_request("Name one city."), &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    let rounds = remote.calls();
+    assert!(
+        rounds >= 2,
+        "the repair at least ran: {rounds} rounds, receipt {}",
+        outcome.receipt
+    );
+    let receipt = &outcome.receipt;
+    assert!(receipt.contains("accepted=no"), "{receipt}");
+    assert!(
+        receipt.contains(&format!(" calls={rounds} ")),
+        "the receipt counts every round: {receipt}"
+    );
+    // The scripted rounds report usage but no timings: tokens are
+    // totalled, engine time is absent rather than zero.
+    assert!(!receipt.contains("engine_ms="), "{receipt}");
+
+    let pairs = stats_pairs(&ts.base).await;
+    let pair = pairs
+        .iter()
+        .find(|pair| pair["model"] == "far:m1" && pair["task_family"] == "schema")
+        .unwrap_or_else(|| panic!("no pair for far:m1/schema: {pairs:?}"));
+    // Each scripted round reports 10 prompt / 5 completion tokens.
+    let rounds_u64 = u64::try_from(rounds).unwrap();
+    for (key, expected) in [
+        ("requests", json!(1)),
+        ("calls", json!(rounds_u64)),
+        ("accepted", json!(0)),
+        ("prompt_tokens", json!(10 * rounds_u64)),
+        ("completion_tokens", json!(5 * rounds_u64)),
+        ("engine_ms", json!(0)),
+    ] {
+        assert_eq!(pair[key], expected, "{key} of {pair}");
+    }
+}
+
 /// 12. Best-of-N keeps its own lane: the adaptive header and the
 /// best-of knob coexist, best-of refusing on the byte-faithful chat
 /// lane exactly as before (its working lanes are covered by the

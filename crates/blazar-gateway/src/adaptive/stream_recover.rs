@@ -54,6 +54,7 @@ use crate::state::AppState;
 use super::Mode;
 use super::checks;
 use super::controller::{self, AdaptiveReceipt};
+use super::cost::{RoundTally, RunCost};
 use super::reasoning_control::ReasoningEnd;
 use super::router::RoutePlan;
 use super::router::learned;
@@ -282,13 +283,19 @@ async fn recover_task<S, E>(
     } else {
         forwarder.flush_remainder().await;
     }
-    let outcome = judge_and_repair(&arm, &mut forwarder, started, dropped).await;
+    let tally = RoundTally::default();
+    let outcome = judge_and_repair(&arm, &mut forwarder, started, dropped, &tally).await;
+    // A streamed attempt reports its usage only when the caller asked for
+    // usage frames; one that did not is still counted by its calls.
+    if let Some(usage) = &forwarder.answer.usage {
+        tally.add_usage(usage);
+    }
     let cut = forwarder.watch.cut();
     // A length the lane forced is not the length the model chose: only
     // an uncut pass teaches the learned budget.
     let reasoning_chars = (matches!(outcome, TailOutcome::Passed) && cut.is_none())
         .then(|| characters_in(&forwarder.answer.reasoning_content));
-    record_outcome(&arm, &arm.model, outcome, reasoning_chars, cut);
+    record_outcome(&arm, &arm.model, outcome, reasoning_chars, cut, &tally);
     // A passing tail is the legacy stream, byte for byte: no comment,
     // no synthesized framing. The receipt rides only on a tail the
     // recovery actually touched — an SSE comment line after [DONE],
@@ -820,6 +827,7 @@ async fn judge_and_repair(
     forwarder: &mut Forwarder<'_>,
     started: Instant,
     dropped: bool,
+    tally: &RoundTally,
 ) -> TailOutcome {
     let body = forwarder.answer.as_body(&arm.model);
     let request_bytes = serde_json::to_vec(&arm.request).unwrap_or_default();
@@ -878,7 +886,16 @@ async fn judge_and_repair(
     {
         controller::retry_without_thinking(&mut repair_request, arm.toggles);
     }
-    repair_and_stream(arm, forwarder, &repair_request, &ctx, started, dropped).await
+    repair_and_stream(
+        arm,
+        forwarder,
+        &repair_request,
+        &ctx,
+        started,
+        dropped,
+        tally,
+    )
+    .await
 }
 
 /// The contract check on the streamed answer; a dropped attempt fails
@@ -911,6 +928,7 @@ async fn repair_and_stream(
     ctx: &crate::sentinel::RequestCtx,
     started: Instant,
     dropped: bool,
+    tally: &RoundTally,
 ) -> TailOutcome {
     let unrepaired = |message: String| {
         tracing::warn!(
@@ -936,6 +954,8 @@ async fn repair_and_stream(
             return TailOutcome::Unrepaired;
         }
     };
+    // The round answered, so it was spent whatever the check says next.
+    tally.add(&revised.body);
     let inspection = arm
         .state
         .sentinel
@@ -1009,17 +1029,24 @@ async fn repair_round(
 /// repair round changed the delivered answer. A stream that passed on
 /// its own reports how long it reasoned, in characters; a cut is
 /// counted, and counts as gained when the request still ended with an
-/// answer.
+/// answer. `tally` carries what the turn's rounds reported: the repair
+/// round's body, and the streamed attempt's usage frame when the caller
+/// asked for one.
 fn record_outcome(
     arm: &RecoverArm,
     model: &str,
     outcome: TailOutcome,
     reasoning_chars: Option<u32>,
     cut: Option<Cut>,
+    tally: &RoundTally,
 ) {
     let repair_ran = !matches!(outcome, TailOutcome::Passed);
     let rescued = matches!(outcome, TailOutcome::Repaired);
     let cut = cut.is_some();
+    let cost = RunCost::of(
+        tally,
+        matches!(outcome, TailOutcome::Passed | TailOutcome::Repaired),
+    );
     arm.state.adaptive_runtime.record(
         StatsKey {
             model: model.to_string(),
@@ -1045,6 +1072,10 @@ fn record_outcome(
             reasoning_cut_gained: cut && !matches!(outcome, TailOutcome::Unrepaired),
             search_used: false,
             search_gained: false,
+            accepted: cost.accepted,
+            prompt_tokens: cost.tokens.prompt,
+            completion_tokens: cost.tokens.completion,
+            engine_ms: cost.engine_ms,
         },
     );
 }

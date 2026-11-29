@@ -90,6 +90,17 @@ pub struct RequestOutcome {
     pub search_used: bool,
     /// A search run ended with the search's own answer.
     pub search_gained: bool,
+    /// The run ended in an answer the lane stands behind: every
+    /// applicable check passed on it, a tool handoff, or a search answer.
+    pub accepted: bool,
+    /// Prompt tokens the run's rounds reported, every stage's rounds
+    /// included; 0 when no round reported usage.
+    pub prompt_tokens: u64,
+    /// Completion tokens, counted the same way.
+    pub completion_tokens: u64,
+    /// Engine time over the run's rounds that reported timings, in
+    /// milliseconds; rounds that reported none are not part of it.
+    pub engine_ms: u64,
 }
 
 /// Averages of one pair.
@@ -168,6 +179,22 @@ pub struct FamilyStats {
     /// Share of the search runs that ended with the search's own
     /// answer; 0 until one runs.
     pub search_gain: f64,
+    /// Model calls the pair's requests spent, first attempts included. A
+    /// plain total since the daemon started.
+    pub calls: u64,
+    /// Requests that ended in an answer the lane stands behind. A plain
+    /// total since the daemon started: cost per accepted answer is each
+    /// total below (and `calls`) divided by it.
+    pub accepted: u64,
+    /// Prompt tokens the pair's rounds reported, every stage's rounds
+    /// included. A plain total since the daemon started.
+    pub prompt_tokens: u64,
+    /// Completion tokens, counted the same way.
+    pub completion_tokens: u64,
+    /// Engine time over the pair's rounds that reported timings, in
+    /// milliseconds. A plain total since the daemon started; engines that
+    /// report none leave it at zero.
+    pub engine_ms: u64,
 }
 
 impl FamilyStats {
@@ -205,6 +232,11 @@ impl FamilyStats {
                 reasoning_cut_gain: 0.0,
                 search_runs: 0,
                 search_gain: 0.0,
+                calls: 0,
+                accepted: 0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                engine_ms: 0,
             };
             self.observe_stages(outcome);
             return;
@@ -241,6 +273,20 @@ impl FamilyStats {
         self.observe_cut(outcome);
         self.observe_search(outcome);
         self.observe_decompose(outcome);
+        self.observe_cost(outcome);
+    }
+
+    /// Add the run's cost to the pair's totals. Plain sums since the
+    /// daemon started: a decayed average would weigh yesterday's traffic
+    /// out of a cost per accepted answer that an operator reads today.
+    fn observe_cost(&mut self, outcome: RequestOutcome) {
+        self.calls += u64::from(outcome.extra_calls) + 1;
+        self.accepted += u64::from(outcome.accepted);
+        self.prompt_tokens = self.prompt_tokens.saturating_add(outcome.prompt_tokens);
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(outcome.completion_tokens);
+        self.engine_ms = self.engine_ms.saturating_add(outcome.engine_ms);
     }
 
     /// Fold one repair round into its count and its gain share.
@@ -372,7 +418,7 @@ fn fold_run(runs: &mut u64, gain: &mut f64, gained: bool) {
         *gain += (sample - *gain) / count;
     } else {
         *gain = step(*gain, sample);
-    };
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -529,6 +575,7 @@ mod tests {
     fn passed() -> RequestOutcome {
         RequestOutcome {
             first_pass: true,
+            accepted: true,
             ..RequestOutcome::default()
         }
     }
@@ -726,18 +773,23 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "accepted",
                 "agreement",
+                "calls",
+                "completion_tokens",
                 "decompose_agent_gain",
                 "decompose_agent_runs",
                 "decompose_map_gain",
                 "decompose_map_runs",
                 "decompose_used",
+                "engine_ms",
                 "extra_calls",
                 "first_pass",
                 "gain",
                 "model",
                 "parallel_gain",
                 "parallel_runs",
+                "prompt_tokens",
                 "reasoning_chars",
                 "reasoning_cut_gain",
                 "reasoning_cuts",
@@ -1079,6 +1131,43 @@ mod tests {
             2,
             "one per vote, apart from its result"
         );
+    }
+
+    #[test]
+    fn unit__record__cost_totals_sum_every_call_and_count_every_accepted_answer() {
+        let mut stats = AdaptiveStats::default();
+        stats.record(
+            pair("m", "schema"),
+            RequestOutcome {
+                accepted: true,
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                engine_ms: 900,
+                ..passed()
+            },
+        );
+        stats.record(
+            pair("m", "schema"),
+            RequestOutcome {
+                accepted: false,
+                prompt_tokens: 310,
+                completion_tokens: 75,
+                engine_ms: 2_400,
+                ..failed(2)
+            },
+        );
+        // An engine that reports no usage still spent its calls.
+        stats.record(pair("m", "schema"), passed());
+
+        let totals = stats.snapshot()[0].stats;
+        assert_eq!(
+            totals.calls, 5,
+            "each first attempt, plus the two extra calls"
+        );
+        assert_eq!(totals.accepted, 2);
+        assert_eq!(totals.prompt_tokens, 410);
+        assert_eq!(totals.completion_tokens, 95);
+        assert_eq!(totals.engine_ms, 3_300);
     }
 
     #[test]
