@@ -666,7 +666,7 @@ impl AdaptiveReceipt {
             route,
             route_reason: reasons.to_vec(),
             budget_source,
-            checks: vec!["contract"],
+            checks: vec!["contract", "steps"],
             calls,
             parallel: 0,
             stage,
@@ -2548,11 +2548,12 @@ fn blank_answer_error(
 }
 
 fn applicable_checks(schema: bool, verifier: bool, code_armed: bool) -> Vec<&'static str> {
-    let mut checks = Vec::with_capacity(4);
+    let mut checks = Vec::with_capacity(5);
     if schema {
         checks.push("schema");
     }
     checks.push("contract");
+    checks.push("steps");
     if code_armed {
         checks.push("code");
     }
@@ -2933,11 +2934,20 @@ async fn evaluate(
     body: &Value,
 ) -> Vec<Verdict> {
     let inspection = inspect_body(state, ctx, response);
-    let mut verdicts = Vec::with_capacity(3);
+    let mut verdicts = Vec::with_capacity(5);
     if let Some(schema) = schema {
         verdicts.push(checks::schema(&state.sentinel, schema, &inspection));
     }
     verdicts.push(checks::contract(&inspection));
+    // The chain that produced the answer is judged wherever the lane
+    // reported one: a reasoning answer that loops step-wise fails here
+    // even when the answer below it looks complete.
+    if let Some(reasoning) = body
+        .pointer("/choices/0/message/reasoning_content")
+        .and_then(Value::as_str)
+    {
+        verdicts.push(checks::steps(reasoning));
+    }
     if let Some(runner) = state.adaptive_runtime.code_checker() {
         // A tool handoff is not code to run.
         let answer = body

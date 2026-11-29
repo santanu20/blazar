@@ -924,7 +924,7 @@ async fn e2e__auto_without_a_trusted_check_returns_the_first_answer_unchanged() 
     );
     assert!(outcome.receipt.contains("mode=auto"), "{}", outcome.receipt);
     assert!(
-        outcome.receipt.contains("checks=contract"),
+        outcome.receipt.contains("checks=contract,steps"),
         "{}",
         outcome.receipt
     );
@@ -964,7 +964,7 @@ async fn e2e__schema_violation_is_repaired_once_with_the_detail_quoted() {
         "mode=auto",
         "route=direct>repair",
         "route_reason=trusted_check",
-        "checks=schema,contract",
+        "checks=schema,contract,steps",
         "calls=2",
         "stage=repair",
         "selection=repair",
@@ -1001,6 +1001,71 @@ async fn e2e__schema_violation_is_repaired_once_with_the_detail_quoted() {
 /// clean. Where the host has no python3 the check abstains and the
 /// first attempt stands - asserted, not skipped.
 #[tokio::test]
+async fn e2e__steps__a_looping_reasoning_answer_is_not_the_winner() {
+    // A schema-valid answer wrapped in reasoning that spins on one
+    // step: the answer-side checks pass, the chain does not, so the
+    // direct attempt and the repair both fail the steps check and the
+    // think round's clean answer is the one that ships.
+    let dir = tempfile::tempdir().unwrap();
+    let looped = dir.path().join("loop.json");
+    std::fs::write(
+        &looped,
+        r#"{"content": "{\"city\":\"Paris\"}",
+            "reasoning_content": "So I check the map legend first. So I check the map legend first. So I check the map legend first. Then I read the capital off the marked point."}"#,
+    )
+    .unwrap();
+    let clean = dir.path().join("clean.txt");
+    std::fs::write(&clean, "{\"city\":\"Paris\"}").unwrap();
+    let ts = start_env(
+        auto_config(),
+        &[
+            ("STUB_LOOP_ON", "loop-token"),
+            ("STUB_LOOP_FILE", looped.to_str().unwrap()),
+            ("STUB_THINK_PASS_FILE", clean.to_str().unwrap()),
+            ("STUB_EMPTY", "1"),
+        ],
+    )
+    .await;
+    let request = json!({
+        "model": "m1",
+        "stream": false,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "city",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string", "enum": ["Paris"]}},
+                    "required": ["city"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "messages": [{"role": "user", "content": "What is the capital of France? loop-token"}]
+    });
+    let outcome = chat(&ts.base, &request, &[("x-blazar-adaptive", "auto")]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK, "{}", outcome.body);
+    assert_eq!(outcome.content(), "{\"city\":\"Paris\"}");
+    for expected in [
+        "calls=3",
+        "route=direct>repair>think",
+        "checks=schema,contract,steps",
+        "stage=think",
+        "selection=think",
+        "stop=think",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+}
+
+#[tokio::test]
 async fn e2e__code_checker__a_crashing_block_is_repaired_once_with_the_tail_quoted() {
     let python3 = std::process::Command::new("python3")
         .arg("-I")
@@ -1036,7 +1101,7 @@ async fn e2e__code_checker__a_crashing_block_is_repaired_once_with_the_tail_quot
             "mode=auto",
             "route=direct>repair",
             "route_reason=trusted_check",
-            "checks=contract,code",
+            "checks=contract,steps,code",
             "calls=2",
             "stage=repair",
             "selection=repair",
@@ -1328,7 +1393,7 @@ async fn e2e__verifier_feedback_drives_the_repair() {
         "the repair turn quotes the verifier feedback: {repair_turn}"
     );
     for expected in [
-        "checks=contract,verifier",
+        "checks=contract,steps,verifier",
         "calls=2",
         "stage=repair",
         "selection=repair",
@@ -2312,7 +2377,7 @@ async fn e2e__streaming_auto_repairs_a_rambling_first_attempt_in_the_tail() {
             "mode=auto",
             "route=direct>repair",
             "route_reason=no_trusted_check,repair_after_contract_failure",
-            "checks=contract",
+            "checks=contract,steps",
             "calls=2",
             "selection=repair",
             "stages=repair:",

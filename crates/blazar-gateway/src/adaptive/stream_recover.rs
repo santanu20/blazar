@@ -926,8 +926,10 @@ async fn judge_and_repair(
     .await
 }
 
-/// The contract check on the streamed answer; a dropped attempt fails
-/// it by construction, since it never reached an answer.
+/// The contract and step checks on the streamed answer; a dropped
+/// attempt fails by construction, since it never reached an answer.
+/// The reasoning chain judges step-wise only after the answer under it
+/// clears the contract, the same order the buffered ladder uses.
 fn judge(
     arm: &RecoverArm,
     body: &Value,
@@ -941,9 +943,21 @@ fn judge(
     let inspection = arm.state.sentinel.inspect(ctx, &body_bytes, 200);
     let verdict = checks::contract(&inspection);
     if verdict.failed() {
-        Judgment::Failed(verdict.detail)
-    } else {
-        Judgment::Passed
+        return Judgment::Failed(verdict.detail);
+    }
+    match body
+        .pointer("/choices/0/message/reasoning_content")
+        .and_then(Value::as_str)
+    {
+        None => Judgment::Passed,
+        Some(reasoning) => {
+            let verdict = checks::steps(reasoning);
+            if verdict.failed() {
+                Judgment::Failed(verdict.detail)
+            } else {
+                Judgment::Passed
+            }
+        }
     }
 }
 
@@ -1005,6 +1019,17 @@ async fn repair_and_stream(
         .sentinel
         .inspect(ctx, &revised.body, revised.status.as_u16());
     if checks::contract(&inspection).failed() {
+        forwarder.release(dropped).await;
+        return TailOutcome::Unrepaired;
+    }
+    // The repair round's reasoning judges the same way the streamed
+    // attempt's did: a chain that loops on one step did not settle
+    // the recovery, and the tail the caller saw still stands.
+    if let Some(reasoning) = value
+        .pointer("/choices/0/message/reasoning_content")
+        .and_then(Value::as_str)
+        && checks::steps(reasoning).failed()
+    {
         forwarder.release(dropped).await;
         return TailOutcome::Unrepaired;
     }

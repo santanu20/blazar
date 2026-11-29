@@ -23,6 +23,9 @@ pub enum Check {
     /// The fenced Python code an answer carries ran clean in the
     /// isolated child process.
     Code,
+    /// The reasoning chain that produced the answer is coherent
+    /// step-wise: it moves instead of repeating itself.
+    Steps,
 }
 
 impl Check {
@@ -34,6 +37,7 @@ impl Check {
             Self::Contract => "contract",
             Self::Verifier => "verifier",
             Self::Code => "code",
+            Self::Steps => "steps",
         }
     }
 }
@@ -74,6 +78,109 @@ impl Verdict {
             source: check,
         }
     }
+
+    fn unjudged_by(check: Check) -> Self {
+        Self {
+            passed: None,
+            detail: String::new(),
+            source: check,
+        }
+    }
+}
+
+/// Step-wise verification thresholds: reasoning shorter than this is
+/// too little chain to judge, a fragment this short is not a step, and
+/// one step repeated this many times is a model stuck in a loop.
+const STEPS_MIN_CHARS: usize = 96;
+const STEPS_MIN_STEP: usize = 24;
+const STEPS_LOOP_REPEATS: usize = 3;
+
+/// Verify the reasoning chain step-wise: split it into steps and fail
+/// when one step repeats to the run-length that names a loop - the
+/// measured small-model failure mode where reasoning spins without
+/// advancing while the answer below it passes every answer-side check.
+/// Fenced code blocks are stripped first (repeated code lines are the
+/// work, not the reasoning), and a chain too short to split abstains:
+/// an unjudged answer is never a failure. Deterministic and zero-call,
+/// so the economics ride the stages that already pay for the round.
+#[must_use]
+pub fn steps(reasoning: &str) -> Verdict {
+    let prose = strip_code_fences(reasoning);
+    if prose.chars().count() < STEPS_MIN_CHARS {
+        return Verdict::unjudged_by(Check::Steps);
+    }
+    let mut counts: std::collections::HashMap<String, (usize, String)> =
+        std::collections::HashMap::new();
+    for step in step_fragments(&prose) {
+        let normalized = normalize_step(&step);
+        let entry = counts.entry(normalized).or_insert((0, step.clone()));
+        entry.0 += 1;
+    }
+    let Some((repeats, step)) = counts
+        .values()
+        .max_by_key(|(repeats, _)| *repeats)
+        .map(|(repeats, step)| (*repeats, step.clone()))
+    else {
+        return Verdict::unjudged_by(Check::Steps);
+    };
+    if repeats < STEPS_LOOP_REPEATS {
+        return Verdict::passed_by(Check::Steps);
+    }
+    let quoted: String = step.chars().take(80).collect();
+    Verdict::failed_by(
+        Check::Steps,
+        format!("the reasoning repeats one step {repeats} times without advancing: {quoted}"),
+    )
+}
+
+/// Split reasoning prose into candidate steps: sentence and line
+/// boundaries, keeping only fragments long enough to be a step.
+fn step_fragments(prose: &str) -> Vec<String> {
+    prose
+        .split(['.', '!', '?', '\n', ';'])
+        .map(str::trim)
+        .filter(|fragment| fragment.chars().count() >= STEPS_MIN_STEP)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The identity of a step for repeat counting: case, spacing and
+/// punctuation-stripped, so a model echoing itself with fresh
+/// capitals still counts as the same step.
+fn normalize_step(step: &str) -> String {
+    let mut normalized = String::with_capacity(step.len());
+    let mut pending_space = false;
+    for ch in step.chars() {
+        if ch.is_alphanumeric() {
+            if pending_space && !normalized.is_empty() {
+                normalized.push(' ');
+            }
+            pending_space = false;
+            normalized.extend(ch.to_lowercase());
+        } else {
+            pending_space = true;
+        }
+    }
+    normalized
+}
+
+/// Drop fenced code blocks from reasoning: the code a model reasons
+/// about is quoted verbatim by design, and repeated code lines are the
+/// work, not a stuck chain.
+fn strip_code_fences(text: &str) -> String {
+    let mut prose = String::with_capacity(text.len());
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            prose.push_str(line);
+            prose.push('\n');
+        }
+    }
+    prose
 }
 
 /// The structured output a request asked for, as the schema check reads
@@ -712,5 +819,77 @@ mod tests {
             contract(&refused),
             Verdict::failed_by(Check::Contract, "engine answered with HTTP 400")
         );
+    }
+
+    #[test]
+    fn unit__steps__a_chain_that_advances_passes() {
+        let chain = "First I read the temperature from the chart.                      Then I convert the units from Celsius to Fahrenheit.                      Finally I compare the result against the boiling point.";
+        let verdict = steps(chain);
+        assert_eq!(verdict.source, Check::Steps);
+        assert_eq!(verdict.passed, Some(true));
+        assert!(verdict.detail.is_empty(), "{}", verdict.detail);
+    }
+
+    #[test]
+    fn unit__steps__a_chain_that_spins_fails_and_names_the_step() {
+        let stuck = "First I check the units carefully and find them wrong.                      First I check the units carefully and find them wrong.                      First I check the units carefully and find them wrong.                      The answer is forty two degrees.";
+        let verdict = steps(stuck);
+        assert_eq!(verdict.source, Check::Steps);
+        assert_eq!(verdict.passed, Some(false));
+        assert!(
+            verdict
+                .detail
+                .contains("repeats one step 3 times without advancing"),
+            "{}",
+            verdict.detail
+        );
+        assert!(
+            verdict.detail.contains("First I check the units"),
+            "the detail quotes the stuck step: {}",
+            verdict.detail
+        );
+    }
+
+    #[test]
+    fn unit__steps__an_echo_with_fresh_capitals_still_counts() {
+        let stuck = "compute the sum of the list values. \
+                     Compute the sum of the list values! \
+                     compute  the sum of the list values; \
+                     so the total is ninety.";
+        let verdict = steps(stuck);
+        assert_eq!(verdict.passed, Some(false), "{}", verdict.detail);
+    }
+
+    #[test]
+    fn unit__steps__a_short_chain_abstains() {
+        let short = "Think. Then answer: yes.";
+        assert_eq!(steps(short).passed, None);
+        assert_eq!(steps("").passed, None);
+    }
+
+    #[test]
+    fn unit__steps__code_fences_are_not_the_chain() {
+        // The same three code lines in every block are the work, not a
+        // loop; the prose between them is what gets judged.
+        let code_reasoning = "I will write the helper twice for clarity. \
+             ```python \
+             total = sum(values) \
+             total = sum(values) \
+             total = sum(values) \
+             ``` \
+             ```python \
+             total = sum(values) \
+             total = sum(values) \
+             total = sum(values) \
+             ``` \
+             ```python \
+             total = sum(values) \
+             total = sum(values) \
+             total = sum(values) \
+             ``` \
+             With the helper in place, apply it to the input list and \
+             report the total, then check it against the hand count.";
+        let verdict = steps(code_reasoning);
+        assert_eq!(verdict.passed, Some(true), "{}", verdict.detail);
     }
 }
