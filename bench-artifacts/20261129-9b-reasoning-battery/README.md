@@ -95,20 +95,39 @@ Run files: `battery.json` (baseline, pre-fix binary), then
   returns the typed 502 with detail - never a fabricated 200. Cracking
   this class is the decompose scaffold's job (wave item 3, deferred:
   concurrent work in `decompose.rs`).
-- **7-hour daemon wedge (rare bug, filed, not yet root-caused).** One
-  request (`calendar`, `battery_reanchor3.json`): client wall
-  26 086 s (~7.2 h) for a response the server logged as a 218 s span
-  (502 `stop=deadline`); the daemon logged NOTHING between heartbeats
-  19:29:59Z and 02:42:08Z (`inflight=1` the whole gap), then released
-  spontaneously. The engine stayed alive and resident throughout. It
-  did NOT recur on a same-shape repro request (prompt 504 at 120 s,
-  heartbeats alive through it), and the pre-fix binary dropped a
-  round mid-flight earlier WITHOUT wedging - so the stall is an
-  engine-interaction class (suspects: a dropped round mid-generation
-  against llama-server's kv-unified queue state, or a lock/permit held
-  across the drop), not the re-anchor itself. Deterministic stub
-  tests of the drop path pass clean. Evidence: `serve.log` in this
-  directory (the heartbeat gap and the late flush are both visible).
+- **7-hour daemon wedge: ROOT-CAUSED as host S3 suspend (closed, with
+  journal evidence).** One request (`calendar`,
+  `battery_reanchor3.json`): client wall 26 086 s (~7.2 h) for a
+  response the server logged as a 218 s span (502 `stop=deadline`).
+  The kernel journal (`journalctl -k` + `systemd-sleep`) resolves it:
+  `PM: suspend entry (deep)` at 01:00:11 local = **19:30:11Z - 12
+  seconds after the daemon's last pre-gap heartbeat (19:29:59Z)**;
+  S3 exit at 08:11:09 local = **02:41:09Z**; the daemon's next
+  heartbeat (02:42:08Z) landed 59 s after the wake, and the access
+  line flushed 37 s after it. The host slept 7 h 10 m 58 s with the
+  lid closed; daemon, engine, and battery client froze with it.
+  The clock arithmetic is the proof: the server span uses the
+  monotonic clock (excludes suspend) = 218 s = the request's honest
+  budget (98 s starved first attempt + 120 s deadline re-anchor),
+  while the client's wall clock (includes suspend, the kernel steps
+  CLOCK_REALTIME forward by the slept time on resume) = 26 086 s.
+  Blazar behaved correctly by design: monotonic deadlines are
+  suspend-fair, the request burned exactly its budget, and the client
+  got its typed 502 at wake. The same-shape repro at 02:46Z ran awake
+  and answered a clean 504 at 120 s, and the engine stayed
+  resident throughout. What the incident EXPOSED (both fixed in the
+  20261129-suspend-detection wave): (1) a frozen-with-host daemon is
+  indistinguishable from a wedged one - the heartbeat now detects
+  wall-vs-monotonic divergence and reports `host_suspended
+  approx_ms=` with `blazar_host_suspend_ms_total` /
+  `blazar_host_suspend_events_total` gauges; (2) the wake left the
+  9B's slot state damaged and the save sweep churned
+  `1 slot save(s) failed` every ~10 s forever - the sweep now counts
+  a failure streak, escalates to ERROR once at the threshold,
+  surrenders the dialing until new traffic re-arms it, and reports
+  `blazar_bank_save_failures_total` / `blazar_bank_save_stuck`.
+  Evidence: `serve.log` in this directory (the heartbeat gap, the
+  late flush, and the slot-save churn are all visible).
 
 ## Gate verdict
 
@@ -116,7 +135,9 @@ PASS for the wave's purpose: the steering/governor/re-anchor mechanism
 is live and honest (4 standard cases at parity, starvation class
 repaired-with-thinking and reported with typed detail, no fabricated
 answers), at the documented model ceiling for the hardest two cases.
-The wedge is a separate, filed reliability investigation.
+The wedge was root-caused afterwards as host suspend (see the finding
+above) - a reliability investigation that closed with two observability
+fixes, not a daemon defect.
 
 Raw run files are banked alongside this README; nothing here was
 cherry-picked (the orphan-500 run and the wedge row are included).

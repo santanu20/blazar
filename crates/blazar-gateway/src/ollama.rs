@@ -5397,6 +5397,43 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> Response {
             .evictions
             .load(std::sync::atomic::Ordering::Relaxed)
     );
+    // Host-suspend telemetry (heartbeat wall-vs-monotonic detector): a
+    // frozen-with-host daemon is otherwise indistinguishable from a
+    // wedged one. "approx" because a forward wall-clock step (NTP
+    // correction) registers the same as a suspend at this layer.
+    let _ = write!(
+        merged,
+        "# HELP blazar_host_suspend_ms_total Approx wall-clock ms the host spent suspended (or the wall clock stepped forward) across daemon lifetime\n# TYPE blazar_host_suspend_ms_total counter\nblazar_host_suspend_ms_total {}\n",
+        state
+            .sup
+            .host_suspend_ms_total
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+    let _ = write!(
+        merged,
+        "# HELP blazar_host_suspend_events_total Suspend/step occurrences detected at heartbeat boundaries\n# TYPE blazar_host_suspend_events_total counter\nblazar_host_suspend_events_total {}\n",
+        state
+            .sup
+            .host_suspend_events_total
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+    // Session-bank health: slot saves that failed (lifetime counter)
+    // and instances whose sweep has surrendered to a persistent
+    // failure (gauge - stuck children restore sessions cold until
+    // new traffic re-arms or eviction replaces them).
+    let _ = write!(
+        merged,
+        "# HELP blazar_bank_save_failures_total Slot saves that failed across the session bank (per-slot, lifetime)\n# TYPE blazar_bank_save_failures_total counter\nblazar_bank_save_failures_total {}\n",
+        state
+            .sup
+            .bank_save_failures_total
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+    let _ = write!(
+        merged,
+        "# HELP blazar_bank_save_stuck Instances whose slot-save sweep surrendered after repeated failures\n# TYPE blazar_bank_save_stuck gauge\nblazar_bank_save_stuck {}\n",
+        state.sup.bank_save_stuck()
+    );
     // Sentinel quality telemetry: committed records, per-code
     // detections, and the D6 verdict-cache economics - the ring's
     // content stays on /api/why; this is the scrape-time summary.

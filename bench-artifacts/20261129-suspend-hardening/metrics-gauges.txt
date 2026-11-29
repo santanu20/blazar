@@ -1,0 +1,14 @@
+# TYPE blazar_evictions_total counter
+blazar_evictions_total 0
+# HELP blazar_host_suspend_ms_total Approx wall-clock ms the host spent suspended (or the wall clock stepped forward) across daemon lifetime
+# TYPE blazar_host_suspend_ms_total counter
+blazar_host_suspend_ms_total 0
+# HELP blazar_host_suspend_events_total Suspend/step occurrences detected at heartbeat boundaries
+# TYPE blazar_host_suspend_events_total counter
+blazar_host_suspend_events_total 0
+# HELP blazar_bank_save_failures_total Slot saves that failed across the session bank (per-slot, lifetime)
+# TYPE blazar_bank_save_failures_total counter
+blazar_bank_save_failures_total 0
+# HELP blazar_bank_save_stuck Instances whose slot-save sweep surrendered after repeated failures
+# TYPE blazar_bank_save_stuck gauge
+blazar_bank_save_stuck 0

@@ -8,7 +8,7 @@
 
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
@@ -1382,6 +1382,17 @@ pub struct Instance {
     /// must be swept BEFORE the child sleeps, and only when a request
     /// since the last sweep could have changed the KV.
     pub bank_dirty: AtomicBool,
+    /// W2: consecutive failed save sweeps for this instance. A sweep
+    /// that fails re-arms `bank_dirty` by design, but a child whose
+    /// slot state is broken (observed 2026-11-29: suspend-damaged
+    /// llama-server slot) fails FOREVER - the reaper would dial it
+    /// every ~10 s for the child's whole life. The streak counts up
+    /// to the surrender threshold; `mark_bank_dirty` (new traffic)
+    /// resets both, and eviction replaces the instance outright.
+    pub bank_save_streak: AtomicU32,
+    /// True once the streak hit the threshold: the sweep gate stops
+    /// dialing this child until new traffic re-arms the bank.
+    pub bank_save_surrendered: AtomicBool,
     /// Client-requested pin window (ollama `keep_alive`): `Some(t)` keeps
     /// the instance exempt from idle evict AND idle sleep until `t`
     /// (F12). `-1` maps to a far-future cap; `0` clears and the explicit
@@ -2744,6 +2755,22 @@ pub struct Supervisor {
     pub dirs: BlazarDirs,
     /// Total evictions (ladder + capacity) for the metrics gauge.
     pub evictions: std::sync::atomic::AtomicU64,
+    /// Wall-clock milliseconds lost to host suspend (or a forward wall
+    /// clock step) across daemon lifetime, as seen at heartbeat
+    /// boundaries: the wall delta minus the monotonic delta. Monotonic
+    /// deadlines ride through a suspend fairly, but without this pair
+    /// of counters a frozen-with-host daemon is indistinguishable from
+    /// a wedged one - the 2026-11-29 "7.2h wedge" was exactly that
+    /// (host S3 sleep mid-request; the typed 502 shipped at wake).
+    pub host_suspend_ms_total: std::sync::atomic::AtomicU64,
+    /// Number of suspend/step occurrences detected (companion gauge to
+    /// `host_suspend_ms_total`).
+    pub host_suspend_events_total: std::sync::atomic::AtomicU64,
+    /// Total failed slot saves across all instances and the daemon's
+    /// lifetime (per-slot failures summed per sweep). Companion to the
+    /// per-instance surrender state: the gauge answers "how unhealthy
+    /// has banking been", `bank_save_stuck` answers "is it stuck now".
+    pub bank_save_failures_total: std::sync::atomic::AtomicU64,
     /// Measured prompt-cache hit rate (gateway poller writes, profile
     /// compiles read - drives the adaptive `--cache-ram` clamp, A16).
     pub cache_hint: std::sync::Arc<CacheHint>,
@@ -3210,6 +3237,9 @@ impl Supervisor {
         crate::uds::sweep_stale(&dirs.run_dir());
         Self {
             evictions: std::sync::atomic::AtomicU64::new(0),
+            host_suspend_ms_total: std::sync::atomic::AtomicU64::new(0),
+            host_suspend_events_total: std::sync::atomic::AtomicU64::new(0),
+            bank_save_failures_total: std::sync::atomic::AtomicU64::new(0),
             cache_hint: std::sync::Arc::new(CacheHint::default()),
             spec_accept: std::sync::Arc::new(CacheHint::default()),
             model_hints: DashMap::new(),
@@ -4393,6 +4423,8 @@ impl Supervisor {
             in_flight: std::sync::atomic::AtomicI64::new(0),
             keep_until: std::sync::RwLock::new(None),
             bank_dirty: std::sync::atomic::AtomicBool::new(false),
+            bank_save_streak: AtomicU32::new(0),
+            bank_save_surrendered: std::sync::atomic::AtomicBool::new(false),
             started_at: std::time::Instant::now(),
             projector: false,
             argv: argv.clone(),
@@ -6314,6 +6346,8 @@ impl Supervisor {
                         in_flight: AtomicI64::new(0),
                         keep_until: std::sync::RwLock::new(None),
                         bank_dirty: AtomicBool::new(false),
+                        bank_save_streak: AtomicU32::new(0),
+                        bank_save_surrendered: AtomicBool::new(false),
                         started_at: Instant::now(),
                         // router serves EVERY pulled model incl VL rows -
                         // the preset compile forces attach, so reflect it
@@ -6529,6 +6563,8 @@ impl Supervisor {
                         in_flight: AtomicI64::new(0),
                         keep_until: std::sync::RwLock::new(None),
                         bank_dirty: AtomicBool::new(false),
+                        bank_save_streak: AtomicU32::new(0),
+                        bank_save_surrendered: AtomicBool::new(false),
                         started_at: Instant::now(),
                         // Registry-wide host: projector/draft vocabulary
                         // does not apply (the runtime owns multimodality
@@ -8834,6 +8870,8 @@ impl Supervisor {
                         in_flight: AtomicI64::new(0),
                         keep_until: std::sync::RwLock::new(None),
                         bank_dirty: AtomicBool::new(false),
+                        bank_save_streak: AtomicU32::new(0),
+                        bank_save_surrendered: AtomicBool::new(false),
                         started_at: Instant::now(),
                         projector: argv.windows(2).any(|w| w[0] == "-mm" || w[0] == "--mmproj"),
                         argv,
@@ -10263,16 +10301,45 @@ drop them from rpc_servers in config.toml",
         // Sweep summary: the per-slot lines above are debug - a default-
         // INFO log must still answer "did the bank land, and how much".
         if failed > 0 {
+            // W2: a failed sweep re-arms by design, but a child whose
+            // slot state is permanently broken would be dialed every
+            // reaper tick for its whole life (observed 2026-11-29:
+            // suspend-damaged slot, 60+ consecutive failed sweeps).
+            // Count the streak, escalate once, then stop dialing until
+            // new traffic re-arms (`mark_bank_dirty`) or the ladder
+            // evicts the instance - both clear the streak.
+            self.bank_save_failures_total
+                .fetch_add(u64::from(failed), Ordering::Relaxed);
+            let streak = inst.bank_save_streak.fetch_add(1, Ordering::SeqCst) + 1;
+            if streak >= Self::BANK_SAVE_SURRENDER_STREAK {
+                if !inst.bank_save_surrendered.swap(true, Ordering::SeqCst) {
+                    // Escalate exactly once per surrender epoch: the
+                    // every-sweep WARN below is the heartbeat of the
+                    // failure; this ERROR is the "it is not transient"
+                    // line an operator greps for.
+                    tracing::error!(
+                        target: "blazar::bank",
+                        model = %inst.name,
+                        streak,
+                        "slot saves failed {streak} sweeps straight - bank surrendering, those sessions restore cold; new traffic re-arms the sweep"
+                    );
+                }
+            }
             tracing::warn!(
                 target: "blazar::bank",
                 model = %inst.name,
+                streak,
                 "{failed} slot save(s) failed - those sessions restore cold"
             );
         } else if complete {
             // Every slot answered: the on-disk bank now represents the
             // child's KV. Close the dirty epoch (a later completed
-            // request re-arms it). A failed sweep stays armed and the
-            // reaper retries while the child is still awake.
+            // request re-arms it) and clear any failure streak - the
+            // child recovered. A failed sweep stays armed and the
+            // reaper retries while the child is still awake, until
+            // the streak surrenders it.
+            inst.bank_save_streak.store(0, Ordering::SeqCst);
+            inst.bank_save_surrendered.store(false, Ordering::SeqCst);
             inst.bank_dirty.store(false, Ordering::SeqCst);
         }
         if banked_bytes > 0 {
@@ -10299,6 +10366,30 @@ drop them from rpc_servers in config.toml",
                 banked_bytes / (1024 * 1024)
             );
         }
+    }
+
+    /// F3/W2 re-arm: a completed request may have changed slot KV, so
+    /// the bank-before-sleep sweep must run again (cleared by the
+    /// reaper once banked). New traffic is also the recovery signal
+    /// for a surrendered sweep - a child that failed its saves past
+    /// the streak threshold gets a fresh chance each busy epoch, so a
+    /// child that recovered re-banks on its next idle window instead
+    /// of staying cold until eviction replaces it.
+    fn mark_bank_dirty(&self, i: &Instance) {
+        i.bank_dirty.store(true, Ordering::SeqCst);
+        i.bank_save_surrendered.store(false, Ordering::SeqCst);
+        i.bank_save_streak.store(0, Ordering::SeqCst);
+    }
+
+    /// Live instances whose slot-save sweep has surrendered (metrics
+    /// gauge): children failing saves past the streak threshold, cold
+    /// until new traffic re-arms or eviction replaces them.
+    #[must_use]
+    pub fn bank_save_stuck(&self) -> usize {
+        self.instances
+            .iter()
+            .filter(|e| e.value().bank_save_surrendered.load(Ordering::SeqCst))
+            .count()
     }
 
     /// Stop every instance (daemon shutdown). Bounded by grace per child.
@@ -10339,6 +10430,33 @@ drop them from rpc_servers in config.toml",
     /// post-mortems had no way to bound when emission stopped.
     const DAEMON_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
+    /// Consecutive failed save sweeps before an instance's bank sweep
+    /// surrenders (stops dialing the child). Six sweeps at the ~10 s
+    /// reaper cadence bounds the churn window to about a minute while
+    /// still riding out transient child hiccups.
+    const BANK_SAVE_SURRENDER_STREAK: u32 = 6;
+
+    /// Minimum wall-vs-monotonic divergence (milliseconds) before a
+    /// heartbeat window is reported as a host suspend. Small drifts
+    /// between the two clocks stay under this; a real S3 sleep leaves
+    /// the wall clock seconds-to-hours ahead of the monotonic one.
+    const HOST_SUSPEND_REPORT_MS: u64 = 2_000;
+
+    /// Suspend/step detection math, isolated for tests: given the wall
+    /// and monotonic deltas over one heartbeat window, the gap the host
+    /// spent suspended (or the wall clock jumped forward). Zero when
+    /// the clocks agree or the wall clock stepped backwards.
+    #[must_use]
+    fn suspend_gap_ms(wall_delta: std::time::Duration, mono_delta: std::time::Duration) -> u64 {
+        let wall_ms = u128::from(wall_delta.as_millis());
+        let mono_ms = u128::from(mono_delta.as_millis()) + u128::from(Self::HOST_SUSPEND_REPORT_MS);
+        if wall_ms > mono_ms {
+            (wall_ms - mono_ms) as u64
+        } else {
+            0
+        }
+    }
+
     /// Reaper: implements the ladder (Ready->Sleeping at `idle_sleep_secs`,
     /// ->Evicted at `idle_timeout_secs`). Runs until the manager is dropped.
     #[must_use]
@@ -10348,6 +10466,9 @@ drop them from rpc_servers in config.toml",
             let mut ticker = tokio::time::interval(mgr.reaper_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut heartbeat_at = Instant::now();
+            // Wall/mono pair sampled at each heartbeat; the FIRST beat
+            // only establishes the baseline (nothing to compare yet).
+            let mut clock_baseline: Option<(std::time::SystemTime, Instant)> = None;
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
@@ -10357,6 +10478,31 @@ drop them from rpc_servers in config.toml",
                         mgr.autotune_schedule_tick();
                         if heartbeat_at.elapsed() >= Self::DAEMON_HEARTBEAT_INTERVAL {
                             heartbeat_at = Instant::now();
+                            let wall_now = std::time::SystemTime::now();
+                            if let Some((wall_then, mono_then)) = clock_baseline {
+                                let wall_delta = wall_now
+                                    .duration_since(wall_then)
+                                    .unwrap_or_default();
+                                let gap = Self::suspend_gap_ms(
+                                    wall_delta,
+                                    mono_then.elapsed(),
+                                );
+                                if gap > 0 {
+                                    mgr.host_suspend_ms_total
+                                        .fetch_add(gap, std::sync::atomic::Ordering::Relaxed);
+                                    mgr.host_suspend_events_total
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    // A separate line, deliberately: the
+                                    // steady heartbeat stays byte-identical
+                                    // for existing log parsers.
+                                    tracing::info!(
+                                        target: "blazar::heartbeat",
+                                        approx_ms = gap,
+                                        "host_suspended"
+                                    );
+                                }
+                            }
+                            clock_baseline = Some((wall_now, Instant::now()));
                             let resident = mgr.instances.len();
                             let inflight = mgr
                                 .instances
@@ -10447,6 +10593,11 @@ drop them from rpc_servers in config.toml",
                 && !keep_alive
                 && inst.kind.supports_slot_banks()
                 && inst.bank_dirty.load(Ordering::SeqCst)
+                // W2: a surrendered instance has failed its saves past
+                // the streak threshold - dialing it again this tick is
+                // the unbounded churn the surrender exists to stop.
+                // New traffic re-arms via `mark_bank_dirty`.
+                && !inst.bank_save_surrendered.load(Ordering::SeqCst)
                 && idle
                     >= Duration::from_secs(
                         self.cfg()
@@ -10462,8 +10613,8 @@ drop them from rpc_servers in config.toml",
                 // re-marks the instance dirty, so the next tick banks
                 // again. bank_save owns the dirty marker: it clears the
                 // marker when the sweep completes (a failed sweep stays
-                // armed and retries next tick until sleep or evict ends
-                // the epoch).
+                // armed and retries next tick until sleep, evict, or
+                // the failure streak surrenders the epoch).
                 let inst2 = inst.clone();
                 drop(entry);
                 self.bank_save(&inst2).await;
@@ -12659,7 +12810,7 @@ drop them from rpc_servers in config.toml",
         *i.last_used.write().expect("idle lock") = Instant::now();
         // F3: a completed request may have changed slot KV - arm the
         // bank-before-sleep sweep (cleared by the reaper once banked).
-        i.bank_dirty.store(true, Ordering::SeqCst);
+        self.mark_bank_dirty(&i);
     }
 
     /// True in-flight request load for `model` (base or replica spelling):
@@ -14442,6 +14593,8 @@ mod routing_tests {
             in_flight: AtomicI64::new(0),
             keep_until: std::sync::RwLock::new(None),
             bank_dirty: AtomicBool::new(false),
+            bank_save_streak: AtomicU32::new(0),
+            bank_save_surrendered: AtomicBool::new(false),
             started_at: Instant::now(),
             argv: vec![],
             projector: false,
@@ -16712,6 +16865,8 @@ mod routing_tests {
             in_flight: AtomicI64::new(load),
             keep_until: std::sync::RwLock::new(None),
             bank_dirty: AtomicBool::new(false),
+            bank_save_streak: AtomicU32::new(0),
+            bank_save_surrendered: AtomicBool::new(false),
             started_at: Instant::now(),
             argv: vec![],
             projector: false,
@@ -20758,6 +20913,56 @@ mod routing_tests {
         );
     }
 
+    /// Suspend-gap math: the wall-vs-monotonic divergence over one
+    /// heartbeat window. Agreement and backward steps report zero;
+    /// only a divergence beyond the report threshold yields a gap.
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    #[test]
+    fn unit__suspend_gap__matrix() {
+        use std::time::Duration;
+        // Clocks agree: no report.
+        assert_eq!(
+            Supervisor::suspend_gap_ms(Duration::from_secs(60), Duration::from_secs(60)),
+            0
+        );
+        // Sub-threshold drift: stays silent (the 2 s noise floor).
+        assert_eq!(
+            Supervisor::suspend_gap_ms(Duration::from_millis(60_001), Duration::from_secs(60)),
+            0
+        );
+        // Wall clock stepped backwards: never a suspend report.
+        assert_eq!(
+            Supervisor::suspend_gap_ms(Duration::from_secs(10), Duration::from_secs(60)),
+            0
+        );
+        // A 7-hour S3 sleep across a 60 s monotonic window: the full
+        // gap minus the threshold is attributed (the 2026-11-29
+        // incident shape, scaled down).
+        assert_eq!(
+            Supervisor::suspend_gap_ms(Duration::from_secs(4_310), Duration::from_secs(70)),
+            4_310_000 - 70_000 - 2_000
+        );
+    }
+
+    /// The suspend counters start at zero on a fresh supervisor (the
+    /// metrics gauges must not fire on a clean boot).
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    #[test]
+    fn unit__suspend_counters__start_at_zero() {
+        use std::sync::atomic::Ordering;
+        let (sup, _root) = gpu_sup();
+        assert_eq!(
+            sup.host_suspend_ms_total.load(Ordering::Relaxed),
+            0,
+            "clean boot reports no suspended time"
+        );
+        assert_eq!(
+            sup.host_suspend_events_total.load(Ordering::Relaxed),
+            0,
+            "clean boot reports no suspend events"
+        );
+    }
+
     /// Capability truth table for the session-bank sweep: only
     /// llama-server speaks `/slots/{id}?action=save|restore`.
     #[allow(non_snake_case)] // suite convention: unit__scenario__expected
@@ -21159,6 +21364,128 @@ mod routing_tests {
             idle_sleep_secs: 60,
             ..Config::default()
         }
+    }
+
+    /// W2: a child whose slot saves keep failing must not be dialed
+    /// forever. Six straight failed sweeps surrender the instance
+    /// (the reaper stops dialing while the marker stays armed), new
+    /// traffic re-arms it, and a succeeding sweep clears the whole
+    /// failure epoch. Live shape: the 2026-11-29 suspend-damaged slot
+    /// that churned every ~10 s for 60+ sweeps.
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    #[tokio::test]
+    async fn unit__reaper_bank_churn__failed_sweeps_surrender_then_new_traffic_re_arms() {
+        let (sup, server, inst, pid) = bank_reap_fixture(
+            bank_reap_config(),
+            40,
+            true,
+            blazar_core::engine_kind::EngineKind::LlamaCpp,
+        )
+        .await;
+        // Every save dials and fails: the child's slot state is broken.
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/slots/0"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(6)
+            .mount(&server)
+            .await;
+        for _ in 0..6 {
+            sup.reap_once().await;
+        }
+        assert_eq!(
+            inst.bank_save_streak.load(Ordering::SeqCst),
+            6,
+            "six failed sweeps count the streak"
+        );
+        assert!(
+            inst.bank_save_surrendered.load(Ordering::SeqCst),
+            "the streak threshold surrenders the sweep"
+        );
+        assert!(
+            inst.bank_dirty.load(Ordering::SeqCst),
+            "surrender keeps the marker armed - the KV is still unbanked"
+        );
+        assert!(
+            sup.bank_save_failures_total.load(Ordering::Relaxed) >= 6,
+            "lifetime failure gauge counts every failed slot"
+        );
+        // Surrendered: further reaps must not dial (expect(6) still
+        // holds - the mock would fail verification on a 7th hit).
+        for _ in 0..3 {
+            sup.reap_once().await;
+        }
+        assert_eq!(
+            inst.bank_save_streak.load(Ordering::SeqCst),
+            6,
+            "a surrendered instance is not dialed, so the streak freezes"
+        );
+        // New traffic re-arms the epoch: the completed request could
+        // have changed KV, and the child gets a fresh chance.
+        sup.mark_bank_dirty(&inst);
+        assert!(!inst.bank_save_surrendered.load(Ordering::SeqCst));
+        assert_eq!(inst.bank_save_streak.load(Ordering::SeqCst), 0);
+        // The child recovered: one succeeding sweep banks and clears
+        // the whole epoch. Reset the server so only the healthy mock
+        // answers from here.
+        server.reset().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/slots/0"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"n_saved": 5})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let failures_before = sup.bank_save_failures_total.load(Ordering::Relaxed);
+        sup.reap_once().await;
+        server.verify().await;
+        assert!(
+            !inst.bank_dirty.load(Ordering::SeqCst),
+            "a succeeding sweep closes the dirty epoch"
+        );
+        assert_eq!(
+            inst.bank_save_streak.load(Ordering::SeqCst),
+            0,
+            "success resets the failure streak"
+        );
+        assert_eq!(
+            sup.bank_save_failures_total.load(Ordering::Relaxed),
+            failures_before,
+            "a healthy sweep adds no failures"
+        );
+        assert_eq!(sup.bank_save_stuck(), 0, "no instance remains stuck");
+        kill_all(&[pid]);
+    }
+
+    /// W2: the surrender gauge counts only genuinely stuck instances -
+    /// an instance that never failed reads zero (clean-fleet sanity).
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    #[tokio::test]
+    async fn unit__reaper_bank_churn__clean_fleet_reports_not_stuck() {
+        let (sup, server, inst, pid) = bank_reap_fixture(
+            bank_reap_config(),
+            40,
+            true,
+            blazar_core::engine_kind::EngineKind::LlamaCpp,
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"n_saved": 5})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        sup.reap_once().await;
+        server.verify().await;
+        assert_eq!(sup.bank_save_stuck(), 0);
+        assert!(
+            !inst.bank_dirty.load(Ordering::SeqCst),
+            "healthy sweep completes"
+        );
+        kill_all(&[pid]);
     }
 
     /// F3: llama-server DROPS slot KV when it self-sleeps

@@ -64,3 +64,4 @@
 | 20261129-deterministic-check | 20261129 | adaptive,quality,arithmetic,llamacpp | 2 | tree (deterministic-check commit) |
 | 20261129-prm-manifest | 20261129 | adaptive,prm,calibration,security,llamacpp | 3 | tree (prm-manifest commit) |
 | 20261129-cost-correlation | 20261129 | adaptive,observability,cancellation,llamacpp | 2 | tree (cost-correlation amendment) |
+| 20261129-suspend-hardening | 20261129 | reliability,heartbeat,suspend,session-bank,observability,llamacpp | 2 | tree (suspend-hardening commit) |
