@@ -36,8 +36,11 @@ const SELECTION_RECURSIVE: &str = "map_reduce_recursive";
 pub(crate) const DATA_CHECKLIST: &str = "Restate the given data as quantities with their units, compute step by step, verify each computation, then state the final answer.";
 
 /// The output cap of the one arbitration round. It picks between
-/// candidates that already exist; a short derivation is enough.
-const ARBITRATION_MAX_TOKENS: u32 = 512;
+/// candidates that already exist, but a hybrid-thinking judge burns its
+/// completion budget on reasoning before it states a verdict, so the cap
+/// has to leave room for both. The live gate that surfaced the number:
+/// a starved arbitration round returns reasoning and no answer.
+const ARBITRATION_MAX_TOKENS: u32 = 2048;
 
 /// Conversations shorter than this have nothing worth splitting: the
 /// halves would be too small to analyze independently.

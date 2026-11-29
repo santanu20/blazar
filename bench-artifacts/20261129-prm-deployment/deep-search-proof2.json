@@ -1,0 +1,34 @@
+{
+  "model": "qwen3.5-9b",
+  "driver": "contested high-temp arithmetic",
+  "calibration_id": "qwen3-0.6b-judge-20261129",
+  "rows": [
+    {
+      "case": "hard_mult",
+      "status": 200,
+      "elapsed_s": 139.0,
+      "temperature": 0.9,
+      "content": "335412",
+      "adaptive_result": "mode=deep route=direct>repair route_reason=no_trusted_check,repair_after_contract_failure,deep_consensus,reasoning_like,search budget_source=headroom checks=contract calls=2 parallel=0 stage=repair selection=repair gain=n/a stop=repaired elapsed_ms=138966",
+      "search_receipt": ""
+    },
+    {
+      "case": "hard_mult2",
+      "status": 200,
+      "elapsed_s": 44.9,
+      "temperature": 0.9,
+      "content": "317463",
+      "adaptive_result": "mode=deep route=direct>parallel route_reason=no_trusted_check,deep_consensus,reasoning_like,search budget_source=headroom checks=contract calls=2 parallel=1 stage=parallel selection=first_attempt agreement=2/2 gain=n/a stop=consensus elapsed_ms=44843",
+      "search_receipt": ""
+    },
+    {
+      "case": "hard_sum",
+      "status": 200,
+      "elapsed_s": 28.7,
+      "temperature": 0.9,
+      "content": "122276",
+      "adaptive_result": "mode=deep route=direct>parallel route_reason=no_trusted_check,deep_consensus,reasoning_like,search budget_source=headroom checks=contract calls=2 parallel=1 stage=parallel selection=first_attempt agreement=2/2 gain=n/a stop=consensus elapsed_ms=28672",
+      "search_receipt": ""
+    }
+  ]
+}
