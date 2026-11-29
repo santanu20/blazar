@@ -10511,7 +10511,7 @@ drop them from rpc_servers in config.toml",
                     // ticks: drain now so the reshape lands at quiesce
                     // instead of up to a full tick later. Same task as
                     // the tick body, so the two drains never overlap.
-                    _ = mgr.reshape_nudge.notified() => {
+                    () = mgr.reshape_nudge.notified() => {
                         mgr.drain_reshape_queue().await;
                     }
                 }
@@ -18453,7 +18453,12 @@ mod routing_tests {
         let mut stale = ModelOverride::default();
         sup.burst_shape.insert(
             "stale".to_string(),
-            (4, Instant::now() - window - Duration::from_secs(1)),
+            (
+                4,
+                Instant::now()
+                    .checked_sub(window.saturating_add(Duration::from_secs(1)))
+                    .unwrap(),
+            ),
         );
         sup.seed_slots_from_history("stale", &mut stale);
         assert_eq!(

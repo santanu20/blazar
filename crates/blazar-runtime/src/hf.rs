@@ -5993,14 +5993,14 @@ mod tests {
         assert!(bare.card_data.is_none(), "absent cardData stays absent");
     }
 
-    /// Ladder default for the search SIZE drill: Q4_K_M first among
+    /// Ladder default for the search SIZE drill: `Q4_K_M` first among
     /// all candidates; a filter family restricts inside itself; a
     /// ladder miss falls back to the alphabetically-first candidate
     /// (never None while candidates exist); the candidate's own casing
     /// is what comes back.
     #[test]
     fn unit__default_quant_token__ladder_family_alpha_fallback_and_case() {
-        let toks = |s: &[&str]| s.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        let toks = |s: &[&str]| s.iter().map(ToString::to_string).collect::<Vec<_>>();
         assert_eq!(
             default_quant_token(&toks(&["Q8_0", "Q4_K_M", "Q3_K_S"])),
             Some("Q4_K_M".to_string())

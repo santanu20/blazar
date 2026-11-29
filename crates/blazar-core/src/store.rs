@@ -4166,7 +4166,6 @@ mod tests {
         }
     }
 
-    #[test]
     /// One receipt per (model, engine, hardware, streams): a re-race on
     /// the same axes replaces the number, another machine's race is a
     /// separate row - a shape is a property of the hardware it ran on.
@@ -4180,7 +4179,7 @@ mod tests {
             clients,
             slots,
             agg_tok_per_s: agg,
-            per_stream_tok_per_s: agg / clients as f64,
+            per_stream_tok_per_s: agg / f64::from(u32::try_from(clients).unwrap()),
             ctx: 16_384,
             measured_at: 100,
         };
@@ -4207,9 +4206,13 @@ mod tests {
             (mine[1].clients, mine[1].slots, mine[1].agg_tok_per_s),
             (2, 4, 75.0)
         );
-        assert!(s.list_shape_receipts("m", "other").unwrap().is_empty());
+        assert_eq!(
+            s.list_shape_receipts("m", "other").unwrap(),
+            [] as [ShapeReceiptRow; 0]
+        );
     }
 
+    #[test]
     fn unit__spec_receipts__upsert_latest_wins_and_orders_by_ratio() {
         let tmp = tempfile::tempdir().unwrap();
         let dirs = BlazarDirs {

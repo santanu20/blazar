@@ -1480,13 +1480,7 @@ pub async fn openai_proxy(
     // ladder, which re-renders the finished answer as the SSE stream
     // the caller asked for; the receipt records the rescue. Unarmed
     // (legacy) requests capture nothing and relay the fault verbatim.
-    let mut stream_fault_fallback: Option<(
-        crate::adaptive::Mode,
-        serde_json::Value,
-        bool,
-        Option<Extension<crate::keys::KeyCtx>>,
-        Option<crate::adaptive::budget::BudgetCeilings>,
-    )> = None;
+    let mut stream_fault_fallback: Option<StreamFaultFallback> = None;
     if uri.path().ends_with("/chat/completions")
         && let Some(v) = parsed_body.as_mut()
     {
@@ -3363,6 +3357,18 @@ pub async fn healthz() -> impl IntoResponse {
 /// Type alias to satisfy the router signature expectations.
 pub type BodyBytes = Bytes;
 pub type StreamBody = Body;
+
+/// What a stream's live first attempt leaves for the buffered ladder when the
+/// child answers it with a 500: the adaptive mode, the same ask with its
+/// stream flag dropped, whether the caller wants usage frames, the caller's
+/// key, and the ceilings the budget header set.
+type StreamFaultFallback = (
+    crate::adaptive::Mode,
+    serde_json::Value,
+    bool,
+    Option<Extension<crate::keys::KeyCtx>>,
+    Option<crate::adaptive::budget::BudgetCeilings>,
+);
 
 #[cfg(test)]
 #[allow(non_snake_case)]

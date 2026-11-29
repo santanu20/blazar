@@ -4108,7 +4108,7 @@ async fn e2e__ollama_upstream_500_error_path_carries_the_receipt_and_releases_th
     assert_eq!(second.content(), "stub:m1:plain follow-up");
 }
 
-/// 31b. Stream-fault fallback (OpenAI lane): a transient child 500 on
+/// 31b. Stream-fault fallback (the `OpenAI` lane): a transient child 500 on
 /// the FIRST attempt of an armed Direct-only stream re-enters the
 /// buffered controller ladder - the finished answer streams back as SSE
 /// with its receipt, instead of relaying the raw fault. A tightened

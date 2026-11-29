@@ -934,10 +934,14 @@ impl SearchTree {
         if independent < 2 {
             return 0;
         }
+        // Parent counts are node counts, far below u32::MAX; the saturating
+        // conversion keeps the Laplace arithmetic exact where a cast would
+        // not be.
+        let count = |value: usize| f64::from(u32::try_from(value).unwrap_or(u32::MAX));
         let mut valued = 0usize;
         for (ids, agree) in &estimates {
-            let n = independent as f64;
-            let mean = (*agree as f64 + 1.0) / (n + 2.0);
+            let n = count(independent);
+            let mean = (count(*agree) + 1.0) / (n + 2.0);
             let uncertainty = (2.0 * (mean * (1.0 - mean) / (n + 2.0)).sqrt()).min(1.0);
             for id in ids {
                 let node = &mut self.nodes[*id];
@@ -1240,9 +1244,7 @@ mod tests {
         assert!(agreed.calibrated, "agreement is measured, not assumed");
         assert!(
             agreed.mean > 0.5 && agreed.mean > dissenter.mean,
-            "agreed {:?} must outrank the dissenter {:?}",
-            agreed,
-            dissenter
+            "agreed {agreed:?} must outrank the dissenter {dissenter:?}",
         );
         assert!(
             tree.nodes()[0].mean_value() > 0.5,

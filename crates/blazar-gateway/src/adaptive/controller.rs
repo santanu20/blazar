@@ -281,8 +281,7 @@ pub(crate) fn referee_due(
         return false;
     }
     plan.reasons
-        .iter()
-        .any(|r| *r == super::router::reason::REASONING_LIKE)
+        .contains(&super::router::reason::REASONING_LIKE)
         || super::router::learned::referee_pays_off(learned)
 }
 
