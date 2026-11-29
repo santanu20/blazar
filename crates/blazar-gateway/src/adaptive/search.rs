@@ -71,21 +71,7 @@ pub(crate) async fn search_stage(
         .reasoning_prm
         .as_ref()
         .is_some_and(|prm| prm.calibration_id.is_some());
-    // The search's shape comes from the live budget, not a static
-    // request-shape table: every expansion is one model call, the node
-    // and token ceilings follow from the expansions the budget allows.
-    let mut tree = SearchTree::new(
-        "root",
-        SearchConfig {
-            max_nodes: (1 + expansions.saturating_mul(3)).clamp(4, 40),
-            max_depth: 6,
-            max_expansions: expansions,
-            max_tokens: expansions.saturating_mul(768).max(1),
-            branch_factor: 3,
-            exploration: 1.6,
-            uncertainty_bonus: 0.45,
-        },
-    );
+    let mut tree = SearchTree::new("root", budget_scaled_search_config(expansions));
     let mut calls = calls_before;
     let mut current: Option<BufferedResponse> = None;
     let mut stop: Option<Stop> = None;
@@ -300,6 +286,26 @@ fn configured_value_model(state: &Arc<AppState>) -> Box<dyn ProcessRewardModel> 
             tracing::warn!(%error, "configured process-reward model unavailable; using uncalibrated fallback");
             Box::new(UncalibratedValueModel)
         }
+    }
+}
+
+/// The search's shape comes from the live budget, not a static
+/// request-shape table: every expansion is one model call, so the node
+/// and token ceilings follow from the expansions the budget allows. A
+/// fat deep-mode budget (`max_extra_calls` past the default) buys a
+/// proportionally larger tree, capped where a single request's search
+/// stops being a bounded rescue; the depth ceiling leaves room for a
+/// multi-step derivation to reach a terminal before the depth limit
+/// closes the frontier.
+fn budget_scaled_search_config(expansions: usize) -> SearchConfig {
+    SearchConfig {
+        max_nodes: (1 + expansions.saturating_mul(3)).clamp(4, 128),
+        max_depth: 8,
+        max_expansions: expansions,
+        max_tokens: expansions.saturating_mul(768).max(1),
+        branch_factor: 3,
+        exploration: 1.6,
+        uncertainty_bonus: 0.45,
     }
 }
 
@@ -538,4 +544,41 @@ async fn parse_search_expansion(
             estimated_state_tokens: item.estimated_state_tokens,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(non_snake_case)] // suite convention: unit__scenario__expected
+
+    use super::budget_scaled_search_config;
+
+    /// The default budget (seven calls) still buys the small tree the
+    /// default-mode latency contract depends on.
+    #[test]
+    fn unit__budget_scaled_search_config__the_default_budget_keeps_a_small_tree() {
+        let config = budget_scaled_search_config(7);
+        assert_eq!(config.max_nodes, 22);
+        assert_eq!(config.max_expansions, 7);
+        assert_eq!(config.max_tokens, 7 * 768);
+    }
+
+    /// A fat deep-mode budget buys the larger tree, never past the
+    /// single-request ceiling: three nodes per expansion, capped at 128.
+    #[test]
+    fn unit__budget_scaled_search_config__a_fat_budget_scales_to_the_ceiling() {
+        assert_eq!(budget_scaled_search_config(20).max_nodes, 61);
+        assert_eq!(budget_scaled_search_config(50).max_nodes, 128);
+        assert_eq!(
+            budget_scaled_search_config(1_000).max_nodes,
+            128,
+            "the ceiling holds no matter how large the budget grows"
+        );
+    }
+
+    /// Depth leaves room for a multi-step derivation: eight levels of
+    /// partial states before the frontier closes.
+    #[test]
+    fn unit__budget_scaled_search_config__depth_leaves_room_for_long_derivations() {
+        assert_eq!(budget_scaled_search_config(7).max_depth, 8);
+    }
 }

@@ -4732,6 +4732,15 @@ async fn e2e__disagreeing_halves_go_to_one_arbitration_round() {
             && arbitration.contains("Candidate 2: 112"),
         "arbitration prompt: {arbitration}"
     );
+    // The arbitration round keeps a verdict-scale output cap: enough for a
+    // reasoning judge to derive and conclude, the starvation guard the
+    // live battery pinned.
+    assert_eq!(
+        remote.request(7)["max_tokens"],
+        json!(2048),
+        "arbitration round output cap: {}",
+        remote.request(7)
+    );
     for expected in ["selection=map_reduce_recursive", "calls=8"] {
         assert!(
             outcome.receipt.contains(expected),
