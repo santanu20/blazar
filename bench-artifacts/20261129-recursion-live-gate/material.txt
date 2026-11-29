@@ -1,0 +1,89 @@
+REGIONAL OPERATIONS REPORT - FISCAL YEAR 2026 - CONSOLIDATED QUARTERLY LEDGER
+
+NORTH REGION - ANNUAL SUMMARY
+Q1: revenue $4.00M, units 12000, headcount 180, opex $2.48M, gross margin 38.0%
+Q1 detail: churn 1.2%, backlog $0.47M, NPS 42, returns 1245 units, freight cost $0.92M, training hours 720
+Q2: revenue $4.29M, units 12300, headcount 183, opex $2.66M, gross margin 38.0%
+Q2 detail: churn 1.2%, backlog $0.54M, NPS 43, returns 1290 units, freight cost $0.94M, training hours 732
+Q3: revenue $4.57M, units 12600, headcount 186, opex $2.83M, gross margin 38.0%
+Q3 detail: churn 1.2%, backlog $0.61M, NPS 44, returns 1335 units, freight cost $0.96M, training hours 744
+Q4: revenue $4.86M, units 12900, headcount 189, opex $3.01M, gross margin 38.0%
+Q4 detail: churn 1.3%, backlog $0.68M, NPS 45, returns 1380 units, freight cost $0.98M, training hours 756
+Q5: revenue $5.14M, units 13200, headcount 192, opex $3.19M, gross margin 38.0%
+Q5 detail: churn 1.4%, backlog $0.75M, NPS 46, returns 1425 units, freight cost $1.00M, training hours 768
+Q6: revenue $5.43M, units 13500, headcount 195, opex $3.37M, gross margin 38.0%
+Q6 detail: churn 1.4%, backlog $0.82M, NPS 47, returns 1470 units, freight cost $1.02M, training hours 780
+Q7: revenue $5.71M, units 13800, headcount 198, opex $3.54M, gross margin 38.0%
+Q7 detail: churn 1.5%, backlog $0.89M, NPS 48, returns 1515 units, freight cost $1.04M, training hours 792
+Q8: revenue $6.00M, units 14100, headcount 201, opex $3.72M, gross margin 38.0%
+Q8 detail: churn 1.5%, backlog $0.96M, NPS 49, returns 1560 units, freight cost $1.06M, training hours 804
+COMMENTARY: North completed all quarterly targets on schedule.
+LOGISTICS: North runs 18 distribution hubs with no unplanned outages.
+
+SOUTH REGION - ANNUAL SUMMARY
+Q1: revenue $2.00M, units 8000, headcount 95, opex $1.24M, gross margin 38.0%
+Q1 detail: churn 1.2%, backlog $0.47M, NPS 42, returns 1245 units, freight cost $0.92M, training hours 380
+Q2: revenue $2.06M, units 8120, headcount 98, opex $1.28M, gross margin 38.0%
+Q2 detail: churn 1.2%, backlog $0.54M, NPS 43, returns 1290 units, freight cost $0.94M, training hours 392
+Q3: revenue $2.11M, units 8240, headcount 101, opex $1.31M, gross margin 38.0%
+Q3 detail: churn 1.2%, backlog $0.61M, NPS 44, returns 1335 units, freight cost $0.96M, training hours 404
+Q4: revenue $2.17M, units 8360, headcount 104, opex $1.35M, gross margin 38.0%
+Q4 detail: churn 1.3%, backlog $0.68M, NPS 45, returns 1380 units, freight cost $0.98M, training hours 416
+Q5: revenue $2.23M, units 8480, headcount 107, opex $1.38M, gross margin 38.0%
+Q5 detail: churn 1.4%, backlog $0.75M, NPS 46, returns 1425 units, freight cost $1.00M, training hours 428
+Q6: revenue $2.29M, units 8600, headcount 110, opex $1.42M, gross margin 38.0%
+Q6 detail: churn 1.4%, backlog $0.82M, NPS 47, returns 1470 units, freight cost $1.02M, training hours 440
+Q7: revenue $2.34M, units 8720, headcount 113, opex $1.45M, gross margin 38.0%
+Q7 detail: churn 1.5%, backlog $0.89M, NPS 48, returns 1515 units, freight cost $1.04M, training hours 452
+Q8: revenue $2.40M, units 8840, headcount 116, opex $1.49M, gross margin 38.0%
+Q8 detail: churn 1.5%, backlog $0.96M, NPS 49, returns 1560 units, freight cost $1.06M, training hours 464
+COMMENTARY: South completed all quarterly targets on schedule.
+LOGISTICS: South runs 9 distribution hubs with no unplanned outages.
+
+EAST REGION - ANNUAL SUMMARY
+Q1: revenue $3.00M, units 9500, headcount 120, opex $1.86M, gross margin 38.0%
+Q1 detail: churn 1.2%, backlog $0.47M, NPS 42, returns 1245 units, freight cost $0.92M, training hours 480
+Q2: revenue $3.06M, units 9800, headcount 123, opex $1.90M, gross margin 38.0%
+Q2 detail: churn 1.2%, backlog $0.54M, NPS 43, returns 1290 units, freight cost $0.94M, training hours 492
+Q3: revenue $3.13M, units 10100, headcount 126, opex $1.94M, gross margin 38.0%
+Q3 detail: churn 1.2%, backlog $0.61M, NPS 44, returns 1335 units, freight cost $0.96M, training hours 504
+Q4: revenue $3.19M, units 10400, headcount 129, opex $1.98M, gross margin 38.0%
+Q4 detail: churn 1.3%, backlog $0.68M, NPS 45, returns 1380 units, freight cost $0.98M, training hours 516
+Q5: revenue $3.26M, units 10700, headcount 132, opex $2.02M, gross margin 38.0%
+Q5 detail: churn 1.4%, backlog $0.75M, NPS 46, returns 1425 units, freight cost $1.00M, training hours 528
+Q6: revenue $3.32M, units 11000, headcount 135, opex $2.06M, gross margin 38.0%
+Q6 detail: churn 1.4%, backlog $0.82M, NPS 47, returns 1470 units, freight cost $1.02M, training hours 540
+Q7: revenue $3.39M, units 11300, headcount 138, opex $2.10M, gross margin 38.0%
+Q7 detail: churn 1.5%, backlog $0.89M, NPS 48, returns 1515 units, freight cost $1.04M, training hours 552
+Q8: revenue $3.45M, units 11600, headcount 141, opex $2.14M, gross margin 38.0%
+Q8 detail: churn 1.5%, backlog $0.96M, NPS 49, returns 1560 units, freight cost $1.06M, training hours 564
+COMMENTARY: East completed all quarterly targets on schedule.
+LOGISTICS: East runs 12 distribution hubs with no unplanned outages.
+
+WEST REGION - ANNUAL SUMMARY
+Q1: revenue $5.00M, units 15000, headcount 210, opex $3.10M, gross margin 38.0%
+Q1 detail: churn 1.2%, backlog $0.47M, NPS 42, returns 1245 units, freight cost $0.92M, training hours 840
+Q2: revenue $5.11M, units 15300, headcount 213, opex $3.17M, gross margin 38.0%
+Q2 detail: churn 1.2%, backlog $0.54M, NPS 43, returns 1290 units, freight cost $0.94M, training hours 852
+Q3: revenue $5.21M, units 15600, headcount 216, opex $3.23M, gross margin 38.0%
+Q3 detail: churn 1.2%, backlog $0.61M, NPS 44, returns 1335 units, freight cost $0.96M, training hours 864
+Q4: revenue $5.32M, units 15900, headcount 219, opex $3.30M, gross margin 38.0%
+Q4 detail: churn 1.3%, backlog $0.68M, NPS 45, returns 1380 units, freight cost $0.98M, training hours 876
+Q5: revenue $5.43M, units 16200, headcount 222, opex $3.37M, gross margin 38.0%
+Q5 detail: churn 1.4%, backlog $0.75M, NPS 46, returns 1425 units, freight cost $1.00M, training hours 888
+Q6: revenue $5.54M, units 16500, headcount 225, opex $3.43M, gross margin 38.0%
+Q6 detail: churn 1.4%, backlog $0.82M, NPS 47, returns 1470 units, freight cost $1.02M, training hours 900
+Q7: revenue $5.64M, units 16800, headcount 228, opex $3.50M, gross margin 38.0%
+Q7 detail: churn 1.5%, backlog $0.89M, NPS 48, returns 1515 units, freight cost $1.04M, training hours 912
+Q8: revenue $5.75M, units 17100, headcount 231, opex $3.56M, gross margin 38.0%
+Q8 detail: churn 1.5%, backlog $0.96M, NPS 49, returns 1560 units, freight cost $1.06M, training hours 924
+COMMENTARY: West completed all quarterly targets on schedule.
+LOGISTICS: West runs 21 distribution hubs with no unplanned outages.
+
+PROCUREMENT NOTES
+Suppliers are paid net-45; the discount rate on early payment stayed at 2.0% all year.
+Raw material index rose 4.1% while freight fell 1.3%.
+
+RISK REGISTER
+Two regions carry currency hedging contracts expiring at year end; no claims were filed.
+Insurance deductible remained $250k per incident across all sites.

@@ -1,0 +1,7 @@
+{
+ "status": 400,
+ "content": "",
+ "finish": null,
+ "receipt": "mode=auto route=decompose route_reason=input_does_not_fit,decompose_auto,map_reduce_exceeds_budget,no_trusted_check budget_source=headroom checks=contract calls=7 parallel=1 stage=decompose selection=agent tool_rounds=2 gain=n/a stop=upstream_error elapsed_ms=8902",
+ "usage": {}
+}

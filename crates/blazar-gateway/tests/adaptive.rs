@@ -4541,6 +4541,261 @@ async fn e2e__oversized_remote_prompt_decomposes_into_extracts_and_a_reduce_call
     }
 }
 
+/// A grounded map-reduce answer - one that quotes the material it was
+/// shown - returns from the verified stage without spending a single
+/// extra call: the recursion only exists for unverified answers.
+#[tokio::test]
+async fn e2e__grounded_decompose_answer_returns_without_recursion() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("note one"),
+        Reply::completion("note two"),
+        Reply::completion("note three"),
+        Reply::completion("note four"),
+        Reply::completion("note five"),
+        Reply::completion("note six"),
+        // The answer quotes a line the retrieved material contains, so
+        // the reduce's evidence check passes on the first try.
+        Reply::completion("Answer: 42\nEvidence: quota report context line"),
+    ]);
+    let mut cfg = with_remote(auto_config(), "far", &remote.base);
+    cfg.model_overrides.insert(
+        "far:m1".to_string(),
+        blazar_core::ModelOverride {
+            ctx: Some(128),
+            ..Default::default()
+        },
+    );
+    cfg.adaptive.decompose_mode = blazar_core::DecomposeMode::MapReduce;
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request(&huge_prompt()),
+        &[
+            ("x-blazar-adaptive", "auto"),
+            (
+                "x-blazar-adaptive-budget",
+                "max_calls=7;max_parallel=2;deadline_ms=60000",
+            ),
+        ],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(outcome.content(), "42");
+    // Exactly the plain stage's seven calls: no halves, no arbitration.
+    assert_eq!(remote.calls(), 7);
+    for expected in ["route=decompose", "selection=map_reduce", "calls=7"] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+}
+
+/// The three-chunk material keeps the call arithmetic exact: six extracts
+/// and one reduce above, three extracts, one reduce and one unverified
+/// retry here. The budget leaves two calls, which the verified stage
+/// spends on one analysis per half; agreeing halves settle the answer.
+#[tokio::test]
+async fn e2e__unverified_decompose_recurses_into_agreeing_halves() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("note one"),
+        Reply::completion("note two"),
+        Reply::completion("note three"),
+        // Reduce and its unverified retry: no evidence line, so the
+        // first answer stands unverified and the recursion fires.
+        Reply::completion("110"),
+        Reply::completion("110"),
+        // One single-round analysis per half, agreeing on the answer.
+        Reply::completion("111"),
+        Reply::completion("111"),
+    ]);
+    let mut cfg = with_remote(auto_config(), "far", &remote.base);
+    cfg.model_overrides.insert(
+        "far:m1".to_string(),
+        blazar_core::ModelOverride {
+            ctx: Some(128),
+            ..Default::default()
+        },
+    );
+    cfg.adaptive.decompose_mode = blazar_core::DecomposeMode::MapReduce;
+    let ts = start(cfg).await;
+    // repeat(60) is about three chunks at this context size, so the plain
+    // stage spends five calls (three extracts, reduce, unverified retry)
+    // and the budget header leaves exactly two for the halves.
+    let prompt = format!(
+        "{}\n\nWhat is the quota?",
+        "quota report context line. ".repeat(60)
+    );
+    let outcome = chat(
+        &ts.base,
+        &plain_request(&prompt),
+        &[
+            ("x-blazar-adaptive", "auto"),
+            (
+                "x-blazar-adaptive-budget",
+                "max_calls=7;max_parallel=2;deadline_ms=60000",
+            ),
+        ],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(outcome.content(), "111");
+    assert_eq!(remote.calls(), 7, "five stage calls plus two halves");
+    // The half analysis carries the derivation checklist and its own
+    // half of the material.
+    let half = last_user_message(&remote.request(5));
+    assert!(
+        half.contains("Restate the given data as quantities")
+            && half.contains("Question: What is the quota?")
+            && half.contains("Passage:"),
+        "half-analysis prompt: {half}"
+    );
+    for expected in [
+        "route=decompose",
+        "selection=map_reduce_recursive",
+        "calls=7",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+}
+
+/// Three distinct answers - the unverified first attempt and two halves
+/// that disagree - go to one arbitration round, which re-derives and
+/// picks the candidate whose answer it repeats.
+#[tokio::test]
+async fn e2e__disagreeing_halves_go_to_one_arbitration_round() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("note one"),
+        Reply::completion("note two"),
+        Reply::completion("note three"),
+        // The reduce and its unverified retry.
+        Reply::completion("110"),
+        Reply::completion("110"),
+        // The halves disagree...
+        Reply::completion("111"),
+        Reply::completion("112"),
+        // ...and the arbitration re-derives to the first half's answer.
+        Reply::completion("111"),
+    ]);
+    let mut cfg = with_remote(auto_config(), "far", &remote.base);
+    cfg.model_overrides.insert(
+        "far:m1".to_string(),
+        blazar_core::ModelOverride {
+            ctx: Some(128),
+            ..Default::default()
+        },
+    );
+    cfg.adaptive.decompose_mode = blazar_core::DecomposeMode::MapReduce;
+    // The arbitration needs an eighth call. The budget header only
+    // tightens, so the ceiling itself has to come from the config.
+    cfg.adaptive.max_extra_calls = 7;
+    let ts = start(cfg).await;
+    let prompt = format!(
+        "{}\n\nWhat is the quota?",
+        "quota report context line. ".repeat(60)
+    );
+    let outcome = chat(
+        &ts.base,
+        &plain_request(&prompt),
+        &[
+            ("x-blazar-adaptive", "auto"),
+            (
+                "x-blazar-adaptive-budget",
+                "max_calls=8;max_parallel=2;deadline_ms=60000",
+            ),
+        ],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(outcome.content(), "111");
+    assert_eq!(
+        remote.calls(),
+        8,
+        "five stage calls, two halves, one arbitration"
+    );
+    let arbitration = last_user_message(&remote.request(7));
+    assert!(
+        arbitration.contains("Independent analyses of the same material")
+            && arbitration.contains("Candidate 0: 110")
+            && arbitration.contains("Candidate 1: 111")
+            && arbitration.contains("Candidate 2: 112"),
+        "arbitration prompt: {arbitration}"
+    );
+    for expected in ["selection=map_reduce_recursive", "calls=8"] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+}
+
+/// Without two calls left there is nothing to recurse with: the
+/// unverified first attempt stands, and the receipt carries exactly the
+/// plain stage's cost.
+#[tokio::test]
+async fn e2e__no_recursion_without_budget_for_two_halves() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("note one"),
+        Reply::completion("note two"),
+        Reply::completion("note three"),
+        // The reduce and its unverified retry spend the whole budget.
+        Reply::completion("110"),
+        Reply::completion("110"),
+    ]);
+    let mut cfg = with_remote(auto_config(), "far", &remote.base);
+    cfg.model_overrides.insert(
+        "far:m1".to_string(),
+        blazar_core::ModelOverride {
+            ctx: Some(128),
+            ..Default::default()
+        },
+    );
+    cfg.adaptive.decompose_mode = blazar_core::DecomposeMode::MapReduce;
+    let ts = start(cfg).await;
+    let prompt = format!(
+        "{}\n\nWhat is the quota?",
+        "quota report context line. ".repeat(60)
+    );
+    // Three chunks, a reduce and its retry already fill the budget: no
+    // calls remain for even a single half analysis.
+    let outcome = chat(
+        &ts.base,
+        &plain_request(&prompt),
+        &[
+            ("x-blazar-adaptive", "auto"),
+            (
+                "x-blazar-adaptive-budget",
+                "max_calls=5;max_parallel=2;deadline_ms=60000",
+            ),
+        ],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(outcome.content(), "110");
+    assert_eq!(remote.calls(), 5, "the plain stage's calls, nothing more");
+    for expected in ["selection=map_reduce", "calls=5"] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+}
+
 /// The agent decomposition mode offers the built-in context tools, executes a
 /// tool round, and answers on the tool-free turn that follows.
 #[tokio::test]

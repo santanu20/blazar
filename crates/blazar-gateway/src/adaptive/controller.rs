@@ -929,7 +929,10 @@ pub(crate) async fn run(
     // must carry it instead of resetting the receipt to first_attempt.
     let mut decompose_selection: Option<&'static str> = None;
     let first = if let Some(Stage::Decompose(decomposition)) = plan.ladder.first().copied() {
-        match super::decompose::run(
+        // The verified stage wraps the plain one: an unverified answer
+        // recurses once into two half-material analyses whose agreement
+        // settles it, inside the same budget and deadline.
+        match super::recurse::verified(
             transport,
             request,
             // Realistic context sizes are far below u32::MAX tokens; a
@@ -2414,10 +2417,14 @@ pub(crate) fn append_revision_prompt(
     assistant["role"] = Value::String("assistant".into());
     messages.push(assistant);
     let prompt = if let Some(detail) = detail {
+        // The derivation checklist rides every repair: data-analysis
+        // failures are usually transcription slips, and restating the
+        // quantities catches them before they reach the answer.
+        let checklist = super::recurse::DATA_CHECKLIST;
         format!(
             "The previous candidate failed an objective response-contract check. \
              Validation feedback: {detail} Address this specific defect while preserving \
-             all already-correct information. Return only the complete final answer."
+             all already-correct information. {checklist} Return only the complete final answer."
         )
     } else {
         "The previous candidate was incomplete or empty according to the gateway's \
