@@ -920,8 +920,9 @@ pub(crate) async fn run(
     // first attempt (and, past the fit boundary, would never get one at
     // all), so the stage runs instead and its final answer becomes
     // sample 0. The ladder then escalates on it like any first attempt.
-    // Sub-call usage beyond the returned answer is not merged into the
-    // usage object; the receipt's `calls`/`parallel` carry the true cost.
+    // The response's usage object stays the returned answer's own; the
+    // receipt's `calls`/`parallel` and its stage ledger carry the whole
+    // cost, sub-calls included.
     let mut calls: u32 = 1;
     let mut think_used = false;
     let mut decompose = DecomposeRun::Absent;
@@ -980,7 +981,7 @@ pub(crate) async fn run(
                         Stop::RoundError,
                         0,
                         false,
-                        false,
+                        Selection::FirstAttempt,
                         false,
                         DecomposeRun::Overruled(decomposition),
                         calls,
@@ -1005,7 +1006,7 @@ pub(crate) async fn run(
                     Stop::RoundError,
                     0,
                     false,
-                    false,
+                    Selection::FirstAttempt,
                     false,
                     DecomposeRun::Overruled(decomposition),
                     calls,
@@ -1025,7 +1026,7 @@ pub(crate) async fn run(
                     Stop::Deadline,
                     0,
                     false,
-                    false,
+                    Selection::FirstAttempt,
                     false,
                     DecomposeRun::Overruled(decomposition),
                     calls,
@@ -1053,7 +1054,7 @@ pub(crate) async fn run(
                     Stop::RoundError,
                     0,
                     false,
-                    false,
+                    Selection::FirstAttempt,
                     false,
                     DecomposeRun::Absent,
                     1,
@@ -1073,7 +1074,7 @@ pub(crate) async fn run(
                     Stop::Deadline,
                     0,
                     false,
-                    false,
+                    Selection::FirstAttempt,
                     false,
                     DecomposeRun::Absent,
                     1,
@@ -1120,7 +1121,7 @@ pub(crate) async fn run(
             Stop::InvalidResponse,
             0,
             false,
-            false,
+            Selection::FirstAttempt,
             think_used,
             decompose,
             calls,
@@ -1689,7 +1690,7 @@ pub(crate) async fn run(
                         stop,
                         repairs,
                         repair_gained,
-                        rescued_by(stop, repair_gained, selection),
+                        selection,
                         think_used,
                         decompose,
                         outcome.calls,
@@ -1770,13 +1771,18 @@ fn top_key_of(keys: &[Option<u64>]) -> Option<u64> {
 
 /// Record one finished request into the (model, task family) averages
 /// (v3 §5). Every adaptive request files exactly one outcome, whatever
-/// stop it ended on: the gain the learned gate reads is a share of
-/// recorded requests, so requests the controller could not save must
-/// count in the denominator. The family is derived from the request's
-/// shape, not its outcome, so one pair's numbers stay comparable.
-/// `reasoning_chars` is the first attempt's reasoning length when that
-/// attempt passed on its own, and `None` for every other stop. `decompose`
-/// says whether a decomposition ran and whether its answer is the caller's.
+/// stop it ended on: the request count is what the pair's gate rests
+/// on, and a request the controller could not save has to be among it.
+/// Each stage's gain is folded over the requests that ran that stage
+/// alone, so the outcome names the selection the run settled on next to
+/// the rescue over all requests. The family is derived from the
+/// request's shape, not its outcome, so one pair's numbers stay
+/// comparable. `reasoning_chars` is the first attempt's reasoning length
+/// when that attempt passed on its own, and `None` for every other stop.
+/// `decompose` says whether a decomposition ran and whether its answer
+/// is the caller's. `cost` is what the run's rounds reported - tokens and
+/// engine time, every stage's rounds included - and whether the run ended
+/// in an answer the lane stands behind.
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)] // one terminal recording; a struct would only relocate it, and the flags are the run's own outcome shape
 fn record_terminal(
     state: &Arc<AppState>,
@@ -1786,7 +1792,7 @@ fn record_terminal(
     stop: Stop,
     repairs: u32,
     repair_gained: bool,
-    rescued: bool,
+    selection: Selection,
     think_used: bool,
     decompose: DecomposeRun,
     calls: u32,
@@ -1813,8 +1819,10 @@ fn record_terminal(
             repair_gained,
             samples: samples_issued,
             agreement,
-            rescued,
+            rescued: rescued_by(stop, repair_gained, selection),
+            parallel_gained: samples_issued > 0 && parallel_gained_by(stop, selection),
             think_used,
+            think_gained: think_gained_by(selection),
             decompose_used: decompose != DecomposeRun::Absent,
             decompose_agent: matches!(
                 decompose,
@@ -1851,11 +1859,24 @@ fn first_attempt_reasoning(samples: &[Sample], stop: Stop) -> Option<u32> {
 }
 
 /// Gain derivation (v3 §5, documented on `FamilyStats::gain`): a stage
-/// rescued the request when the repair was accepted, or when a
-/// resample replaced the baseline - a passing sample, or a consensus
-/// plurality that replaced the first answer.
+/// rescued the request when the repair was accepted, or when the
+/// sampling stage's own candidate replaced the first answer.
 fn rescued_by(stop: Stop, repair_gained: bool, selection: Selection) -> bool {
-    repair_gained || matches!(stop, Stop::Resampled) || selection == Selection::Consensus
+    repair_gained || parallel_gained_by(stop, selection)
+}
+
+/// Whether the sampling stage's own candidate is the caller's answer: a
+/// passing resample, or a consensus plurality that replaced the first
+/// answer. A vote that kept the first answer paid nothing, whoever else's
+/// sample it counted.
+fn parallel_gained_by(stop: Stop, selection: Selection) -> bool {
+    matches!(stop, Stop::Resampled) || selection == Selection::Consensus
+}
+
+/// Whether the thinking re-ask's own answer settled the run: the one it
+/// produced when it passed, or a contested answer it agreed with.
+fn think_gained_by(selection: Selection) -> bool {
+    selection == Selection::Think
 }
 
 /// Settle the run and file its one outcome. Every terminal path of
@@ -1905,7 +1926,7 @@ fn settle_and_record(
         stop,
         repairs,
         repair_gained,
-        rescued_by(stop, repair_gained, selection),
+        selection,
         think_used,
         decompose,
         calls,
@@ -3415,8 +3436,8 @@ pub(crate) mod tests {
 
     #[test]
     fn unit__rescued_by__counts_repairs_and_replacements_only() {
-        // The gain numerator (v3 §5): the repair was accepted, or a
-        // resample replaced the baseline.
+        // A rescue: the repair was accepted, or the sampling stage
+        // replaced the first answer.
         assert!(rescued_by(Stop::Repaired, true, Selection::Repair));
         assert!(rescued_by(Stop::Resampled, false, Selection::Sample(2)));
         assert!(rescued_by(Stop::Consensus, false, Selection::Consensus));
@@ -3440,6 +3461,43 @@ pub(crate) mod tests {
             Selection::Search
         ));
         assert!(!rescued_by(Stop::Repaired, false, Selection::Repair));
+    }
+
+    #[test]
+    fn unit__parallel_gained_by__credits_a_passing_resample_or_a_replacing_plurality_only() {
+        // The sampling stage's own payoff: a resample that passed the
+        // checks, or a plurality that replaced the first answer.
+        assert!(parallel_gained_by(Stop::Resampled, Selection::Sample(2)));
+        assert!(parallel_gained_by(Stop::Consensus, Selection::Consensus));
+        // A vote that agrees with the first answer, a split vote, or a run
+        // the thinking re-ask settled is none of the sampling stage's doing.
+        assert!(!parallel_gained_by(
+            Stop::Consensus,
+            Selection::FirstAttempt
+        ));
+        assert!(!parallel_gained_by(
+            Stop::NoConsensus,
+            Selection::FirstAttempt
+        ));
+        assert!(!parallel_gained_by(Stop::Consensus, Selection::Think));
+        assert!(!parallel_gained_by(Stop::Think, Selection::Think));
+    }
+
+    #[test]
+    fn unit__think_gained_by__credits_only_the_reask_that_settled_the_run() {
+        assert!(think_gained_by(Selection::Think));
+        for other in [
+            Selection::FirstAttempt,
+            Selection::Repair,
+            Selection::Sample(1),
+            Selection::Consensus,
+            Selection::Search,
+        ] {
+            assert!(
+                !think_gained_by(other),
+                "{other:?} is another stage's answer"
+            );
+        }
     }
 
     #[test]

@@ -2922,12 +2922,12 @@ async fn e2e__headroom_snapshot_reads_live_state_off_the_app_state() {
     assert_eq!(warm.request_load, 0, "the request finished");
 }
 
-/// 22. Learned gating end to end (v3 §2): a deep-consensus pair whose
-/// vote never changes the answer measures zero gain; once the sample
-/// floor is past, the router strips the vote, the burst disappears and
-/// the receipt says the statistics did it.
+/// 22. Learned gating end to end (v3 §2): a pair whose every request
+/// passes on the first attempt never runs its vote, so the vote has no
+/// record of its own and stays in the ladder - however many requests
+/// the pair saw. Only what a stage itself did may cut it.
 #[tokio::test]
-async fn e2e__learned_gating_strips_the_vote_once_the_gain_measures_zero() {
+async fn e2e__learned_gating_keeps_the_vote_of_a_pair_that_never_needs_it() {
     let ts = start(deep_config()).await;
     let request = json!({
         "model": "m1",
@@ -2935,10 +2935,9 @@ async fn e2e__learned_gating_strips_the_vote_once_the_gain_measures_zero() {
         "messages": [{"role": "user", "content": "settled answer"}],
     });
     // The stub's answer passes the contract check, so the rescue-only vote
-    // never runs - a rescue never happens, yet every finished request still
-    // records a sample for the pair. MIN_SAMPLES is 30, so the 31st request
-    // is the first one the gate may judge.
-    let floor = blazar_gateway::adaptive::router::learned::MIN_SAMPLES;
+    // never runs. MIN_SAMPLES is 30, so the 31st request is the first one
+    // the gate may judge.
+    let floor = usize::try_from(blazar_gateway::adaptive::router::learned::MIN_SAMPLES).unwrap();
     for _ in 0..floor {
         let outcome = chat(&ts.base, &request, &[]).await;
         assert_eq!(outcome.status, reqwest::StatusCode::OK);
@@ -2953,33 +2952,140 @@ async fn e2e__learned_gating_strips_the_vote_once_the_gain_measures_zero() {
         .adaptive_runtime
         .gate("m1", "consensus")
         .expect("the pair is measured by now");
-    assert_eq!(gate.samples, floor);
-    assert!(
-        gate.gain < 0.01,
-        "the vote never rescued anything: {gate:?}"
+    assert_eq!(usize::try_from(gate.samples).unwrap(), floor);
+    assert_eq!(
+        (gate.parallel.samples, gate.parallel.gain),
+        (0, 0.0),
+        "the vote never ran, so it has no record: {gate:?}"
     );
 
-    let gated = chat(&ts.base, &request, &[]).await;
+    let judged = chat(&ts.base, &request, &[]).await;
     ts.state.sup.shutdown_all().await.unwrap();
-    assert_eq!(gated.status, reqwest::StatusCode::OK);
+    assert_eq!(judged.status, reqwest::StatusCode::OK);
     for expected in [
         "route=direct",
-        "route_reason=no_trusted_check,deep_consensus,learned_no_gain",
-        "budget_source=learned",
-        "gain=yes",
+        "route_reason=no_trusted_check,deep_consensus",
         "calls=1",
         "stop=first_pass",
     ] {
         assert!(
-            gated.receipt.contains(expected),
-            "the gated receipt must contain {expected}: {}",
-            gated.receipt
+            judged.receipt.contains(expected),
+            "the receipt must contain {expected}: {}",
+            judged.receipt
         );
     }
     assert!(
-        !gated.receipt.contains("agreement="),
-        "no vote was taken: {}",
-        gated.receipt
+        !judged.receipt.contains("learned_no_gain")
+            && !judged.receipt.contains("budget_source=learned"),
+        "nothing was measured about the vote, so nothing was cut: {}",
+        judged.receipt
+    );
+}
+
+/// A vote that runs and never changes the answer is cut on its own
+/// record; every fourth request afterwards runs it again, so a pair whose
+/// work changed is measured again instead of being written off for good.
+#[tokio::test]
+async fn e2e__learned_gating_cuts_a_fruitless_vote_and_probes_every_fourth_request() {
+    // Every reply is the same cut-off answer: the first attempt fails the
+    // contract, the repair fails it the same way, and the vote's one
+    // sample agrees with the first attempt (2/2). The vote ran on every
+    // request and replaced nothing: three calls per request while it is in.
+    let remote = spawn_scripted(vec![Reply::cut_off("cut answer")]);
+    let cfg = with_remote(deep_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let budget = [(
+        "x-blazar-adaptive-budget",
+        "max_calls=4;max_parallel=3;deadline_ms=5000",
+    )];
+    let floor = usize::try_from(blazar_gateway::adaptive::router::learned::MIN_SAMPLES).unwrap();
+    let every = usize::try_from(blazar_gateway::adaptive::router::learned::EXPLORE_EVERY).unwrap();
+    for _ in 0..floor {
+        let outcome = chat(&ts.base, &plain_request("Pick a number."), &budget).await;
+        assert_eq!(outcome.status, reqwest::StatusCode::OK, "{}", outcome.body);
+        assert!(
+            outcome.receipt.contains("agreement=2/2") && outcome.receipt.contains("calls=3"),
+            "the vote runs and agrees with the first attempt: {}",
+            outcome.receipt
+        );
+    }
+    assert_eq!(
+        remote.calls(),
+        3 * floor,
+        "the first attempt, the repair and one vote sample per request"
+    );
+    let gate = ts
+        .state
+        .adaptive_runtime
+        .gate("far:m1", "consensus")
+        .expect("the pair is measured by now");
+    assert_eq!(usize::try_from(gate.samples).unwrap(), floor);
+    assert_eq!(
+        (gate.parallel.samples, gate.parallel.gain),
+        (u64::try_from(floor).unwrap(), 0.0),
+        "the vote ran on every request and paid off on none: {gate:?}"
+    );
+    let pair = stats_pairs(&ts.base)
+        .await
+        .into_iter()
+        .find(|pair| pair["model"] == "far:m1" && pair["task_family"] == "consensus")
+        .expect("the stats endpoint lists the pair");
+    for (key, value) in [
+        ("requests", json!(floor)),
+        ("parallel_runs", json!(floor)),
+        ("parallel_gain", json!(0.0)),
+    ] {
+        assert_eq!(
+            pair[key], value,
+            "the stats endpoint carries the stage's own record: {pair}"
+        );
+    }
+
+    let mut expected_calls = 3 * floor;
+    for seen in floor..floor + 2 * every {
+        let outcome = chat(&ts.base, &plain_request("Pick a number."), &budget).await;
+        assert_eq!(outcome.status, reqwest::StatusCode::OK, "{}", outcome.body);
+        if blazar_gateway::adaptive::router::learned::explores(u64::try_from(seen).unwrap()) {
+            for expected in ["agreement=2/2", "calls=3"] {
+                assert!(
+                    outcome.receipt.contains(expected),
+                    "the probe runs the vote again ({expected}): {}",
+                    outcome.receipt
+                );
+            }
+            assert!(
+                !outcome.receipt.contains("learned_no_gain"),
+                "a probe is not a cut request: {}",
+                outcome.receipt
+            );
+            expected_calls += 3;
+        } else {
+            for expected in [
+                "route=direct>repair",
+                "deep_consensus,learned_no_gain",
+                "budget_source=learned",
+                "gain=yes",
+                "calls=2",
+            ] {
+                assert!(
+                    outcome.receipt.contains(expected),
+                    "the cut receipt must contain {expected}: {}",
+                    outcome.receipt
+                );
+            }
+            assert!(
+                !outcome.receipt.contains("agreement="),
+                "no vote was taken: {}",
+                outcome.receipt
+            );
+            expected_calls += 2;
+        }
+    }
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(
+        remote.calls(),
+        expected_calls,
+        "a cut request spends no call on the vote; a probe spends the vote's three"
     );
 }
 

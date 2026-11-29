@@ -164,13 +164,19 @@ mod tests {
         runtime.record(
             pair("m", "schema"),
             RequestOutcome {
+                samples: 2,
                 rescued: true,
+                parallel_gained: true,
                 ..RequestOutcome::default()
             },
         );
         let gate = runtime.gate("m", "schema").expect("the pair is held");
-        assert!((gate.gain - 1.0).abs() < 1e-12);
         assert_eq!(gate.samples, 1);
+        assert_eq!(
+            (gate.parallel.samples, gate.parallel.gain),
+            (1, 1.0),
+            "the router reads the sampling stage's own run"
+        );
         assert_eq!(runtime.gate("m", "consensus"), None);
     }
 }

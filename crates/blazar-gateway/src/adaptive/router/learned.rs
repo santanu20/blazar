@@ -9,15 +9,19 @@ use crate::adaptive::budget::{self, Budget};
 
 /// A pair is only judged once this many requests shaped its numbers.
 pub const MIN_SAMPLES: u64 = 30;
-/// Below this share of rescued escalations the optional stages are skipped.
+/// A stage whose runs paid off less often than this share is skipped,
+/// once it ran often enough to be judged: [`MIN_SAMPLES`] times for the
+/// sampling and thinking stages, [`DECOMPOSE_MIN_SAMPLES`] for a
+/// decomposition.
 pub const MIN_GAIN: f64 = 0.05;
 /// Runs one decomposition needs before its gain may overrule the fit
 /// rule. Decompositions are rare next to ordinary traffic, so this sits
 /// far below [`MIN_SAMPLES`].
 pub const DECOMPOSE_MIN_SAMPLES: u64 = 6;
-/// Every n-th request of a pair runs the decomposition the router would
-/// not have picked, so the other mode is measured before it is judged.
-pub const DECOMPOSE_EXPLORE_EVERY: u64 = 4;
+/// Every n-th request of a pair runs what its statistics would not have
+/// picked - the other decomposition mode, or an escalation stage it cut
+/// - so it is measured before it is judged for good.
+pub const EXPLORE_EVERY: u64 = 4;
 /// Smallest burst multiplier: a weak gain still keeps a quarter of the burst.
 const SCALE_FLOOR: f64 = 0.25;
 /// Smallest reasoning budget any pair gets, in characters. A pair is
@@ -54,9 +58,7 @@ pub const REFEREE_AGREEMENT_FLOOR: f64 = 0.9;
 /// What the statistics of one (model, task family) pair measured.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct LearnedGate {
-    /// Share of escalations that ended with a passing or consensus candidate.
-    pub gain: f64,
-    /// Requests the share rests on.
+    /// Requests the pair answered.
     pub samples: u64,
     /// The pair's reasoning lengths: what a passing first attempt
     /// needed, and what cutting the others bought.
@@ -64,6 +66,14 @@ pub struct LearnedGate {
     /// The pair's consensus votes: how often independent samples of the
     /// same request agreed with each other.
     pub votes: VoteRead,
+    /// What the pair's sampling runs bought. Only requests that reached
+    /// the sampling stage ran it, so this is read apart from `samples`:
+    /// a strong pair answers most requests on the first attempt, and
+    /// those requests say nothing about the stages they never needed.
+    pub parallel: Share,
+    /// What the pair's thinking re-asks bought, read apart for the same
+    /// reason.
+    pub think: Share,
     /// What the pair's search runs bought.
     pub search: Share,
     /// What the pair's decompositions bought, per mode.
@@ -191,13 +201,16 @@ fn characters_of(value: f64) -> u32 {
     value.clamp(0.0, f64::from(u32::MAX)).round() as u32
 }
 
-/// Burst multiplier for a measured gain: twice the gain, kept between
-/// [`SCALE_FLOOR`] and full size. A pair with too few samples carries no
+/// Burst multiplier for the pair's sampling record: twice the share of
+/// sampling runs that paid off, kept between [`SCALE_FLOOR`] and full
+/// size. A pair with fewer than [`MIN_SAMPLES`] sampling runs carries no
 /// measurement yet and runs at full size.
 #[must_use]
 pub fn parallel_scale(gate: Option<LearnedGate>) -> f64 {
     match gate {
-        Some(gate) if gate.samples >= MIN_SAMPLES => (2.0 * gate.gain).clamp(SCALE_FLOOR, 1.0),
+        Some(gate) if gate.parallel.samples >= MIN_SAMPLES => {
+            (2.0 * gate.parallel.gain).clamp(SCALE_FLOOR, 1.0)
+        }
         _ => 1.0,
     }
 }
@@ -232,7 +245,7 @@ pub fn search_measured_gain(gate: Option<LearnedGate>) -> bool {
 /// map-reduce over whatever it can cover when it cannot. Measurement
 /// overrules the fit once both modes ran [`DECOMPOSE_MIN_SAMPLES`] times
 /// for the pair - the mode whose answers stood more often wins, and a
-/// tie keeps the fit. Until then every [`DECOMPOSE_EXPLORE_EVERY`]-th
+/// tie keeps the fit. Until then every [`EXPLORE_EVERY`]-th
 /// request of the pair runs the other mode, so the alternative is
 /// measured; a fitted mode that already measured almost no gain is left
 /// at once rather than after the full count.
@@ -271,40 +284,83 @@ pub fn decompose(
     if measured(read(fitted)) && gain_of(read(fitted)) < MIN_GAIN {
         return other;
     }
-    let explores = gate
-        .is_some_and(|gate| gate.samples % DECOMPOSE_EXPLORE_EVERY == DECOMPOSE_EXPLORE_EVERY - 1);
-    if explores { other } else { fitted }
+    if gate.is_some_and(|gate| explores(gate.samples)) {
+        other
+    } else {
+        fitted
+    }
 }
 
-/// Apply learned gating to a drawn plan. For a pair whose measured gain
-/// is about zero, the sampling and thinking stages are skipped and the
-/// burst collapses to one call. Repair is never skipped: a failed schema
-/// has to be answered whatever the statistics say.
+/// Whether a stage's own record says it stopped paying off: it ran
+/// [`MIN_SAMPLES`] times and fewer than [`MIN_GAIN`] of its runs ended
+/// with its own answer. A stage that ran less is unmeasured, and an
+/// unmeasured stage is never cut.
+#[must_use]
+pub fn measured_fruitless(share: Share) -> bool {
+    share.samples >= MIN_SAMPLES && share.gain < MIN_GAIN
+}
+
+/// Whether this request is the pair's explore slot: every
+/// [`EXPLORE_EVERY`]-th request runs what the statistics cut, so a cut
+/// stage keeps being measured and a pair that changed its ways is not
+/// stuck with the verdict of its first runs.
+#[must_use]
+pub fn explores(samples: u64) -> bool {
+    samples % EXPLORE_EVERY == EXPLORE_EVERY - 1
+}
+
+/// Apply learned gating to a drawn plan. Each optional escalation stage
+/// is judged on its own record: the sampling stage once the pair's
+/// sampling runs measured no gain, which also collapses the burst to one
+/// call; the thinking stage once its re-asks measured no gain. Repair is
+/// never skipped: a failed schema has to be answered whatever the
+/// statistics say. On the pair's explore slot nothing is cut.
 #[must_use]
 pub fn adjust(plan: RoutePlan, gate: Option<LearnedGate>) -> RoutePlan {
-    let measured_nothing =
-        gate.is_some_and(|gate| gate.samples >= MIN_SAMPLES && gate.gain < MIN_GAIN);
-    if !measured_nothing {
+    let Some(gate) = gate else {
+        return plan;
+    };
+    let probing = explores(gate.samples);
+    let cut_parallel = !probing && measured_fruitless(gate.parallel);
+    let cut_think = !probing && measured_fruitless(gate.think);
+    if !cut_parallel && !cut_think {
         return plan;
     }
     let RoutePlan {
         ladder,
         budget,
-        budget_source: _,
+        budget_source,
         mut reasons,
     } = plan;
+    let (budget, budget_source) = if cut_parallel {
+        (
+            Budget {
+                max_parallel: 1,
+                ..budget
+            },
+            budget::source::LEARNED,
+        )
+    } else {
+        (budget, budget_source)
+    };
     RoutePlan {
         ladder: ladder
             .into_iter()
-            .filter(|stage| !matches!(stage, Stage::Parallel | Stage::Think))
+            .filter(|stage| match stage {
+                Stage::Parallel => !cut_parallel,
+                Stage::Think => !cut_think,
+                _ => true,
+            })
             .collect(),
-        budget: Budget {
-            max_parallel: 1,
-            ..budget
-        },
-        budget_source: budget::source::LEARNED,
+        budget,
+        budget_source,
         reasons: {
-            reasons.push(reason::LEARNED_NO_GAIN);
+            if cut_parallel {
+                reasons.push(reason::LEARNED_NO_GAIN);
+            }
+            if cut_think {
+                reasons.push(reason::LEARNED_THINK_NO_GAIN);
+            }
             reasons
         },
     }
@@ -333,22 +389,53 @@ mod tests {
         }
     }
 
-    /// The statistics of a pair, as the router would receive them.
-    fn reading(gain: f64, samples: u64) -> LearnedGate {
+    /// The statistics of a pair that answered so many requests.
+    fn reading(samples: u64) -> LearnedGate {
         LearnedGate {
-            gain,
             samples,
-            reasoning: ReasoningRead::default(),
-            votes: VoteRead::default(),
-            search: Share::default(),
-            decompose: DecomposeRead::default(),
+            ..LearnedGate::default()
+        }
+    }
+
+    /// A pair whose sampling stage ran so many times, the share given as
+    /// `(runs, gain)`.
+    fn sampled(runs: u64, gain: f64, samples: u64) -> LearnedGate {
+        LearnedGate {
+            parallel: Share {
+                samples: runs,
+                gain,
+            },
+            ..reading(samples)
+        }
+    }
+
+    /// A pair whose thinking stage ran so many times, `(runs, gain)`.
+    fn reasked(runs: u64, gain: f64, samples: u64) -> LearnedGate {
+        LearnedGate {
+            think: Share {
+                samples: runs,
+                gain,
+            },
+            ..reading(samples)
+        }
+    }
+
+    /// A pair whose sampling and thinking stages both ran enough times
+    /// and never paid off, after answering so many requests.
+    fn fruitless(samples: u64) -> LearnedGate {
+        LearnedGate {
+            think: Share {
+                samples: MIN_SAMPLES,
+                gain: 0.0,
+            },
+            ..sampled(MIN_SAMPLES, 0.0, samples)
         }
     }
 
     /// The statistics of a pair that decomposed so many times per mode,
     /// each reading given as `(runs, gain)`.
     fn decomposed(agent: (u64, f64), map: (u64, f64)) -> LearnedGate {
-        let mut gate = reading(1.0, 10_000);
+        let mut gate = reading(10_000);
         gate.decompose = DecomposeRead {
             agent: Share {
                 samples: agent.0,
@@ -372,7 +459,7 @@ mod tests {
                 cuts,
                 cut_gain,
             },
-            ..reading(1.0, MIN_SAMPLES)
+            ..reading(MIN_SAMPLES)
         }
     }
 
@@ -385,7 +472,7 @@ mod tests {
                 mean: 40_000.0,
                 ..ReasoningRead::default()
             },
-            ..reading(1.0, 10_000)
+            ..reading(10_000)
         };
         assert_eq!(
             think_allowance(2048, Some(almost)),
@@ -437,7 +524,7 @@ mod tests {
     fn flipping(samples: u64, agreement: f64) -> LearnedGate {
         LearnedGate {
             votes: VoteRead { samples, agreement },
-            ..reading(1.0, 10_000)
+            ..reading(10_000)
         }
     }
 
@@ -474,7 +561,7 @@ mod tests {
                 mean: 1000.0,
                 ..ReasoningRead::default()
             },
-            ..reading(1.0, 10_000)
+            ..reading(10_000)
         };
         assert_eq!(
             reasoning_budget(Some(cold)),
@@ -529,19 +616,29 @@ mod tests {
     }
 
     #[test]
-    fn unit__parallel_scale__full_size_until_the_pair_is_judged() {
+    fn unit__parallel_scale__full_size_until_the_sampling_stage_is_judged() {
         assert!(
             nearly(parallel_scale(None), 1.0),
             "no statistics: cold start"
         );
         assert!(
-            nearly(parallel_scale(Some(reading(0.0, MIN_SAMPLES - 1))), 1.0),
-            "one request short of the sample floor"
+            nearly(parallel_scale(Some(reading(MIN_SAMPLES))), 1.0),
+            "enough requests, but the sampling stage never ran"
         );
-        assert!(nearly(
-            parallel_scale(Some(reading(0.25, MIN_SAMPLES))),
-            0.5
-        ));
+        assert!(
+            nearly(
+                parallel_scale(Some(sampled(MIN_SAMPLES - 1, 0.0, 10_000))),
+                1.0
+            ),
+            "one sampling run short of the floor"
+        );
+        assert!(
+            nearly(
+                parallel_scale(Some(sampled(MIN_SAMPLES, 0.25, 10_000))),
+                0.5
+            ),
+            "a quarter of the sampling runs paid off"
+        );
     }
 
     #[test]
@@ -556,44 +653,118 @@ mod tests {
             (-1.0, 0.25),
         ] {
             assert!(
-                nearly(parallel_scale(Some(reading(gain, 40))), expected),
+                nearly(parallel_scale(Some(sampled(40, gain, 10_000))), expected),
                 "gain {gain}"
             );
         }
     }
 
     #[test]
-    fn unit__adjust__skips_parallel_and_think_once_the_gain_is_about_zero() {
+    fn unit__parallel_scale__a_strong_pair_bursts_at_full_size() {
+        // 96 of 100 requests passed on the first attempt and the other
+        // four sampled at a payoff of one half: the share of rescued
+        // requests over the whole hundred is 0.02, far under the gain
+        // floor, yet the sampling stage itself is nothing short of
+        // healthy. The request count must not shrink the burst.
+        assert!(
+            nearly(parallel_scale(Some(sampled(4, 0.5, 100))), 1.0),
+            "too few sampling runs to judge the stage"
+        );
+        assert!(
+            nearly(parallel_scale(Some(sampled(40, 0.5, 10_000))), 1.0),
+            "half of the sampling runs paid off: full size"
+        );
+    }
+
+    #[test]
+    fn unit__adjust__cuts_the_sampling_stage_on_its_own_record() {
         let everything = drawn(&[Stage::Direct, Stage::Repair, Stage::Think, Stage::Parallel]);
-        let skipped = |gate| {
+        let cut = |gate| {
             !adjust(everything.clone(), gate)
                 .ladder
                 .contains(&Stage::Parallel)
         };
 
-        // The sample floor: one request short keeps the stages.
+        assert!(!cut(None), "no statistics: cold start");
         assert!(
-            !skipped(Some(reading(0.0, MIN_SAMPLES - 1))),
-            "below the floor"
-        );
-        assert!(skipped(Some(reading(0.0, MIN_SAMPLES))), "at the floor");
-        // The gain edge: exactly the minimum is not below it.
-        assert!(
-            !skipped(Some(reading(MIN_GAIN, MIN_SAMPLES))),
-            "at the gain edge"
+            !cut(Some(reading(MIN_SAMPLES))),
+            "enough requests, but no sampling run to judge"
         );
         assert!(
-            skipped(Some(reading(MIN_GAIN.next_down(), MIN_SAMPLES))),
+            !cut(Some(sampled(MIN_SAMPLES - 1, 0.0, 10_000))),
+            "one sampling run short of the floor"
+        );
+        assert!(cut(Some(sampled(MIN_SAMPLES, 0.0, 10_000))), "at the floor");
+        assert!(
+            !cut(Some(sampled(MIN_SAMPLES, MIN_GAIN, 10_000))),
+            "exactly the minimum gain is not below it"
+        );
+        assert!(
+            cut(Some(sampled(MIN_SAMPLES, MIN_GAIN.next_down(), 10_000))),
             "one representable step below the gain edge"
         );
-        assert!(!skipped(Some(reading(0.4, 10_000))), "a healthy gain");
-        assert!(!skipped(None), "no statistics: cold start");
+        assert!(!cut(Some(sampled(10_000, 0.4, 10_000))), "a healthy gain");
+    }
+
+    #[test]
+    fn unit__adjust__cuts_the_thinking_stage_on_its_own_record() {
+        let everything = drawn(&[Stage::Direct, Stage::Repair, Stage::Think, Stage::Parallel]);
+        let cut = |gate| {
+            let gated = adjust(everything.clone(), gate);
+            gated.ladder.contains(&Stage::Parallel) && !gated.ladder.contains(&Stage::Think)
+        };
+
+        assert!(!cut(None), "no statistics: cold start");
+        assert!(
+            !cut(Some(reading(MIN_SAMPLES))),
+            "enough requests, but no re-ask to judge"
+        );
+        assert!(
+            !cut(Some(reasked(MIN_SAMPLES - 1, 0.0, 10_000))),
+            "one re-ask short of the floor"
+        );
+        assert!(cut(Some(reasked(MIN_SAMPLES, 0.0, 10_000))), "at the floor");
+        assert!(
+            !cut(Some(reasked(MIN_SAMPLES, MIN_GAIN, 10_000))),
+            "exactly the minimum gain is not below it"
+        );
+        assert!(
+            cut(Some(reasked(MIN_SAMPLES, MIN_GAIN.next_down(), 10_000))),
+            "one representable step below the gain edge"
+        );
+        assert!(!cut(Some(reasked(10_000, 0.4, 10_000))), "a healthy gain");
+    }
+
+    #[test]
+    fn unit__adjust__a_strong_pair_keeps_its_stages_however_many_requests_passed() {
+        // The same strong pair as the burst scale test: 100 requests,
+        // four sampled at a payoff of one half, none re-asked. Judged
+        // over every request its rescued share is 0.02 and the pair
+        // would lose both stages; judged on the stages' own runs it
+        // keeps them.
+        let everything = drawn(&[Stage::Direct, Stage::Repair, Stage::Think, Stage::Parallel]);
+        assert_eq!(
+            adjust(everything.clone(), Some(sampled(4, 0.5, 100))),
+            everything
+        );
+        let twice_reasked = LearnedGate {
+            think: Share {
+                samples: 2,
+                gain: 0.0,
+            },
+            ..sampled(4, 0.5, 100)
+        };
+        assert_eq!(
+            adjust(everything.clone(), Some(twice_reasked)),
+            everything,
+            "two fruitless re-asks are not a record either"
+        );
     }
 
     #[test]
     fn unit__search_pays_off__only_a_measured_fruitless_search_is_switched_off() {
         let searched = |gain: f64, samples: u64| {
-            let mut gate = reading(1.0, 10_000);
+            let mut gate = reading(10_000);
             gate.search = Share { samples, gain };
             Some(gate)
         };
@@ -624,7 +795,7 @@ mod tests {
                 Stage::Think,
                 Stage::Search,
             ]),
-            Some(reading(0.0, MIN_SAMPLES)),
+            Some(fruitless(MIN_SAMPLES)),
         );
         assert_eq!(
             gated.ladder,
@@ -647,21 +818,91 @@ mod tests {
             [
                 reason::TRUSTED_CHECK,
                 reason::DEEP_CONSENSUS,
-                reason::LEARNED_NO_GAIN
+                reason::LEARNED_NO_GAIN,
+                reason::LEARNED_THINK_NO_GAIN
             ],
-            "the learned reason is appended after the rule reasons"
+            "the learned reasons follow the rule reasons, sampling first"
         );
+    }
+
+    #[test]
+    fn unit__adjust__cuts_the_thinking_stage_alone_without_touching_the_burst() {
+        let gated = adjust(
+            drawn(&[Stage::Direct, Stage::Repair, Stage::Parallel, Stage::Think]),
+            Some(LearnedGate {
+                think: Share {
+                    samples: MIN_SAMPLES,
+                    gain: 0.0,
+                },
+                ..sampled(10_000, 0.5, 10_000)
+            }),
+        );
+        assert_eq!(
+            gated.ladder,
+            [Stage::Direct, Stage::Repair, Stage::Parallel]
+        );
+        assert_eq!(gated.budget.max_parallel, 4, "the burst keeps its width");
+        assert_eq!(
+            gated.budget_source,
+            budget::source::HEADROOM,
+            "only the sampling cut re-labels the budget"
+        );
+        assert_eq!(
+            gated.reasons,
+            [
+                reason::TRUSTED_CHECK,
+                reason::DEEP_CONSENSUS,
+                reason::LEARNED_THINK_NO_GAIN
+            ]
+        );
+    }
+
+    #[test]
+    fn unit__adjust__a_cut_pair_probes_the_removed_stages_every_fourth_request() {
+        let everything = drawn(&[Stage::Direct, Stage::Repair, Stage::Think, Stage::Parallel]);
+        for (requests, probes) in [(43_u64, true), (44, false), (47, true), (48, false)] {
+            let gated = adjust(everything.clone(), Some(fruitless(requests)));
+            assert_eq!(
+                gated.ladder.contains(&Stage::Parallel),
+                probes,
+                "{requests} requests answered: the explore slot keeps the stages"
+            );
+            assert_eq!(
+                gated.ladder.contains(&Stage::Think),
+                probes,
+                "{requests} requests answered: the explore slot keeps the stages"
+            );
+            if probes {
+                assert_eq!(
+                    gated, everything,
+                    "an explore request runs the plan as drawn"
+                );
+            }
+        }
     }
 
     #[test]
     fn unit__adjust__hands_back_the_plan_untouched_when_nothing_is_measured() {
         let plan = drawn(&[Stage::Direct, Stage::Parallel, Stage::Think]);
         assert_eq!(adjust(plan.clone(), None), plan);
+        assert_eq!(adjust(plan.clone(), Some(reading(MIN_SAMPLES - 1))), plan);
+        assert_eq!(adjust(plan.clone(), Some(reading(10_000))), plan);
         assert_eq!(
-            adjust(plan.clone(), Some(reading(0.0, MIN_SAMPLES - 1))),
+            adjust(plan.clone(), Some(sampled(MIN_SAMPLES - 1, 0.0, 10_000))),
             plan
         );
-        assert_eq!(adjust(plan.clone(), Some(reading(MIN_GAIN, 1_000))), plan);
+        assert_eq!(
+            adjust(plan.clone(), Some(reasked(MIN_SAMPLES - 1, 0.0, 10_000))),
+            plan
+        );
+        assert_eq!(
+            adjust(plan.clone(), Some(sampled(10_000, MIN_GAIN, 10_000))),
+            plan
+        );
+        assert_eq!(
+            adjust(plan.clone(), Some(reasked(10_000, MIN_GAIN, 10_000))),
+            plan
+        );
     }
 
     #[test]
@@ -691,7 +932,7 @@ mod tests {
     #[test]
     fn unit__decompose__explores_the_other_mode_every_fourth_request() {
         let mut gate = decomposed((0, 0.0), (0, 0.0));
-        gate.samples = DECOMPOSE_EXPLORE_EVERY - 1;
+        gate.samples = EXPLORE_EVERY - 1;
         assert_eq!(
             decompose(Some(gate), true, true),
             Decomposition::Agent,
@@ -707,7 +948,7 @@ mod tests {
             Decomposition::MapReduce,
             "nothing to explore for a model without tools"
         );
-        gate.samples = DECOMPOSE_EXPLORE_EVERY;
+        gate.samples = EXPLORE_EVERY;
         assert_eq!(
             decompose(Some(gate), true, true),
             Decomposition::MapReduce,

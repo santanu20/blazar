@@ -40,7 +40,7 @@ use learned::LearnedGate;
 /// drawn from, echoed verbatim in the receipt's `route_reason=`.
 pub mod reason {
     /// Every reason, for receipts and for tests that check membership.
-    pub const ALL: [&str; 24] = [
+    pub const ALL: [&str; 25] = [
         MODE_OFF,
         CALLER_TOOLS,
         MULTI_COMPLETION,
@@ -63,6 +63,7 @@ pub mod reason {
         DEEP_CONSENSUS,
         SEARCH,
         LEARNED_NO_GAIN,
+        LEARNED_THINK_NO_GAIN,
         REASONING_CUT_ENGINE,
         REASONING_CUT_ABORT,
     ];
@@ -115,8 +116,12 @@ pub mod reason {
     /// Search is allowed, scored where a candidate can be scored, and
     /// joins the ladder as its last resort.
     pub const SEARCH: &str = "search";
-    /// The statistics of this pair measured no gain, so sampling and thinking are skipped.
+    /// The pair's sampling runs measured no gain, so the sampling stage
+    /// is skipped and the burst collapses to one call.
     pub const LEARNED_NO_GAIN: &str = "learned_no_gain";
+    /// The pair's thinking re-asks measured no gain, so the thinking
+    /// stage is skipped.
+    pub const LEARNED_THINK_NO_GAIN: &str = "learned_think_no_gain";
     /// A streamed first attempt's reasoning outran the pair's learned
     /// budget; the engine ended it and answered in the same stream.
     pub const REASONING_CUT_ENGINE: &str = "reasoning_cut_engine";
@@ -965,7 +970,7 @@ mod tests {
         );
         let exploring = RouteContext {
             learned: Some(LearnedGate {
-                samples: learned::DECOMPOSE_EXPLORE_EVERY - 1,
+                samples: learned::EXPLORE_EVERY - 1,
                 ..cold
             }),
             ..fitted
@@ -1152,12 +1157,19 @@ mod tests {
             plan(&deep).ladder,
             [Stage::Direct, Stage::Repair, Stage::Parallel, Stage::Think]
         );
-        // The learned gate strips the vote and the thinking re-ask, but
-        // never the repair of an objective non-answer.
+        // The learned gate strips a vote and a thinking re-ask that both
+        // measured fruitless, but never the repair of an objective
+        // non-answer.
         let gated = RouteContext {
             learned: Some(LearnedGate {
-                gain: 0.0,
-                samples: learned::MIN_SAMPLES,
+                parallel: learned::Share {
+                    samples: learned::MIN_SAMPLES,
+                    gain: 0.0,
+                },
+                think: learned::Share {
+                    samples: learned::MIN_SAMPLES,
+                    gain: 0.0,
+                },
                 ..LearnedGate::default()
             }),
             ..deep
@@ -1416,10 +1428,14 @@ mod tests {
             plan(&failed).ladder,
             [Stage::Direct, Stage::Repair, Stage::Think, Stage::Parallel]
         );
+        let fruitless = learned::Share {
+            samples: learned::MIN_SAMPLES,
+            gain: 0.0,
+        };
         let no_gain = RouteContext {
             learned: Some(LearnedGate {
-                gain: 0.0,
-                samples: learned::MIN_SAMPLES,
+                parallel: fruitless,
+                think: fruitless,
                 ..LearnedGate::default()
             }),
             ..failed
@@ -1433,15 +1449,87 @@ mod tests {
             [
                 reason::TRUSTED_CHECK,
                 reason::CONTRACT_FAILURE_THINK,
-                reason::LEARNED_NO_GAIN
+                reason::LEARNED_NO_GAIN,
+                reason::LEARNED_THINK_NO_GAIN
             ]
         );
+        // The stages are judged apart: a fruitless thinking record alone
+        // leaves the vote and the burst as drawn.
+        let ungated = plan(&failed);
+        let think_only = RouteContext {
+            learned: Some(LearnedGate {
+                think: fruitless,
+                ..LearnedGate::default()
+            }),
+            ..failed
+        };
+        let think_cut = plan(&think_only);
+        assert_eq!(
+            think_cut.ladder,
+            [Stage::Direct, Stage::Repair, Stage::Parallel]
+        );
+        assert_eq!(think_cut.budget.max_parallel, ungated.budget.max_parallel);
+        assert_eq!(think_cut.budget_source, ungated.budget_source);
+        assert_eq!(
+            think_cut.reasons,
+            [
+                reason::TRUSTED_CHECK,
+                reason::CONTRACT_FAILURE_THINK,
+                reason::LEARNED_THINK_NO_GAIN
+            ]
+        );
+    }
+
+    /// 96 of 100 requests of a strong pair passed on the first attempt,
+    /// and the four that sampled paid off half the time. The share of
+    /// rescued requests over the whole hundred is 0.02, which must not
+    /// cost the pair its escalations.
+    #[test]
+    fn unit__plan__a_strong_pair_keeps_its_stages_however_many_requests_passed() {
+        let f = schema_ask("Return an object.");
+        let failed = RouteContext {
+            first_attempt: FirstAttempt::ContractFailed,
+            ..context(&f)
+        };
+        let strong = RouteContext {
+            learned: Some(LearnedGate {
+                samples: 100,
+                parallel: learned::Share {
+                    samples: 4,
+                    gain: 0.5,
+                },
+                ..LearnedGate::default()
+            }),
+            ..failed
+        };
+        let kept = plan(&strong);
+        assert_eq!(
+            kept.ladder,
+            [Stage::Direct, Stage::Repair, Stage::Think, Stage::Parallel]
+        );
+        assert_eq!(
+            kept.budget.max_parallel,
+            plan(&failed).budget.max_parallel,
+            "an unjudged stage bursts as drawn"
+        );
+        assert_eq!(kept.reasons, plan(&failed).reasons);
+    }
+
+    #[test]
+    fn unit__plan__a_paying_sampling_record_only_shrinks_the_burst_and_an_unjudged_one_leaves_it() {
+        let f = schema_ask("Return an object.");
+        let failed = RouteContext {
+            first_attempt: FirstAttempt::ContractFailed,
+            ..context(&f)
+        };
         // A real gain keeps every stage and only shrinks the burst: twice
         // 0.375 is 0.75, and three quarters of four is three.
         let some_gain = RouteContext {
             learned: Some(LearnedGate {
-                gain: 0.375,
-                samples: learned::MIN_SAMPLES,
+                parallel: learned::Share {
+                    samples: learned::MIN_SAMPLES,
+                    gain: 0.375,
+                },
                 ..LearnedGate::default()
             }),
             ..failed
@@ -1453,16 +1541,33 @@ mod tests {
         );
         assert_eq!(scaled.budget.max_parallel, 3);
         assert_eq!(scaled.budget_source, budget::source::LEARNED);
-        // One request short of the sample floor is still a cold start.
-        let cold = RouteContext {
-            learned: Some(LearnedGate {
-                gain: 0.0,
+        // One sampling run short of the floor is still a cold start, and
+        // so is a pair that answered enough requests but never sampled.
+        for cold_read in [
+            learned::Share {
                 samples: learned::MIN_SAMPLES - 1,
-                ..LearnedGate::default()
-            }),
-            ..failed
-        };
-        assert_eq!(plan(&cold).budget_source, budget::source::STATIC);
+                gain: 0.0,
+            },
+            learned::Share {
+                samples: 0,
+                gain: 0.0,
+            },
+        ] {
+            let cold = RouteContext {
+                learned: Some(LearnedGate {
+                    samples: learned::MIN_SAMPLES,
+                    parallel: cold_read,
+                    ..LearnedGate::default()
+                }),
+                ..failed
+            };
+            let cold_plan = plan(&cold);
+            assert_eq!(cold_plan.budget_source, budget::source::STATIC);
+            assert_eq!(
+                cold_plan.ladder,
+                [Stage::Direct, Stage::Repair, Stage::Think, Stage::Parallel]
+            );
+        }
     }
 
     #[test]
