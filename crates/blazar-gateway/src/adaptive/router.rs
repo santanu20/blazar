@@ -527,6 +527,7 @@ mod tests {
             admission: super::headroom::Admission::Green,
             parallel: 4,
             reason: None,
+            measured: true,
         }
     }
 

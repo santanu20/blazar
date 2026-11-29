@@ -943,7 +943,7 @@ pub(crate) fn direct_only_plan(
         request,
         ceilings,
         verifier_configured,
-        router::headroom::derive(0, u32::MAX, 0, None, "normal"),
+        router::headroom::Headroom::unbounded(),
     )
 }
 
@@ -1042,7 +1042,9 @@ pub(crate) async fn run(
         open: None,
         engine_ms: None,
         accepted: false,
-        admission: Some((headroom.admission, headroom.reason)),
+        admission: headroom
+            .measured
+            .then_some((headroom.admission, headroom.reason)),
     };
     // Every round the run issues is counted at the lane, whichever stage
     // issues it: the stage ledger and the run's statistics read the tally.
@@ -3998,6 +4000,7 @@ pub(crate) mod tests {
                 admission: Admission::Green,
                 parallel: 4,
                 reason: None,
+                measured: true,
             },
             learned: None,
             first_attempt: FirstAttempt::Pending,

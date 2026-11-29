@@ -1771,6 +1771,30 @@ fn costed_reply(
     )
 }
 
+/// A remote lane has no local slots, queue or first-token sample to
+/// read. Its receipt says the admission was not applicable instead of
+/// printing a green verdict that nothing measured.
+#[tokio::test]
+async fn e2e__a_remote_lane_reports_its_admission_as_not_applicable() {
+    let remote = spawn_scripted(vec![Reply::completion(r#"{"city": "Oslo"}"#)]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(&ts.base, &schema_request("Name one city."), &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert!(
+        outcome.receipt.contains(" admission=n/a "),
+        "{}",
+        outcome.receipt
+    );
+    assert!(
+        !outcome.receipt.contains("admission=green"),
+        "{}",
+        outcome.receipt
+    );
+}
+
 /// 11b. The receipt carries a cost ledger: every stage is charged its
 /// own wall time and the tokens its rounds reported, the engine time
 /// sums the rounds whose engine reported timings, and the run states

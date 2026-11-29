@@ -375,9 +375,9 @@ pub(crate) async fn run_remote_chat(
     let transport = transport::RemoteRounds::new(state, model, method, path_query, headers);
     // The remote lane has no local slots to read: its own concurrency
     // limits, breaker state and key budget govern what a burst may
-    // spend, so the headroom is unbounded and the call budget does the
-    // bounding.
-    let headroom = router::headroom::derive(0, u32::MAX, 0, None, "normal");
+    // spend, so the call budget does the bounding and the receipt says
+    // the admission was not applicable rather than green.
+    let headroom = router::headroom::Headroom::unbounded();
     match controller::run(
         state,
         &transport,

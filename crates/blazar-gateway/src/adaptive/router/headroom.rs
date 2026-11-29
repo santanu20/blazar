@@ -85,13 +85,39 @@ pub struct Headroom {
     /// Why the verdict fell below green: `queue`, `host_pressure`,
     /// `host_degraded`, `ttft` or `headroom`.
     pub reason: Option<&'static str>,
+    /// Whether anything was read. A remote lane has no local slots,
+    /// queue or first-token sample, so its reading is a placeholder:
+    /// the call budget alone bounds its bursts and the receipt reports
+    /// the verdict as not applicable.
+    pub measured: bool,
 }
 
 impl Headroom {
-    /// The verdict as the receipt prints it: the band alone, or the band
-    /// and the reading that set it.
+    /// The reading of a lane with nothing local to read (a remote): no
+    /// slot limit applies, so the call budget alone bounds a burst, and
+    /// nothing was measured.
+    #[must_use]
+    pub fn unbounded() -> Self {
+        Self {
+            slot_headroom: u32::MAX,
+            request_load: 0,
+            queue_depth: 0,
+            ttft: None,
+            host_pressure: "normal",
+            admission: Admission::Green,
+            parallel: u64::from(u32::MAX),
+            reason: None,
+            measured: false,
+        }
+    }
+
+    /// The verdict as the receipt prints it: the band alone, the band
+    /// and the reading that set it, or `n/a` when nothing was read.
     #[must_use]
     pub fn verdict(&self) -> String {
+        if !self.measured {
+            return "n/a".to_string();
+        }
         verdict_label(self.admission, self.reason)
     }
 }
@@ -167,6 +193,7 @@ pub fn derive(
             0
         },
         reason,
+        measured: true,
     }
 }
 
@@ -320,5 +347,22 @@ mod tests {
         let ttft_beats_headroom = derive(0, 1, 0, Some((900.4, Duration::ZERO)), "normal");
         assert_eq!(ttft_beats_headroom.reason, Some("ttft"));
         assert_eq!(ttft_beats_headroom.admission, Admission::Amber);
+    }
+
+    #[test]
+    fn unit__derive__a_taken_reading_is_measured_and_prints_its_verdict() {
+        let taken = derive(0, 4, 1, None, "normal");
+        assert!(taken.measured);
+        assert_eq!(taken.verdict(), "green");
+    }
+
+    #[test]
+    fn unit__unbounded__reads_as_not_measured_and_admits_the_whole_budget() {
+        let remote = Headroom::unbounded();
+        assert!(!remote.measured);
+        assert_eq!(remote.admission, Admission::Green);
+        assert_eq!(remote.reason, None);
+        assert_eq!(remote.parallel, u64::from(u32::MAX));
+        assert_eq!(remote.verdict(), "n/a");
     }
 }
