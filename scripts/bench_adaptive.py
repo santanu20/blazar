@@ -73,7 +73,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-HARNESS_VERSION = "5"
+HARNESS_VERSION = "6"
 ADAPTIVE_HEADER = "X-Blazar-Adaptive"
 # Recovered streams carry their receipt as an SSE comment line.
 RECEIPT_COMMENT = "x-blazar-adaptive-result"
@@ -958,15 +958,18 @@ def quality_gate(rows: list[dict]) -> tuple[bool, list[str], dict]:
 
 
 def normal_blocks(rows: list[dict], mode: str, level: int | None) -> dict:
-    """Latencies of a mode's normal requests, grouped by the (case, run)
-    block every mode shares; `level` None pools the ladder."""
-    blocks: dict[tuple[str, int], list[float]] = {}
+    """Latencies of a mode's normal requests, grouped by the (case, run,
+    level) block every mode shares; `level` None pools the ladder, and a
+    pooled block still keeps its level so two latency scales are never
+    averaged into one."""
+    blocks: dict[tuple[str, int, int], list[float]] = {}
     for row in rows:
         if row["mode"] != mode or classify_row(row) != "normal":
             continue
         if level is not None and row["concurrency"] != level:
             continue
-        blocks.setdefault((row["case"], row["run"]), []).append(float(row["total_ms"]))
+        key = (row["case"], row["run"], row["concurrency"])
+        blocks.setdefault(key, []).append(float(row["total_ms"]))
     return blocks
 
 
@@ -991,6 +994,20 @@ def block_ratio_bounds(
             return None
         ratios.append(stat(num) / denominator)
     return sorted(ratios)
+
+
+def paired_ratio_bounds(
+    ratios: list[float], stat, resamples: int, rng: random.Random
+) -> list[float] | None:
+    """Paired bootstrap of a statistic over per-block ratios: resample the
+    ratios with replacement, one draw per block, and return the sorted
+    statistics; None without a ratio to draw."""
+    if not ratios:
+        return None
+    return sorted(
+        stat([ratios[rng.randrange(len(ratios))] for _ in ratios])
+        for _ in range(resamples)
+    )
 
 
 def gate_metric(
@@ -1029,6 +1046,13 @@ def _gate_one_side(
         return None, []
     mode_blocks = normal_blocks(rows, mode, level)
     off_blocks = normal_blocks(rows, "off", level)
+    # Paired comparison: a block counts only when BOTH modes answered it
+    # with a normal request, and the point estimate reads exactly the
+    # blocks its interval is resampled from (a mode that escalates a
+    # block would otherwise shift the estimate off its own interval).
+    shared = sorted(set(mode_blocks) & set(off_blocks))
+    mode_blocks = {key: mode_blocks[key] for key in shared}
+    off_blocks = {key: off_blocks[key] for key in shared}
     mode_values = [value for values in mode_blocks.values() for value in values]
     off_values = [value for values in off_blocks.values() for value in values]
     entry: dict = {
@@ -1071,17 +1095,31 @@ def _gate_one_side(
             True,
         ),
     ):
-        mode_stat, off_stat = stat(mode_values), stat(off_values)
-        bounds = block_ratio_bounds(
-            mode_blocks, off_blocks, stat, BOOTSTRAP_RESAMPLES, rng
-        )
         if inverted:
             # Throughput index = concurrency / mean latency: the ratio of
             # the two means read the other way round, interval included.
-            ratio = _safe_div(off_stat, mode_stat)
+            ratio = _safe_div(stat(off_values), stat(mode_values))
+            bounds = block_ratio_bounds(
+                mode_blocks, off_blocks, stat, BOOTSTRAP_RESAMPLES, rng
+            )
             bounds = [1.0 / bound for bound in reversed(bounds)] if bounds else None
         else:
-            ratio = _safe_div(mode_stat, off_stat)
+            # A latency quantile is read per pair: the quantile of the
+            # per-block ratios. The ratio of two pooled quantiles would
+            # jump whenever the task mix puts the two medians on opposite
+            # sides of a gap between short and long tasks.
+            per_block = {
+                key: _safe_div(stat(mode_blocks[key]), stat(off_blocks[key]))
+                for key in mode_blocks
+            }
+            ratios = [value for value in per_block.values() if value is not None]
+            ratio = stat(ratios) if ratios else None
+            bounds = paired_ratio_bounds(
+                [value for value in per_block.values() if value is not None],
+                stat,
+                BOOTSTRAP_RESAMPLES,
+                rng,
+            )
         verdicts[name] = gate_metric(ratio, limit, harmful, bounds)
     entry.update(verdicts)
     seen = {verdict["verdict"] for verdict in verdicts.values()}

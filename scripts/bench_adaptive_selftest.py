@@ -490,6 +490,107 @@ def test_release_verdicts() -> None:
     )
 
 
+def test_release_gate_is_paired() -> None:
+    """A mode that escalates the slow half of its blocks would look twice
+    as fast unpaired; the gate must read only the blocks both modes
+    answered normally, and every estimate must sit inside its interval."""
+
+    def rows_for(mode: str, normal_ms: float) -> list[dict]:
+        out: list[dict] = []
+        for run in range(40):
+            case = "a" if run % 2 else "b"
+            block_ms = 300.0 if run < 20 else 100.0
+            if mode == "deep" and run < 20:
+                out.append(
+                    row(
+                        mode,
+                        case,
+                        run,
+                        1,
+                        block_ms,
+                        text=receipt(mode, route="direct>repair", calls=2),
+                    )
+                )
+            else:
+                out.append(row(mode, case, run, 1, block_ms + normal_ms, calls=1))
+        return out
+
+    # Every deep row that stays normal runs 2 ms slower than off's.
+    gates = harness.release_gates(rows_for("off", 0.0) + rows_for("deep", 2.0), 7)
+    deep = gates["levels"]["1"]["deep"]
+    check(
+        "paired gate: only the blocks both modes answered normally count",
+        deep["normal_samples"] == [20, 20],
+        str(deep["normal_samples"]),
+    )
+    check(
+        "paired gate: the estimate is the paired one, not the unpaired 0.51",
+        deep["p50_latency"]["ratio"] == 1.02,
+        str(deep["p50_latency"]),
+    )
+    check(
+        "paired gate: every estimate sits inside its own interval",
+        all(
+            metric["ci95"] is not None
+            and metric["ci95"][0] - 1e-9 <= metric["ratio"] <= metric["ci95"][1] + 1e-9
+            for metric in (deep["p50_latency"], deep["p95_latency"], deep["throughput"])
+        ),
+        str(deep),
+    )
+    check(
+        "paired gate: a two percent paired regression passes",
+        deep["verdict"] == "pass",
+        str(deep),
+    )
+    same = harness.release_gates(rows_for("off", 0.0) + rows_for("auto", 0.0), 7)[
+        "levels"
+    ]["1"]["auto"]
+    check(
+        "paired gate: a mode normal on every block keeps all forty pairs",
+        same["normal_samples"] == [40, 40] and same["p50_latency"]["ratio"] == 1.0,
+        str(same),
+    )
+
+    # A bimodal task mix: two pairs changing sides moves the ratio of two
+    # pooled medians across the gap between short and long tasks (8x),
+    # while the per-pair quantile stays on the pairs (1.01).
+    def mix(mode: str) -> list[dict]:
+        out: list[dict] = []
+        for run in range(20):
+            short = run < (11 if mode == "off" else 9)
+            base = 50.0 if short else 400.0
+            out.append(
+                row(
+                    mode,
+                    "mix",
+                    run,
+                    1,
+                    base * (1.01 if mode == "deep" else 1.0),
+                    calls=1,
+                )
+            )
+        return out
+
+    mix_off, mix_deep = mix("off"), mix("deep")
+    pooled = _safe_ratio_of_medians(mix_off, mix_deep)
+    mixed = harness.release_gates(mix_off + mix_deep, 7)["levels"]["1"]["deep"]
+    check(
+        "paired gate: a bimodal task mix reads the per-pair quantile",
+        pooled > 8
+        and mixed["p50_latency"]["ratio"] == 1.01
+        and mixed["p50_latency"]["verdict"] == "pass",
+        f"pooled medians {pooled:.2f} vs {mixed['p50_latency']}",
+    )
+
+
+def _safe_ratio_of_medians(off_rows: list[dict], mode_rows: list[dict]) -> float:
+    """The naive statistic the gate must not use: ratio of the two pooled
+    medians."""
+    off = sorted(float(row["total_ms"]) for row in off_rows)
+    mode = sorted(float(row["total_ms"]) for row in mode_rows)
+    return harness.nearest_rank(mode, 0.5) / harness.nearest_rank(off, 0.5)
+
+
 def test_recovery() -> None:
     clean = (
         blocks(1, 6, "off", 100.0)
@@ -1018,6 +1119,7 @@ def main() -> int:
     test_economics()
     test_summary()
     test_release_verdicts()
+    test_release_gate_is_paired()
     test_recovery()
     test_admission_summary()
     test_stats_delta()

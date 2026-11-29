@@ -212,16 +212,23 @@ are preserved, never cherry-picked.
 **Normal-request release gates:** the requests a mode answered without
 escalating (no receipt, or a receipt with one round) are its normal traffic,
 and that traffic must not get slower because the ladder exists. Against
-`off`, on the same (case, run) blocks, for every concurrency level and again
-for all levels pooled, three ratios are judged: normal p50 latency (limit
-1.03), normal p95 latency (limit 1.05) and the throughput index (limit
-0.97). A ratio beyond its limit is `fail` and fails the run. A ratio inside
-its limit is `pass` only when a paired bootstrap over the blocks puts its
-whole 95% interval inside the limit as well; otherwise it is `unproven`,
-which is listed and does not fail the run: a small run cannot show that
-nothing regressed, only that something did. Fewer than 20 normal samples on
-either side leaves a gate unproven too. Raise `--runs` until no gate is
-unproven before quoting a release verdict.
+`off`, on the blocks BOTH modes answered normally, for every concurrency
+level and again for all levels pooled, three ratios are judged: normal p50
+latency (limit 1.03), normal p95 latency (limit 1.05) and the throughput
+index (limit 0.97). A block is one (case, run, level) triple. The latency
+quantiles are read per pair - the quantile of the per-block ratios - never
+as the ratio of two pooled quantiles: a task mix with short and long tasks
+is bimodal, and two medians landing on opposite sides of the gap would read
+as a large regression where every pair is unchanged. The throughput index
+is the ratio of the two means over the same paired blocks, read the other
+way round. The `normal n` column is the paired count on each side. A ratio
+beyond its limit is `fail` and fails the run. A ratio inside its limit is
+`pass` only when a paired bootstrap over the blocks puts its whole 95%
+interval inside the limit as well; otherwise it is `unproven`, which is
+listed and does not fail the run: a small run cannot show that nothing
+regressed, only that something did. Fewer than 20 normal samples on either
+side leaves a gate unproven too. Raise `--runs` until no gate is unproven
+before quoting a release verdict.
 
 **Compute economics:** cost per accepted answer is everything a mode spent
 divided by the answers the deterministic checkers accepted, failures
