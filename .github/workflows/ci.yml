@@ -197,6 +197,10 @@ jobs:
       # cited, or a cited report was written but not force-added.
       - run: python3 scripts/bench_archive.py --selftest
       - run: python3 scripts/bench_archive.py --check
+      # Adaptive harness self-test: receipt parsing, the release gates, the
+      # cost-per-accepted arithmetic and both re-judge paths on fixture rows;
+      # no server and no GPU.
+      - run: python3 scripts/bench_adaptive_selftest.py
 
   audit:
     name: cargo audit (dep CVEs)
