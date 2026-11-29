@@ -239,9 +239,10 @@ pub(crate) fn think_request(request: &Value, allowance: u32) -> Value {
 }
 
 /// The mutations every thinking re-ask applies to a request the caller
-/// already holds: thinking explicitly on and the generation caps
-/// raised by the allowance. One core so the Think stage's clone and a
-/// starved repair's re-ask can never drift apart.
+/// already holds: thinking explicitly on, the generation caps raised
+/// by the allowance, and a cap landed where the caller set none. One
+/// core so the Think stage's clone and a starved repair's re-ask can
+/// never drift apart.
 fn enable_thinking_and_raise(request: &mut Value, allowance: u32) {
     // Overwrite rather than merge: the lane may have injected
     // `enable_thinking: false` as this model's default lane.
@@ -259,6 +260,25 @@ fn enable_thinking_and_raise(request: &mut Value, allowance: u32) {
     };
     raise(request, "max_tokens");
     raise(request, "max_completion_tokens");
+    cap_reask(request, allowance);
+}
+
+/// A re-ask the caller left uncapped runs to the lane's context ceiling
+/// on a rambling model: measured 2026-11-29 on a 0.6B lane, uncapped
+/// re-asks produced 108-second tails and a vote stage that burned 474k
+/// completion tokens. Where the caller set a cap in either spelling the
+/// re-ask inherits it untouched; where neither exists the thinking
+/// allowance is the bound.
+fn cap_reask(request: &mut Value, bound: u32) {
+    if bound == 0 {
+        return;
+    }
+    let already_capped = ["max_tokens", "max_completion_tokens"]
+        .iter()
+        .any(|key| request.get(*key).is_some_and(Value::is_u64));
+    if !already_capped {
+        request["max_tokens"] = Value::from(u64::from(bound));
+    }
 }
 
 /// Whether a PASSING first answer still owes the consensus vote. Live
@@ -1482,6 +1502,7 @@ pub(crate) async fn run(
                     .take(512)
                     .collect::<String>();
                 let mut repair_request = request.clone();
+                cap_reask(&mut repair_request, think_allowance);
                 let assistant = samples[winner]
                     .body
                     .pointer("/choices/0/message")
@@ -1683,16 +1704,23 @@ pub(crate) async fn run(
                     // claims the seats it uses beyond the request's own.
                     let (width, _claim) = admitted_width(state, model, live, count);
                     receipt.parallel = receipt.parallel.max(width);
-                    let burst =
-                        match issue_burst(transport, request, deadline, extra_samples, width).await
-                        {
-                            Burst::Rounds(burst) => burst,
-                            Burst::Deadline => {
-                                stop = Stop::Deadline;
-                                selection = Selection::FirstAttempt;
-                                break;
-                            }
-                        };
+                    let burst = match issue_burst(
+                        transport,
+                        request,
+                        deadline,
+                        extra_samples,
+                        width,
+                        think_allowance,
+                    )
+                    .await
+                    {
+                        Burst::Rounds(burst) => burst,
+                        Burst::Deadline => {
+                            stop = Stop::Deadline;
+                            selection = Selection::FirstAttempt;
+                            break;
+                        }
+                    };
                     let number_base = extra_samples;
                     extra_samples = extra_samples.saturating_add(burst.attempts);
                     calls = calls.saturating_add(burst.attempts);
@@ -1745,7 +1773,15 @@ pub(crate) async fn run(
                     continue;
                 }
                 // Consensus: one extra first; agreement settles at 2/2.
-                let first = match issue_burst(transport, request, deadline, extra_samples, 1).await
+                let first = match issue_burst(
+                    transport,
+                    request,
+                    deadline,
+                    extra_samples,
+                    1,
+                    think_allowance,
+                )
+                .await
                 {
                     Burst::Rounds(burst) => burst,
                     Burst::Deadline => {
@@ -1786,15 +1822,22 @@ pub(crate) async fn run(
                     // Every round of the vote claims its seats afresh: the
                     // lane may have filled up since the last one.
                     let (width, _claim) = admitted_width(state, model, live, size);
-                    let burst =
-                        match issue_burst(transport, request, deadline, extra_samples, width).await
-                        {
-                            Burst::Rounds(burst) => burst,
-                            Burst::Deadline => {
-                                stop = Stop::Deadline;
-                                break;
-                            }
-                        };
+                    let burst = match issue_burst(
+                        transport,
+                        request,
+                        deadline,
+                        extra_samples,
+                        width,
+                        think_allowance,
+                    )
+                    .await
+                    {
+                        Burst::Rounds(burst) => burst,
+                        Burst::Deadline => {
+                            stop = Stop::Deadline;
+                            break;
+                        }
+                    };
                     receipt.parallel = receipt.parallel.max(width);
                     let number_base = extra_samples;
                     extra_samples = extra_samples.saturating_add(burst.attempts);
@@ -2382,6 +2425,7 @@ async fn issue_burst(
     deadline: Instant,
     sample_base: u32,
     count: u32,
+    reask_bound: u32,
 ) -> Burst {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -2391,7 +2435,7 @@ async fn issue_burst(
     // every round is built from its issue index (sample numbering and
     // varied sampling included) and all of them run together.
     let sends = crate::burst::issue(count, |offset| {
-        let sample = varied_request(request, sample_base + 1 + offset);
+        let sample = varied_request(request, sample_base + 1 + offset, reask_bound);
         async move {
             match tokio::time::timeout(remaining, transport.round(&sample)).await {
                 Ok(Ok(response)) => Some(response),
@@ -2410,8 +2454,9 @@ async fn issue_burst(
 
 /// Extra samples need non-greedy sampling (v2 §6): a seeded request
 /// samples at `seed + index`, and a request without a temperature (or
-/// with zero) samples at 0.7. The first attempt is never modified.
-fn varied_request(base: &Value, index: u32) -> Value {
+/// with zero) samples at 0.7. A sample the caller left uncapped lands
+/// on the re-ask bound. The first attempt is never modified.
+fn varied_request(base: &Value, index: u32, reask_bound: u32) -> Value {
     let mut sample = base.clone();
     if let Some(seed) = base.get("seed").and_then(Value::as_i64) {
         sample["seed"] = serde_json::json!(seed + i64::from(index));
@@ -2420,6 +2465,7 @@ fn varied_request(base: &Value, index: u32) -> Value {
     if temperature.is_none() || temperature == Some(0.0) {
         sample["temperature"] = serde_json::json!(0.7);
     }
+    cap_reask(&mut sample, reask_bound);
     sample
 }
 
@@ -3044,11 +3090,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn unit__think_request__without_a_cap_only_flips_thinking() {
+    fn unit__think_request__flips_thinking_and_lands_a_cap_where_the_caller_set_none() {
         let request = json!({"messages": [{"role": "user", "content": "hi"}]});
         let out = think_request(&request, 2048);
         assert_eq!(out["chat_template_kwargs"]["enable_thinking"], true);
-        assert!(out.get("max_tokens").is_none());
+        assert_eq!(out["max_tokens"], json!(2048));
         assert!(out.get("max_completion_tokens").is_none());
     }
 
@@ -3369,25 +3415,36 @@ pub(crate) mod tests {
             "temperature": 0.2,
             "messages": [{"role": "user", "content": "hi"}]
         });
-        let sample = varied_request(&seeded, 1);
+        let sample = varied_request(&seeded, 1, 2048);
         assert_eq!(sample["seed"], json!(8));
         assert_eq!(
             sample["temperature"],
             json!(0.2),
             "a set temperature is kept"
         );
-        let sample = varied_request(&seeded, 2);
+        let sample = varied_request(&seeded, 2, 2048);
         assert_eq!(sample["seed"], json!(9));
 
         let unseeded = json!({"messages": [{"role": "user", "content": "hi"}]});
-        let sample = varied_request(&unseeded, 1);
+        let sample = varied_request(&unseeded, 1, 2048);
+        assert_eq!(
+            sample["max_tokens"],
+            json!(2048),
+            "a sample the caller left uncapped lands on the re-ask bound"
+        );
+        let caller_capped = json!({
+            "max_tokens": 100,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let sample = varied_request(&caller_capped, 1, 2048);
+        assert_eq!(sample["max_tokens"], json!(100), "a caller's cap is kept");
         assert_eq!(sample["temperature"], json!(0.7));
 
         let frozen = json!({
             "temperature": 0,
             "messages": [{"role": "user", "content": "hi"}]
         });
-        let sample = varied_request(&frozen, 1);
+        let sample = varied_request(&frozen, 1, 2048);
         assert_eq!(
             sample["temperature"],
             json!(0.7),
@@ -3632,11 +3689,40 @@ pub(crate) mod tests {
             Some(&json!(true))
         );
         assert_eq!(request["max_tokens"], json!(6785));
-        // An absent cap stays absent - the engine default applies.
+        // An absent cap now lands on the allowance: a re-ask the caller
+        // left uncapped runs to the context ceiling on a rambling model
+        // (measured 2026-11-29: 108-second tails, a vote stage that
+        // burned 474k completion tokens).
         let mut uncapped = json!({"messages": []});
         enable_thinking_and_raise(&mut uncapped, 2048);
-        assert!(uncapped.get("max_tokens").is_none());
-        assert!(uncapped.get("max_completion_tokens").is_none());
+        assert_eq!(uncapped["max_tokens"], json!(2048));
+        // A cap in the other spelling is raised by the allowance, as it
+        // always was, and no second cap is added beside it.
+        let mut completion_capped = json!({"messages": [], "max_completion_tokens": 300});
+        enable_thinking_and_raise(&mut completion_capped, 2048);
+        assert!(completion_capped.get("max_tokens").is_none());
+        assert_eq!(completion_capped["max_completion_tokens"], json!(2348));
+    }
+
+    #[test]
+    fn unit__cap_reask__bounds_only_a_request_the_caller_left_uncapped() {
+        let mut uncapped = json!({"messages": []});
+        cap_reask(&mut uncapped, 2048);
+        assert_eq!(uncapped["max_tokens"], json!(2048));
+
+        // A null cap reads as absent: the bound replaces it.
+        let mut null_capped = json!({"messages": [], "max_tokens": null});
+        cap_reask(&mut null_capped, 2048);
+        assert_eq!(null_capped["max_tokens"], json!(2048));
+
+        let mut capped = json!({"messages": [], "max_tokens": 100});
+        cap_reask(&mut capped, 2048);
+        assert_eq!(capped["max_tokens"], json!(100), "a caller's cap is kept");
+
+        // A zero bound is no bound at all: nothing is written.
+        let mut unbounded = json!({"messages": []});
+        cap_reask(&mut unbounded, 0);
+        assert!(unbounded.get("max_tokens").is_none());
     }
 
     #[test]
