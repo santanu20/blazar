@@ -1,1 +1,1 @@
-FROM /home/santanu/.local/share/blazar/models/Qwen3.5-9B-Q4_K_M.gguf
+FROM ~/.local/share/blazar/models/Qwen3.5-9B-Q4_K_M.gguf

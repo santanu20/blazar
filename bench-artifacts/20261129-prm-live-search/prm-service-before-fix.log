@@ -1,4 +1,4 @@
-[2026-11-29T20:03:23] manifest_bound path=/tmp/opencode/prm-live/prm-calibration-manifest.json calibration_id=sha256-23df31011936 battery_sha256=86774df7beb04743 rubric_version=2
+[2026-11-29T20:03:23] manifest_bound path=/tmp/prm-live/prm-calibration-manifest.json calibration_id=sha256-23df31011936 battery_sha256=86774df7beb04743 rubric_version=2
 [2026-11-29T20:03:25] serving host=127.0.0.1 port=11598 judge_model=qwen3-0.6b:q4_0 calibration_id=sha256-23df31011936 manifest_verified=True max_concurrency=8
 [2026-11-29T20:12:12] judge_round_failed reason=TimeoutError('timed out')
 [2026-11-29T20:12:12] judge_round_failed reason=TimeoutError('timed out')
@@ -35,17 +35,17 @@ Traceback (most recent call last):
     method()
   File "/usr/lib/python3.12/http/server.py", line 424, in handle_one_request
     method()
-  File "/home/santanu/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 430, in do_POST
+  File "~/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 430, in do_POST
     self.score(request["task"], request["partial_state"])
-  File "/home/santanu/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 430, in do_POST
+  File "~/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 430, in do_POST
     self.score(request["task"], request["partial_state"])
-  File "/home/santanu/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 480, in score
+  File "~/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 480, in score
     self.reply(
-  File "/home/santanu/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 480, in score
+  File "~/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 480, in score
     self.reply(
-  File "/home/santanu/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 495, in reply
+  File "~/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 495, in reply
     self.wfile.write(payload)
-  File "/home/santanu/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 495, in reply
+  File "~/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 495, in reply
     self.wfile.write(payload)
   File "/usr/lib/python3.12/socketserver.py", line 840, in write
     self._sock.sendall(b)
@@ -65,11 +65,11 @@ BrokenPipeError: [Errno 32] Broken pipe
     self.handle_one_request()
   File "/usr/lib/python3.12/http/server.py", line 424, in handle_one_request
     method()
-  File "/home/santanu/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 430, in do_POST
+  File "~/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 430, in do_POST
     self.score(request["task"], request["partial_state"])
-  File "/home/santanu/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 480, in score
+  File "~/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 480, in score
     self.reply(
-  File "/home/santanu/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 495, in reply
+  File "~/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 495, in reply
     self.wfile.write(payload)
   File "/usr/lib/python3.12/socketserver.py", line 840, in write
     self._sock.sendall(b)

@@ -17,7 +17,7 @@
 - **modes**: ['off', 'auto', 'deep']
 - **release_gate_thresholds**: {'p50_latency_ratio': 1.03, 'p95_latency_ratio': 1.05, 'throughput_ratio': 0.97}
 - **python**: 3.12.3
-- **output_dir**: /tmp/opencode/pr17-c0/axes-campaign
+- **output_dir**: /tmp/pr17-c0/axes-campaign
 
 ## Concurrency 1 (wall 1798.1 s)
 

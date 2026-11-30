@@ -10,4 +10,4 @@ TE8_tool_then_interpret: want=compute_geochem greedy=['read_data'] hits=0/5 plur
 greedy(temp0) hit:  3/6
 any-sample hit:     4/6
 majority hit:       2/6
-rows written: /tmp/opencode/tools-control/e2_samples.json
+rows written: /tmp/tools-control/e2_samples.json

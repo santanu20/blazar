@@ -12,7 +12,7 @@ child instead of an every-~12-minute reshape cycle.
 ## Environment
 
 - Blazar 0.34.3, commit 03519a74 (on 4403ed77), binary at /usr/local/bin/blazar
-- Isolated instance: XDG dirs /tmp/opencode/pr17bench{,-data}, port 8907,
+- Isolated instance: XDG dirs /tmp/pr17bench{,-data}, port 8907,
   `[adaptive] mode = "off"`, `[model_overrides."qwen3.5:9b:q4_k_m"] pin = true`
 - Engine: llama.cpp b12823 (CUDA), model qwen3.5:9b Q4_K_M (5.37 GB), np=1
 - Host: 13 GiB RAM, RTX 8 GiB; sibling daemons idle (no GPU co-tenancy)
@@ -47,9 +47,9 @@ park/restore cycle (each edge a respawn: child-less window + KV-bank restore).
 
 ```bash
 # isolated instance (config: port 8907, mode off, pin true, model imported)
-setsid nohup env XDG_CONFIG_HOME=/tmp/opencode/pr17bench \
-  XDG_DATA_HOME=/tmp/opencode/pr17bench-data \
-  blazar serve > /tmp/opencode/pr17bench-daemon.log 2>&1 < /dev/null &
-/tmp/opencode/think-loop.sh   # 30 min of think-on traffic
-# then watch: grep 'spec governor' /tmp/opencode/pr17bench-daemon.log
+setsid nohup env XDG_CONFIG_HOME=/tmp/pr17bench \
+  XDG_DATA_HOME=/tmp/pr17bench-data \
+  blazar serve > /tmp/pr17bench-daemon.log 2>&1 < /dev/null &
+/tmp/think-loop.sh   # 30 min of think-on traffic
+# then watch: grep 'spec governor' /tmp/pr17bench-daemon.log
 ```

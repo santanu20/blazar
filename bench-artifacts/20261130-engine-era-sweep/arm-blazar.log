@@ -7,4 +7,4 @@ B7_conceptual_then_tool: want=compute_geochem called=['compute_geochem'] hit=Tru
 TE8_tool_then_interpret: want=compute_geochem called=['read_data'] hit=False (7.4s)
 
 == qwen3.5:9b:q4_k_m @ http://127.0.0.1:8907: 4/6 golden-tool hits
-rows written: /tmp/opencode/tools-sweep/arm-blazar.json
+rows written: /tmp/tools-sweep/arm-blazar.json

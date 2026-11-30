@@ -562,7 +562,7 @@
       "auto",
       "deep"
     ],
-    "output_dir": "/tmp/opencode/pr17-c0/axes-campaign",
+    "output_dir": "/tmp/pr17-c0/axes-campaign",
     "python": "3.12.3",
     "release_gate_thresholds": {
       "p50_latency_ratio": 1.03,
