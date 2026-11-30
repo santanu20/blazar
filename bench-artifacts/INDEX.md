@@ -63,4 +63,5 @@
 | 20261129-prm-deployment | 20261129 | adaptive,prm,calibration,search,llamacpp | 8 | tree (max-potential commits) |
 | 20261129-adaptive-economics-release | 20261129 | adaptive,economics,admission,release-gates,llamacpp | 42 | 9879af62 (0.34.3) |
 | 20261129-adaptive-economics-0.6b | 20261129 | adaptive,economics,recovery,qwen-0.6b,llamacpp | 21 | ba9e2578 (0.34.3) |
+| 20261129-adaptive-economics-0.6b-axes | 20261130 | adaptive,economics,recovery,quality-axes,qwen-0.6b,llamacpp | 21 | 21f280d5 (0.34.3) |
 | 20261129-adaptive-economics-release-stream | 20261129 | adaptive,economics,streaming,release-gates,llamacpp | 21 | 9879af62 (0.34.3) |

@@ -310,6 +310,20 @@ not significant at 20 runs, resolvable at ~50. The pair ledger priced the
 stages: repair paid off on 22 of 23 runs, the vote rescued 18.8% of its 74
 runs, and decompose answered a 96k-token prompt the lane must otherwise
 refuse (400 PROMPT_TOO_LONG in `off`).
+
+**Weak-model re-run after the fourteen quality axes (2026-11-30):**
+`bench-artifacts/20261129-adaptive-economics-0.6b-axes/README.md` repeats the
+identical campaign (same seed, cases, engine, model) on commit `21f280d5`,
+the branch tip carrying the fourteen adaptive quality axes
+(`axes-report.md` in the same directory summarises one commit per axis).
+Paired recovery moved from 9 wins / 8 losses to 13 / 6 (p = 0.083) at 5%
+more calls per accepted answer, and `deep` spent 40% fewer completion
+tokens at half the p95 tail with accepted accuracy inside run noise - the
+step-wise reasoning check stops looping chains from winning rounds, and the
+Wilson cut bar retires stages that never pay on this pair. The off lane
+drifted 105 to 101 accepted answers on its byte-identical legacy path,
+which is the GPU's run-to-run nondeterminism and the reason the paired
+columns are the comparison that cancels it.
  Every gate passed on the buffered
 requests (p50 +0.2%, p95 +1.5-2%, throughput within 1% of `off`; 0
 unproven); the streaming run left two deep cells unproven with no
