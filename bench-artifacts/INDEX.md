@@ -85,3 +85,4 @@
 | 20261130-revision-lever | 20261130 | tools,quality,revision,model-class,llamacpp | 2 | tree (revision-lever commit) |
 | 20261130-geokit-quality-batteries | 20261130 | quality,conversation,tools,multiturn,llamacpp,geokit-harness | 2 | tree (geokit-quality-batteries commit) |
 | 20261130-fix-wave | 20261130 | quality,preflight,error-content,recovery,geokit-harness | 2 | tree (fix-wave commit) |
+| 20261130-vllm-lane | 20261130 | vllm,lane,routing,tool-calls,quality,parity,teardown | 1 | tree (vllm-lane commit) |
