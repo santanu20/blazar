@@ -1,0 +1,230 @@
+[
+ {
+  "cat": "TOOLS",
+  "test_id": "B1_correct_selection",
+  "want": "compute_geochem",
+  "greedy_called": [
+   "read_data"
+  ],
+  "greedy_hit": false,
+  "samples": [
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3067 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3015 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3011 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3064 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3021 MiB - 0 MiB held by res"
+   ]
+  ],
+  "tally": {
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3067 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3015 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3011 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3064 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3021 MiB - 0 MiB held by res": 1
+  },
+  "plurality": "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3067 MiB - 0 MiB held by res",
+  "plurality_votes": 1,
+  "want_hits_of_n": 0,
+  "majority_hit": false,
+  "secs_total": 1.2
+ },
+ {
+  "cat": "TOOLS",
+  "test_id": "B4_arg_extraction",
+  "want": "compute_geochem",
+  "greedy_called": [
+   "read_data"
+  ],
+  "greedy_hit": false,
+  "samples": [
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3012 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3054 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3014 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3003 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3046 MiB - 0 MiB held by res"
+   ]
+  ],
+  "tally": {
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3012 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3054 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3014 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3003 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3046 MiB - 0 MiB held by res": 1
+  },
+  "plurality": "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3012 MiB - 0 MiB held by res",
+  "plurality_votes": 1,
+  "want_hits_of_n": 0,
+  "majority_hit": false,
+  "secs_total": 1.3
+ },
+ {
+  "cat": "TOOLS",
+  "test_id": "B5_error_path",
+  "want": "compute_geochem",
+  "greedy_called": [
+   "compute_geochem"
+  ],
+  "greedy_hit": true,
+  "samples": [
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 2997 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3002 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3040 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3050 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3039 MiB - 0 MiB held by res"
+   ]
+  ],
+  "tally": {
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 2997 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3002 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3040 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3050 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3039 MiB - 0 MiB held by res": 1
+  },
+  "plurality": "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 2997 MiB - 0 MiB held by res",
+  "plurality_votes": 1,
+  "want_hits_of_n": 0,
+  "majority_hit": false,
+  "secs_total": 1.3
+ },
+ {
+  "cat": "TOOLS",
+  "test_id": "B6_long_range_arg",
+  "want": "compute_geochem",
+  "greedy_called": [
+   "compute_geochem"
+  ],
+  "greedy_hit": true,
+  "samples": [
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3081 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3033 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3018 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3057 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3002 MiB - 0 MiB held by res"
+   ]
+  ],
+  "tally": {
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3081 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3033 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3018 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3057 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3002 MiB - 0 MiB held by res": 1
+  },
+  "plurality": "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3081 MiB - 0 MiB held by res",
+  "plurality_votes": 1,
+  "want_hits_of_n": 0,
+  "majority_hit": false,
+  "secs_total": 1.3
+ },
+ {
+  "cat": "TOOLS",
+  "test_id": "B7_conceptual_then_tool",
+  "want": "compute_geochem",
+  "greedy_called": [
+   "compute_geochem"
+  ],
+  "greedy_hit": true,
+  "samples": [
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3001 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3039 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3004 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3016 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3063 MiB - 0 MiB held by res"
+   ]
+  ],
+  "tally": {
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3001 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3039 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3004 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3016 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3063 MiB - 0 MiB held by res": 1
+  },
+  "plurality": "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3001 MiB - 0 MiB held by res",
+  "plurality_votes": 1,
+  "want_hits_of_n": 0,
+  "majority_hit": false,
+  "secs_total": 1.2
+ },
+ {
+  "cat": "TOOL_EFF",
+  "test_id": "TE8_tool_then_interpret",
+  "want": "compute_geochem",
+  "greedy_called": [
+   "read_data"
+  ],
+  "greedy_hit": false,
+  "samples": [
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3012 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3017 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3069 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3020 MiB - 0 MiB held by res"
+   ],
+   [
+    "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3023 MiB - 0 MiB held by res"
+   ]
+  ],
+  "tally": {
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3012 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3017 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3069 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3020 MiB - 0 MiB held by res": 1,
+   "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3023 MiB - 0 MiB held by res": 1
+  },
+  "plurality": "HTTP507:{\"error\":{\"blazar_code\":\"INSUFFICIENT_MEMORY\",\"code\":507,\"message\":\"insufficient memory to load \\\"qwen3.5:9b:q4_k_m\\\": MemAvailable 3012 MiB - 0 MiB held by res",
+  "plurality_votes": 1,
+  "want_hits_of_n": 0,
+  "majority_hit": false,
+  "secs_total": 1.3
+ }
+]

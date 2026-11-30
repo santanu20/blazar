@@ -1,0 +1,13 @@
+  Production system prompt: 17148 chars (~4287 tokens)
+B1_correct_selection: want=compute_geochem greedy=['read_data'] hits=0/5 plurality=HTTP507:{"error":{"blazar_code":"INSUFFICIENT_MEMORY","code":507,"message":"insufficient memory to load \"qwen3.5:9b:q4_k_m\": MemAvailable 3067 MiB - 0 MiB held by res(1) majority_hit=False
+B4_arg_extraction: want=compute_geochem greedy=['read_data'] hits=0/5 plurality=HTTP507:{"error":{"blazar_code":"INSUFFICIENT_MEMORY","code":507,"message":"insufficient memory to load \"qwen3.5:9b:q4_k_m\": MemAvailable 3012 MiB - 0 MiB held by res(1) majority_hit=False
+B5_error_path: want=compute_geochem greedy=['compute_geochem'] hits=0/5 plurality=HTTP507:{"error":{"blazar_code":"INSUFFICIENT_MEMORY","code":507,"message":"insufficient memory to load \"qwen3.5:9b:q4_k_m\": MemAvailable 2997 MiB - 0 MiB held by res(1) majority_hit=False
+B6_long_range_arg: want=compute_geochem greedy=['compute_geochem'] hits=0/5 plurality=HTTP507:{"error":{"blazar_code":"INSUFFICIENT_MEMORY","code":507,"message":"insufficient memory to load \"qwen3.5:9b:q4_k_m\": MemAvailable 3081 MiB - 0 MiB held by res(1) majority_hit=False
+B7_conceptual_then_tool: want=compute_geochem greedy=['compute_geochem'] hits=0/5 plurality=HTTP507:{"error":{"blazar_code":"INSUFFICIENT_MEMORY","code":507,"message":"insufficient memory to load \"qwen3.5:9b:q4_k_m\": MemAvailable 3001 MiB - 0 MiB held by res(1) majority_hit=False
+TE8_tool_then_interpret: want=compute_geochem greedy=['read_data'] hits=0/5 plurality=HTTP507:{"error":{"blazar_code":"INSUFFICIENT_MEMORY","code":507,"message":"insufficient memory to load \"qwen3.5:9b:q4_k_m\": MemAvailable 3012 MiB - 0 MiB held by res(1) majority_hit=False
+
+== tests with golden tool: 6
+greedy(temp0) hit:  3/6
+any-sample hit:     0/6
+majority hit:       0/6
+rows written: /tmp/opencode/tools-control/e2_samples.json
