@@ -76,3 +76,4 @@
 | 20261130-tools-split | 20261130 | tools,quality,compat,split,llamacpp,geokit | 2 | tree (tools-split receipt commit) |
 | 20261130-spec-hold | 20261130 | reliability,speculation,governor,adaptive,llamacpp | 2 | tree (hold-ladder commit) |
 | 20261130-table-pine-reseed | 20261130 | adaptive,quality,battery,noise,llamacpp | 3 | tree (reseed receipt commit) |
+| 20261130-tool-args-e1 | 20261130 | tools,quality,validation,adaptive,llamacpp | 2 | tree (tool-args commit) |
