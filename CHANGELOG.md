@@ -7,6 +7,16 @@ tracked here.
 ## [Unreleased]
 
 ### Added
+- **Adaptive inference runs the chat ladder.** A `[adaptive]` section drives a staged controller on the OpenAI, Ollama and Anthropic lanes: a thinking re-ask for objective non-answers, map-reduce and agent decomposition for oversized or multi-part asks, a budgeted reasoning search, trusted deterministic checks, answer consensus, and one escalation to a warm bigger sibling. `mode = "auto"` is the default on local chat lanes; `off` restores the plain path, and the per-stage knobs (budgets, thresholds, `escalate_to`, `decompose_embedder`, `optimistic_stream`) are documented in `docs/config-code-paths.md` with their consumption sites.
+- **Overflowing prompts decompose instead of refusing.** A prompt that exceeds the model's context routes into the decompose stage (chunked map-reduce with a budget-scaled extract and a retrieved-lines safety net that quotes the matching passages verbatim into the reduce call) rather than a bare refusal.
+- **Budgeted reasoning search over partial states.** Deep asks route through a PUCT tree that expands partial reasoning states, backtracks exhausted branches, deduplicates transpositions with collision-safe keys, and stops on corroborated answers; the call budget scales with the request shape within hard ceilings. An optional calibrated HTTP process-reward model (`[reasoning_prm]`) scores branches, and an optional answer verifier (`[reasoning_verifier]`) judges finals - both with calibration-manifest identity and environment-held credentials.
+- **Trusted checks judge computable answers deterministically.** Arithmetic and numeric-table verifiers gate candidate selection without a model call; the `[code_checker]` section runs the answer's fenced Python in a hardened child process (isolated interpreter, `timeout_ms`) as a trusted check.
+- **Tool-call arguments are validated before the client can act on them.** The gateway checks tool-call arguments against the request's schemas and repairs or refuses malformed calls instead of passing them through; unconstrained lanes are seeded with the schema's root token.
+- **Optimistic streaming holds the answer from its first token.** A trusted-checked streaming request starts the lane's live stream at once while the content is held, judged at stream end, then released verbatim or repaired in the tail; a stream that never answered gets one template-aware thinking-toggle repair instead of failing the turn.
+- **Learned records make the ladder cheaper as it runs.** First-attempt reasoning length is learned per model and task family (a streamed reasoning that outruns its learned budget is cut before it stalls the answer); pair records are keyed on the resolved model file and reset when it changes; a cold pair arms from its model class's pooled record; and a consensus referee votes only for pairs whose votes measurably flip.
+- **Adaptive stages are billed and observable.** Every stage's rounds are charged their time, tokens and engine time in the request receipt; `/metrics` exposes repair effectiveness; the adaptive stats endpoint reports the lane's learned state; LoRA stamps carry through adaptive rounds; and adaptive rounds correlate with client-disconnect recovery.
+- **MTP draft speculation rides the GGUF.** A GGUF with a baked-in MTP head enables draft-mtp automatically (spec `auto`, n-max 1) - the profile line says so and `spec = "off"` disables it.
+- **The config surface is fully mapped.** `docs/config-code-paths.md` documents every field with its consumption site (281 top-level and 14 adaptive fields, zero dead), kept in sync by `scripts/check_config_doc_drift.py` in CI.
 
 - **TLS listeners negotiate HTTP/2.** The rustls config offers ALPN `h2`/`http/1.1` and the axum-server acceptor sets `TCP_NODELAY`; an end-to-end SSE-over-TLS test pins the negotiated protocol.
 - **Inbound `traceparent` continues into OTLP.** The gateway reads the W3C header on every request, continues the span in the existing exporter, and echoes it beside `x-blazar-trace-id` - no new dependency.
@@ -41,6 +51,9 @@ tracked here.
 - **CI smoke-tests the Windows installer.** A `windows-latest` job parses `scripts/install.ps1` under Windows PowerShell 5.1 and PowerShell 7, then `tests/install_ps1_smoke.ps1` installs the current release, checks the binary, the PATH entry and the logon task, and checks that uninstall removes them.
 
 ### Changed
+- **Adaptive inference is armed by default on local chat lanes.** `mode = "auto"` (the manual off-vs-auto A/B receipts and the fourteen-axis quality batteries are banked under `bench-artifacts/`); `mode = "off"` and per-model `model_overrides` pins keep the plain path explicit.
+- **Fit refusals name the binding knob.** A `PROMPT_TOO_LONG` refusal that is capped by the request's own context pin (Ollama `options.num_ctx`, OpenAI `x-blazar-num-ctx`) now says so - the model is configured wider, and raising or dropping the request's knob uses that window. A request pin takes precedence over the model's configured context at spawn.
+- **Engine failures open a circuit and triage the lane.** Consecutive engine failures open the circuit instead of hammering a broken child; a lane whose child transport failed is triaged once before it is trusted again, and an unrevivable lane reports its typed fault rather than a bare 502.
 
 - **The toolchain pin moves to 1.100.0.** `rust-toolchain.toml` now pins the
   current stable, adopted after the 1.100 clippy lints; the stable canary goes
@@ -80,6 +93,9 @@ tracked here.
 - **The `domyn-edge` lane is retired from `registry/capability-lanes.json`.** Its `domynedge` architecture graduated into llama.cpp mainline (upstream PR 32559, merged 2026-11-20), which is exactly what the weekly registry check flags as drift; the registry is re-signed and `scripts/registry_sync.py --check` now reports 8 lanes and no drift.
 
 ### Fixed
+- **A clipped first answer with thinking off is repaired, not re-fed.** The starved-think repair path re-asks instead of silently raising the think budget; a blank answer returns as an error, never as a success.
+- **Equal-candidate selection is deterministic** (ties break stably instead of by map order), and search-state transposition keys are collision-safe and case-insensitive-normalized.
+- **Host suspend surfaces in the heartbeat and slot-save churn is bounded**; the KV wake-versus-spawn figures reconcile as one shared math instead of two conflicting numbers.
 
 - **Greedy determinism is measured, not asserted.** The receipts state what the direct engine matches (itself, 20/20) and what changes through the gateway (multi-slot batching numerics), replacing three contradictory notes.
 - **The C=2 throughput dip is fixed.** Root-caused and fixed at the cause: the saturation ladder no longer shows the unexplained gateway-over-direct dip at C=2.
