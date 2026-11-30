@@ -5834,6 +5834,82 @@ async fn e2e__oversized_remote_prompt_decomposes_into_extracts_and_a_reduce_call
     }
 }
 
+/// The extract notes are the model's summary of each chunk, and a
+/// summary can drop the one line the question is about. The retrieved
+/// lines are the safety net: the passages the question matches reach
+/// the reduce call verbatim even when every extract note missed them
+/// (the needle-miss class a 2026-11-28 live run reported before the
+/// retrieval layer existed). The reduce must see the needle and quote
+/// it as its evidence.
+#[tokio::test]
+async fn e2e__decompose_retrieval_brings_a_needle_the_extracts_missed() {
+    let document = format!(
+        "{}\nThe maintenance window opens at 02:00 UTC.\n{}\n\nWhat is the quota and when does the maintenance window open?",
+        "quota report context line. ".repeat(400),
+        "quota report context line. ".repeat(400),
+    );
+    let remote = spawn_scripted(vec![
+        // Every extract note is a generic line: the needle chunk is
+        // among the extracts, but its note drops the window fact.
+        Reply::completion("quota report context line"),
+        Reply::completion("quota report context line"),
+        Reply::completion("quota report context line"),
+        Reply::completion("quota report context line"),
+        Reply::completion("quota report context line"),
+        Reply::completion("quota report context line"),
+        // The reduce answers from the retrieved passage and quotes it.
+        Reply::completion("Answer: 02:00 UTC\nEvidence: The maintenance window opens at 02:00 UTC"),
+    ]);
+    let mut cfg = with_remote(auto_config(), "far", &remote.base);
+    cfg.model_overrides.insert(
+        "far:m1".to_string(),
+        blazar_core::ModelOverride {
+            ctx: Some(128),
+            ..Default::default()
+        },
+    );
+    cfg.adaptive.decompose_mode = blazar_core::DecomposeMode::MapReduce;
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &plain_request(&document),
+        &[
+            ("x-blazar-adaptive", "auto"),
+            (
+                "x-blazar-adaptive-budget",
+                "max_calls=7;max_parallel=2;deadline_ms=60000",
+            ),
+        ],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(
+        remote.calls(),
+        7,
+        "six bounded extracts plus one reduce call: {}",
+        outcome.receipt
+    );
+    assert_eq!(outcome.content(), "02:00 UTC");
+    for expected in [
+        "route=decompose",
+        "selection=map_reduce",
+        "calls=7",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+    let reduce = last_user_message(&remote.request(6));
+    assert!(
+        reduce.contains("The maintenance window opens at 02:00 UTC"),
+        "the retrieved lines must bring the needle the extract notes missed to the reduce: {reduce}"
+    );
+}
+
 /// A grounded map-reduce answer - one that quotes the material it was
 /// shown - returns from the recursing stage without spending a single
 /// extra call: the recursion only exists for unquoted answers.

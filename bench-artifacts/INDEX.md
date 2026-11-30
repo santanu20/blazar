@@ -80,3 +80,4 @@
 | 20261130-engine-era-sweep | 20261130 | tools,quality,engine-era,ab,llamacpp,ollama | 2 | tree (sweep receipts commit) |
 | 20261130-tags-suffix | 20261130 | ollama-compat,tags,naming | 1 | tree (tags-suffix commit) |
 | 20261130-kv-asymmetry | 20261130 | profile,kv,preflight,doctrine,llamacpp | 2 | tree (kv-asymmetry receipt commit) |
+| 20261130-decompose-needle | 20261130 | adaptive,decompose,retrieval,quality,llamacpp | 2 | tree (needle-pin commit) |
