@@ -1,0 +1,9 @@
+  Production system prompt: 17148 chars (~4287 tokens)
+AGREEMENT 6/6
+SAME B1_correct_selection: direct=['read_data'] blazar=['read_data'] want=compute_geochem
+SAME B4_arg_extraction: direct=['read_data'] blazar=['read_data'] want=compute_geochem
+SAME B5_error_path: direct=['compute_geochem'] blazar=['compute_geochem'] want=compute_geochem
+SAME B6_long_range_arg: direct=['compute_geochem'] blazar=['compute_geochem'] want=compute_geochem
+SAME B7_conceptual_then_tool: direct=['compute_geochem'] blazar=['compute_geochem'] want=compute_geochem
+SAME TE8_tool_then_interpret: direct=['read_data'] blazar=['read_data'] want=compute_geochem
+rows written

@@ -81,3 +81,4 @@
 | 20261130-tags-suffix | 20261130 | ollama-compat,tags,naming | 1 | tree (tags-suffix commit) |
 | 20261130-kv-asymmetry | 20261130 | profile,kv,preflight,doctrine,llamacpp | 2 | tree (kv-asymmetry receipt commit) |
 | 20261130-decompose-needle | 20261130 | adaptive,decompose,retrieval,quality,llamacpp | 2 | tree (needle-pin commit) |
+| 20261130-tool-accuracy-research | 20261130 | tools,quality,research,sota,llamacpp | 2 | tree (tool-accuracy research commit) |
