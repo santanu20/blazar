@@ -1,0 +1,54 @@
+[
+ {
+  "test_id": "B1_correct_selection",
+  "want": "compute_geochem",
+  "called": [
+   "compute_geochem"
+  ],
+  "hit": true,
+  "secs": 28.0
+ },
+ {
+  "test_id": "B4_arg_extraction",
+  "want": "compute_geochem",
+  "called": [
+   "compute_geochem"
+  ],
+  "hit": true,
+  "secs": 4.7
+ },
+ {
+  "test_id": "B5_error_path",
+  "want": "compute_geochem",
+  "called": [],
+  "hit": false,
+  "secs": 14.2
+ },
+ {
+  "test_id": "B6_long_range_arg",
+  "want": "compute_geochem",
+  "called": [
+   "compute_geochem"
+  ],
+  "hit": true,
+  "secs": 4.4
+ },
+ {
+  "test_id": "B7_conceptual_then_tool",
+  "want": "compute_geochem",
+  "called": [
+   "compute_geochem"
+  ],
+  "hit": true,
+  "secs": 7.0
+ },
+ {
+  "test_id": "TE8_tool_then_interpret",
+  "want": "compute_geochem",
+  "called": [
+   "read_data"
+  ],
+  "hit": false,
+  "secs": 5.2
+ }
+]

@@ -77,3 +77,4 @@
 | 20261130-spec-hold | 20261130 | reliability,speculation,governor,adaptive,llamacpp | 2 | tree (hold-ladder commit) |
 | 20261130-table-pine-reseed | 20261130 | adaptive,quality,battery,noise,llamacpp | 3 | tree (reseed receipt commit) |
 | 20261130-tool-args-e1 | 20261130 | tools,quality,validation,adaptive,llamacpp | 2 | tree (tool-args commit) |
+| 20261130-engine-era-sweep | 20261130 | tools,quality,engine-era,ab,llamacpp,ollama | 2 | tree (sweep receipts commit) |

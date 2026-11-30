@@ -1,0 +1,10 @@
+  Production system prompt: 17148 chars (~4287 tokens)
+B1_correct_selection: want=compute_geochem called=['compute_geochem'] hit=True (28.0s)
+B4_arg_extraction: want=compute_geochem called=['compute_geochem'] hit=True (4.7s)
+B5_error_path: want=compute_geochem called=[] hit=False (14.2s)
+B6_long_range_arg: want=compute_geochem called=['compute_geochem'] hit=True (4.4s)
+B7_conceptual_then_tool: want=compute_geochem called=['compute_geochem'] hit=True (7.0s)
+TE8_tool_then_interpret: want=compute_geochem called=['read_data'] hit=False (5.2s)
+
+== blazar-sweep-9b @ http://127.0.0.1:11434: 4/6 golden-tool hits
+rows written: /tmp/opencode/tools-sweep/arm-o-same.json
