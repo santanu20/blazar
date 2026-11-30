@@ -262,6 +262,19 @@ pub(crate) fn resolve_model_ollama(
     }
 }
 
+/// The `/api/tags` spelling of a model row: `name:quant`, without a
+/// second quant suffix when the stored name already carries one (imports
+/// accept both spellings and routing resolves either, so the display name
+/// must not double the suffix).
+fn tags_name(name: &str, quant: &str) -> String {
+    let quant = quant.to_lowercase();
+    if name.to_lowercase().ends_with(&format!(":{quant}")) {
+        name.to_string()
+    } else {
+        format!("{name}:{quant}")
+    }
+}
+
 /// GET /api/tags
 pub async fn tags(State(state): State<Arc<AppState>>) -> Response {
     let models = match state.read_store_list("models.list", blazar_core::Store::list_models) {
@@ -310,8 +323,8 @@ pub async fn tags(State(state): State<Arc<AppState>>) -> Response {
             let engine =
                 crate::proxy::resolve_serving(&state, &m.name, &m.path).and_then(|lane| lane.tag);
             json!({
-                "name": format!("{}:{}", m.name, m.quant.to_lowercase()),
-                "model": format!("{}:{}", m.name, m.quant.to_lowercase()),
+                "name": tags_name(&m.name, &m.quant),
+                "model": tags_name(&m.name, &m.quant),
                 "modified_at": iso(m.pulled_at),
                 "size": m.bytes.saturating_add(mm_bytes),
                 "vision": details_vision,
@@ -6015,6 +6028,26 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> Response {
 #[allow(non_snake_case)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit__tags_name__never_doubles_the_quant_suffix() {
+        // The bare name appends once (the ordinary import spelling).
+        assert_eq!(tags_name("qwen3.5:9b", "Q4_K_M"), "qwen3.5:9b:q4_k_m");
+        // A name that already carries the quant suffix stays as-is:
+        // the doubled `q4_k_m:q4_k_m` tag broke ollama clients that
+        // delete or pull by the exact rendered name.
+        assert_eq!(
+            tags_name("qwen3.5:9b:q4_k_m", "Q4_K_M"),
+            "qwen3.5:9b:q4_k_m"
+        );
+        // The match is case-insensitive on both sides.
+        assert_eq!(tags_name("m:Q4_K_M", "q4_k_m"), "m:Q4_K_M");
+        // A DIFFERENT trailing suffix is not the row's quant - append.
+        assert_eq!(
+            tags_name("qwen3.5:9b:fp16", "Q4_K_M"),
+            "qwen3.5:9b:fp16:q4_k_m"
+        );
+    }
     use blazar_runtime::BlazarEvent;
 
     #[test]
