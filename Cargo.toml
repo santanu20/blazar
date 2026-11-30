@@ -91,6 +91,11 @@ pedantic = { level = "warn", priority = -1 }
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 
+[workspace.lints.cargo]
+# A [package] homepage that just restates repository/documentation ships
+# no information; deny it so the class fails the build instead of warning.
+redundant_homepage = "deny"
+
 [profile.dev]
 # Full DWARF was eating 12G of target/; line tables keep backtraces
 # line-accurate at a fraction of the size (disk hit 92%).
