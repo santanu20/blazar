@@ -1,0 +1,62 @@
+{
+  "T1.multi_turn_memory": {
+    "samples": 2,
+    "tag": "PASS",
+    "duration_ms": 52065.5
+  },
+  "T1.multi_turn_followup": {
+    "samples": 1,
+    "tag": "PASS",
+    "duration_ms": 92618.5
+  },
+  "T2.geochem_mg_number_parity": {
+    "samples": 1,
+    "tag": "PASS",
+    "duration_ms": 43.3
+  },
+  "T2.norms_cipw_parity": {
+    "samples": 1,
+    "tag": "PASS",
+    "duration_ms": 52.2
+  },
+  "T3.context_budget_thresholds": {
+    "samples": 4,
+    "tag": "PASS",
+    "duration_ms": 0.0
+  },
+  "T3.small_ctx_survival": {
+    "samples": 2,
+    "tag": "PASS",
+    "duration_ms": 0.0
+  },
+  "T4.condenser_compresses": {
+    "samples": 1,
+    "tag": "PASS",
+    "duration_ms": 19.7
+  },
+  "T4.condenser_preserves_small": {
+    "samples": 1,
+    "tag": "PASS",
+    "duration_ms": 6.0
+  },
+  "T4.condenser_retrievable": {
+    "samples": 1,
+    "tag": "PASS",
+    "duration_ms": 7.3
+  },
+  "T5.ambiguous_suggests": {
+    "samples": 1,
+    "tag": "PASS",
+    "duration_ms": 37.6
+  },
+  "T5.recovery_after_error": {
+    "samples": 1,
+    "tag": "PASS",
+    "duration_ms": 41.2
+  },
+  "T5.live_tool_recovery": {
+    "samples": 1,
+    "tag": "PASS",
+    "duration_ms": 81569.6
+  }
+}

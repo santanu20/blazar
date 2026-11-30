@@ -1,0 +1,27 @@
+  Ollama: UP | Model: qwen3.5:9b:q4_k_m
+  Loaded: bulk.csv | Shape: (32, 46)
+
+── Step 1/4 — Setup + path discovery ─────────────────────────
+  1 architectural-gap scenarios × real _ChatWorker (Ollama)
+  Total paths to execute: 1
+
+── Step 2/4 — Execute 1 paths ─────────────────────────
+Tool compute_geochem returned error [calc_error] in 455ms: Calculation failed: 'diagram=VALUE'
+Tool compute_geochem returned error [calc_error] in 0ms: Calculation failed: 'diagram=VALUE'
+  ✓ condensation_stress (54.0s, 3 rounds)
+    Gap scores: GAP1_state_delta=0.0, GAP2_condensation=-1.0, GAP3_token_budget=1.0, GAP4_schema_refresh=0.7, GAP5_workflow=0.5, GAP6_validation=0.4
+  Total execution: 54.5s (0.0 paths/s)
+
+── Step 3/4 — Coverage report ─────────────────────────
+  Total paths:      1 (runnable: 1, skipped: 0)
+  PASS:             1 (100.0% of total)
+  FAIL (new):       0
+  Path coverage:    100.0% (PASS + KNOWN-ISSUE) / (TOTAL - SKIP)
+
+── Step 4/4 — Export artifacts ─────────────────────────
+  JSON  → /home/santanu/Projects/geokit/artifacts/live_chat_simulation/live_chat_simulation.json
+  CSV   → /home/santanu/Projects/geokit/artifacts/live_chat_simulation/live_chat_simulation_coverage.csv
+
+============================================================
+Artifacts written to: /home/santanu/Projects/geokit/artifacts/live_chat_simulation
+RESULT: PASS  (0 known issues pinned)

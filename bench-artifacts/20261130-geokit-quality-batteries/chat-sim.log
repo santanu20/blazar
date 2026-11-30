@@ -1,0 +1,67 @@
+  Ollama: UP | Model: qwen3.5:9b:q4_k_m
+  Loaded: bulk.csv | Shape: (32, 46)
+
+── Step 1/4 — Setup + path discovery ─────────────────────────
+  7 architectural-gap scenarios × real _ChatWorker (Ollama)
+  Total paths to execute: 7
+
+── Step 2/4 — Execute 7 paths ─────────────────────────
+Tool read_data argument validation failed: bad_column
+Tool read_data argument validation failed: bad_column
+  ✓ geochem_workflow (78.1s, 3 rounds)
+    Gap scores: GAP1_state_delta=0.0, GAP2_condensation=-1.0, GAP3_token_budget=1.0, GAP4_schema_refresh=0.7, GAP5_workflow=0.5, GAP6_validation=0.4
+  ✓ condensation_chain (123.2s, 3 rounds)
+    Gap scores: GAP1_state_delta=0.0, GAP2_condensation=-1.0, GAP3_token_budget=1.0, GAP4_schema_refresh=0.7, GAP5_workflow=0.5, GAP6_validation=1.0
+  ✓ token_budget_stress (56.4s, 2 rounds)
+    Gap scores: GAP1_state_delta=0.0, GAP2_condensation=-1.0, GAP3_token_budget=1.0, GAP4_schema_refresh=1.0, GAP5_workflow=1.0, GAP6_validation=1.0
+  ✓ domain_switch (84.9s, 1 rounds)
+    Gap scores: GAP1_state_delta=0.0, GAP2_condensation=-1.0, GAP3_token_budget=1.0, GAP4_schema_refresh=1.0, GAP5_workflow=0.5, GAP6_validation=1.0
+  ✓ semantic_validation (20.8s, 0 rounds)
+    Gap scores: GAP1_state_delta=0.0, GAP2_condensation=-1.0, GAP3_token_budget=0.0, GAP4_schema_refresh=0.0, GAP5_workflow=0.0, GAP6_validation=1.0
+  ✓ baseline_no_tools (82.5s, 2 rounds)
+    Gap scores: GAP1_state_delta=0.0, GAP2_condensation=-1.0, GAP3_token_budget=1.0, GAP4_schema_refresh=1.0, GAP5_workflow=0.5, GAP6_validation=1.0
+Tool read_data returned error [bad_args] in 49ms: column query requires exactly one column name. Available columns: SiO2, TiO2, Al2O3, Fe2O3, FeO, MnO, MgO, CaO, Na2O, K2
+Unhandled error in chat worker
+Traceback (most recent call last):
+  File "/home/santanu/Projects/geokit/src/geokit/gui/docks/chat_tools/_tool_loop.py", line 1169, in run_with_tools
+    raise _tdata
+  File "/home/santanu/Projects/geokit/src/geokit/gui/docks/chat_tools/_tool_loop.py", line 1143, in _tool_io
+    for _tc in client.chat(**chat_kwargs):
+               ~~~~~~~~~~~^^^^^^^^^^^^^^^
+  File "/home/santanu/Projects/geokit/.venv/lib/python3.14/site-packages/ollama/_client.py", line 189, in inner
+    raise ResponseError(e.response.text, e.response.status_code) from None
+ollama._types.ResponseError: {'blazar_code': 'PROMPT_TOO_LONG', 'code': 400, 'message': 'prompt 24665 tokens (exact) exceeds the 16384-token context for "qwen3.5:9b:q4_k_m" - the engine cannot serve it as sent: context shift is off, so the engine would reject it (nothing is truncated silently). Shorten the prompt, raise ctx (config/[model_overrides] ctx or X-Blazar-Num-Ctx), or set prompt_preflight = false to let the engine answer it', 'type': 'blazar_error'} (status code: 400)
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/home/santanu/Projects/geokit/src/geokit/gui/docks/chat_tools/_chat_worker.py", line 173, in run
+    self._run_with_tools()
+    ~~~~~~~~~~~~~~~~~~~~^^
+  File "/home/santanu/Projects/geokit/src/geokit/gui/docks/chat_tools/_chat_worker.py", line 224, in _run_with_tools
+    run_with_tools(self)
+    ~~~~~~~~~~~~~~^^^^^^
+  File "/home/santanu/Projects/geokit/src/geokit/gui/docks/chat_tools/_tool_loop.py", line 2319, in run_with_tools
+    _ed = getattr(exc, "error", "")
+                  ^^^
+UnboundLocalError: cannot access local variable 'exc' where it is not associated with a value
+  ✗ condensation_stress (25.0s, 1 rounds)
+    [   7/7] chat.condensation_stress                 FAIL         cases=0 (25019ms)
+  Total execution: 471.8s (0.0 paths/s)
+
+── Step 3/4 — Coverage report ─────────────────────────
+  Total paths:      7 (runnable: 7, skipped: 0)
+  PASS:             6 (85.7% of total)
+  FAIL (new):       1
+  Path coverage:    85.7% (PASS + KNOWN-ISSUE) / (TOTAL - SKIP)
+
+  NEW failures by path (top 30):
+    chat.condensation_stress
+
+── Step 4/4 — Export artifacts ─────────────────────────
+  JSON  → /home/santanu/Projects/geokit/artifacts/live_chat_simulation/live_chat_simulation.json
+  CSV   → /home/santanu/Projects/geokit/artifacts/live_chat_simulation/live_chat_simulation_coverage.csv
+
+============================================================
+Artifacts written to: /home/santanu/Projects/geokit/artifacts/live_chat_simulation
+RESULT: FAIL  (1 new failures)
