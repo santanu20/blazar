@@ -72,3 +72,4 @@
 | 20261129-prm-live-search | 20261129 | adaptive,prm,search,calibration,verifier,llamacpp | 2 | tree (prm-live-search commit) |
 | 20261129-adaptive-metrics-baseline | 20261129 | adaptive,observability,metrics,quality,llamacpp | 3 | tree (adaptive-metrics commit) |
 
+| 20261130-9b-geokit-adaptive | 20261130 | adaptive,quality,ab,tools,llamacpp,geokit | 5 | tree (clip-repair commit) |
