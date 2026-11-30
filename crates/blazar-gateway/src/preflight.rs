@@ -301,7 +301,7 @@ pub fn verdict_metrics() -> String {
 /// entirely). `/api/generate` bodies carry the prompt under `prompt`
 /// (F13 - the exact count must not silently see "").
 /// The request's own context pin, when it sent one: `(num_ctx, knob)`.
-/// The ollama lane pins via `options.num_ctx`, the OpenAI lane via the
+/// The ollama lane pins via `options.num_ctx`, the `OpenAI` lane via the
 /// `X-Blazar-Num-Ctx` header. The refusal names the knob when it - not
 /// the model's configured window - is the binding limit.
 pub type RequestCtxPin = Option<(u64, &'static str)>;

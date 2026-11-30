@@ -50,6 +50,7 @@ import hashlib
 import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -369,7 +370,7 @@ class RewardHandler(BaseHTTPRequestHandler):
 
     # -- request plumbing ---------------------------------------------------
 
-    def do_POST(self) -> None:  # noqa: N802 - http.server API name
+    def do_POST(self) -> None:
         if self.state.serve_token and self.headers.get("Authorization") != (
             f"Bearer {self.state.serve_token}"
         ):
@@ -431,7 +432,7 @@ class RewardHandler(BaseHTTPRequestHandler):
         finally:
             self.state.permits.release()
 
-    def do_GET(self) -> None:  # noqa: N802 - http.server API name
+    def do_GET(self) -> None:
         path = self.path.rstrip("/")
         if path == "/healthz":
             self.reply(200, {"status": "ok", "started_at": self.state.started_at})
@@ -525,7 +526,7 @@ def boot_state(args: argparse.Namespace) -> tuple[ServiceState, ThreadingHTTPSer
             manifest = load_manifest(args.manifest)
         except ValueError as failure:
             log("manifest_rejected", path=args.manifest, reason=str(failure))
-            raise SystemExit(2)
+            raise SystemExit(2) from failure
         derived = derive_calibration_id(manifest)
         if args.calibration_id and args.calibration_id != derived:
             log(
@@ -645,7 +646,7 @@ class FakeJudgeHandler(BaseHTTPRequestHandler):
     replies: list[str]
     delay_seconds: float = 0.0
 
-    def do_POST(self) -> None:  # noqa: N802 - http.server API name
+    def do_POST(self) -> None:
         self.rfile.read(int(self.headers.get("Content-Length", "0")))
         if self.delay_seconds:
             time.sleep(self.delay_seconds)
@@ -664,7 +665,7 @@ class FakeJudgeHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - stdlib signature
+    def log_message(self, format: str, *args: object) -> None:
         return
 
 

@@ -9225,7 +9225,7 @@ mod tests {
         // A set beam must be a real beam (0 is the sentinel-free invalid);
         // VAD thresholds are probabilities; VAD tuning without a VAD
         // model is a hard error (the knobs would be silently inert).
-        let bad = [
+        let bad = vec![
             Config {
                 whisper_beam_size: Some(0),
                 ..Config::default()

@@ -2716,7 +2716,7 @@ mod tests {
         let mut document =
             String::from("The backup window opens on Thursday at 03:40 and closes at 04:15.\n");
         for no in 0..40 {
-            document.push_str(&format!("quota report context line {no}.\n"));
+            let _ = writeln!(document, "quota report context line {no}.");
         }
         json!({"messages": [{"role": "user", "content": format!(
             "{document}\n\nQuestion: {question}")}]})

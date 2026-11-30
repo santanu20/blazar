@@ -45,7 +45,7 @@ from datetime import datetime, timezone
 
 # Shared canonicalization with the service: the manifest's derived id must
 # hash exactly the bytes both scripts agree on.
-from prm_service import RUBRIC_VERSION, canonical_bytes, derive_calibration_id
+from prm_service import RUBRIC_VERSION, derive_calibration_id
 
 # (task, good partial state, bad partial state). The good states show the
 # correct intermediate arithmetic; the bad states are the classic process
