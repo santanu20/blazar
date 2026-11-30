@@ -919,7 +919,13 @@ pub async fn openai_proxy(
     let routable = effective_mode != blazar_core::AdaptiveMode::Off
         && parsed_body.as_ref().is_some_and(|body| {
             let features = crate::adaptive::router::features::inspect(body);
-            !features.caller_tools && features.n == 1
+            // Tool-bearing requests arm the router's validation-only
+            // ladder (the request's own tool schemas judge the emitted
+            // calls); the choice fan stays legacy. A streamed tool
+            // request keeps the legacy stream: enforcement never
+            // hard-fails a stream, and tool-call deltas ride the body,
+            // not the tail.
+            features.n == 1 && !(features.stream && features.caller_tools)
         });
     let budget_ceilings = if routable {
         match headers
@@ -1102,6 +1108,7 @@ pub async fn openai_proxy(
                     &buffered,
                     mode,
                     budget_ceilings,
+                    "openai-chat",
                 )
                 .await;
                 // Swap BEFORE charging so the usage sniffer reads the
@@ -1119,6 +1126,7 @@ pub async fn openai_proxy(
                     request,
                     mode,
                     budget_ceilings,
+                    "openai-chat",
                 )
                 .await
             }
@@ -1629,6 +1637,7 @@ pub async fn openai_proxy(
                         headers: &headers,
                         acquire_slo_guard: true,
                         budget_ceilings,
+                        sentinel_route: "openai-chat",
                     },
                 )
                 .await
@@ -1748,6 +1757,7 @@ pub async fn openai_proxy(
         parsed_body,
         sf_gate,
         recipe,
+        None,
     )
     .await;
     // A raw child 500 on an armed Direct-only stream is a transient
@@ -1785,6 +1795,7 @@ pub async fn openai_proxy(
                     // re-entry.
                     acquire_slo_guard: false,
                     budget_ceilings: ceilings,
+                    sentinel_route: "openai-chat",
                 },
             )
             .await,
@@ -2612,6 +2623,7 @@ pub async fn scoped_proxy(
         None,
         crate::proxy::SfGate::Ineligible,
         None,
+        None,
     )
     .await
 }
@@ -2876,6 +2888,7 @@ pub async fn responses_api(
             key_ext.map(|Extension(k)| k),
             None,
             crate::proxy::SfGate::Ineligible,
+            None,
             None,
         )
         .await;
@@ -3389,6 +3402,7 @@ pub async fn lora_adapters(
                 None,
                 None,
                 crate::proxy::SfGate::Ineligible,
+                None,
                 None,
             )
             .await

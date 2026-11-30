@@ -9621,10 +9621,10 @@ pub fn post_evict_budget_mib(live_free_mib: u64, resident_settled_mib: u64) -> O
 
 /// Does any rung of the KV ladder fit `want_ctx` inside `budget` MiB?
 /// Mirrors the preflight refuse pass (an explicit (K, V) pair is
-/// sovereign - one rung, never overridden; otherwise f16 -> q8_0 ->
-/// q8_0/q4_0 -> q4_0). An inert budget (`None`) always "fits" so the
+/// sovereign - one rung, never overridden; otherwise `f16` -> `q8_0` ->
+/// `q8_0`/`q4_0` -> `q4_0`). An inert budget (`None`) always "fits" so the
 /// caller keeps its no-census behavior. Shared by the gateway's
-/// num_ctx preflight and the supervisor's reshape gate so an evict
+/// `num_ctx` preflight and the supervisor's reshape gate so an evict
 /// decision and the spawn it pays for judge the same budget class.
 #[must_use]
 pub fn kv_ladder_fits(

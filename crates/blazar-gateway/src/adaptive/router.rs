@@ -40,9 +40,10 @@ use learned::LearnedGate;
 /// drawn from, echoed verbatim in the receipt's `route_reason=`.
 pub mod reason {
     /// Every reason, for receipts and for tests that check membership.
-    pub const ALL: [&str; 28] = [
+    pub const ALL: [&str; 29] = [
         MODE_OFF,
         CALLER_TOOLS,
+        TOOL_BEARING_LIMITED,
         MULTI_COMPLETION,
         NO_EXTRA_CALLS,
         INPUT_DOES_NOT_FIT,
@@ -75,6 +76,10 @@ pub mod reason {
     pub const MODE_OFF: &str = "mode_off";
     /// The request carries tools: the tool loop stays on its legacy path.
     pub const CALLER_TOOLS: &str = "caller_tools";
+    /// The request carries tools, so the request's own tool schemas are
+    /// the trusted check - but a live tool loop cannot be re-run, so
+    /// the ladder repairs a malformed call once and stops there.
+    pub const TOOL_BEARING_LIMITED: &str = "tool_bearing_limited";
     /// The caller asked for more than one completion.
     pub const MULTI_COMPLETION: &str = "multi_completion";
     /// The budget allows the first call only, so no stage can run.
@@ -317,9 +322,6 @@ fn legacy_reasons(ctx: &RouteContext) -> Vec<&'static str> {
     if ctx.mode == AdaptiveMode::Off {
         legacy.push(reason::MODE_OFF);
     }
-    if ctx.features.caller_tools {
-        legacy.push(reason::CALLER_TOOLS);
-    }
     if ctx.features.n != 1 {
         legacy.push(reason::MULTI_COMPLETION);
     }
@@ -406,8 +408,24 @@ fn escalation(ctx: &RouteContext, reasons: &mut Vec<&'static str>) -> Vec<Stage>
         || ctx.features.computable_answer
         || ctx.verifier_configured
         || ctx.code_checker_armed
+        || ctx.features.caller_tools
     {
         reasons.push(reason::TRUSTED_CHECK);
+        if ctx.features.caller_tools {
+            // The request's own tool schemas are the trusted check:
+            // validate every emitted call's arguments against them.
+            // A tool loop cannot be safely re-run - the client may act
+            // on a call the moment it lands - so the ladder stops at
+            // one bounded repair. Sampling, consensus, and search all
+            // reshape or multiply calls and stay off.
+            reasons.push(reason::TOOL_BEARING_LIMITED);
+            if ctx.server.repair {
+                ladder.push(Stage::Repair);
+            } else {
+                reasons.push(reason::REPAIR_DISABLED);
+            }
+            return ladder;
+        }
         if ctx.server.repair {
             ladder.push(Stage::Repair);
         } else {
@@ -602,23 +620,47 @@ mod tests {
     }
 
     #[test]
-    fn unit__plan__rule1_keeps_tool_requests_on_the_legacy_path() {
+    fn unit__plan__tool_requests_arm_the_validation_only_ladder() {
         let f = read(&json!({
             "tools": [json!({"type": "function", "function": {"name": "f"}})],
             "response_format": {"type": "json_object"},
             "messages": [{"role": "user", "content": "What is the capital of France?"}]
         }));
         let drawn = plan(&context(&f));
-        assert_eq!(drawn.ladder, [Stage::Direct]);
-        assert_eq!(drawn.reasons, [reason::CALLER_TOOLS]);
-        // Neither deep mode nor a verifier makes a tool request escalatable.
+        assert_eq!(drawn.ladder, [Stage::Direct, Stage::Repair]);
+        assert_eq!(
+            drawn.reasons,
+            [reason::TRUSTED_CHECK, reason::TOOL_BEARING_LIMITED]
+        );
+        // Neither deep mode nor a verifier widens a tool request's
+        // ladder: a live tool loop cannot be re-run, so sampling,
+        // consensus, and search stay off.
         let ctx = RouteContext {
             mode: AdaptiveMode::Deep,
             verifier_configured: true,
             code_checker_armed: false,
             ..context(&f)
         };
-        assert_eq!(plan(&ctx).ladder, [Stage::Direct]);
+        assert_eq!(
+            plan(&ctx).ladder,
+            [Stage::Direct, Stage::Repair],
+            "deep with a verifier stays validation-only"
+        );
+        // The server's repair switch off means validation still runs
+        // but nothing repairs a malformed call.
+        let no_repair = RouteContext {
+            server: AdaptiveConfig {
+                repair: false,
+                ..AdaptiveConfig::default()
+            },
+            ..context(&f)
+        };
+        assert_eq!(
+            plan(&no_repair).ladder,
+            [Stage::Direct],
+            "repair disabled leaves the check observing only"
+        );
+        assert!(plan(&no_repair).reasons.contains(&reason::REPAIR_DISABLED));
     }
 
     #[test]
@@ -659,11 +701,7 @@ mod tests {
         };
         assert_eq!(
             reasons_of(&ctx),
-            [
-                reason::MODE_OFF,
-                reason::CALLER_TOOLS,
-                reason::MULTI_COMPLETION
-            ]
+            [reason::MODE_OFF, reason::MULTI_COMPLETION]
         );
     }
 

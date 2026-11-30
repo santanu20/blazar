@@ -89,6 +89,8 @@ pub(crate) struct LocalRounds<'a> {
     headers: &'a HeaderMap,
     key: Option<&'a crate::keys::KeyCtx>,
     run_id: String,
+    /// The client-facing lane these rounds file sentinel records under.
+    sentinel_route: &'static str,
 }
 
 impl<'a> LocalRounds<'a> {
@@ -97,6 +99,7 @@ impl<'a> LocalRounds<'a> {
         engine: &'a blazar_runtime::EngineRef,
         headers: &'a HeaderMap,
         key: Option<&'a crate::keys::KeyCtx>,
+        sentinel_route: &'static str,
     ) -> Self {
         Self {
             state,
@@ -104,6 +107,7 @@ impl<'a> LocalRounds<'a> {
             headers,
             key,
             run_id: new_run_id(),
+            sentinel_route,
         }
     }
 }
@@ -143,6 +147,7 @@ impl ChatRound for LocalRounds<'_> {
             Some(request.clone()),
             crate::proxy::SfGate::AdaptiveDirect,
             None,
+            Some(self.sentinel_route),
         )
         .await;
         let buffered = buffer(response).await;

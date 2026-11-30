@@ -1251,6 +1251,7 @@ async fn repair_round(
                 engine,
                 &arm.headers,
                 arm.key.as_ref(),
+                "openai-chat",
             )),
             Lane::Remote { method, path_query } => Box::new(RemoteRounds::new(
                 &arm.state,

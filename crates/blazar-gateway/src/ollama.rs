@@ -1412,14 +1412,14 @@ pub async fn chat(
     };
     // Router rule 1 parity with the OpenAI lane (`routable`): the
     // controller never serves a tool-carrying or multi-choice request -
-    // the tool loop and the choice fan stay on their legacy path. The
-    // OpenAI lane enforces this before arming; this lane must too, or
-    // the same request takes a different path per dialect (controller
-    // wrapping, receipt, sentinel route tags). Applies to explicit asks
-    // as on the OpenAI lane: the ask silently rides legacy.
+    // The choice fan stays on its legacy path. Tool-bearing requests
+    // ride the router's validation-only ladder on every dialect (the
+    // OpenAI lane enforces the same), so the same request takes the
+    // same path per dialect (controller wrapping, receipt, sentinel
+    // route tags). Applies to explicit asks as to the unset default.
     let adaptive_mode = if adaptive_mode.is_some() && {
         let features = crate::adaptive::router::features::inspect(&req);
-        features.caller_tools || features.n != 1
+        features.n != 1 || (features.stream && features.caller_tools)
     } {
         None
     } else {
@@ -3014,6 +3014,7 @@ async fn proxy_core_chat(
                     headers: &adaptive_headers,
                     acquire_slo_guard: false,
                     budget_ceilings,
+                    sentinel_route: "ollama-chat",
                 },
             )
             .await
@@ -3552,6 +3553,7 @@ async fn proxy_core_chat(
                     headers: &adaptive_headers,
                     acquire_slo_guard: false,
                     budget_ceilings,
+                    sentinel_route: "ollama-chat",
                 },
             )
             .await

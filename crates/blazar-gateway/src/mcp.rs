@@ -1178,7 +1178,7 @@ pub(crate) fn teaching_error(status: StatusCode, msg: &str) -> Response {
 /// deliberately NOT enforced - refusing what we do not understand would
 /// lock out well-behaved tools whose schemas merely use richer
 /// vocabulary. Only a positively-detected violation refuses the call.
-fn validate_args_subset(schema: &Value, args: &Value) -> Result<(), String> {
+pub(crate) fn validate_args_subset(schema: &Value, args: &Value) -> Result<(), String> {
     if !schema.is_object() {
         return Ok(()); // nothing interpretable to check against
     }
@@ -1188,7 +1188,10 @@ fn validate_args_subset(schema: &Value, args: &Value) -> Result<(), String> {
     validate_object(schema, obj)
 }
 
-fn validate_object(schema: &Value, args: &serde_json::Map<String, Value>) -> Result<(), String> {
+pub(crate) fn validate_object(
+    schema: &Value,
+    args: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
     if let Some(required) = schema.get("required").and_then(Value::as_array) {
         for r in required {
             if let Some(name) = r.as_str()

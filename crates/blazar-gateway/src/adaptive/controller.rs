@@ -1176,6 +1176,7 @@ impl super::decompose::EmbedBatch for LaneEmbedder {
 /// (local: real; remote: unbounded - the remote's own limits govern).
 #[allow(clippy::too_many_lines)] // one cohesive evaluate-then-escalate state machine
 #[allow(clippy::result_large_err)] // Axum Response is the gateway handler's error currency.
+#[allow(clippy::too_many_arguments)] // the ladder's inputs are one request's whole context
 pub(crate) async fn run(
     state: &Arc<AppState>,
     transport: &dyn ChatRound,
@@ -1184,6 +1185,7 @@ pub(crate) async fn run(
     request: &Value,
     ceilings: Option<BudgetCeilings>,
     headroom: Headroom,
+    sentinel_route: &'static str,
 ) -> Result<RunOutcome, axum::response::Response> {
     let started = Instant::now();
     let config = state.cfg();
@@ -1191,6 +1193,11 @@ pub(crate) async fn run(
     let schema_request = request
         .get("response_format")
         .and_then(SchemaRequest::from_response_format);
+    // The tool schemas the request offered, parsed once: a
+    // tool-bearing request carries its own trusted check, and every
+    // buffered answer that answers with calls is judged against them
+    // before the client could act on one.
+    let tool_schemas = checks::ToolSchemas::from_tools(request.get("tools"));
     // A schema demand on a lane whose decoder ignores `response_format`
     // gets the prefill fallback: the schema's opening token rides a
     // trailing assistant turn (every round of this run re-seeds), and
@@ -1281,6 +1288,7 @@ pub(crate) async fn run(
         budget_source: plan.budget_source,
         checks: applicable_checks(
             schema_request.is_some(),
+            tool_schemas.is_some(),
             expected.is_some(),
             verifier.is_some(),
             code_armed,
@@ -1590,12 +1598,13 @@ pub(crate) async fn run(
         });
     }
     let (request_ctx, _warnings) =
-        crate::sentinel::request_ctx(state, "openai-chat", model, &first.body, None, false);
+        crate::sentinel::request_ctx(state, sentinel_route, model, &first.body, None, false);
     let mut samples: Vec<Sample> = Vec::new();
     push_sample(
         state,
         &request_ctx,
         schema_request,
+        tool_schemas.as_ref(),
         verifier.as_ref(),
         expected.as_ref(),
         &task,
@@ -1611,9 +1620,16 @@ pub(crate) async fn run(
     let initial_selection =
         decompose_selection.map_or(Selection::FirstAttempt, Selection::Decompose);
 
-    if message_has_tool_calls(&samples[0].body) {
+    if message_has_tool_calls(&samples[0].body)
+        && !samples[0]
+            .verdicts
+            .iter()
+            .any(|verdict| verdict.failed() && verdict.source == Check::ToolArgs)
+    {
         // Caller-owned function calls remain handoffs; the controller
-        // does not execute them or mistake them for an answer.
+        // does not execute them or mistake them for an answer. A call
+        // the request's own schemas refused is not a handoff yet: the
+        // ladder repairs it before the client could act on it.
         return settle_and_record(
             state,
             model,
@@ -1863,6 +1879,7 @@ pub(crate) async fn run(
                     state,
                     &request_ctx,
                     schema_request,
+                    tool_schemas.as_ref(),
                     verifier.as_ref(),
                     expected.as_ref(),
                     &task,
@@ -1872,7 +1889,12 @@ pub(crate) async fn run(
                     0,
                 )
                 .await;
-                if message_has_tool_calls(&samples[index].body) {
+                if message_has_tool_calls(&samples[index].body)
+                    && !samples[index]
+                        .verdicts
+                        .iter()
+                        .any(|verdict| verdict.failed() && verdict.source == Check::ToolArgs)
+                {
                     winner = index;
                     stop = Stop::ToolHandoff;
                     break;
@@ -1927,6 +1949,7 @@ pub(crate) async fn run(
                     state,
                     &request_ctx,
                     schema_request,
+                    tool_schemas.as_ref(),
                     verifier.as_ref(),
                     expected.as_ref(),
                     &task,
@@ -1936,7 +1959,12 @@ pub(crate) async fn run(
                     0,
                 )
                 .await;
-                if message_has_tool_calls(&samples[index].body) {
+                if message_has_tool_calls(&samples[index].body)
+                    && !samples[index]
+                        .verdicts
+                        .iter()
+                        .any(|verdict| verdict.failed() && verdict.source == Check::ToolArgs)
+                {
                     winner = index;
                     stop = Stop::ToolHandoff;
                     break;
@@ -2017,6 +2045,7 @@ pub(crate) async fn run(
                             state,
                             &request_ctx,
                             schema_request,
+                            tool_schemas.as_ref(),
                             verifier.as_ref(),
                             expected.as_ref(),
                             &task,
@@ -2081,6 +2110,7 @@ pub(crate) async fn run(
                         state,
                         &request_ctx,
                         schema_request,
+                        tool_schemas.as_ref(),
                         verifier.as_ref(),
                         expected.as_ref(),
                         &task,
@@ -2134,6 +2164,7 @@ pub(crate) async fn run(
                             state,
                             &request_ctx,
                             schema_request,
+                            tool_schemas.as_ref(),
                             verifier.as_ref(),
                             expected.as_ref(),
                             &task,
@@ -2324,8 +2355,13 @@ pub(crate) async fn run(
                     axum::http::header::CONTENT_TYPE,
                     axum::http::HeaderValue::from_static("application/json"),
                 );
-                let escalation_lane =
-                    super::transport::LocalRounds::new(state, &target, &headers, None);
+                let escalation_lane = super::transport::LocalRounds::new(
+                    state,
+                    &target,
+                    &headers,
+                    None,
+                    sentinel_route,
+                );
                 let escalation = CountedRounds {
                     lane: &escalation_lane,
                     tally: &tally,
@@ -2349,6 +2385,7 @@ pub(crate) async fn run(
                         state,
                         &request_ctx,
                         schema_request,
+                        tool_schemas.as_ref(),
                         verifier.as_ref(),
                         expected.as_ref(),
                         &task,
@@ -2683,15 +2720,19 @@ fn blank_answer_error(
 #[allow(clippy::fn_params_excessive_bools)]
 fn applicable_checks(
     schema: bool,
+    tools: bool,
     arithmetic: bool,
     verifier: bool,
     code_armed: bool,
 ) -> Vec<&'static str> {
-    let mut checks = Vec::with_capacity(6);
+    let mut checks = Vec::with_capacity(7);
     if schema {
         checks.push("schema");
     }
     checks.push("contract");
+    if tools {
+        checks.push("toolargs");
+    }
     checks.push("steps");
     if arithmetic {
         checks.push("arithmetic");
@@ -3012,6 +3053,7 @@ async fn push_sample(
     state: &Arc<AppState>,
     ctx: &crate::sentinel::RequestCtx,
     schema: Option<SchemaRequest<'_>>,
+    tools: Option<&checks::ToolSchemas>,
     verifier: Option<&HttpVerifier>,
     expected: Option<&super::arithmetic::Expected>,
     task: &str,
@@ -3023,7 +3065,7 @@ async fn push_sample(
     let body = serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
     merge_usage(usage_total, &body);
     let verdicts = evaluate(
-        state, ctx, schema, verifier, expected, task, &response, &body,
+        state, ctx, schema, tools, verifier, expected, task, &response, &body,
     )
     .await;
     let tool_handoff = message_has_tool_calls(&body);
@@ -3066,7 +3108,8 @@ async fn push_sample(
 }
 
 /// Evaluate every applicable trusted check on one buffered answer, in
-/// receipt order (schema, contract, steps, arithmetic, code, verifier).
+/// receipt order (schema, contract, toolargs, steps, arithmetic, code,
+/// verifier).
 /// Evaluate every applicable trusted check on one buffered answer. The
 /// arithmetic check sits after the contract one so a non-answer repairs
 /// as a non-answer first, and before the code and verifier ones so the
@@ -3082,6 +3125,7 @@ async fn evaluate(
     state: &Arc<AppState>,
     ctx: &crate::sentinel::RequestCtx,
     schema: Option<SchemaRequest<'_>>,
+    tools: Option<&checks::ToolSchemas>,
     verifier: Option<&HttpVerifier>,
     expected: Option<&super::arithmetic::Expected>,
     task: &str,
@@ -3089,11 +3133,17 @@ async fn evaluate(
     body: &Value,
 ) -> Vec<Verdict> {
     let inspection = inspect_body(state, ctx, response);
-    let mut verdicts = Vec::with_capacity(6);
+    let mut verdicts = Vec::with_capacity(7);
     if let Some(schema) = schema {
         verdicts.push(checks::schema(&state.sentinel, schema, &inspection));
     }
     verdicts.push(checks::contract(&inspection));
+    // A tool handoff is judged by the request's own schemas before the
+    // client could act on a call: an unknown tool, arguments that do
+    // not parse, or a parameter the schema refuses.
+    if let Some(schemas) = tools {
+        verdicts.push(checks::tool_args(schemas, body));
+    }
     // The chain that produced the answer is judged wherever the lane
     // reported one: a reasoning answer that loops step-wise fails here
     // even when the answer below it looks complete.

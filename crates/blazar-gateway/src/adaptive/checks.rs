@@ -18,6 +18,9 @@ pub enum Check {
     /// The answer is complete: not empty, not cut off, and reasoning
     /// that produced an answer.
     Contract,
+    /// Every tool call the answer carries names a tool the request
+    /// offered and carries arguments that tool's schema accepts.
+    ToolArgs,
     /// The answer's number equals the task's mechanically computed
     /// expression value.
     Arithmetic,
@@ -38,6 +41,7 @@ impl Check {
         match self {
             Self::Schema => "schema",
             Self::Contract => "contract",
+            Self::ToolArgs => "toolargs",
             Self::Arithmetic => "arithmetic",
             Self::Verifier => "verifier",
             Self::Code => "code",
@@ -286,6 +290,105 @@ pub fn contract(inspection: &Inspection) -> Verdict {
 #[must_use]
 pub fn is_non_answer(content: &str, finish: Option<&str>) -> bool {
     content.trim().is_empty() || matches!(finish, Some("length" | "content_filter"))
+}
+
+/// The tool schemas a request offered, parsed once and consulted for
+/// every answer that replies with tool calls. Holds the `OpenAI`
+/// function shape the gateway forwards to the engine on every lane
+/// (the ollama-compat client shape is translated back after the
+/// controller, so the check always reads the engine's own body).
+#[derive(Debug, Clone)]
+pub struct ToolSchemas {
+    entries: Vec<ToolSchema>,
+}
+
+#[derive(Debug, Clone)]
+struct ToolSchema {
+    name: String,
+    parameters: Value,
+}
+
+impl ToolSchemas {
+    /// Parse the request's `tools` array. `None` when the request
+    /// offers no recognizable function entries - no check arms.
+    #[must_use]
+    pub fn from_tools(tools: Option<&Value>) -> Option<Self> {
+        let array = tools?.as_array()?;
+        let mut entries = Vec::new();
+        for tool in array {
+            let function = tool.get("function")?;
+            let name = function.get("name")?.as_str()?;
+            let parameters = function
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+            entries.push(ToolSchema {
+                name: name.to_string(),
+                parameters,
+            });
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        Some(Self { entries })
+    }
+
+    #[must_use]
+    pub fn lookup(&self, name: &str) -> Option<&Value> {
+        self.entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .map(|entry| &entry.parameters)
+    }
+}
+
+/// The tool-args check: every tool call the answer carries must name
+/// a tool the request offered, and its arguments must parse and pass
+/// that tool's parameter schema - the same subset validator the MCP
+/// loop applies before it executes a call. An answer with no tool
+/// calls passes (the contract check owns non-answers); the check runs
+/// on the buffered engine body where tool calls are already complete,
+/// before the client could execute anything.
+#[must_use]
+pub fn tool_args(schemas: &ToolSchemas, body: &Value) -> Verdict {
+    let Some(calls) = body
+        .pointer("/choices/0/message/tool_calls")
+        .and_then(Value::as_array)
+    else {
+        return Verdict::passed_by(Check::ToolArgs);
+    };
+    if calls.is_empty() {
+        return Verdict::passed_by(Check::ToolArgs);
+    }
+    for call in calls {
+        let name = call
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(parameters) = schemas.lookup(name) else {
+            return Verdict::failed_by(
+                Check::ToolArgs,
+                format!("tool '{name}' is not among the request's tools"),
+            );
+        };
+        let arguments = call
+            .pointer("/function/arguments")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let parsed: Value = match serde_json::from_str(arguments) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return Verdict::failed_by(
+                    Check::ToolArgs,
+                    format!("tool '{name}' arguments are not valid JSON: {error}"),
+                );
+            }
+        };
+        if let Err(violation) = crate::mcp::validate_args_subset(parameters, &parsed) {
+            return Verdict::failed_by(Check::ToolArgs, format!("tool '{name}': {violation}"));
+        }
+    }
+    Verdict::passed_by(Check::ToolArgs)
 }
 
 /// The arithmetic check: the answer's number must equal the value the
@@ -913,5 +1016,133 @@ mod tests {
              report the total, then check it against the hand count.";
         let verdict = steps(code_reasoning);
         assert_eq!(verdict.passed, Some(true), "{}", verdict.detail);
+    }
+
+    /// A tools array in the `OpenAI` function shape, with one nested
+    /// schema (the BOOK shape the live battery's T9 exercises).
+    fn book_tools() -> Value {
+        json!([
+            {"type": "function", "function": {
+                "name": "book",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "origin": {
+                            "type": "object",
+                            "properties": {
+                                "city": {"type": "string"},
+                                "country": {"type": "string"}
+                            },
+                            "required": ["city", "country"]
+                        },
+                        "passengers": {"type": "integer"},
+                        "class": {"type": "string", "enum": ["economy", "business"]}
+                    },
+                    "required": ["origin", "passengers"]
+                }
+            }}
+        ])
+    }
+
+    fn called(name: &str, arguments: &str) -> Value {
+        json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"function": {"name": name, "arguments": arguments}}
+                    ]
+                }
+            }]
+        })
+    }
+
+    fn schemas_of(tools: &Value) -> ToolSchemas {
+        ToolSchemas::from_tools(Some(tools)).expect("recognizable function entries")
+    }
+
+    #[test]
+    fn unit__tool_args__matrix() {
+        let tools = book_tools();
+        let schemas = schemas_of(&tools);
+
+        // A call the schema accepts passes.
+        let verdict = tool_args(
+            &schemas,
+            &called(
+                "book",
+                r#"{"origin": {"city": "Lisbon", "country": "Portugal"}, "passengers": 3, "class": "economy"}"#,
+            ),
+        );
+        assert_eq!(verdict.passed, Some(true), "{}", verdict.detail);
+        assert_eq!(verdict.source, Check::ToolArgs);
+        assert_eq!(verdict.source.as_str(), "toolargs");
+
+        // An answer with no tool calls passes: the contract check owns
+        // non-answers, and a plain prose answer is not this check's.
+        let prose =
+            json!({"choices": [{"message": {"role": "assistant", "content": "No call needed."}}]});
+        assert_eq!(tool_args(&schemas, &prose).passed, Some(true));
+        let empty = json!({"choices": [{"message": {"role": "assistant", "tool_calls": []}}]});
+        assert_eq!(tool_args(&schemas, &empty).passed, Some(true));
+
+        // A tool the request never offered.
+        let verdict = tool_args(&schemas, &called("search", "{}"));
+        assert_eq!(verdict.passed, Some(false));
+        assert!(verdict.detail.contains("not among the request's tools"));
+
+        // Arguments that do not parse as JSON.
+        let verdict = tool_args(&schemas, &called("book", r#"{"passengers": }"#));
+        assert_eq!(verdict.passed, Some(false));
+        assert!(verdict.detail.contains("not valid JSON"));
+
+        // A required argument the call omits.
+        let verdict = tool_args(&schemas, &called("book", r#"{"passengers": 2}"#));
+        assert_eq!(verdict.passed, Some(false));
+        assert!(verdict.detail.contains("missing required argument"));
+
+        // A nested violation: the origin object exists but drops the
+        // country the inner schema requires.
+        let verdict = tool_args(
+            &schemas,
+            &called("book", r#"{"origin": {"city": "Lisbon"}, "passengers": 2}"#),
+        );
+        assert_eq!(verdict.passed, Some(false));
+        assert!(
+            verdict.detail.contains("missing required argument")
+                && verdict.detail.contains("country"),
+            "nested violation names the missing key: {}",
+            verdict.detail
+        );
+
+        // An enum the schema does not offer.
+        let verdict = tool_args(
+            &schemas,
+            &called(
+                "book",
+                r#"{"origin": {"city": "Lisbon", "country": "Portugal"}, "passengers": 2, "class": "first"}"#,
+            ),
+        );
+        assert_eq!(verdict.passed, Some(false));
+        assert!(verdict.detail.contains("class"));
+    }
+
+    #[test]
+    fn unit__tool_schemas__from_tools_shapes() {
+        // None when the request carries no tools at all.
+        assert!(ToolSchemas::from_tools(None).is_none());
+        assert!(ToolSchemas::from_tools(Some(&json!([]))).is_none());
+        // None when the entries are not function definitions.
+        assert!(ToolSchemas::from_tools(Some(&json!([{"type": "web_search"}]))).is_none());
+        // A function without parameters still validates its arguments
+        // against an empty schema (the subset validator's call shape).
+        let tools = json!([
+            {"type": "function", "function": {"name": "ping"}},
+            {"type": "function", "function": {"name": "echo", "parameters": {"type": "object"}}}
+        ]);
+        let schemas = schemas_of(&tools);
+        assert!(schemas.lookup("ping").is_some());
+        assert!(schemas.lookup("echo").is_some());
+        assert!(schemas.lookup("missing").is_none());
     }
 }

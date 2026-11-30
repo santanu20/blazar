@@ -538,6 +538,10 @@ pub async fn messages(
                 headers: &headers,
                 acquire_slo_guard: false,
                 budget_ceilings,
+                // No anthropic route tag exists in the sentinel's
+                // vocabulary yet; the internal execution shape is what
+                // these records have always been keyed under.
+                sentinel_route: "openai-chat",
             },
         )
         .await

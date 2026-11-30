@@ -5074,6 +5074,188 @@ async fn e2e__clipped_stub_ping_repairs_with_thinking_off() {
     );
 }
 
+/// 31c. A tool-bearing request arms the validation-only ladder: the
+/// first round emits a call whose arguments violate the request's own
+/// schema, the tool-args check fails with the violation quoted, one
+/// repair round returns a call the schema accepts, and the client
+/// never sees the malformed one.
+#[tokio::test]
+async fn e2e__malformed_tool_args_repair_the_call_before_the_client_sees_it() {
+    let diag =
+        std::env::temp_dir().join(format!("adaptive-toolargs-diag-{}.log", std::process::id()));
+    let _ = std::fs::remove_file(&diag);
+    let ts = start_env(
+        auto_config(),
+        &[
+            ("STUB_TOOL_CALL", "1"),
+            ("STUB_TOOL_CALL_ARGS", "{\"city\": 7}"),
+            ("STUB_DIAG_FILE", diag.to_str().unwrap_or_default()),
+        ],
+    )
+    .await;
+    let outcome = chat(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "max_tokens": 2048,
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "echo",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"]
+                    }
+                }
+            }],
+            "messages": [{
+                "role": "user",
+                "content": "call the echo tool for paris"
+            }],
+        }),
+        &[],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(
+        outcome.status,
+        reqwest::StatusCode::OK,
+        "the repaired call answers: {}",
+        outcome.body
+    );
+    for expected in [
+        "mode=auto",
+        "route=direct>repair",
+        "calls=2",
+        "checks=contract,toolargs",
+        // A tool handoff keeps its own stop - the response IS a call;
+        // the route above is what says it was repaired.
+        "stop=tool_handoff",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+    assert!(
+        outcome.receipt.contains("tool_bearing_limited"),
+        "the route reason names the validation-only ladder: {}",
+        outcome.receipt
+    );
+    // The call the client received is the repaired, well-formed one.
+    let repaired_args = outcome
+        .body
+        .pointer("/choices/0/message/tool_calls/0/function/arguments")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    assert!(
+        repaired_args.contains("paris"),
+        "the client sees the repaired arguments: {}",
+        outcome.body
+    );
+    let diag_text = std::fs::read_to_string(&diag).unwrap_or_default();
+    let _ = std::fs::remove_file(&diag);
+    let rounds: Vec<&str> = diag_text
+        .lines()
+        .filter(|line| line.contains("chat "))
+        .collect();
+    assert!(
+        rounds.len() >= 2,
+        "the malformed attempt and its repair both ran: {diag_text}"
+    );
+}
+
+/// 31d. The perf floor: a call the schema already accepts costs one
+/// round and comes back unchanged - the tool-args check is the only
+/// addition, and it costs no engine call.
+#[tokio::test]
+async fn e2e__valid_tool_args_pass_on_the_first_round_unchanged() {
+    let diag = std::env::temp_dir().join(format!(
+        "adaptive-toolargs-ok-diag-{}.log",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&diag);
+    let ts = start_env(
+        auto_config(),
+        &[
+            ("STUB_TOOL_CALL", "1"),
+            ("STUB_DIAG_FILE", diag.to_str().unwrap_or_default()),
+        ],
+    )
+    .await;
+    let outcome = chat(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "max_tokens": 2048,
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "echo",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"]
+                    }
+                }
+            }],
+            "messages": [{
+                "role": "user",
+                "content": "call the echo tool for paris"
+            }],
+        }),
+        &[],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(
+        outcome.status,
+        reqwest::StatusCode::OK,
+        "the first attempt answers: {}",
+        outcome.body
+    );
+    for expected in [
+        "mode=auto",
+        "route=direct",
+        "calls=1",
+        "checks=contract,toolargs",
+        "stop=tool_handoff",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+    let passed_args = outcome
+        .body
+        .pointer("/choices/0/message/tool_calls/0/function/arguments")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    assert!(
+        passed_args.contains("paris"),
+        "the call passes through unchanged: {}",
+        outcome.body
+    );
+    let diag_text = std::fs::read_to_string(&diag).unwrap_or_default();
+    let _ = std::fs::remove_file(&diag);
+    let rounds: Vec<&str> = diag_text
+        .lines()
+        .filter(|line| line.contains("chat "))
+        .collect();
+    // The receipt's calls=1 is the authoritative round count; the diag
+    // may also show the lane's pre-answer probes, so only require the
+    // real round to be there.
+    assert!(
+        !rounds.is_empty(),
+        "the valid call ran its one engine round: {diag_text}"
+    );
+}
+
 /// 32. The anthropic lane: the config switch drives adaptive with no
 /// header (v3 §1), the receipt lands on the translated anthropic body,
 /// the budget header is wired into the plan, and a malformed one is a

@@ -2260,8 +2260,8 @@ impl Supervisor {
                 let episode_closes = match self.spec_gov.get_mut(model) {
                     Some(mut s) => {
                         s.off_streak = 0;
-                        s.good_streak += 1;
-                        s.good_streak >= SPEC_GOV_RECOVER_STREAK
+                        s.good_windows += 1;
+                        s.good_windows >= SPEC_GOV_RECOVER_STREAK
                     }
                     None => false,
                 };
@@ -2274,7 +2274,7 @@ impl Supervisor {
             let fired = {
                 let mut s = self.spec_gov.entry(model.to_string()).or_default();
                 s.off_streak += 1;
-                s.good_streak = 0;
+                s.good_windows = 0;
                 s.off_streak >= SPEC_GOV_OFF_STREAK
             };
             if fired {
@@ -2327,7 +2327,7 @@ impl Supervisor {
             {
                 let mut s = self.spec_gov.entry(model.to_string()).or_default();
                 s.off_streak = 0;
-                s.good_streak = 0;
+                s.good_windows = 0;
                 s.recover_streak = 0;
             }
             self.spec_override.remove(model);
@@ -2350,7 +2350,7 @@ impl Supervisor {
     /// stable dense serving instead of flip-flopping child shapes.
     fn spec_restore_hold(&self, model: &str) -> u32 {
         match self.spec_re_parks.get(model).map(|v| *v.value()) {
-            None | Some(0) | Some(1) => SPEC_GOV_RECOVER_STREAK,
+            None | Some(0 | 1) => SPEC_GOV_RECOVER_STREAK,
             Some(n) => {
                 SPEC_GOV_HOLD_LADDER[usize::min((n - 2) as usize, SPEC_GOV_HOLD_LADDER.len() - 1)]
             }
@@ -2623,14 +2623,14 @@ impl Supervisor {
 
 /// B2 spec governor streak bookkeeping per model (which side of the
 /// state machine the streak belongs on depends on the override).
-/// `good_streak` counts consecutive healthy windows while watching, so
+/// `good_windows` counts consecutive healthy windows while watching, so
 /// a restored child can prove sustained speculation health and reset
 /// the re-park hold ladder.
 #[derive(Debug, Default)]
 struct SpecGovState {
     off_streak: u32,
     recover_streak: u32,
-    good_streak: u32,
+    good_windows: u32,
 }
 
 /// D1 ubatch governor streak bookkeeping per model.
@@ -12776,7 +12776,7 @@ drop them from rpc_servers in config.toml",
     }
 
     /// Would the reshape's respawn be refused by the profile compiler?
-    /// Mirrors the gate the gateway's num_ctx preflight runs (same
+    /// Mirrors the gate the gateway's `num_ctx` preflight runs (same
     /// post-evict budget class: live census free VRAM plus the
     /// resident's measured settled footprint, which frees on evict)
     /// against the demand `ensure`'s compile will judge: weights plus
@@ -18772,7 +18772,7 @@ mod routing_tests {
     /// must all judge "proceed" - the defer path needs a derivable
     /// pinned shape and a live census to refuse it. The refusing
     /// arithmetic itself is pinned by the `kv_ladder_fits` matrix in
-    /// the gateway's num_ctx preflight tests; the defer wiring is
+    /// the gateway's `num_ctx` preflight tests; the defer wiring is
     /// proven live (the lane-a-v4 co-tenancy episode on 2026-11-30:
     /// a resident kept serving while the respawn would have refused).
     #[tokio::test]

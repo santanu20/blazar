@@ -879,10 +879,20 @@ fn stub_tool_calls(req: &ChatRequest) -> Option<serde_json::Value> {
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
     })?;
+    // `STUB_TOOL_CALL_ARGS` overrides the arguments on the FIRST round
+    // only (a single-message history): a test can emit a malformed or
+    // schema-violating call, and the repair round's longer history
+    // falls back to the well-formed arguments so one repair converges.
+    let arguments = if req.messages.len() == 1 {
+        std::env::var("STUB_TOOL_CALL_ARGS").ok()
+    } else {
+        None
+    }
+    .unwrap_or_else(|| "{\"city\":\"paris\"}".to_string());
     Some(serde_json::json!([{
         "id": "call_stub_1",
         "type": "function",
-        "function": {"name": name, "arguments": "{\"city\":\"paris\"}"},
+        "function": {"name": name, "arguments": arguments},
     }]))
 }
 

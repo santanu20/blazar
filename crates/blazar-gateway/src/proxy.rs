@@ -1715,7 +1715,13 @@ pub async fn proxy_request(
     // child's raw responses back to chat; every response-side gate
     // keeps operating on the client's own `path_query`.
     recipe: Option<crate::prompt_recipe::RecipeLane>,
+    // The client-facing lane behind an adaptive round: the local round
+    // always forwards on the OpenAI chat path, but its sentinel records
+    // must file under the lane the CALLER used. `None` (every legacy
+    // caller) derives the route from `path_query` as before.
+    sentinel_route: Option<&'static str>,
 ) -> Response {
+    let lane_route = sentinel_route.unwrap_or_else(|| route_name(path_query));
     let base = child_base(&engine.endpoint);
     // Recipe lane forwards to the raw completion surface; everything
     // else speaks the caller's dialect natively.
@@ -2271,14 +2277,8 @@ pub async fn proxy_request(
         || (recipe.is_some() && !sse && status.is_success())
     {
         let ctx = if sentinel_active {
-            let (ctx, warnings) = sentinel::request_ctx(
-                state,
-                route_name(path_query),
-                model,
-                &body_snapshot,
-                trace.clone(),
-                sse,
-            );
+            let (ctx, warnings) =
+                sentinel::request_ctx(state, lane_route, model, &body_snapshot, trace.clone(), sse);
             if !warnings.is_empty() {
                 builder = builder.header("x-blazar-warnings", warnings.join(","));
             }
@@ -2298,7 +2298,7 @@ pub async fn proxy_request(
         {
             let (feed, warnings) = sentinel::begin_chat_observation(
                 state,
-                route_name(path_query),
+                lane_route,
                 model,
                 &body_snapshot,
                 trace.clone(),
@@ -2494,7 +2494,7 @@ pub async fn proxy_request(
     let (sentinel_feed, sentinel_warnings) = if is_chat_route(path_query) {
         sentinel::begin_chat_observation(
             state,
-            route_name(path_query),
+            lane_route,
             model,
             &body_snapshot,
             trace,

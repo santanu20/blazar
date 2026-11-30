@@ -336,6 +336,7 @@ pub(crate) fn note_engine_identity(
 /// caller's conversation store. Caller-owned tool calls remain handoffs;
 /// only an authorized MCP selector can enable gateway-side tool execution.
 #[allow(clippy::result_large_err)] // Axum Response is the gateway handler's error currency.
+#[allow(clippy::too_many_arguments)] // the lane entry threads the request's whole context
 pub(crate) async fn run_local_chat(
     state: &std::sync::Arc<crate::state::AppState>,
     engine: &blazar_runtime::EngineRef,
@@ -344,8 +345,9 @@ pub(crate) async fn run_local_chat(
     ceilings: Option<budget::BudgetCeilings>,
     headers: &HeaderMap,
     key: Option<&crate::keys::KeyCtx>,
+    sentinel_route: &'static str,
 ) -> Result<reqwest::Response, axum::response::Response> {
-    let transport = transport::LocalRounds::new(state, engine, headers, key);
+    let transport = transport::LocalRounds::new(state, engine, headers, key, sentinel_route);
     // The learned pair is keyed on the engine the request resolved to,
     // not on how the caller spelled the model.
     let model = engine.name.clone();
@@ -359,6 +361,7 @@ pub(crate) async fn run_local_chat(
         openai_body,
         ceilings,
         headroom,
+        sentinel_route,
     )
     .await?;
     // The local lane stamps the structured-output receipt the way its
@@ -381,6 +384,7 @@ pub(crate) async fn run_remote_chat(
     openai_body: &Value,
     mode: Mode,
     ceilings: Option<budget::BudgetCeilings>,
+    sentinel_route: &'static str,
 ) -> axum::response::Response {
     let mut selector_body = openai_body.clone();
     let selector = match state
@@ -417,6 +421,7 @@ pub(crate) async fn run_remote_chat(
         openai_body,
         ceilings,
         headroom,
+        sentinel_route,
     )
     .await
     {
@@ -437,6 +442,11 @@ pub(crate) struct ChatExecutionContext<'a> {
     /// parsed and validated by the lane. `None` when the request sent
     /// none (or a lane that has no budget header yet).
     pub(crate) budget_ceilings: Option<budget::BudgetCeilings>,
+    /// The client-facing lane's sentinel route tag. The controller
+    /// files its records under this name, so a request that arrived
+    /// through `/api/chat` is tagged `ollama-chat`, not the internal
+    /// `OpenAI` shape it executes as. Defaults to `openai-chat`.
+    pub(crate) sentinel_route: &'static str,
 }
 
 /// Shared protocol-adapter entry point. MCP is an optional tool provider;
@@ -499,6 +509,7 @@ pub(crate) async fn execute_chat(
             context.budget_ceilings,
             context.headers,
             context.key,
+            context.sentinel_route,
         )
         .await
     }
