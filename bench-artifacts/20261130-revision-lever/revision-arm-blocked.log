@@ -1,0 +1,9 @@
+  Production system prompt: 17148 chars (~4287 tokens)
+B1_correct_selection: HTTP500 10.8s {"error":{"code":500,"message":"decode() failed: failed to allocate compute pp buffers","type":"server_error"}}
+B4_arg_extraction: HTTP500 12.4s {"error":{"code":500,"message":"decode() failed: failed to allocate compute pp buffers","type":"server_error"}}
+B5_error_path: HTTP500 10.2s {"error":{"code":500,"message":"decode() failed: failed to allocate compute pp buffers","type":"server_error"}}
+B6_long_range_arg: HTTP500 11.7s {"error":{"code":500,"message":"decode() failed: failed to allocate compute pp buffers","type":"server_error"}}
+B7_conceptual_then_tool: HTTP500 10.0s {"error":{"code":500,"message":"decode() failed: failed to allocate compute pp buffers","type":"server_error"}}
+TE8_tool_then_interpret: HTTP503 5.5s {"error":{"blazar_code":"ENGINE_CIRCUIT_OPEN","code":503,"message":"engine request failed: error sending request for url
+
+revision-arm total: 0/6
