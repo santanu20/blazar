@@ -33,7 +33,7 @@ perf-relevant subset on/off through the real gateway; the golden-QC gate
 token quality are surfaced as drift.
 
 
-## Config (top-level keys) - 280 fields, 0 dead
+## Config (top-level keys) - 281 fields, 0 dead
 
 | field | default | lane | consumption site (fn) |
 |---|---|---|---|
@@ -155,6 +155,7 @@ token quality are surfaced as drift.
 | remotes | Vec::new() | gateway-http + cli | `crates/blazar-gateway/src/ollama.rs:736` in `ps`; `crates/blazar-gateway/src/ollama.rs:736` in `ps`; `crates/blazar-cli/src/main.rs:9643` in `doctor_remotes`; `crates/blazar-cli/src/main.rs:9643` in `doctor_remotes` |
 | reasoning_prm | None | gateway-http | `crates/blazar-gateway/src/adaptive.rs` in `configured_process_reward_model`; `crates/blazar-gateway/src/reasoning_search.rs` in `HttpProcessRewardModel::new` (HTTPS/loopback endpoint, environment-held bearer token and calibration ID) |
 | reasoning_verifier | None | gateway-http | `crates/blazar-gateway/src/adaptive/verifier.rs` in `HttpVerifier::new` (HTTPS/loopback endpoint, environment-held bearer token; blazar-answer-verifier-v1 verdicts and feedback) |
+| code_checker | None | gateway-http | `crates/blazar-gateway/src/adaptive/router.rs:410` in `escalation` (section presence arms the code trusted-check family); `crates/blazar-gateway/src/adaptive/checks.rs` in the `Check::Code` verdict (fenced Python blocks run in an isolated child process via the configured interpreter; a block that exits non-zero or outruns `timeout_ms` fails the answer) |
 | adaptive | AdaptiveConfig::default() | gateway-http | `crates/blazar-gateway/src/adaptive/budget.rs:38` in `from_config` (server ceilings the per-request budget starts from); `crates/blazar-gateway/src/adaptive/router.rs:266` in `plan` (stage switches); per-field sites in the AdaptiveConfig table |
 | engine_env | BTreeMap::new() | runtime/gateway + cli | `crates/blazar-runtime/src/supervisor.rs:6746` in `resolve_routed_engine`; `crates/blazar-cli/tests/config_set.rs:26` in `seed` |
 | model_overrides | BTreeMap::new() | runtime/gateway + engine-argv + gateway-http + cli | `crates/blazar-runtime/tests/replicas.rs:88` in `supervisor`; `crates/blazar-runtime/src/supervisor.rs:7147` in `spawn_instance_forced`; `crates/blazar-core/src/profile.rs:270` in `compile`; `blazar-core/src/profile.rs:1718` in `the`; `crates/blazar-gateway/src/latechunk.rs:206` in `guard_token_budget`; `crates/blazar-gateway/src/preflight.rs:303` in `enforce_prompt_fits`; `blazar-cli/src/main.rs:750` in `?`; `crates/blazar-cli/src/main.rs:18713` in `create_cmd` |
@@ -336,7 +337,7 @@ token quality are surfaced as drift.
 | api_key_env | None | gateway-http | `crates/blazar-gateway/src/adaptive/verifier.rs` in `HttpVerifier::new` (resolves the bearer key from the named environment variable) |
 | timeout_ms | 750 | gateway-http | `crates/blazar-gateway/src/adaptive/verifier.rs` in `HttpVerifier::new` (per-verification HTTP timeout) |
 
-## AdaptiveConfig ([adaptive]) - 11 fields, 0 dead
+## AdaptiveConfig ([adaptive]) - 14 fields, 0 dead
 
 | field | default | lane | consumption site (fn) |
 |---|---|---|---|
@@ -351,6 +352,9 @@ token quality are surfaced as drift.
 | decompose | true | gateway-http | `crates/blazar-gateway/src/adaptive/router.rs:322` in `decompose_lead` (`false` leaves an input that does not fit to the engine) |
 | decompose_mode | DecomposeMode::default() | gateway-http | `crates/blazar-gateway/src/adaptive/router.rs:322` in `decompose_lead` (`auto` fits the input to the call budget and then to the pair's measured gain; `agent` needs a tool-calling model, otherwise `map_reduce` runs). Serde enum: `auto`, `map_reduce`, `agent`; any other string fails to parse |
 | reasoning_search | SearchPolicy::Auto | gateway-http | `crates/blazar-gateway/src/adaptive/router.rs:466` in `append_search` (deep mode only: `auto` joins the Search stage when a candidate can be scored - a calibrated `[reasoning_prm]`, a `[reasoning_verifier]`, or a requested JSON Schema - and the pair's measured search gain holds; `on` always; `off` never). Serde enum: `auto`, `on`, `off`; any other string fails to parse |
+| escalate_to | None | gateway-http | `crates/blazar-gateway/src/adaptive/controller.rs:2302` in the `Move::Escalate` arm of `run` (the ladder is exhausted and the ask still fails: one hand-off to the warm model named here - a cold target is skipped because spawning it mid-request costs more than the ask; `blazar warm` arms the ladder) |
+| decompose_embedder | None | gateway-http | `crates/blazar-gateway/src/adaptive/controller.rs:1348` in `run` (the decompose stage's search may borrow this model for its semantic leg, hybrid-ranked with the lexical one by reciprocal-rank fusion; a cold embedder is skipped rather than spawned mid-request, and the stage then ranks lexically only) |
+| optimistic_stream | false | gateway-http | `crates/blazar-gateway/src/adaptive/controller.rs:1027` in `optimistic_stream_applies` (auto mode + this switch: a trusted-checked streaming request starts the lane's live stream at once while the answer content is held from its first token, judged at stream end, then released verbatim or repaired in the tail; `false` answers the round buffered and delivers one synthesized stream); `crates/blazar-gateway/src/ollama.rs:2946` and `crates/blazar-gateway/src/ollama.rs:3445`, `crates/blazar-gateway/src/openai.rs:1012` and `crates/blazar-gateway/src/openai.rs:1543` in the stream lanes |
 
 ## MistralrsTuning ([mistralrs]) - 27 fields, 0 dead
 
