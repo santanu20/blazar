@@ -12822,7 +12822,7 @@ drop them from rpc_servers in config.toml",
             // healthy resident on a respawn the compile will also
             // refuse kills the lane (pinned ctx sovereignty turns the
             // child-less window into teaching 400s until VRAM frees -
-            // live receipt bench-artifacts/20261130-9b-golden-chat-adaptive lane-a-v4).
+            // live receipt 20261130-9b-golden-chat-adaptive lane-a-v4).
             // Keep the resident warm and the queue armed: the retry is
             // budget arithmetic on a cached census, and the reshape
             // lands at the quiesce where free VRAM allows it.
