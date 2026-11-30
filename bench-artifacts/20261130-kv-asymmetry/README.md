@@ -50,7 +50,7 @@ observation; the weights-alone refuse arm is the same day's wake 400. All
 three are the same shared math with different free-share inputs.
 
 Historical evidence: bench-artifacts/20261129-9b-reasoning-battery/ (wake
-refuse), 20261130-9b-geokit-adaptive/ (forensics sections).
+refuse), 20261130-9b-golden-chat-adaptive/ (forensics sections).
 
 ## Reproduce
 

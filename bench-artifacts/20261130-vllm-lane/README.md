@@ -63,7 +63,7 @@ high-util children on one 8 GB card deserve spacing (improvement candidate:
 post-teardown VRAM-drain wait before re-spawn).
 
 The lane warm steady-state latency number was NOT captured: the measurement
-was aborted mid-run by an emergency system-cleanup (unrelated geokit
+was aborted mid-run by an emergency system-cleanup (unrelated the reference harness
 process drain killed by user order). Cold lane latency (boot + request) is
 52.4s; direct steady-state is 77ms; gateway proxy overhead is separately
 receipted in earlier waves. Raw daemon logs were removed during that
@@ -72,11 +72,11 @@ cleanup — the quoted lines above were captured before removal.
 ## Reproduce
 
 ```
-mkdir -p /tmp/opencode/vllmval-data/blazar /tmp/opencode/vllmval/blazar
+mkdir -p /tmp/vllmval-data/blazar /tmp/vllmval/blazar
 # copy ~/.local/share/blazar/*.db* ; symlink engines/ and models/ to shared
 # config.toml: port=8909, [engine_routing] mode="auto",
 #   [model_overrides."qwen2.5-1.5b-instruct"] engine="vllm-0.34.0"
-XDG_CONFIG_HOME=/tmp/opencode/vllmval XDG_DATA_HOME=/tmp/opencode/vllmval-data blazar serve
+XDG_CONFIG_HOME=/tmp/vllmval XDG_DATA_HOME=/tmp/vllmval-data blazar serve
 curl :8909/v1/chat/completions  # chat + tools payloads as above
 ```
 

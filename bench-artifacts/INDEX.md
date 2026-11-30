@@ -72,8 +72,8 @@
 | 20261129-prm-live-search | 20261129 | adaptive,prm,search,calibration,verifier,llamacpp | 2 | tree (prm-live-search commit) |
 | 20261129-adaptive-metrics-baseline | 20261129 | adaptive,observability,metrics,quality,llamacpp | 3 | tree (adaptive-metrics commit) |
 
-| 20261130-9b-geokit-adaptive | 20261130 | adaptive,quality,ab,tools,llamacpp,geokit | 5 | tree (clip-repair commit) |
-| 20261130-tools-split | 20261130 | tools,quality,compat,split,llamacpp,geokit | 2 | tree (tools-split receipt commit) |
+| 20261130-9b-golden-chat-adaptive | 20261130 | adaptive,quality,ab,tools,llamacpp,the reference harness | 5 | tree (clip-repair commit) |
+| 20261130-tools-split | 20261130 | tools,quality,compat,split,llamacpp,the reference harness | 2 | tree (tools-split receipt commit) |
 | 20261130-spec-hold | 20261130 | reliability,speculation,governor,adaptive,llamacpp | 2 | tree (hold-ladder commit) |
 | 20261130-table-pine-reseed | 20261130 | adaptive,quality,battery,noise,llamacpp | 3 | tree (reseed receipt commit) |
 | 20261130-tool-args-e1 | 20261130 | tools,quality,validation,adaptive,llamacpp | 2 | tree (tool-args commit) |
@@ -83,6 +83,6 @@
 | 20261130-decompose-needle | 20261130 | adaptive,decompose,retrieval,quality,llamacpp | 2 | tree (needle-pin commit) |
 | 20261130-tool-accuracy-research | 20261130 | tools,quality,research,sota,llamacpp | 2 | tree (tool-accuracy research commit) |
 | 20261130-revision-lever | 20261130 | tools,quality,revision,model-class,llamacpp | 2 | tree (revision-lever commit) |
-| 20261130-geokit-quality-batteries | 20261130 | quality,conversation,tools,multiturn,llamacpp,geokit-harness | 2 | tree (geokit-quality-batteries commit) |
-| 20261130-fix-wave | 20261130 | quality,preflight,error-content,recovery,geokit-harness | 2 | tree (fix-wave commit) |
+| 20261130-golden-chat-batteries | 20261130 | quality,conversation,tools,multiturn,llamacpp,golden-chat-harness | 2 | tree (the reference harness-quality-batteries commit) |
+| 20261130-fix-wave | 20261130 | quality,preflight,error-content,recovery,golden-chat-harness | 2 | tree (fix-wave commit) |
 | 20261130-vllm-lane | 20261130 | vllm,lane,routing,tool-calls,quality,parity,teardown | 1 | tree (vllm-lane commit) |

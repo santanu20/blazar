@@ -12,7 +12,7 @@ on the experiment below, which could not run against the 9B:
   engines (another actor's session) vacated and returned within minutes twice.
 
 Revisit when: the box holds >= 6 GiB free host RAM and >= 7.5 GiB free VRAM
-for ~15 minutes. Then: `cd /home/santanu/Projects/geokit && uv run python -u
+for ~15 minutes. Then: `cd ~/Projects/reference-chat-harness && uv run python -u
 bench-artifacts/20261130-tool-args-e1/e2-blocked/e2_sampler.py` (reads the
 banked tools-split rows.json for greedy comparison; 6 golden tests x 5 samples
 at temp 0.7; the sampler records non-200 bodies instead of failing silently).

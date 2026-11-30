@@ -1,4 +1,4 @@
-"""Engine-era tool-selection sweep: same 6 golden geokit fixtures, greedy temp 0.
+"""Engine-era tool-selection sweep: same 6 golden the reference harness fixtures, greedy temp 0.
 
 Isolates the variable behind the TOOLS gap (b12823-through-blazar 0.542-class
 vs Aug-31 ollama-era 0.92): arms run the identical driver payload against
@@ -14,7 +14,7 @@ from pathlib import Path
 
 import httpx
 
-GEOKIT = Path("/home/santanu/Projects/geokit")
+REFERENCE_HARNESS = Path("~/Projects/reference-chat-harness")
 BASE = sys.argv[1]
 MODEL = sys.argv[2]
 OUT = Path(sys.argv[3])
@@ -22,7 +22,7 @@ OUT = Path(sys.argv[3])
 
 def load_harness():
     spec = importlib.util.spec_from_file_location(
-        "bmc", GEOKIT / "scripts/chat/bench_model_compare.py"
+        "bmc", REFERENCE_HARNESS / "scripts/chat/bench_model_compare.py"
     )
     mod = importlib.util.module_from_spec(spec)
     sys.modules["bmc"] = mod
@@ -42,14 +42,14 @@ def called_names(msg: dict) -> list[str]:
 def main() -> None:
     bmc = load_harness()
     sys_prompt = bmc._build_production_prompt()
-    from geokit.gui.docks.chat_tools._definitions import build_tool_schemas
+    from the reference harness.gui.docks.chat_tools._definitions import build_tool_schemas
 
     tools_map = {
         "geochem": build_tool_schemas(query="compute geochem Mg#"),
         "norms": build_tool_schemas(query="compute norms CIPW Niggli"),
     }
     fixture = json.load(
-        open(GEOKIT / "tests/golden/chat_prompts/model_bench_fixtures.json")
+        open(REFERENCE_HARNESS / "tests/golden/chat_prompts/model_bench_fixtures.json")
     )
     tests = [
         (cat, t)

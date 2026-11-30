@@ -1,8 +1,8 @@
-# 20261130-tools-split — is the geokit TOOLS regression a gateway defect?
+# 20261130-tools-split — is the reference harness TOOLS regression a gateway defect?
 
 ## Question
 
-The 9B geokit chat-harness A/B (`20261130-9b-geokit-adaptive`) scored TOOLS 0.542
+The 9B the reference harness chat-harness A/B (`20261130-9b-golden-chat-adaptive`) scored TOOLS 0.542
 on both the adaptive-off and adaptive-auto lanes, against 0.92 in the Aug-31
 ollama-era baseline. Failing rows show well-formed tool calls (valid names, clean
 JSON args) with wrong *selections* — the model calls `read_data` where the golden
@@ -17,11 +17,11 @@ repeat 1.0 / num_ctx 32768) through BOTH gateway chat surfaces of one isolated
 blazar instance (port 8907, adaptive off, model `qwen3.5:9b:q4_k_m`, engine build
 b12823):
 
-- ollama-compat `/api/chat` — the tool shape the geokit harness uses (translated)
+- ollama-compat `/api/chat` — the tool shape the reference harness harness uses (translated)
 - OpenAI `/v1/chat/completions` — the engine-native tool shape (no translation)
 
 If the ollama-compat translation mangled tools on the way in, the two lanes would
-diverge. Driver: `/tmp/opencode/tools-control/driver.py` (scratch; replayed both
+diverge. Driver: `/tmp/tools-control/driver.py` (scratch; replayed both
 lanes per test, single-turn, non-stream, `num_predict`/`max_tokens` 8192 think /
 768 plain — same cap both lanes, a deviation from the harness's uncapped shape
 that cannot favor either lane).
@@ -49,7 +49,7 @@ behavior, excluded from the verdict.
 
 **The gateway translation is faithful. The TOOLS 0.542 vs Aug-31 0.92 delta is
 model/engine-era selection quality** (engine build b12823 vs ollama-era, and/or
-model revision) — the same wrong-selection signature as geokit's Sep-13 degraded
+model revision) — the same wrong-selection signature as the reference harness's Sep-13 degraded
 run. Not a blazar defect; no blazar fix indicated. A dedicated engine-era sweep
 (different builds/quantizations of the same model against the same fixtures)
 belongs to the engine lane, not the gateway.
@@ -58,7 +58,7 @@ belongs to the engine lane, not the gateway.
 
 - Date: 2026-11-30; blazar commit e0cc8876 (binary 0.34.3); engine b12823-cuda
 - Model: `qwen3.5:9b:q4_k_m` (Q4_K_M, hardlinked into the isolated instance)
-- Instance: XDG `/tmp/opencode/pr17bench{,-data}`, port 8907, adaptive off,
+- Instance: XDG `/tmp/pr17bench{,-data}`, port 8907, adaptive off,
   `model_overrides."qwen3.5:9b:q4_k_m".pin = true`
-- Driver: `cd /home/santanu/Projects/geokit && uv run python -u /tmp/opencode/tools-control/driver.py`
+- Driver: `cd ~/Projects/reference-chat-harness && uv run python -u /tmp/tools-control/driver.py`
 - Hardware: 13 GiB host RAM, RTX 8188 MiB GPU, sibling daemons on 11435/11597 idle

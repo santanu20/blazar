@@ -17,4 +17,4 @@ valid-call-receipt.headers: `mode=auto route=direct route_reason=trusted_check,t
 **a valid tool call costs ONE round (calls=1) + one CPU-only microsecond schema check (toolargs)**; the repair round exists only for malformed emissions (e2e-pinned deterministically; the 9B emits clean args on these fixtures, so no live repair fired — coverage note, not a gap).
 
 ## Reproduce
-Same boot recipe as 20261130-9b-geokit-adaptive (XDG dirs, config port=8907 + mode=auto + pin, import hardlink, engine local b12823, setsid serve), then the harness command above.
+Same boot recipe as 20261130-9b-golden-chat-adaptive (XDG dirs, config port=8907 + mode=auto + pin, import hardlink, engine local b12823, setsid serve), then the harness command above.

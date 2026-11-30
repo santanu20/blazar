@@ -1,11 +1,11 @@
 # Engine-era tool-selection sweep — closes the TOOLS gap question
 
-**Question**: is the geokit TOOLS 0.542 (b12823 through Blazar) vs Aug-31 0.92
+**Question**: is the reference harness TOOLS 0.542 (b12823 through Blazar) vs Aug-31 0.92
 (ollama-era server) gap an engine-build defect Blazar should fix (engine swap,
 routing, constrained emission) — or era-context?
 
 **Method**: identical greedy driver (temp 0, num_ctx 32768, num_predict 768,
-geokit production prompt + tool schemas, 6 golden TOOLS/TOOL_EFF fixtures with
+the reference harness production prompt + tool schemas, 6 golden TOOLS/TOOL_EFF fixtures with
 `expect_tool`), three arms, 2026-11-30, one box, one window:
 
 | arm | server | model file | golden-tool hits |
@@ -45,10 +45,10 @@ near 50/50 on those, so single-fixture deltas are noise, not signal.
 ```
 # arm O-own / O-same (system ollama; O-same needs the one-time import)
 ollama create blazar-sweep-9b -f Modelfile   # FROM <blazar 9B gguf path>
-cd <geokit> && uv run python -u sweep_driver.py http://127.0.0.1:11434 qwen3.5:9b arm-o-own.json
-cd <geokit> && uv run python -u sweep_driver.py http://127.0.0.1:11434 blazar-sweep-9b arm-o-same.json
+cd <the reference harness> && uv run python -u sweep_driver.py http://127.0.0.1:11434 qwen3.5:9b arm-o-own.json
+cd <the reference harness> && uv run python -u sweep_driver.py http://127.0.0.1:11434 blazar-sweep-9b arm-o-same.json
 # arm B (Blazar isolated instance, XDG env, port 8907, model qwen3.5:9b:q4_k_m)
-cd <geokit> && uv run python -u sweep_driver.py http://127.0.0.1:8907 qwen3.5:9b:q4_k_m arm-blazar.json
+cd <the reference harness> && uv run python -u sweep_driver.py http://127.0.0.1:8907 qwen3.5:9b:q4_k_m arm-blazar.json
 ```
 
 Driver + Modelfile banked alongside the arm receipts. Raw per-fixture rows in

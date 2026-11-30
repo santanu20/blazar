@@ -6758,7 +6758,7 @@ async fn e2e__local_auto_without_a_trusted_check_makes_one_call_and_keeps_the_an
 async fn e2e__fit_refusal_names_the_request_num_ctx_when_it_caps_the_window() {
     // A request pinning its own window below the model's configured one is
     // the binding constraint: the refusal must say so, or the operator
-    // chases config knobs their own request overrides (the geokit
+    // chases config knobs their own request overrides (the reference harness
     // condensation_stress chain, 2026-11-30). The pin rides the
     // X-Blazar-Num-Ctx header here: request 1 applies it (child restarts
     // at the pinned window), request 2 is refused AT it.

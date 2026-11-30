@@ -1,6 +1,6 @@
 """E2 measure-first: does sampling+majority-vote fix the wrong-tool-selection class?
 
-Replays the geokit TOOLS/TOOL_EFF fixtures that carry a golden tool (expect_tool)
+Replays the reference harness TOOLS/TOOL_EFF fixtures that carry a golden tool (expect_tool)
 through the blazar gateway at temp 0.7, N samples each, and tallies the tool
 selection per sample. The question: does the plurality of samples pick the
 golden tool where the single greedy (temp 0) pick was wrong?
@@ -20,17 +20,17 @@ from pathlib import Path
 
 import httpx
 
-GEOKIT = Path("/home/santanu/Projects/geokit")
+REFERENCE_HARNESS = Path("~/Projects/reference-chat-harness")
 BASE = "http://127.0.0.1:8907"
 MODEL = "qwen3.5:9b:q4_k_m"
 N_SAMPLES = 5
 TEMP = 0.7
-OUT = Path("/tmp/opencode/tools-control/e2_samples.json")
+OUT = Path("/tmp/tools-control/e2_samples.json")
 
 
 def load_harness():
     spec = importlib.util.spec_from_file_location(
-        "bmc", GEOKIT / "scripts/chat/bench_model_compare.py"
+        "bmc", REFERENCE_HARNESS / "scripts/chat/bench_model_compare.py"
     )
     mod = importlib.util.module_from_spec(spec)
     sys.modules["bmc"] = mod
@@ -50,14 +50,14 @@ def called_names(msg: dict) -> list[str]:
 def main() -> None:
     bmc = load_harness()
     sys_prompt = bmc._build_production_prompt()
-    from geokit.gui.docks.chat_tools._definitions import build_tool_schemas
+    from the reference harness.gui.docks.chat_tools._definitions import build_tool_schemas
 
     tools_map = {
         "geochem": build_tool_schemas(query="compute geochem Mg#"),
         "norms": build_tool_schemas(query="compute norms CIPW Niggli"),
     }
     fixture = json.load(
-        open(GEOKIT / "tests/golden/chat_prompts/model_bench_fixtures.json")
+        open(REFERENCE_HARNESS / "tests/golden/chat_prompts/model_bench_fixtures.json")
     )
     tests = [
         (cat, t)
@@ -69,7 +69,7 @@ def main() -> None:
         r["test_id"]: r["ollama"]["called"]
         for r in json.load(
             open(
-                "/home/santanu/Projects/blazar-pr17-adaptive/bench-artifacts/20261130-tools-split/rows.json"
+                "~/Projects/blazar-pr17-adaptive/bench-artifacts/20261130-tools-split/rows.json"
             )
         )
     }

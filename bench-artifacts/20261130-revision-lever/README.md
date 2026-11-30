@@ -16,7 +16,7 @@ lever as a controlled A/B.
 | MTP | unsloth--Qwen3.5-9B-MTP-GGUF--Qwen3.5-9B-Q4_K_M.gguf (5.9 GB) | qwen3.5-9b-mtp (this run) |
 
 Both through blazar 0.34.3 (46d7ee15) + llama.cpp b12859, `mode = "off"`,
-greedy sampler (temperature 0, seed 42, presence 0, repeat 1.0), the geokit
+greedy sampler (temperature 0, seed 42, presence 0, repeat 1.0), the reference harness
 production system prompt + tool schemas, the six golden TOOLS/TOOL_EFF
 fixtures with `expect_tool`.
 
@@ -56,5 +56,5 @@ blazar import unsloth--Qwen3.5-9B-MTP-GGUF--Qwen3.5-9B-Q4_K_M.gguf \
   --name qwen3.5-9b-mtp:q4_k_m --quant Q4_K_M
 blazar engine local ~/.local/share/blazar/engines/b12859-cuda/llama-b12859/llama-server
 blazar serve   # [adaptive] mode = "off"
-cd ~/Projects/geokit && uv run python -u <driver>   # driver: revision-arm.json shape
+cd ~/Projects/reference-chat-harness && uv run python -u <driver>   # driver: revision-arm.json shape
 ```

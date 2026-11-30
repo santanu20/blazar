@@ -1,4 +1,4 @@
-# 2026-11-30 — Fix wave: refusal error content + geokit recovery chain
+# 2026-11-30 — Fix wave: refusal error content + the reference harness recovery chain
 
 ## Blazar fix
 
@@ -16,7 +16,7 @@ the refusal's remedies pointed at config knobs the request itself
 defeated. `RequestCtxPin` threads the source-aware pin from every lane
 handler (chat + generate + openai + recheck paths) into the refusal.
 
-## geokit fixes (geokit repo, feature/ore @ 637189e4)
+## the reference harness fixes (the reference harness repo, feature/ore @ 637189e4)
 
 1. `_tool_loop.py` recovery: inner `except Exception as exc` rebound the
    name and Python's block-exit deletion unbound the outer error —
@@ -30,7 +30,7 @@ handler (chat + generate + openai + recheck paths) into the refusal.
 
 - blazar: 3912/3912 nextest (new pin test included), clippy, fmt, drift
   green; release build swapped to /usr/local/bin (0.34.3).
-- Live (new binary + geokit fixes, 9B lane, mode=off):
+- Live (new binary + the reference harness fixes, 9B lane, mode=off):
   `chat_quality_harness.py` 12/12; `live_chat_simulation.py` 7/7
   (condensation_stress completed all 7 rounds).
 - token_budget_stress note: one run overflowed 32768 (36.7k-token

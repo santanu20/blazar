@@ -1,8 +1,8 @@
-# 9B geokit chat-harness A/B: adaptive off vs auto
+# 9B golden chat-harness A/B: adaptive off vs auto
 
 ## Question
 Does the blazar adaptive lane change chat/tool-call quality and cost on a 9B-class
-model under the geokit `bench_model_compare` harness (13 weighted categories,
+model under the golden chat `bench_model_compare` harness (13 weighted categories,
 deterministic temp-0/seed-42, tools + freeform mix)?
 
 ## Environment (reproducibility receipt)
