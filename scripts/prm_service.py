@@ -50,7 +50,6 @@ import hashlib
 import json
 import os
 import sys
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -376,6 +375,7 @@ class RewardHandler(BaseHTTPRequestHandler):
         ):
             self.reply(401, {"error": "missing or wrong bearer token"})
             return
+
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -505,7 +505,7 @@ class RewardHandler(BaseHTTPRequestHandler):
                 note="caller closed before the reply landed (bounded timeout)",
             )
 
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - stdlib signature
+    def log_message(self, format: str, *args: object) -> None:
         # Quiet the default access log; `log()` above carries the events.
         return
 

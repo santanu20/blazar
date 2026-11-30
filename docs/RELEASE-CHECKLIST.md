@@ -14,6 +14,7 @@ blocks the release, and a skipped check must say so in the release notes.
 | Engine coverage | `python3 scripts/engine_coverage.py --check` |
 | Bench renderer | `python3 scripts/bench_render_selftest.py` |
 | Bench archive | `python3 scripts/bench_archive.py --selftest` and `--check` |
+| Adaptive bench harness | `python3 scripts/bench_adaptive_selftest.py` |
 | Repo hygiene | `bash scripts/check_hygiene.sh` |
 | Glyph policy | `python3 scripts/check_glyphs.py` |
 | Release binary | `cargo build --release -p blazar` builds clean |

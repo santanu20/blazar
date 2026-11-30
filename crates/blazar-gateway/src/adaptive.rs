@@ -23,7 +23,9 @@ pub mod arithmetic;
 pub mod budget;
 pub mod capabilities;
 pub mod checks;
+pub mod code;
 pub mod controller;
+pub mod cost;
 pub mod decompose;
 pub mod eval;
 pub mod ndjson;
@@ -298,6 +300,34 @@ async fn adaptive_admission_guard(
     .map_err(|response| *response)
 }
 
+/// The identity of the model file a lane serves: its path, size and
+/// modification time, hashed into one number. A re-pull or a file swap
+/// under the same lane name changes it; a restart of the same file
+/// never does. Unreadable path: nothing is known, nothing changes.
+pub(crate) fn engine_fingerprint(engine: &blazar_runtime::EngineRef) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let metadata = std::fs::metadata(&engine.model_path).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    engine.model_path.hash(&mut hasher);
+    metadata.len().hash(&mut hasher);
+    metadata.modified().ok().hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// Stamp what a lane serves so its learned record tracks the weights
+/// actually in play. Called wherever a local engine enters the
+/// adaptive path; the stamp itself is one `stat` call.
+pub(crate) fn note_engine_identity(
+    state: &std::sync::Arc<crate::state::AppState>,
+    engine: &blazar_runtime::EngineRef,
+) {
+    if let Some(fingerprint) = engine_fingerprint(engine) {
+        state
+            .adaptive_runtime
+            .note_model_identity(&engine.name, fingerprint);
+    }
+}
+
 /// Run an adaptive chat task on any locally resolved Blazar engine. All
 /// local rounds use the same OpenAI-compatible child chat endpoint.
 ///
@@ -319,6 +349,7 @@ pub(crate) async fn run_local_chat(
     // The learned pair is keyed on the engine the request resolved to,
     // not on how the caller spelled the model.
     let model = engine.name.clone();
+    note_engine_identity(state, engine);
     let headroom = router::headroom::snapshot(state, &engine.name);
     let outcome = controller::run(
         state,
@@ -375,9 +406,9 @@ pub(crate) async fn run_remote_chat(
     let transport = transport::RemoteRounds::new(state, model, method, path_query, headers);
     // The remote lane has no local slots to read: its own concurrency
     // limits, breaker state and key budget govern what a burst may
-    // spend, so the headroom is unbounded and the call budget does the
-    // bounding.
-    let headroom = router::headroom::derive(0, u32::MAX, 0, None, "normal");
+    // spend, so the call budget does the bounding and the receipt says
+    // the admission was not applicable rather than green.
+    let headroom = router::headroom::Headroom::unbounded();
     match controller::run(
         state,
         &transport,
@@ -442,6 +473,7 @@ pub(crate) async fn execute_chat(
             openai_body,
             context.budget_ceilings,
             false,
+            state.adaptive_runtime.code_checker().is_some(),
             router::headroom::snapshot(state, &engine.name),
         );
         let framing = crate::mcp::AdaptiveFraming {
@@ -477,6 +509,38 @@ mod tests {
     #![allow(non_snake_case)]
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn unit__engine_fingerprint__follows_the_file_not_the_clock() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let path = dir.path().join("weights.gguf");
+        std::fs::write(&path, b"first bytes").expect("written");
+        let engine = |path: &std::path::Path| blazar_runtime::EngineRef {
+            name: "m".into(),
+            key: "m".into(),
+            kind: blazar_core::engine_kind::EngineKind::LlamaCpp,
+            endpoint: blazar_core::Endpoint::Tcp {
+                host: "127.0.0.1".into(),
+                port: 1,
+            },
+            auth: None,
+            model_path: path.display().to_string(),
+        };
+        let before = engine_fingerprint(&engine(&path)).expect("a fingerprint");
+        assert_eq!(
+            engine_fingerprint(&engine(&path)),
+            Some(before),
+            "the same file reads the same"
+        );
+        std::fs::write(&path, b"first bytes and then a re-pull").expect("rewritten");
+        assert_ne!(
+            engine_fingerprint(&engine(&path)),
+            Some(before),
+            "a swapped file gets a new fingerprint"
+        );
+        let missing = engine(&dir.path().join("absent.gguf"));
+        assert_eq!(engine_fingerprint(&missing), None, "nothing is known");
+    }
 
     #[test]
     fn unit__mode_from_headers__explicit_opt_in_only() {

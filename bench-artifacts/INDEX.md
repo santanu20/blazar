@@ -61,9 +61,14 @@
 | 20261129-9b-reasoning-battery | 20261129 | adaptive,quality,reasoning-wave,hybrid-thinking,llamacpp | 30 | 74d315b5 (0.34.3) |
 | 20261129-recursion-live-gate | 20261129 | adaptive,decompose,recursion,llamacpp | 2 | tree (recursion commit) |
 | 20261129-prm-deployment | 20261129 | adaptive,prm,calibration,search,llamacpp | 8 | tree (max-potential commits) |
+| 20261129-adaptive-economics-release | 20261129 | adaptive,economics,admission,release-gates,llamacpp | 42 | 9879af62 (0.34.3) |
+| 20261129-adaptive-economics-0.6b | 20261129 | adaptive,economics,recovery,qwen-0.6b,llamacpp | 21 | ba9e2578 (0.34.3) |
+| 20261129-adaptive-economics-0.6b-axes | 20261130 | adaptive,economics,recovery,quality-axes,qwen-0.6b,llamacpp | 21 | 21f280d5 (0.34.3) |
+| 20261129-adaptive-economics-release-stream | 20261129 | adaptive,economics,streaming,release-gates,llamacpp | 21 | 9879af62 (0.34.3) |
 | 20261129-deterministic-check | 20261129 | adaptive,quality,arithmetic,llamacpp | 2 | tree (deterministic-check commit) |
 | 20261129-prm-manifest | 20261129 | adaptive,prm,calibration,security,llamacpp | 3 | tree (prm-manifest commit) |
 | 20261129-cost-correlation | 20261129 | adaptive,observability,cancellation,llamacpp | 2 | tree (cost-correlation amendment) |
 | 20261129-suspend-hardening | 20261129 | reliability,heartbeat,suspend,session-bank,observability,llamacpp | 2 | tree (suspend-hardening commit) |
 | 20261129-prm-live-search | 20261129 | adaptive,prm,search,calibration,verifier,llamacpp | 2 | tree (prm-live-search commit) |
 | 20261129-adaptive-metrics-baseline | 20261129 | adaptive,observability,metrics,quality,llamacpp | 3 | tree (adaptive-metrics commit) |
+

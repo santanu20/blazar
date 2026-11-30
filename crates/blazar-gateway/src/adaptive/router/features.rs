@@ -33,6 +33,7 @@ const COMPARISON_WORDS: [&str; 23] = [
 
 /// What one chat request asks for, read off its OpenAI-format body.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // a request's shape is a row of flags by nature
 pub struct RequestFeatures {
     /// The caller wants a stream.
     pub stream: bool,

@@ -1056,6 +1056,54 @@ async fn integration__bestof__headroom_degrade_stamps_reason_header() {
     // doubled usage.
     let body: serde_json::Value = resp.json().await.unwrap();
     assert!(body["message"]["content"].is_string(), "{body}");
+    // The squeeze was noted for the slot reaper and released with the
+    // fan-out: nothing is parked, so the admission gauge reads zero.
+    let parked: Vec<(String, u32)> = ts
+        .state
+        .sup
+        .slots_gauge_snapshot()
+        .into_iter()
+        .map(|(model, pressure, _, _)| (model, pressure))
+        .collect();
+    assert!(
+        parked.iter().all(|(_, pressure)| *pressure == 0),
+        "a degraded fan-out must not park a phantom request: {parked:?}"
+    );
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__bestof__a_partial_shrink_runs_the_free_candidates_without_a_reason() {
+    // slots = 3: the request's own seat leaves two for candidates, so a
+    // best_of of 4 runs two and says so with asked/used alone - a
+    // shrink that still runs needs no degrade reason.
+    let cfg = Config {
+        slots: 3,
+        ..Config::default()
+    };
+    let ts = start(cfg, &[], false).await;
+    let c = client();
+    let resp = c
+        .post(format!("{}/api/chat", ts.base))
+        .json(&serde_json::json!({
+            "model": "m1",
+            "stream": false,
+            "best_of": 4,
+            "messages": [{"role": "user", "content": "hello crowded world"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let hdr = resp
+        .headers()
+        .get("x-blazar-best-of")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(hdr.contains("asked=4 used=2"), "header: {hdr}");
+    assert!(!hdr.contains("reason="), "header: {hdr}");
     ts.state.sup.shutdown_all().await.unwrap();
 }
 

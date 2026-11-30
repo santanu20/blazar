@@ -95,26 +95,86 @@ pub(crate) fn decide_n(queue_depth: u64, headroom: u64, want: u64) -> (u64, Opti
     (want, None)
 }
 
-/// Fan-out size after the saturation guard. See `decide_n` for the
-/// reason taxonomy; this wrapper counts the degrade and, on a
-/// headroom-starved idle child, records slot pressure so the adaptive
-/// slot adoption can reshape the child and give LATER fan-outs real
-/// headroom.
-pub(crate) fn effective_n(
-    state: &Arc<AppState>,
-    model: &str,
-    want: u64,
-) -> (u64, Option<&'static str>) {
+/// The lane's answer to one fan-out ask, held for the fan-out's life.
+/// `n` candidates may run together and `reason` names why fewer than
+/// asked; the claim keeps other requests' bursts out of the seats these
+/// candidates are about to fill, and the squeeze makes a starved child
+/// recent for the slot reaper without parking a phantom request in the
+/// admission gauge.
+pub(crate) struct FanOutAdmission {
+    pub(crate) n: u64,
+    pub(crate) reason: Option<&'static str>,
+    claim: Option<blazar_runtime::BurstClaim>,
+    squeeze: Option<SlotSqueeze>,
+}
+
+impl FanOutAdmission {
+    /// Seats claimed beyond the request's own, held for the fan-out's life.
+    fn held_seats(&self) -> u32 {
+        self.claim
+            .as_ref()
+            .map_or(0, blazar_runtime::BurstClaim::slots)
+    }
+
+    /// Whether the child was too small for the ask, which the reaper
+    /// hears about for as long as the fan-out runs.
+    fn squeezed(&self) -> bool {
+        self.squeeze.is_some()
+    }
+}
+
+/// A note in the admission-pressure gauge that lasts exactly as long as
+/// the fan-out it describes. That gauge is a LEVEL of requests parked in
+/// the admission queue: a note without its release reads as one request
+/// parked forever, which keeps the spec governor disarmed and the slot
+/// reaper streaking long after the fan-out is gone.
+struct SlotSqueeze {
+    sup: Arc<blazar_runtime::Supervisor>,
+    model: String,
+}
+
+impl Drop for SlotSqueeze {
+    fn drop(&mut self) {
+        self.sup.note_slot_pressure_release(&self.model);
+    }
+}
+
+/// Admit one fan-out against the lane's live state. See `decide_n` for
+/// the reason taxonomy; this wrapper counts the degrade. The seats are
+/// CLAIMED, not merely read: two fan-outs admitted at the same instant
+/// would else each size themselves to the same free slots and
+/// oversubscribe the child.
+pub(crate) fn admit_fan_out(state: &Arc<AppState>, model: &str, want: u64) -> FanOutAdmission {
     let depth = u64::try_from(state.queue.depth()).unwrap_or(0);
-    let headroom = u64::from(state.sup.slot_headroom(model));
-    let (n, reason) = decide_n(depth, headroom, want);
+    if depth > 0 {
+        FANOUT_DEGRADED.fetch_add(1, Ordering::Relaxed);
+        return FanOutAdmission {
+            n: 1,
+            reason: Some("queue"),
+            claim: None,
+            squeeze: None,
+        };
+    }
+    let claim = state
+        .sup
+        .claim_burst_slots(model, u32::try_from(want).unwrap_or(u32::MAX));
+    let (n, reason) = decide_n(0, u64::from(claim.slots()), want);
     if n < want {
         FANOUT_DEGRADED.fetch_add(1, Ordering::Relaxed);
     }
-    if reason == Some("headroom") {
+    let squeeze = (reason == Some("headroom")).then(|| {
         state.sup.note_slot_pressure(model);
+        SlotSqueeze {
+            sup: Arc::clone(&state.sup),
+            model: model.to_string(),
+        }
+    });
+    FanOutAdmission {
+        n,
+        reason,
+        claim: Some(claim),
+        squeeze,
     }
-    (n, reason)
 }
 
 /// The schema a candidate must satisfy, read off the TRANSLATED child
@@ -227,7 +287,21 @@ pub(crate) async fn fan_out(
     child_body: &[u8],
     want: u64,
 ) -> FanOut {
-    let (n, reason) = effective_n(state, &engine.name, want);
+    // The admission stays alive until the fan-out returns on every path:
+    // its claim holds the candidates' seats and its squeeze note ends
+    // with the fan-out it describes.
+    let admitted = admit_fan_out(state, &engine.name, want);
+    tracing::debug!(
+        target: "blazar::bestof",
+        model = %engine.name,
+        asked = want,
+        admitted = admitted.n,
+        seats = admitted.held_seats(),
+        squeezed = admitted.squeezed(),
+        reason = admitted.reason.unwrap_or("none"),
+        "fan-out admitted"
+    );
+    let (n, reason) = (admitted.n, admitted.reason);
     if n < 2 {
         return match reason {
             Some(r) => FanOut::Degraded(format!("asked={want} used=1 reason={r}")),
@@ -321,7 +395,9 @@ pub(crate) async fn fan_out(
         .map(|(_, c)| c.1.clone())
         .collect();
     let (status, winner_val, raw) = &mut cands[winner];
-    let hdr = patch_winner(winner_val, &others, n, used);
+    // The header names what the client asked for, not what the lane
+    // admitted: a fan-out shrunk by the free slots must say so.
+    let hdr = patch_winner(winner_val, &others, want, used);
     let status = *status;
     let raw = raw.clone();
     // A non-JSON winner body (degenerate case - the ladder ranks those

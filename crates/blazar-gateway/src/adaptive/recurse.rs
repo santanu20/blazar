@@ -1,8 +1,9 @@
-//! Verified recursive decomposition for long-material prompts.
+//! Recursive decomposition for long-material prompts, repeated until
+//! the answer quotes its material.
 //!
 //! The map-reduce stage answers those by extracting notes per chunk and
 //! reducing them, and it grounds its answer by quoting a line the model
-//! was shown. When that first answer comes back without grounding - it quotes
+//! was shown. When that first answer comes back ungrounded - it quotes
 //! nothing the model was shown - this stage recurses once: the material
 //! is split into two halves, each half is analyzed on its own, and the
 //! half-answers must agree. Agreement settles the answer; a
@@ -48,14 +49,16 @@ const MIN_SPLIT_CHARS: usize = 64;
 /// A question line longer than this is material, not a question.
 const MAX_QUESTION_CHARS: usize = 240;
 
-/// Run one corroborating decomposition stage.
+/// Run one decomposition stage, recursing until the answer quotes its
+/// material.
 ///
 /// `Agent` mode forwards to [`decompose::run`] unchanged. `MapReduce`
 /// runs the plain stage first; a grounded answer returns verbatim at
-/// zero extra cost, an unverified one recurses as described in the
+/// zero extra cost, an ungrounded one recurses as described in the
 /// module docs while the budget and deadline constraints hold.
 #[allow(clippy::result_large_err)] // the lane error is the response the caller must return verbatim
-pub(crate) async fn verified(
+#[allow(clippy::too_many_arguments)] // the stage's flat surface, decompose::run's own
+pub(crate) async fn until_grounded(
     transport: &dyn ChatRound,
     request: &Value,
     usable_context_tokens: u32,
@@ -63,6 +66,7 @@ pub(crate) async fn verified(
     max_parallel: u32,
     remaining_calls: u32,
     deadline: Instant,
+    embed: Option<&dyn decompose::EmbedBatch>,
 ) -> Result<DecomposeOutcome, DecomposeFailure> {
     let first = decompose::run(
         transport,
@@ -72,13 +76,14 @@ pub(crate) async fn verified(
         max_parallel,
         remaining_calls,
         deadline,
+        embed,
     )
     .await?;
     if mode != Decomposition::MapReduce {
         return Ok(first);
     }
     // A grounded answer quotes the material it was shown; recursion
-    // would only spend calls to confirm a verified reply.
+    // would only spend calls to confirm a grounded reply.
     if first.grounded && first.response.is_some() {
         return Ok(first);
     }
@@ -104,6 +109,7 @@ pub(crate) async fn verified(
         max_parallel,
         half_budget,
         deadline,
+        embed,
     )
     .await?;
     let right_request = child_request(request, &question, &right);
@@ -115,6 +121,7 @@ pub(crate) async fn verified(
         max_parallel,
         half_budget,
         deadline,
+        embed,
     )
     .await?;
 
@@ -203,7 +210,7 @@ fn candidate_of(response: Option<&BufferedResponse>, grounded: bool) -> Candidat
 /// three agreeing answers. A grounded candidate wins an otherwise equal
 /// count, and a later index wins a still-equal one - halves over the
 /// first attempt, the second half over the first - so the pick is
-/// deterministic and never favors an unverified earlier guess.
+/// deterministic and never favors an unquoted earlier guess.
 fn majority(candidates: &[Candidate]) -> Option<usize> {
     // (count, key, grounded, index)
     let mut best: Option<(usize, u64, bool, usize)> = None;
@@ -469,8 +476,8 @@ mod tests {
     }
 
     #[test]
-    fn unit__majority__grounded_breaks_an_equal_count_in_favor_of_verification() {
-        // The agreeing pair is unverified at index 0, grounded at 1.
+    fn unit__majority__grounded_breaks_an_equal_count_in_favor_of_a_quoted_answer() {
+        // The agreeing pair is unquoted at index 0, grounded at 1.
         let candidates = [
             candidate(Some(1), false),
             candidate(Some(1), true),

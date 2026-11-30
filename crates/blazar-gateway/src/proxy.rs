@@ -1318,7 +1318,7 @@ pub(crate) async fn child_send(
                             .inspect(|_| crate::stage_timing::mark_child_dispatched())
                             .map_err(ChildSendError::Transport);
                     }
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(secs)) => {
+                    () = tokio::time::sleep(std::time::Duration::from_secs(secs)) => {
                         match child_slots_generating(state, engine).await {
                             Some(true) => {
                                 tracing::warn!(

@@ -1,8 +1,10 @@
 //! Per-(model, task family) statistics for the adaptive router. Every
-//! number except the request count is an exponential moving average, so
-//! the learned gate reads what a pair does lately, not what it did when
-//! it was first seen. Bounded by construction: past the cap, the pair
-//! that went longest without an update makes room.
+//! number except the request and run counts is a moving average, so the
+//! learned gate reads what a pair does lately, not what it did when it
+//! was first seen. A stage's gain share is a plain average over its
+//! first [`RUN_WINDOW`] runs before it becomes one, so the share a stage
+//! is first judged on is exact. Bounded by construction: past the cap,
+//! the pair that went longest without an update makes room.
 
 use std::collections::BTreeMap;
 
@@ -18,6 +20,13 @@ pub const MAX_ENTRIES: usize = 256;
 /// learned gate's 30-request floor reads a settled rate, short enough
 /// that a new model's behaviour shows within a session.
 pub const DECAY: f64 = 0.98;
+
+/// Runs of one stage whose gain share is a plain average before it
+/// becomes a moving average. A stage is first judged once it ran
+/// [`MIN_SAMPLES`](super::router::learned::MIN_SAMPLES) times, and a
+/// share seeded from its first run would still give that one run more
+/// than half its weight by then (0.98 to the 29th is 0.56).
+pub const RUN_WINDOW: u64 = super::router::learned::MIN_SAMPLES;
 
 /// Which pair a set of averages belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -40,7 +49,8 @@ pub struct RequestOutcome {
     pub repairs: u32,
     /// A repair turned a failing answer into a passing one.
     pub repair_gained: bool,
-    /// Extra samples the request issued.
+    /// Extra samples the request issued; above zero exactly when the
+    /// sampling stage ran.
     pub samples: u32,
     /// `Some(true)` when a vote agreed, `Some(false)` when it split,
     /// `None` when none was taken.
@@ -49,8 +59,17 @@ pub struct RequestOutcome {
     /// resample (a passing sample, or a consensus plurality) replaced
     /// the first answer. This is the numerator of `gain`.
     pub rescued: bool,
+    /// The sampling stage's own candidate replaced the first answer: a
+    /// passing resample, or a consensus plurality.
+    pub parallel_gained: bool,
     /// The request ran a thinking re-ask.
     pub think_used: bool,
+    /// The thinking re-ask's own answer settled the run.
+    pub think_gained: bool,
+    /// The request escalated to a warm sibling model.
+    pub escalate_used: bool,
+    /// The escalation's own answer settled the run.
+    pub escalate_gained: bool,
     /// The request decomposed its input.
     pub decompose_used: bool,
     /// The decomposition was the agent loop, not map-reduce.
@@ -75,6 +94,19 @@ pub struct RequestOutcome {
     pub search_used: bool,
     /// A search run ended with the search's own answer.
     pub search_gained: bool,
+    /// The run ended in an answer the lane stands behind: every
+    /// applicable check passed on it, a tool handoff, or a search answer.
+    pub accepted: bool,
+    /// Prompt tokens the run's rounds reported, every stage's rounds
+    /// included; 0 when no round reported usage.
+    pub prompt_tokens: u64,
+    /// Completion tokens, counted the same way.
+    pub completion_tokens: u64,
+    /// Engine time over the run's rounds that reported timings, in
+    /// milliseconds; rounds that reported none are not part of it.
+    pub engine_ms: u64,
+    /// What each optional stage spent on this request.
+    pub stage_spend: super::cost::StageSpendLedger,
 }
 
 /// Averages of one pair.
@@ -96,15 +128,47 @@ pub struct FamilyStats {
     /// Votes the agreement share rests on. A plain total: it is the
     /// sample count the referee gate's floor reads.
     pub vote_samples: u64,
-    /// Gain derivation: the share of adaptive requests that a stage
-    /// rescued - the repair was accepted, or a resample replaced the
-    /// baseline (a passing sample, or a consensus plurality) - divided
-    /// by the adaptive requests recorded for the pair. It is the number
-    /// the learned gate reads: extra calls bought a better answer this
-    /// often, so a pair near zero should stop paying for them.
+    /// Repair rounds the pair ran, as a plain total: the sample count
+    /// of the per-run repair share.
+    pub repair_runs: u64,
+    /// Share of the repair runs that produced a passing answer; 0 until
+    /// one runs. Telemetry only: the repair stage is never skipped.
+    pub repair_gain: f64,
+    /// Share of all the pair's requests that a stage rescued - the
+    /// repair was accepted, or a resample replaced the baseline (a
+    /// passing sample, or a consensus plurality). Telemetry only: an
+    /// escalation stage runs on the requests that fail their first
+    /// attempt, so what it is worth is read from its own share.
     pub gain: f64,
+    /// Requests that issued extra samples. A plain total: it is the
+    /// sample count the sampling stage's floor reads.
+    pub parallel_runs: u64,
+    /// Share of the sampling runs whose own candidate replaced the first
+    /// answer; 0 until one runs.
+    pub parallel_gain: f64,
+    /// Runs that paid off - the raw count behind the cut's confidence bar.
+    pub parallel_paid: u64,
+
     /// Share of requests that ran a thinking re-ask.
     pub think_used: f64,
+    /// Requests that ran a thinking re-ask. A plain total: it is the
+    /// sample count the thinking stage's floor reads.
+    pub think_runs: u64,
+    /// Share of the thinking runs whose own answer settled the request;
+    /// 0 until one runs.
+    pub think_gain: f64,
+    /// Runs that paid off - the raw count behind the cut's confidence bar.
+    pub think_paid: u64,
+
+    /// Requests that escalated to a warm sibling model. A plain total:
+    /// it is the sample count the escalation choice's floor reads.
+    pub escalate_runs: u64,
+    /// Share of the escalations whose own answer settled the request; 0
+    /// until one runs.
+    pub escalate_gain: f64,
+    /// Runs that paid off - the raw count behind the cut's confidence bar.
+    pub escalate_paid: u64,
+
     /// Share of requests that decomposed their input.
     pub decompose_used: f64,
     /// Requests the agent loop decomposed. A plain total: it is the
@@ -136,10 +200,30 @@ pub struct FamilyStats {
     /// Share of the search runs that ended with the search's own
     /// answer; 0 until one runs.
     pub search_gain: f64,
+    /// Model calls the pair's requests spent, first attempts included. A
+    /// plain total since the daemon started.
+    pub calls: u64,
+    /// Requests that ended in an answer the lane stands behind. A plain
+    /// total since the daemon started: cost per accepted answer is each
+    /// total below (and `calls`) divided by it.
+    pub accepted: u64,
+    /// Prompt tokens the pair's rounds reported, every stage's rounds
+    /// included. A plain total since the daemon started.
+    pub prompt_tokens: u64,
+    /// Completion tokens, counted the same way.
+    pub completion_tokens: u64,
+    /// Engine time over the pair's rounds that reported timings, in
+    /// milliseconds. A plain total since the daemon started; engines that
+    /// report none leave it at zero.
+    pub engine_ms: u64,
+    /// What each optional stage has cost the pair since the daemon
+    /// started, filed apart so it can be read beside the stage's gain
+    /// share.
+    pub stage_spend: super::cost::StageSpendLedger,
 }
 
 impl FamilyStats {
-    fn observe(&mut self, outcome: RequestOutcome) {
+    fn observe(&mut self, outcome: &RequestOutcome) {
         let flag = |on: bool| f64::from(u8::from(on));
         // The first sample seeds every average. Starting from zero would
         // read as a poor pair until the decay forgot the zero.
@@ -152,8 +236,19 @@ impl FamilyStats {
                 samples: f64::from(outcome.samples),
                 agreement: outcome.agreement.map(flag),
                 vote_samples: u64::from(outcome.agreement.is_some()),
+                repair_runs: 0,
+                repair_gain: 0.0,
                 gain: flag(outcome.rescued),
+                parallel_runs: 0,
+                parallel_gain: 0.0,
                 think_used: flag(outcome.think_used),
+                think_runs: 0,
+                think_gain: 0.0,
+                escalate_runs: 0,
+                escalate_gain: 0.0,
+                escalate_paid: 0,
+                parallel_paid: 0,
+                think_paid: 0,
                 decompose_used: flag(outcome.decompose_used),
                 decompose_agent_runs: 0,
                 decompose_agent_gain: 0.0,
@@ -167,11 +262,14 @@ impl FamilyStats {
                 reasoning_cut_gain: 0.0,
                 search_runs: 0,
                 search_gain: 0.0,
+                calls: 0,
+                accepted: 0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                engine_ms: 0,
+                stage_spend: super::cost::StageSpendLedger::default(),
             };
-            self.observe_reasoning(outcome.reasoning_chars);
-            self.observe_cut(outcome);
-            self.observe_search(outcome);
-            self.observe_decompose(outcome);
+            self.observe_stages(outcome);
             return;
         }
         self.requests += 1;
@@ -191,17 +289,97 @@ impl FamilyStats {
         self.think_used = step(self.think_used, flag(outcome.think_used));
         self.decompose_used = step(self.decompose_used, flag(outcome.decompose_used));
         self.extra_calls = step(self.extra_calls, f64::from(outcome.extra_calls));
+        self.observe_stages(outcome);
+    }
+
+    /// Fold the outcome into every stage it ran, and into the pair's cost
+    /// totals. A run-based share counts a request only when it ran the
+    /// stage, so each one is the payoff of the stage itself, whatever the
+    /// pair's other traffic.
+    fn observe_stages(&mut self, outcome: &RequestOutcome) {
+        self.observe_repair(outcome);
+        self.observe_parallel(outcome);
+        self.observe_think(outcome);
+        self.observe_escalate(outcome);
         self.observe_reasoning(outcome.reasoning_chars);
         self.observe_cut(outcome);
         self.observe_search(outcome);
         self.observe_decompose(outcome);
+        self.observe_cost(outcome);
+    }
+
+    /// Add the run's cost to the pair's totals. Plain sums since the
+    /// daemon started: a decayed average would weigh yesterday's traffic
+    /// out of a cost per accepted answer that an operator reads today.
+    fn observe_cost(&mut self, outcome: &RequestOutcome) {
+        self.calls += u64::from(outcome.extra_calls) + 1;
+        self.accepted += u64::from(outcome.accepted);
+        self.prompt_tokens = self.prompt_tokens.saturating_add(outcome.prompt_tokens);
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(outcome.completion_tokens);
+        self.engine_ms = self.engine_ms.saturating_add(outcome.engine_ms);
+        self.stage_spend.add(outcome.stage_spend);
+    }
+
+    /// Fold one repair round into its count and its gain share.
+    fn observe_repair(&mut self, outcome: &RequestOutcome) {
+        if outcome.repairs == 0 {
+            return;
+        }
+        fold_run(
+            &mut self.repair_runs,
+            &mut self.repair_gain,
+            outcome.repair_gained,
+        );
+    }
+
+    /// Fold one sampling run into its count and its gain share: the
+    /// request issued extra samples, and the stage paid off when its own
+    /// candidate replaced the first answer.
+    fn observe_parallel(&mut self, outcome: &RequestOutcome) {
+        if outcome.samples == 0 {
+            return;
+        }
+        fold_run(
+            &mut self.parallel_runs,
+            &mut self.parallel_gain,
+            outcome.parallel_gained,
+        );
+        self.parallel_paid += u64::from(outcome.parallel_gained);
+    }
+
+    /// Fold one thinking re-ask into its count and its gain share.
+    fn observe_think(&mut self, outcome: &RequestOutcome) {
+        if !outcome.think_used {
+            return;
+        }
+        fold_run(
+            &mut self.think_runs,
+            &mut self.think_gain,
+            outcome.think_gained,
+        );
+        self.think_paid += u64::from(outcome.think_gained);
+    }
+
+    /// Fold one terminal escalation into its count and its gain share.
+    fn observe_escalate(&mut self, outcome: &RequestOutcome) {
+        if !outcome.escalate_used {
+            return;
+        }
+        fold_run(
+            &mut self.escalate_runs,
+            &mut self.escalate_gain,
+            outcome.escalate_gained,
+        );
+        self.escalate_paid += u64::from(outcome.escalate_gained);
     }
 
     /// Fold one search run into its count and its gain share. Only
     /// requests that ran the search are counted, so the share is the
     /// rescue rate of the search itself, whatever the pair's other
     /// traffic.
-    fn observe_search(&mut self, outcome: RequestOutcome) {
+    fn observe_search(&mut self, outcome: &RequestOutcome) {
         if !outcome.search_used {
             return;
         }
@@ -215,7 +393,7 @@ impl FamilyStats {
     /// Fold one decomposition into its mode's count and gain share: the
     /// two modes are measured apart, because the router chooses between
     /// them on exactly these numbers.
-    fn observe_decompose(&mut self, outcome: RequestOutcome) {
+    fn observe_decompose(&mut self, outcome: &RequestOutcome) {
         if !outcome.decompose_used {
             return;
         }
@@ -235,7 +413,7 @@ impl FamilyStats {
     }
 
     /// Fold one cut into its count and its gain share.
-    fn observe_cut(&mut self, outcome: RequestOutcome) {
+    fn observe_cut(&mut self, outcome: &RequestOutcome) {
         if !outcome.reasoning_cut {
             return;
         }
@@ -274,16 +452,21 @@ fn step(previous: f64, sample: f64) -> f64 {
 }
 
 /// Fold one run of a stage into its count and its gain share: only the
-/// requests that ran the stage count, and the first run seeds the share
-/// instead of averaging a zero into it.
+/// requests that ran the stage count. Over the first [`RUN_WINDOW`] runs
+/// the share is the plain average of their outcomes, so no single early
+/// run holds it; from there it is a moving average that starts from that
+/// average.
 fn fold_run(runs: &mut u64, gain: &mut f64, gained: bool) {
     *runs += 1;
     let sample = f64::from(u8::from(gained));
-    *gain = if *runs == 1 {
-        sample
+    if *runs <= RUN_WINDOW {
+        // Inside the window the count is small, so the conversion is
+        // exact; past u32 it would only make the step smaller.
+        let count = f64::from(u32::try_from(*runs).unwrap_or(u32::MAX));
+        *gain += (sample - *gain) / count;
     } else {
-        step(*gain, sample)
-    };
+        *gain = step(*gain, sample);
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -313,6 +496,113 @@ pub struct AdaptiveStats {
     clock: u64,
 }
 
+/// Runs that paid off, read back from a smoothed share where no raw
+/// count is kept. The stages a cut answers to count theirs directly.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn paid_of(runs: u64, gain: f64) -> u64 {
+    (f64::from(u32::try_from(runs).unwrap_or(u32::MAX)) * gain).round() as u64
+}
+
+/// The class a model belongs to: the base name before the first `:`,
+/// lowercased - the `base:tag` convention where the tag carries the
+/// size and quant. Models spelled without a tag are their own class.
+/// The class is what a cold pair borrows learned evidence from: other
+/// builds of the same base model.
+#[must_use]
+pub fn model_class(model: &str) -> String {
+    model.split(':').next().unwrap_or_default().to_lowercase()
+}
+
+/// Stage evidence pooled over the builds of one model class on one
+/// task family: raw run counts and payoff counts, the same currency
+/// the per-stage cut bars consume.
+#[derive(Default)]
+struct ClassSums {
+    requests: u64,
+    search_runs: u64,
+    search_paid: u64,
+    decompose_agent_runs: u64,
+    decompose_agent_paid: u64,
+    decompose_map_runs: u64,
+    decompose_map_paid: u64,
+    parallel_runs: u64,
+    parallel_paid: u64,
+    think_runs: u64,
+    think_paid: u64,
+    escalate_runs: u64,
+    escalate_paid: u64,
+}
+
+impl ClassSums {
+    fn add(&mut self, stats: &FamilyStats) {
+        self.requests = self.requests.saturating_add(stats.requests);
+        self.search_runs = self.search_runs.saturating_add(stats.search_runs);
+        self.search_paid = self
+            .search_paid
+            .saturating_add(paid_of(stats.search_runs, stats.search_gain));
+        self.decompose_agent_runs = self
+            .decompose_agent_runs
+            .saturating_add(stats.decompose_agent_runs);
+        self.decompose_agent_paid = self.decompose_agent_paid.saturating_add(paid_of(
+            stats.decompose_agent_runs,
+            stats.decompose_agent_gain,
+        ));
+        self.decompose_map_runs = self
+            .decompose_map_runs
+            .saturating_add(stats.decompose_map_runs);
+        self.decompose_map_paid = self
+            .decompose_map_paid
+            .saturating_add(paid_of(stats.decompose_map_runs, stats.decompose_map_gain));
+        self.parallel_runs = self.parallel_runs.saturating_add(stats.parallel_runs);
+        self.parallel_paid = self.parallel_paid.saturating_add(stats.parallel_paid);
+        self.think_runs = self.think_runs.saturating_add(stats.think_runs);
+        self.think_paid = self.think_paid.saturating_add(stats.think_paid);
+        self.escalate_runs = self.escalate_runs.saturating_add(stats.escalate_runs);
+        self.escalate_paid = self.escalate_paid.saturating_add(stats.escalate_paid);
+    }
+
+    fn search_share(&self) -> Share {
+        share_of(self.search_runs, self.search_paid)
+    }
+
+    fn decompose_agent_share(&self) -> Share {
+        share_of(self.decompose_agent_runs, self.decompose_agent_paid)
+    }
+
+    fn decompose_map_share(&self) -> Share {
+        share_of(self.decompose_map_runs, self.decompose_map_paid)
+    }
+
+    fn parallel_share(&self) -> Share {
+        share_of(self.parallel_runs, self.parallel_paid)
+    }
+
+    fn think_share(&self) -> Share {
+        share_of(self.think_runs, self.think_paid)
+    }
+
+    fn escalate_share(&self) -> Share {
+        share_of(self.escalate_runs, self.escalate_paid)
+    }
+}
+
+/// The pooled share for one stage: the payoff rate read back as the
+/// gain, the exact currency the cut bars judge.
+fn share_of(runs: u64, paid: u64) -> Share {
+    #[allow(clippy::cast_precision_loss)] // a payoff rate, not a measurement
+    let gain = if runs == 0 {
+        0.0
+    } else {
+        f64::from(u32::try_from(paid).unwrap_or(u32::MAX))
+            / f64::from(u32::try_from(runs).unwrap_or(u32::MAX))
+    };
+    Share {
+        samples: runs,
+        gain,
+        paid,
+    }
+}
+
 impl AdaptiveStats {
     /// Fold one finished request into its pair's averages, creating the
     /// pair when it is new. Past [`MAX_ENTRIES`] pairs, the one updated
@@ -322,12 +612,20 @@ impl AdaptiveStats {
         let stamp = self.clock;
         let pairs_before = self.entries.len();
         let entry = self.entries.entry(key).or_default();
-        entry.stats.observe(outcome);
+        entry.stats.observe(&outcome);
         entry.last_update = stamp;
         let arrived = self.entries.len() > pairs_before;
         if arrived && self.entries.len() > MAX_ENTRIES {
             self.evict_oldest();
         }
+    }
+
+    /// Drop every pair recorded under one model. The file a lane
+    /// serves changed under the same name: the evidence describes
+    /// weights the lane no longer serves, so the pairs start cold.
+    /// A restart of the same file never calls this.
+    pub fn reset_model(&mut self, model: &str) {
+        self.entries.retain(|key, _| key.model != model);
     }
 
     /// Every pair in (model, task family) order.
@@ -349,46 +647,59 @@ impl AdaptiveStats {
         self.entries.len()
     }
 
-    /// The learned-gate reading for one pair: the gain it measured, the
-    /// request count that gain rests on, the reasoning lengths the
-    /// streaming cutoff budgets from, and what the search runs bought.
-    /// `None` while the pair is a cold start - the router then runs at
-    /// full size. The lookup is exact: a pair recorded under another
-    /// family never gates this one.
+    /// The learned-gate reading for one pair: the request count its
+    /// floors read, the reasoning lengths the streaming cutoff budgets
+    /// from, and what the search, decomposition, sampling and thinking
+    /// runs each bought. `None` while nothing is known - the router
+    /// then runs at full size. The stage evidence pools with the
+    /// pair's class siblings - other builds of the same base model
+    /// recorded under the same task family - so a cold or still-thin
+    /// pair starts from the class record instead of blind full size,
+    /// and its own record takes over by weight of numbers as it
+    /// grows. Reasoning lengths and vote agreement stay per-model: a
+    /// small build reasons differently than a large one, and voting
+    /// agreement is the model's own habit. A family recorded under
+    /// another model class never gates this one.
     #[must_use]
     pub fn gate(&self, model: &str, task_family: &str) -> Option<LearnedGate> {
-        let entry = self.entries.get(&StatsKey {
+        let own = self.entries.get(&StatsKey {
             model: model.to_string(),
             task_family: task_family.to_string(),
-        })?;
+        });
+        let class = model_class(model);
+        let mut pool = ClassSums::default();
+        for (key, entry) in &self.entries {
+            if key.task_family == task_family && model_class(&key.model) == class {
+                pool.add(&entry.stats);
+            }
+        }
+        // Nothing of this pair and nothing of its class: a cold start.
+        if own.is_none() && pool.requests == 0 {
+            return None;
+        }
         Some(LearnedGate {
-            gain: entry.stats.gain,
-            samples: entry.stats.requests,
+            samples: pool.requests,
             reasoning: ReasoningRead {
-                samples: entry.stats.reasoning_samples,
-                mean: entry.stats.reasoning_chars,
-                variance: entry.stats.reasoning_variance,
-                cuts: entry.stats.reasoning_cuts,
-                cut_gain: entry.stats.reasoning_cut_gain,
+                samples: own.map_or(0, |entry| entry.stats.reasoning_samples),
+                mean: own.map_or(0.0, |entry| entry.stats.reasoning_chars),
+                variance: own.map_or(0.0, |entry| entry.stats.reasoning_variance),
+                cuts: own.map_or(0, |entry| entry.stats.reasoning_cuts),
+                cut_gain: own.map_or(0.0, |entry| entry.stats.reasoning_cut_gain),
             },
             votes: VoteRead {
-                samples: entry.stats.vote_samples,
-                agreement: entry.stats.agreement.unwrap_or_default(),
+                samples: own.map_or(0, |entry| entry.stats.vote_samples),
+                agreement: own
+                    .and_then(|entry| entry.stats.agreement)
+                    .unwrap_or_default(),
             },
-            search: Share {
-                samples: entry.stats.search_runs,
-                gain: entry.stats.search_gain,
-            },
+            search: pool.search_share(),
             decompose: DecomposeRead {
-                agent: Share {
-                    samples: entry.stats.decompose_agent_runs,
-                    gain: entry.stats.decompose_agent_gain,
-                },
-                map: Share {
-                    samples: entry.stats.decompose_map_runs,
-                    gain: entry.stats.decompose_map_gain,
-                },
+                agent: pool.decompose_agent_share(),
+                map: pool.decompose_map_share(),
             },
+            parallel: pool.parallel_share(),
+            think: pool.think_share(),
+            escalate: pool.escalate_share(),
         })
     }
 
@@ -417,6 +728,8 @@ mod tests {
 
     use serde_json::json;
 
+    use super::super::router::learned::{MIN_GAIN, WILSON_CUT_RUNS, wilson_upper};
+
     use super::*;
 
     fn nearly(a: f64, b: f64) -> bool {
@@ -433,6 +746,7 @@ mod tests {
     fn passed() -> RequestOutcome {
         RequestOutcome {
             first_pass: true,
+            accepted: true,
             ..RequestOutcome::default()
         }
     }
@@ -450,6 +764,10 @@ mod tests {
             .stats
             .agreement
             .expect("a vote was taken")
+    }
+
+    fn runs_of(share: Share) -> (u64, f64) {
+        (share.samples, share.gain)
     }
 
     #[test]
@@ -498,6 +816,33 @@ mod tests {
         );
         assert!(nearly(snapshot[1].stats.first_pass, three_steps));
         assert!(nearly(snapshot[0].stats.first_pass, 1.0));
+    }
+
+    #[test]
+    fn unit__reset__a_changed_model_file_drops_only_that_models_pairs() {
+        let mut stats = AdaptiveStats::default();
+        for _ in 0..3 {
+            stats.record(pair("m", "consensus"), failed(2));
+            stats.record(pair("other", "consensus"), failed(2));
+        }
+        assert!(stats.gate("m", "consensus").is_some());
+        stats.reset_model("m");
+        assert_eq!(
+            stats.gate("m", "consensus"),
+            None,
+            "the pairs under the swapped model start cold"
+        );
+        assert!(
+            stats.gate("other", "consensus").is_some(),
+            "another model's pairs are not the swapped lane's evidence"
+        );
+        stats.record(pair("m", "consensus"), passed());
+        let fresh = stats.gate("m", "consensus").expect("the pair re-arms cold");
+        assert_eq!(
+            (fresh.samples, fresh.parallel.samples),
+            (1, 0),
+            "the new record starts from zero, not from the old evidence"
+        );
     }
 
     #[test]
@@ -626,28 +971,45 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "accepted",
                 "agreement",
+                "calls",
+                "completion_tokens",
                 "decompose_agent_gain",
                 "decompose_agent_runs",
                 "decompose_map_gain",
                 "decompose_map_runs",
                 "decompose_used",
+                "engine_ms",
+                "escalate_gain",
+                "escalate_paid",
+                "escalate_runs",
                 "extra_calls",
                 "first_pass",
                 "gain",
                 "model",
+                "parallel_gain",
+                "parallel_paid",
+                "parallel_runs",
+                "prompt_tokens",
                 "reasoning_chars",
                 "reasoning_cut_gain",
                 "reasoning_cuts",
                 "reasoning_samples",
                 "reasoning_variance",
+                "repair_gain",
                 "repair_gained",
+                "repair_runs",
                 "repairs",
                 "requests",
                 "samples",
                 "search_gain",
                 "search_runs",
+                "stage_spend",
                 "task_family",
+                "think_gain",
+                "think_paid",
+                "think_runs",
                 "think_used",
                 "vote_samples",
             ]
@@ -677,20 +1039,20 @@ mod tests {
         stats.record(pair("m", "consensus"), failed(3));
         assert_eq!(search_share(&stats), (0, 0.0));
 
-        // The first search that answered seeds the share at one, a
-        // fruitless search moves it one step, and a request without a
-        // search leaves it where it is.
+        // The first search that answered opens the share, a fruitless
+        // search makes it the plain average of the two, and a request
+        // without a search leaves it where it is.
         stats.record(pair("m", "consensus"), searched(true));
         assert!(nearly(search_share(&stats).1, 1.0));
         stats.record(pair("m", "consensus"), searched(false));
         assert_eq!(search_share(&stats).0, 2);
         assert!(
-            nearly(search_share(&stats).1, DECAY),
+            nearly(search_share(&stats).1, 0.5),
             "{}",
             search_share(&stats).1
         );
         stats.record(pair("m", "consensus"), failed(3));
-        assert_eq!(search_share(&stats), (2, DECAY));
+        assert_eq!(search_share(&stats), (2, 0.5));
     }
 
     #[test]
@@ -713,13 +1075,13 @@ mod tests {
         stats.record(pair("m", "chat"), failed(3));
         assert_eq!(shares(&stats), ((0, 0.0), (0, 0.0)));
 
-        // Each mode counts and seeds its own share; the other one is
+        // Each mode counts and opens its own share; the other one is
         // not touched by it.
         stats.record(pair("m", "chat"), decomposed(true, true));
         stats.record(pair("m", "chat"), decomposed(true, false));
         let ((agent_runs, agent_gain), map) = shares(&stats);
         assert_eq!((agent_runs, map), (2, (0, 0.0)));
-        assert!(nearly(agent_gain, DECAY), "{agent_gain}");
+        assert!(nearly(agent_gain, 0.5), "{agent_gain}");
         stats.record(pair("m", "chat"), decomposed(false, false));
         assert_eq!(shares(&stats).1, (1, 0.0));
         // The overall share still counts both modes, as a moving average.
@@ -842,10 +1204,418 @@ mod tests {
             },
         );
         let gate = stats.gate("m", "schema").expect("the pair is held");
-        assert!(nearly(gate.gain, 1.0));
         assert_eq!(gate.samples, 1);
+        // A rescue by repair says nothing about the stages that never
+        // ran: their shares stay cold.
+        assert_eq!(runs_of(gate.parallel), (0, 0.0));
+        assert_eq!(runs_of(gate.think), (0, 0.0));
         // Another family, even on the same model, is a different pair.
         assert_eq!(stats.gate("m", "consensus"), None);
         assert_eq!(stats.gate("other", "schema"), None);
+    }
+
+    /// A request that issued `samples` extra samples. When one of them
+    /// replaced the first answer, the stage gained and the request was
+    /// rescued, as the controller records it.
+    fn sampled(samples: u32, gained: bool) -> RequestOutcome {
+        RequestOutcome {
+            samples,
+            parallel_gained: gained,
+            rescued: gained,
+            ..failed(samples)
+        }
+    }
+
+    /// A request that ran a thinking re-ask which settled it or not.
+    fn reasked(gained: bool) -> RequestOutcome {
+        RequestOutcome {
+            think_used: true,
+            think_gained: gained,
+            ..failed(1)
+        }
+    }
+
+    #[test]
+    fn unit__record__parallel_gain_averages_only_over_requests_that_sampled() {
+        let share = |stats: &AdaptiveStats| {
+            let gate = stats.gate("m", "schema").expect("the pair is held");
+            (gate.parallel.samples, gate.parallel.gain)
+        };
+        let mut stats = AdaptiveStats::default();
+        // A request the repair alone saved leaves the sampling record
+        // cold, however it ended.
+        stats.record(
+            pair("m", "schema"),
+            RequestOutcome {
+                repair_gained: true,
+                rescued: true,
+                ..failed(1)
+            },
+        );
+        assert_eq!(share(&stats), (0, 0.0));
+
+        // A resample that replaced the answer opens the share; one that
+        // replaced nothing makes it the plain average of the two; a
+        // request without samples leaves it where it is.
+        stats.record(pair("m", "schema"), sampled(3, true));
+        assert_eq!(share(&stats), (1, 1.0));
+        stats.record(pair("m", "schema"), sampled(2, false));
+        assert_eq!(share(&stats).0, 2);
+        assert!(nearly(share(&stats).1, 0.5), "{}", share(&stats).1);
+        stats.record(pair("m", "schema"), passed());
+        assert_eq!(share(&stats), (2, 0.5));
+    }
+
+    #[test]
+    fn unit__record__think_gain_averages_only_over_requests_that_reasked() {
+        let share = |stats: &AdaptiveStats| {
+            let gate = stats.gate("m", "schema").expect("the pair is held");
+            (gate.think.samples, gate.think.gain)
+        };
+        let mut stats = AdaptiveStats::default();
+        stats.record(pair("m", "schema"), sampled(3, true));
+        assert_eq!(share(&stats), (0, 0.0), "a resample is not a re-ask");
+
+        stats.record(pair("m", "schema"), reasked(true));
+        assert_eq!(share(&stats), (1, 1.0));
+        stats.record(pair("m", "schema"), reasked(false));
+        assert_eq!(share(&stats).0, 2);
+        assert!(nearly(share(&stats).1, 0.5), "{}", share(&stats).1);
+        stats.record(pair("m", "schema"), sampled(2, false));
+        assert_eq!(share(&stats), (2, 0.5));
+    }
+
+    #[test]
+    fn unit__record__repair_gain_averages_only_over_requests_that_repaired() {
+        let runs = |stats: &AdaptiveStats| {
+            let stats = stats.snapshot()[0].stats;
+            (stats.repair_runs, stats.repair_gain)
+        };
+        let mut stats = AdaptiveStats::default();
+        stats.record(pair("m", "schema"), passed());
+        assert_eq!(runs(&stats), (0, 0.0), "no repair yet");
+        stats.record(
+            pair("m", "schema"),
+            RequestOutcome {
+                repairs: 1,
+                repair_gained: true,
+                rescued: true,
+                ..failed(1)
+            },
+        );
+        assert_eq!(runs(&stats), (1, 1.0));
+        stats.record(
+            pair("m", "schema"),
+            RequestOutcome {
+                repairs: 1,
+                ..failed(1)
+            },
+        );
+        assert_eq!(runs(&stats).0, 2);
+        assert!(nearly(runs(&stats).1, 0.5), "{}", runs(&stats).1);
+    }
+
+    #[test]
+    fn unit__record__votes_count_every_vote_taken() {
+        let mut stats = AdaptiveStats::default();
+        stats.record(pair("m", "consensus"), passed());
+        assert_eq!(stats.snapshot()[0].stats.vote_samples, 0);
+        for agreed in [true, false] {
+            stats.record(
+                pair("m", "consensus"),
+                RequestOutcome {
+                    agreement: Some(agreed),
+                    ..failed(2)
+                },
+            );
+        }
+        stats.record(pair("m", "consensus"), passed());
+        assert_eq!(
+            stats.snapshot()[0].stats.vote_samples,
+            2,
+            "one per vote, apart from its result"
+        );
+    }
+
+    #[test]
+    fn unit__record__cost_totals_sum_every_call_and_count_every_accepted_answer() {
+        let mut stats = AdaptiveStats::default();
+        stats.record(
+            pair("m", "schema"),
+            RequestOutcome {
+                accepted: true,
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                engine_ms: 900,
+                ..passed()
+            },
+        );
+        stats.record(
+            pair("m", "schema"),
+            RequestOutcome {
+                accepted: false,
+                prompt_tokens: 310,
+                completion_tokens: 75,
+                engine_ms: 2_400,
+                ..failed(2)
+            },
+        );
+        // An engine that reports no usage still spent its calls.
+        stats.record(pair("m", "schema"), passed());
+
+        let totals = stats.snapshot()[0].stats;
+        assert_eq!(
+            totals.calls, 5,
+            "each first attempt, plus the two extra calls"
+        );
+        assert_eq!(totals.accepted, 2);
+        assert_eq!(totals.prompt_tokens, 410);
+        assert_eq!(totals.completion_tokens, 95);
+        assert_eq!(totals.engine_ms, 3_300);
+    }
+
+    #[test]
+    fn unit__model_class__strips_the_tag_to_the_base() {
+        assert_eq!(model_class("qwen3:0.6b"), "qwen3");
+        assert_eq!(model_class("Qwen3:8B"), "qwen3");
+        assert_eq!(model_class("m"), "m");
+        assert_eq!(model_class(""), "");
+    }
+
+    #[test]
+    fn unit__gate__a_cold_pair_borrows_its_class_record() {
+        // A sibling build of the same base model, measured to a
+        // confident zero-payoff vote: the cold pair starts from that
+        // record instead of blind full size.
+        let mut stats = AdaptiveStats::default();
+        for _ in 0..WILSON_CUT_RUNS {
+            stats.record(
+                pair("qwen3:0.6b", "consensus"),
+                RequestOutcome {
+                    samples: 2,
+                    ..failed(2)
+                },
+            );
+        }
+        let gate = stats
+            .gate("qwen3:8b", "consensus")
+            .expect("the class record arms the cold pair");
+        assert_eq!(gate.samples, WILSON_CUT_RUNS);
+        assert_eq!(gate.parallel.samples, WILSON_CUT_RUNS);
+        assert_eq!(gate.parallel.paid, 0);
+        // Reasoning lengths and vote agreement stay per-model.
+        assert_eq!(gate.reasoning.samples, 0);
+        assert_eq!(gate.votes.samples, 0);
+        assert!(
+            wilson_upper(gate.parallel.paid, gate.parallel.samples) < MIN_GAIN,
+            "the borrowed record clears the cut bar"
+        );
+    }
+
+    #[test]
+    fn unit__gate__a_pairs_own_record_pools_with_its_class() {
+        let mut stats = AdaptiveStats::default();
+        for _ in 0..6 {
+            stats.record(
+                pair("qwen3:0.6b", "consensus"),
+                RequestOutcome {
+                    samples: 2,
+                    ..failed(2)
+                },
+            );
+        }
+        for _ in 0..4 {
+            stats.record(
+                pair("qwen3:8b", "consensus"),
+                RequestOutcome {
+                    samples: 2,
+                    ..failed(2)
+                },
+            );
+        }
+        let gate = stats
+            .gate("qwen3:8b", "consensus")
+            .expect("the pair is held");
+        assert_eq!(gate.samples, 10);
+        assert_eq!(gate.parallel.samples, 10);
+    }
+
+    #[test]
+    fn unit__gate__another_class_or_family_never_borrows() {
+        let mut stats = AdaptiveStats::default();
+        stats.record(pair("qwen3:0.6b", "consensus"), failed(1));
+        assert_eq!(
+            stats.gate("llama3:8b", "consensus"),
+            None,
+            "another base model is a stranger"
+        );
+        assert_eq!(
+            stats.gate("qwen3:8b", "schema"),
+            None,
+            "another task family is a stranger"
+        );
+    }
+
+    #[test]
+    fn unit__record__a_stage_share_is_a_plain_average_over_its_first_window_then_decays() {
+        let mut stats = AdaptiveStats::default();
+        // One payoff, then a window of fruitless runs: the share a stage
+        // is first judged on is exactly one payoff in the window. Seeded
+        // from the first run alone, a moving average would still read
+        // that one run as more than half the share here.
+        stats.record(
+            pair("m", "consensus"),
+            RequestOutcome {
+                search_used: true,
+                search_gained: true,
+                ..failed(3)
+            },
+        );
+        for _ in 1..RUN_WINDOW {
+            stats.record(
+                pair("m", "consensus"),
+                RequestOutcome {
+                    search_used: true,
+                    search_gained: false,
+                    ..failed(3)
+                },
+            );
+        }
+        // The gate reads the pooled payoff rate - the same currency the
+        // cut bars judge - so the window's one payoff reads as exactly
+        // one payoff over the window's runs.
+        let at_window = stats
+            .gate("m", "consensus")
+            .expect("the pair is held")
+            .search;
+        assert_eq!(at_window.samples, RUN_WINDOW);
+        let window = f64::from(u32::try_from(RUN_WINDOW).unwrap_or(u32::MAX));
+        assert!(nearly(at_window.gain, 1.0 / window), "{}", at_window.gain);
+        assert_eq!(at_window.paid, 1);
+
+        // Past the window the share decays from that average, and a
+        // payoff moves it by one step from wherever it stands. The decay
+        // itself lives in the record's row; the gate sees it as the
+        // payoff count the decaying share still amounts to.
+        stats.record(
+            pair("m", "consensus"),
+            RequestOutcome {
+                search_used: true,
+                search_gained: false,
+                ..failed(3)
+            },
+        );
+        let decayed = stats
+            .gate("m", "consensus")
+            .expect("the pair is held")
+            .search;
+        let row = stats
+            .snapshot()
+            .into_iter()
+            .find(|row| row.model == "m" && row.task_family == "consensus")
+            .expect("the pair is held");
+        assert!(nearly(row.stats.search_gain, DECAY / window));
+        assert_eq!(decayed.paid, 1);
+        stats.record(
+            pair("m", "consensus"),
+            RequestOutcome {
+                search_used: true,
+                search_gained: true,
+                ..failed(3)
+            },
+        );
+        let moved = stats
+            .gate("m", "consensus")
+            .expect("the pair is held")
+            .search;
+        let row = stats
+            .snapshot()
+            .into_iter()
+            .find(|row| row.model == "m" && row.task_family == "consensus")
+            .expect("the pair is held");
+        assert!(
+            nearly(
+                row.stats.search_gain,
+                DECAY * (DECAY / window) + 1.0 - DECAY
+            ),
+            "{}",
+            row.stats.search_gain
+        );
+        // One step from wherever it stood: the decaying window was still
+        // worth one payoff after rounding, the new payoff makes two.
+        assert_eq!(moved.paid, 2);
+    }
+
+    #[test]
+    fn unit__gate__a_strong_pair_keeps_a_paying_sampling_share_however_many_requests_passed() {
+        let mut stats = AdaptiveStats::default();
+        // Nearly every request passes on its first attempt; the few that
+        // sampled were saved by it half the time.
+        for _ in 0..96 {
+            stats.record(pair("m", "schema"), passed());
+        }
+        for gained in [true, false, true, false] {
+            stats.record(pair("m", "schema"), sampled(4, gained));
+        }
+        let gate = stats.gate("m", "schema").expect("the pair is held");
+        assert_eq!(gate.samples, 100);
+        assert_eq!(runs_of(gate.parallel), (4, 0.5));
+        assert_eq!(runs_of(gate.think), (0, 0.0), "nothing re-asked");
+        // The all-request rescue share is telemetry, and it reads low:
+        // taken for the stages' worth, it would have cut a paying one.
+        let rescue_share = stats.snapshot()[0].stats.gain;
+        assert!(
+            rescue_share < super::super::router::learned::MIN_GAIN,
+            "{rescue_share}"
+        );
+    }
+
+    #[test]
+    fn unit__record__stage_spend_accumulates_per_stage_since_start() {
+        use super::super::cost::{StageCost, StageSpend, Tokens};
+        let mut stats = AdaptiveStats::default();
+        let key = pair("m", "schema");
+
+        let mut repaired = passed();
+        repaired.stage_spend.charge(&StageCost {
+            name: "repair",
+            ms: 40,
+            tokens: Some(Tokens {
+                prompt: 30,
+                completion: 2,
+            }),
+            engine_ms: Some(25),
+        });
+        stats.record(key, repaired);
+
+        let mut sampled = passed();
+        sampled.stage_spend.charge(&StageCost {
+            name: "parallel",
+            ms: 90,
+            tokens: None,
+            engine_ms: None,
+        });
+        stats.record(pair("m", "schema"), sampled);
+
+        let snapshot = &stats.snapshot()[0].stats.stage_spend;
+        assert_eq!(
+            snapshot.repair,
+            StageSpend {
+                runs: 1,
+                prompt_tokens: 30,
+                completion_tokens: 2,
+                engine_ms: 25,
+                wall_ms: 40,
+            }
+        );
+        assert_eq!(
+            snapshot.parallel,
+            StageSpend {
+                runs: 1,
+                wall_ms: 90,
+                ..StageSpend::default()
+            }
+        );
+        assert_eq!(snapshot.think, StageSpend::default());
     }
 }

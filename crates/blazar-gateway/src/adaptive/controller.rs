@@ -23,18 +23,21 @@ use serde_json::Value;
 use blazar_core::AdaptiveMode;
 
 use crate::state::AppState;
+use blazar_runtime::EngineRef;
+use futures::future::BoxFuture;
 
 use super::budget::BudgetCeilings;
 use super::checks::{self, Check, SchemaRequest, Verdict};
+use super::cost::{RoundTally, RunCost, Tokens};
 use super::router::features;
-use super::router::headroom::Headroom;
-use super::router::learned::LearnedGate;
+use super::router::headroom::{self, Admission, Headroom};
+use super::router::learned::{LearnedGate, explores, measured_fruitless};
 use super::router::{
     self, Decomposition, FirstAttempt, ModelCapabilities, RouteContext, RoutePlan, Stage,
 };
 use super::stats::{RequestOutcome, StatsKey};
 use super::stream_recover::TailOutcome;
-use super::transport::{BufferedResponse, ChatRound};
+use super::transport::{BufferedResponse, ChatRound, CountedRounds};
 use super::verifier::HttpVerifier;
 
 use crate::adaptive::Mode;
@@ -64,6 +67,8 @@ pub(crate) enum Stop {
     Consensus,
     /// The thinking re-ask settled the answer.
     Think,
+    /// The escalation to the warm sibling model settled the answer.
+    Escalated,
     /// The vote split without a strict plurality.
     NoConsensus,
     /// The resample ran and nothing passed; the consensus fallback
@@ -98,6 +103,7 @@ impl Stop {
             Self::Resampled => "resampled",
             Self::Consensus => "consensus",
             Self::Think => "think",
+            Self::Escalated => "escalated",
             Self::NoConsensus => "no_consensus",
             Self::NoCandidate => "no_candidate_passed",
             Self::NoTrustedCheck => "no_trusted_check",
@@ -124,6 +130,8 @@ enum Selection {
     Consensus,
     /// The answer that came back from the thinking re-ask.
     Think,
+    /// The answer the warm sibling model produced.
+    Escalated,
     /// The answer a decomposition stage produced (`map_reduce` or `agent`).
     Decompose(&'static str),
     Search,
@@ -149,6 +157,7 @@ impl Selection {
             Self::Sample(index) => format!("sample_{index}"),
             Self::Consensus => "consensus".into(),
             Self::Think => "think".into(),
+            Self::Escalated => "escalated".into(),
             Self::Decompose(mode) => (*mode).into(),
             Self::Search => "search".into(),
         }
@@ -166,6 +175,8 @@ pub(crate) enum Move {
     Samples { count: u32 },
     /// The search stage.
     Search,
+    /// One terminal escalation to the warm sibling model.
+    Escalate,
     /// The run is settled or cannot continue.
     Finish(Stop),
 }
@@ -200,6 +211,12 @@ pub(crate) struct TurnState {
     /// the reasoning re-ask runs before the search budget is
     /// spent on it.
     pub(crate) contested: bool,
+    /// Admission refused an optional stage: the lane read red when the
+    /// stage was about to spend. No optional stage runs after that;
+    /// a repair round still may, it only rewrites what was asked.
+    pub(crate) refused: bool,
+    /// The terminal escalation was already decided - fired or skipped.
+    pub(crate) escalated: bool,
     /// Wall clock left, in milliseconds. Zero means the deadline hit.
     pub(crate) remaining_ms: u64,
 }
@@ -216,6 +233,8 @@ impl TurnState {
             think_used: false,
             referee: false,
             contested: false,
+            refused: false,
+            escalated: false,
             remaining_ms: u64::MAX,
         }
     }
@@ -233,9 +252,10 @@ pub(crate) fn think_request(request: &Value, allowance: u32) -> Value {
 }
 
 /// The mutations every thinking re-ask applies to a request the caller
-/// already holds: thinking explicitly on and the generation caps
-/// raised by the allowance. One core so the Think stage's clone and a
-/// starved repair's re-ask can never drift apart.
+/// already holds: thinking explicitly on, the generation caps raised
+/// by the allowance, and a cap landed where the caller set none. One
+/// core so the Think stage's clone and a starved repair's re-ask can
+/// never drift apart.
 fn enable_thinking_and_raise(request: &mut Value, allowance: u32) {
     // Overwrite rather than merge: the lane may have injected
     // `enable_thinking: false` as this model's default lane.
@@ -253,6 +273,25 @@ fn enable_thinking_and_raise(request: &mut Value, allowance: u32) {
     };
     raise(request, "max_tokens");
     raise(request, "max_completion_tokens");
+    cap_reask(request, allowance);
+}
+
+/// A re-ask the caller left uncapped runs to the lane's context ceiling
+/// on a rambling model: measured 2026-11-29 on a 0.6B lane, uncapped
+/// re-asks produced 108-second tails and a vote stage that burned 474k
+/// completion tokens. Where the caller set a cap in either spelling the
+/// re-ask inherits it untouched; where neither exists the thinking
+/// allowance is the bound.
+fn cap_reask(request: &mut Value, bound: u32) {
+    if bound == 0 {
+        return;
+    }
+    let already_capped = ["max_tokens", "max_completion_tokens"]
+        .iter()
+        .any(|key| request.get(*key).is_some_and(Value::is_u64));
+    if !already_capped {
+        request["max_tokens"] = Value::from(u64::from(bound));
+    }
 }
 
 /// Whether a PASSING first answer still owes the consensus vote. Live
@@ -275,8 +314,7 @@ pub(crate) fn referee_due(
         return false;
     }
     plan.reasons
-        .iter()
-        .any(|r| *r == super::router::reason::REASONING_LIKE)
+        .contains(&super::router::reason::REASONING_LIKE)
         || super::router::learned::referee_pays_off(learned)
 }
 
@@ -300,7 +338,7 @@ pub(crate) fn next_move(plan: &RoutePlan, state: &TurnState) -> Move {
                 // (the router draws it after a contract failure under
                 // a trusted check, or for reasoning-like `deep` work
                 // without one; a settled consensus is terminal).
-                if state.think_used || (!state.failing && !state.contested) {
+                if state.refused || state.think_used || (!state.failing && !state.contested) {
                     continue;
                 }
                 if no_calls_left {
@@ -323,7 +361,7 @@ pub(crate) fn next_move(plan: &RoutePlan, state: &TurnState) -> Move {
                 // (`referee`): a plurality may replace a wrong first
                 // answer that merely looked complete. A vote is terminal
                 // unless a drawn search takes over a split one.
-                if (!state.failing && !state.referee) || state.resampled {
+                if (!state.failing && !state.referee) || state.resampled || state.refused {
                     continue;
                 }
                 if no_calls_left {
@@ -336,7 +374,7 @@ pub(crate) fn next_move(plan: &RoutePlan, state: &TurnState) -> Move {
             Stage::Search => {
                 // A referee vote that split hands the still-passing
                 // answer to the search: the request is the uncertain one.
-                if !state.failing && !(state.referee && state.resampled) {
+                if state.refused || !(state.failing || (state.referee && state.resampled)) {
                     continue;
                 }
                 if no_calls_left {
@@ -352,6 +390,13 @@ pub(crate) fn next_move(plan: &RoutePlan, state: &TurnState) -> Move {
     // not settle it either (a `deep` consensus vote settles its request
     // inside its own stage unless a drawn search takes over a vote that
     // settled nothing).
+    // The ladder is exhausted and the ask is still failing: one
+    // escalation to the warm sibling the operator named. Decided
+    // here so `next_move` stays pure; the run loop fires it or
+    // skips it with its reason, and both mark the decision made.
+    if state.failing && !state.escalated && !state.refused {
+        return Move::Escalate;
+    }
     Move::Finish(if !state.failing {
         Stop::FirstPass
     } else if state.trusted_check {
@@ -387,6 +432,61 @@ pub(crate) fn burst_size(plan: &RoutePlan, calls_spent: u32) -> u32 {
         .saturating_sub(calls_spent)
         .saturating_sub(search_reserve(plan));
     plan.budget.max_parallel.min(left.max(1))
+}
+
+/// Keep the more restrictive of two admission verdicts: the receipt names
+/// the verdict that shaped the request most, so a later, kinder reading
+/// never loosens what an earlier one already tightened.
+fn tighten_admission(
+    current: &mut Option<(Admission, Option<&'static str>)>,
+    seen: (Admission, Option<&'static str>),
+) {
+    if current.is_none_or(|(band, _)| seen.0 > band) {
+        *current = Some(seen);
+    }
+}
+
+/// The reading an optional stage takes before it spends, folded into the
+/// receipt; false when the lane read red and the stage steps aside. A
+/// red reading also refuses every optional stage behind this one.
+fn stage_admitted(
+    live: Option<Headroom>,
+    refused: &mut bool,
+    receipt: &mut AdaptiveReceipt,
+) -> bool {
+    let Some(reading) = live else {
+        return true;
+    };
+    tighten_admission(&mut receipt.admission, (reading.admission, reading.reason));
+    if reading.admission == Admission::Red {
+        *refused = true;
+        return false;
+    }
+    true
+}
+
+/// The width a burst may run at right now, and the claim it holds until
+/// it completes. A lane that reports no live headroom (a remote, with no
+/// local slots to count) runs at the plan's width and claims nothing.
+/// A green reading claims every extra seat the ceiling asks for; an
+/// amber one claims none, so the burst runs one call at a time. The
+/// claim is returned and must outlive the rounds it pays for.
+fn admitted_width(
+    state: &Arc<AppState>,
+    model: &str,
+    reading: Option<Headroom>,
+    ceiling: u32,
+) -> (u32, Option<blazar_runtime::BurstClaim>) {
+    let Some(live) = reading else {
+        return (ceiling, None);
+    };
+    let extra = if live.admission == Admission::Green {
+        ceiling.saturating_sub(1)
+    } else {
+        0
+    };
+    let claim = state.sup.claim_burst_slots(model, extra);
+    (ceiling.min(claim.slots().saturating_add(1)), Some(claim))
 }
 
 /// The outcome of one consensus vote over everything the request
@@ -500,26 +600,43 @@ pub(crate) struct AdaptiveReceipt {
     gain: &'static str,
     stop: &'static str,
     elapsed_ms: u64,
-    /// Stage-end marks as (stage, cumulative elapsed ms at its end),
-    /// recorded when the ladder moves on from a stage. The renderer
-    /// derives each stage's own wall time from the gaps between marks
-    /// and the total - the incremental cost of every strategy the
-    /// request actually ran. Empty on a single-stage request, which
-    /// renders no `stages=` at all.
-    stage_marks: Vec<(&'static str, u64)>,
+    /// What every finished stage charged itself, in running order.
+    stages: Vec<super::cost::StageCost>,
+    /// The stage now running: its name, when it opened, and the tokens
+    /// and engine time spent by then, so it is charged only what it spent
+    /// itself.
+    open: Option<(&'static str, Instant, Option<Tokens>, Option<u64>)>,
+    /// Engine time over every round whose engine reported timings; absent
+    /// when none did.
+    engine_ms: Option<u64>,
+    /// Whether the run ended in an answer the lane stands behind.
+    accepted: bool,
+    /// The most restrictive admission verdict that shaped this request:
+    /// the plan-time reading, tightened by every later reading an
+    /// optional stage took before it spent. Absent where no reading
+    /// was taken (a tail recovery).
+    admission: Option<(Admission, Option<&'static str>)>,
 }
 
 impl AdaptiveReceipt {
     /// A tail recovery's receipt: the streamed first attempt, plus the
     /// repair round it took when the first attempt was an objective
     /// non-answer.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stream_repair(
         mode: Mode,
         reasons: &[&'static str],
         budget_source: &'static str,
+        checks: Vec<&'static str>,
         outcome: TailOutcome,
         elapsed_ms: u64,
+        repair: Option<&super::cost::StageCost>,
+        engine_ms: Option<u64>,
     ) -> Self {
+        // The streamed attempt was never a stage of this run: its tokens
+        // reach the statistics through its usage frame. The ledger
+        // carries the repair round, the one call the recovery made.
+        let accepted = matches!(outcome, TailOutcome::Passed | TailOutcome::Repaired);
         let (route, calls, stage, selection, stop) = match outcome {
             TailOutcome::Passed => (
                 vec!["direct"],
@@ -551,7 +668,7 @@ impl AdaptiveReceipt {
             route,
             route_reason: reasons.to_vec(),
             budget_source,
-            checks: vec!["contract"],
+            checks,
             calls,
             parallel: 0,
             stage,
@@ -561,8 +678,52 @@ impl AdaptiveReceipt {
             gain: "n/a",
             stop,
             elapsed_ms,
-            stage_marks: Vec::new(),
+            stages: repair
+                .into_iter()
+                .map(|stage| super::cost::StageCost {
+                    engine_ms,
+                    ..stage.clone()
+                })
+                .collect(),
+            open: None,
+            engine_ms,
+            accepted,
+            admission: None,
         }
+    }
+
+    /// Charges the stage now open, if any, then opens the next: a stage
+    /// is charged from here to the next opening or to the settle.
+    pub(crate) fn open_stage(&mut self, name: &'static str, tally: &RoundTally) {
+        self.close_stage(tally);
+        self.open = Some((name, Instant::now(), tally.tokens(), tally.engine_ms()));
+    }
+
+    /// Charges the open stage its wall time and the tokens spent since it
+    /// opened; with none open there is nothing to charge.
+    pub(crate) fn close_stage(&mut self, tally: &RoundTally) {
+        let Some((name, started, before, engine_before)) = self.open.take() else {
+            return;
+        };
+        self.stages
+            .push(stage_charge(name, started, before, engine_before, tally));
+    }
+
+    /// What every optional stage has cost so far. The stage still open is
+    /// charged at its running total: the record is filed before the settle
+    /// closes it.
+    pub(crate) fn spend(&self, tally: &RoundTally) -> super::cost::StageSpendLedger {
+        let mut ledger = super::cost::StageSpendLedger::from_stages(&self.stages);
+        if let Some((name, started, before, engine_before)) = &self.open {
+            ledger.charge(&stage_charge(
+                name,
+                *started,
+                *before,
+                *engine_before,
+                tally,
+            ));
+        }
+        ledger
     }
 
     pub(crate) fn render(&self) -> String {
@@ -575,59 +736,49 @@ impl AdaptiveReceipt {
         } else {
             self.checks.join(",")
         };
+        let admission = match self.admission {
+            Some((band, reason)) => headroom::verdict_label(band, reason),
+            None => "n/a".to_string(),
+        };
         let _ = write!(
             out,
-            "mode={} route={} route_reason={} budget_source={} checks={} calls={} parallel={} stage={} selection={}",
+            "mode={} route={} route_reason={} budget_source={} admission={} checks={} calls={} parallel={} stage={} selection={}",
             self.mode,
             route,
             reasons,
             self.budget_source,
+            admission,
             checks,
             self.calls,
             self.parallel,
             self.stage,
             self.selection
         );
+        if !self.stages.is_empty() {
+            let stages = self
+                .stages
+                .iter()
+                .map(super::cost::StageCost::label)
+                .collect::<Vec<_>>()
+                .join(",");
+            let _ = write!(out, " stages={stages}");
+        }
+        if let Some(engine_ms) = self.engine_ms {
+            let _ = write!(out, " engine_ms={engine_ms}");
+        }
         if let Some((votes, samples)) = self.agreement {
             let _ = write!(out, " agreement={votes}/{samples}");
         }
         if let Some(rounds) = self.tool_rounds {
             let _ = write!(out, " tool_rounds={rounds}");
         }
+        let accepted = if self.accepted { "yes" } else { "no" };
         let _ = write!(
             out,
-            " gain={} stop={} elapsed_ms={}",
+            " gain={} stop={} elapsed_ms={} accepted={accepted}",
             self.gain, self.stop, self.elapsed_ms
         );
-        if !self.stage_marks.is_empty() {
-            // Each mark closes a stage; the gaps between marks (and the
-            // run's total) are the stages' own wall times. A run that
-            // never left its first stage renders nothing here.
-            let mut prior = 0_u64;
-            let mut trail = String::new();
-            for (label, cumulative) in &self.stage_marks {
-                let _ = write!(trail, "{label}:{}", cumulative.saturating_sub(prior));
-                trail.push(',');
-                prior = *cumulative;
-            }
-            let _ = write!(
-                trail,
-                "{}:{}",
-                self.stage,
-                self.elapsed_ms.saturating_sub(prior)
-            );
-            let _ = write!(out, " stages={trail}");
-        }
         out
-    }
-
-    /// Close the stage the receipt is currently in: the ladder is about
-    /// to move on, so the stage's cumulative end time is recorded for
-    /// the renderer to derive its span from. Called at every route
-    /// transition, before the new stage is named.
-    fn close_stage(&mut self, started: Instant) {
-        let cumulative = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.stage_marks.push((self.stage, cumulative));
     }
 }
 
@@ -673,6 +824,7 @@ pub(crate) enum CheckFamily {
     Schema,
     Arithmetic,
     Verifier,
+    Code,
     None,
 }
 
@@ -690,21 +842,61 @@ impl CheckFamily {
 
 /// The task family a request runs under: the vocabulary the statistics
 /// and the learned gate key on (v3 §5). Derived from the request's
-/// shape - never from its outcome - so one pair's numbers stay
-/// comparable. `schema` pairs carry a schema check, `arithmetic` pairs
-/// ask for a mechanically computed value, `verifier` pairs are guarded
-/// by the configured verifier alone, `consensus` pairs are deep votes
-/// without a trusted check, `plain` pairs are everything else. The
-/// deterministic arithmetic check outranks the verifier (a local
-/// computation is stronger than an external judgment) but stays below
-/// the schema the request itself published.
-pub(crate) fn family_for(mode: Mode, check: CheckFamily) -> &'static str {
+/// shape - never from its outcome - so one pair's numbers stay/// comparable. A trusted check names its own family (`schema`,
+/// `verifier`, `code`); a deep vote without one is `consensus`. The
+/// rest split by the shape the ladder treats differently: a request
+/// whose input does not fit the model's context (`context`, where the
+/// decompose stage is the rescue), a request carrying tool definitions
+/// (`tools`), a short reasoning-shaped question (`reasoning`), and
+/// `chat` for everything else. The split keeps a pair's stage
+/// economics from averaging across request classes that rescue
+/// differently.
+pub(crate) fn family_for(
+    state: &Arc<AppState>,
+    model: &str,
+    mode: Mode,
+    check: CheckFamily,
+    features: &super::router::features::RequestFeatures,
+) -> &'static str {
+    // The same fit estimate the decompose rule runs on: a request the
+    // estimate puts above FIT_PERCENT of usable context is the request
+    // class decompose answers, so it learns on its own pair. A model
+    // whose usable context is unknown never files under `context` -
+    // the family never claims a fit judgement nobody can make.
+    let usable = super::capabilities::resolve(state, model).usable_context_tokens;
+    let overflows = usable.is_some_and(|usable| {
+        u128::from(features.prompt_tokens) * 100 > u128::from(usable) * super::router::FIT_PERCENT
+    });
+    family_of(
+        mode,
+        check,
+        features.reasoning_like,
+        features.caller_tools,
+        overflows,
+    )
+}
+
+/// The pure shape classifier behind [`family_for`], testable without a
+/// state: `overflows` is the caller's resolved context-fit reading.
+fn family_of(
+    mode: Mode,
+    check: CheckFamily,
+    reasoning_like: bool,
+    caller_tools: bool,
+    overflows: bool,
+) -> &'static str {
     match check {
         CheckFamily::Schema => "schema",
         CheckFamily::Arithmetic => "arithmetic",
         CheckFamily::Verifier => "verifier",
+        CheckFamily::Code => "code",
         CheckFamily::None if mode == Mode::Deep => "consensus",
-        CheckFamily::None => "plain",
+        // An input that cannot fit runs the decompose stage whatever
+        // else it is; its economics belong with the other overflows.
+        CheckFamily::None if overflows => "context",
+        CheckFamily::None if caller_tools => "tools",
+        CheckFamily::None if reasoning_like => "reasoning",
+        CheckFamily::None => "chat",
     }
 }
 
@@ -723,12 +915,13 @@ fn pending_context<'a>(
     features: &'a features::RequestFeatures,
     capabilities: ModelCapabilities,
     verifier_configured: bool,
+    code_checker_armed: bool,
     headroom: Headroom,
     learned: Option<LearnedGate>,
 ) -> RouteContext<'a> {
     RouteContext {
         mode: AdaptiveMode::from(mode),
-        server: config.adaptive,
+        server: config.adaptive.clone(),
         header: ceilings,
         features,
         capabilities,
@@ -736,6 +929,7 @@ fn pending_context<'a>(
         learned,
         first_attempt: FirstAttempt::Pending,
         verifier_configured,
+        code_checker_armed,
         prm_calibrated: config
             .reasoning_prm
             .as_ref()
@@ -751,8 +945,11 @@ fn gate_for(
     model: &str,
     mode: Mode,
     check: CheckFamily,
+    features: &super::router::features::RequestFeatures,
 ) -> Option<LearnedGate> {
-    state.adaptive_runtime.gate(model, family_for(mode, check))
+    state
+        .adaptive_runtime
+        .gate(model, family_for(state, model, mode, check, features))
 }
 
 /// Draw the pre-answer plan for one request exactly the way the
@@ -765,6 +962,7 @@ fn gate_for(
 /// engine's name for a local lane, the remote key otherwise - never the
 /// request's own spelling, so every lane of one model feeds one learned
 /// pair however the caller spelled it.
+#[allow(clippy::too_many_arguments)] // one routing fact per arm; a bag would hide the contract
 pub(crate) fn pre_answer_plan(
     state: &Arc<AppState>,
     mode: Mode,
@@ -772,6 +970,7 @@ pub(crate) fn pre_answer_plan(
     request: &Value,
     ceilings: Option<BudgetCeilings>,
     verifier_configured: bool,
+    code_checker_armed: bool,
     headroom: Headroom,
 ) -> RoutePlan {
     let features = features::inspect(request);
@@ -792,10 +991,12 @@ pub(crate) fn pre_answer_plan(
         CheckFamily::Arithmetic
     } else if verifier_configured {
         CheckFamily::Verifier
+    } else if code_checker_armed {
+        CheckFamily::Code
     } else {
         CheckFamily::None
     };
-    let learned = gate_for(state, model, mode, check);
+    let learned = gate_for(state, model, mode, check, &features);
     let ctx = pending_context(
         &state.cfg(),
         mode,
@@ -803,10 +1004,52 @@ pub(crate) fn pre_answer_plan(
         &features,
         super::capabilities::resolve(state, model),
         verifier_configured,
+        code_checker_armed,
         headroom,
         learned,
     );
     router::plan(&ctx)
+}
+
+/// Whether an opt-in streamed request runs the optimistic tail-check
+/// lane instead of the buffered controller: the answer's first content
+/// token is held back, everything before it (the role frame, the
+/// reasoning) streams live, and the trusted checks judge the held
+/// answer at the stream's end - one repair round in the tail on
+/// failure, the held bytes released verbatim on pass. Only an `auto`
+/// request whose plan enters on a trusted check alone qualifies: a
+/// ladder that decomposes or thinks keeps the buffered
+/// synthesized stream, because those stages replace more than the
+/// first attempt's text and their samples need the controller's
+/// accounting; a resample burst is the one rescue an opt-in stream
+/// trades away for live tokens. `deep` is never optimistic, and the
+/// knob is off by default.
+pub(crate) fn optimistic_stream_applies(
+    state: &Arc<AppState>,
+    mode: Mode,
+    model: &str,
+    request: &Value,
+    ceilings: Option<BudgetCeilings>,
+) -> bool {
+    if mode != Mode::Auto || !state.cfg().adaptive.optimistic_stream {
+        return false;
+    }
+    let plan = direct_only_plan(state, mode, model, request, ceilings);
+    !plan.is_direct_only()
+        && plan.reasons.contains(&super::router::reason::TRUSTED_CHECK)
+        && plan.ladder.iter().all(|stage| {
+            // A resample burst is the one rescue the optimistic tail
+            // forgoes: the vote would need the buffered controller's
+            // accounting, and an opt-in stream trades it for live
+            // tokens. Anything heavier - thinking, decomposition,
+            // search - keeps the buffered synthesized stream.
+            matches!(
+                stage,
+                super::router::Stage::Direct
+                    | super::router::Stage::Repair
+                    | super::router::Stage::Parallel
+            )
+        })
 }
 
 /// Whether a streaming chat request enters the controller (v3 §3): a
@@ -867,8 +1110,64 @@ pub(crate) fn direct_only_plan(
         request,
         ceilings,
         verifier_configured,
-        router::headroom::derive(0, u32::MAX, 0, None, "normal"),
+        state.adaptive_runtime.code_checker().is_some(),
+        router::headroom::Headroom::unbounded(),
     )
+}
+
+/// The decompose search's semantic leg: one embeddings call on an
+/// operator-named lane that is already live. The controller resolves
+/// the lane once per request; the stage only sees the
+/// [`super::decompose::EmbedBatch`] call. A lane that cannot serve a
+/// batch - timeout, error status, malformed or short reply - answers
+/// `None` and the stage ranks lexically, never a failed run.
+struct LaneEmbedder {
+    state: Arc<AppState>,
+    engine: EngineRef,
+}
+
+/// A whole chunk batch must answer well inside a stage round; a lane
+/// slower than this is treated as unavailable rather than waited on.
+const EMBED_BATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+impl super::decompose::EmbedBatch for LaneEmbedder {
+    fn embed(&self, texts: Vec<String>) -> BoxFuture<'static, Option<Vec<Vec<f64>>>> {
+        let state = Arc::clone(&self.state);
+        let engine = self.engine.clone();
+        Box::pin(async move {
+            let url = format!(
+                "{}/v1/embeddings",
+                crate::proxy::child_base(&engine.endpoint)
+            );
+            let request = crate::state::child_client(&state, &engine.endpoint)
+                .post(&url)
+                .timeout(EMBED_BATCH_TIMEOUT);
+            let body = serde_json::json!({"model": engine.name, "input": texts});
+            let response = crate::proxy::child_auth(request, &engine)
+                .json(&body)
+                .send()
+                .await
+                .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let parsed: Value = response.json().await.ok()?;
+            let data = parsed.get("data")?.as_array()?;
+            let mut rows: Vec<Vec<f64>> = Vec::with_capacity(data.len());
+            for entry in data {
+                let row: Option<Vec<f64>> = entry
+                    .get("embedding")
+                    .and_then(Value::as_array)
+                    .map(|values| values.iter().filter_map(Value::as_f64).collect());
+                let row = row?;
+                if row.is_empty() {
+                    return None;
+                }
+                rows.push(row);
+            }
+            Some(rows)
+        })
+    }
 }
 
 /// Run one adaptive request to its final answer. The first attempt is
@@ -892,6 +1191,15 @@ pub(crate) async fn run(
     let schema_request = request
         .get("response_format")
         .and_then(SchemaRequest::from_response_format);
+    // A schema demand on a lane whose decoder ignores `response_format`
+    // gets the prefill fallback: the schema's opening token rides a
+    // trailing assistant turn (every round of this run re-seeds), and
+    // the answer side rejoins it only when the join repairs the parse
+    // - an engine that honors the request-side grammar, or ignores the
+    // seed and answers whole, is never touched.
+    let schema_prefill = schema_request
+        .filter(|_| !super::capabilities::lane_constrains_decoding(state, model))
+        .and_then(checks::schema_seed);
     let verifier = match config.reasoning_verifier.as_ref() {
         Some(verifier_config) => {
             match HttpVerifier::from_config(verifier_config, state.adaptive_runtime.eval()) {
@@ -904,6 +1212,7 @@ pub(crate) async fn run(
         }
         None => None,
     };
+    let code_armed = state.adaptive_runtime.code_checker().is_some();
     let task = task_context(request);
     // The deterministic expectation for computable tasks: a bare
     // arithmetic ask has one right answer the gateway computes itself.
@@ -915,21 +1224,25 @@ pub(crate) async fn run(
     } else {
         super::arithmetic::expected_answer(&task)
     };
-    let trusted_check = schema_request.is_some() || verifier.is_some() || expected.is_some();
+    let trusted_check =
+        schema_request.is_some() || verifier.is_some() || expected.is_some() || code_armed;
     // The statistics family (v3 §5): the schema check outranks the
-    // deterministic arithmetic check, which outranks the verifier when
-    // several apply. Same derivation `pre_answer_plan` uses, so the
-    // pair the gate reads is the pair the outcome files under.
+    // deterministic arithmetic check, which outranks the verifier,
+    // which outranks the code checker when several apply. Same
+    // derivation `pre_answer_plan` uses, so the pair the gate reads is
+    // the pair the outcome files under.
     let check_family = if schema_request.is_some() {
         CheckFamily::Schema
     } else if expected.is_some() {
         CheckFamily::Arithmetic
     } else if verifier.is_some() {
         CheckFamily::Verifier
+    } else if code_armed {
+        CheckFamily::Code
     } else {
         CheckFamily::None
     };
-    let learned = gate_for(state, model, mode, check_family);
+    let learned = gate_for(state, model, mode, check_family, &features);
     // The governed thinking allowance: the configured floor, scaled by
     // the pair's measured reasoning need. One reading feeds both
     // thinking consumers - the Think stage's re-ask and a starved
@@ -944,6 +1257,7 @@ pub(crate) async fn run(
         &features,
         capabilities,
         verifier.is_some(),
+        code_armed,
         headroom,
         learned,
     );
@@ -969,6 +1283,7 @@ pub(crate) async fn run(
             schema_request.is_some(),
             expected.is_some(),
             verifier.is_some(),
+            code_armed,
         ),
         calls: 1,
         parallel: 0,
@@ -979,8 +1294,27 @@ pub(crate) async fn run(
         gain,
         stop: Stop::FirstPass.as_str(),
         elapsed_ms: 0,
-        stage_marks: Vec::new(),
+        stages: Vec::new(),
+        open: None,
+        engine_ms: None,
+        accepted: false,
+        admission: headroom
+            .measured
+            .then_some((headroom.admission, headroom.reason)),
     };
+    // Every round the run issues is counted at the lane, whichever stage
+    // issues it: the stage ledger and the run's statistics read the tally.
+    let tally = RoundTally::default();
+    let transport: &dyn ChatRound = &CountedRounds {
+        lane: transport,
+        tally: &tally,
+    };
+    let lead = if matches!(plan.ladder.first(), Some(Stage::Decompose(_))) {
+        "decompose"
+    } else {
+        "first"
+    };
+    receipt.open_stage(lead, &tally);
 
     // ---- first attempt: the adapter's existing buffered round, or the ----
     // ---- decomposition lead in its place ----
@@ -988,19 +1322,42 @@ pub(crate) async fn run(
     // first attempt (and, past the fit boundary, would never get one at
     // all), so the stage runs instead and its final answer becomes
     // sample 0. The ladder then escalates on it like any first attempt.
-    // Sub-call usage beyond the returned answer is not merged into the
-    // usage object; the receipt's `calls`/`parallel` carry the true cost.
+    // The response's usage object stays the returned answer's own; the
+    // receipt's `calls`/`parallel` and its stage ledger carry the whole
+    // cost, sub-calls included.
     let mut calls: u32 = 1;
     let mut think_used = false;
     let mut decompose = DecomposeRun::Absent;
     // Set when the decompose lead produced the answer; every settle path
     // must carry it instead of resetting the receipt to first_attempt.
     let mut decompose_selection: Option<&'static str> = None;
+    // The decompose search's optional semantic leg: the operator may
+    // name an embedder whose already-warm lane the search may borrow.
+    // A cold lane is skipped exactly like a cold escalate target - the
+    // run stays lexical rather than paying a cold start.
+    let embedder_lane = config
+        .adaptive
+        .decompose_embedder
+        .as_deref()
+        .and_then(|name| {
+            state
+                .sup
+                .live_http_endpoints()
+                .into_iter()
+                .find(|engine| engine.name == name)
+        })
+        .map(|engine| LaneEmbedder {
+            state: Arc::clone(state),
+            engine,
+        });
+    let embed: Option<&dyn super::decompose::EmbedBatch> = embedder_lane
+        .as_ref()
+        .map(|lane| lane as &dyn super::decompose::EmbedBatch);
     let first = if let Some(Stage::Decompose(decomposition)) = plan.ladder.first().copied() {
-        // The verified stage wraps the plain one: an unverified answer
-        // recurses once into two half-material analyses whose agreement
+        // The recursing stage wraps the plain one: an answer that quotes
+        // nothing recurses once into two half-material analyses whose agreement
         // settles it, inside the same budget and deadline.
-        match super::recurse::verified(
+        match super::recurse::until_grounded(
             transport,
             request,
             // Realistic context sizes are far below u32::MAX tokens; a
@@ -1011,6 +1368,7 @@ pub(crate) async fn run(
             plan.budget.max_parallel,
             plan.budget.max_calls,
             deadline,
+            embed,
         )
         .await
         {
@@ -1045,16 +1403,20 @@ pub(crate) async fn run(
                         model,
                         mode,
                         check_family,
+                        &features,
                         Stop::RoundError,
                         0,
                         false,
-                        false,
+                        Selection::FirstAttempt,
                         false,
                         DecomposeRun::Overruled(decomposition),
                         calls,
                         0,
                         None,
                         false,
+                        false,
+                        RunCost::of(&tally, false),
+                        receipt.spend(&tally),
                         false,
                     );
                     return Err(super::error(
@@ -1070,16 +1432,20 @@ pub(crate) async fn run(
                     model,
                     mode,
                     check_family,
+                    &features,
                     Stop::RoundError,
                     0,
                     false,
-                    false,
+                    Selection::FirstAttempt,
                     false,
                     DecomposeRun::Overruled(decomposition),
                     calls,
                     0,
                     None,
                     false,
+                    false,
+                    RunCost::of(&tally, false),
+                    receipt.spend(&tally),
                     false,
                 );
                 return Err(*response);
@@ -1090,16 +1456,20 @@ pub(crate) async fn run(
                     model,
                     mode,
                     check_family,
+                    &features,
                     Stop::Deadline,
                     0,
                     false,
-                    false,
+                    Selection::FirstAttempt,
                     false,
                     DecomposeRun::Overruled(decomposition),
                     calls,
                     0,
                     None,
                     false,
+                    false,
+                    RunCost::of(&tally, false),
+                    receipt.spend(&tally),
                     false,
                 );
                 return Err(super::error(
@@ -1110,7 +1480,9 @@ pub(crate) async fn run(
             }
         }
     } else {
-        let response = match round_within(transport, request, deadline).await {
+        let response = match round_within(transport, request, deadline, schema_prefill.as_deref())
+            .await
+        {
             Round::Response(response) => response,
             Round::Lane(response) => {
                 record_terminal(
@@ -1118,16 +1490,20 @@ pub(crate) async fn run(
                     model,
                     mode,
                     check_family,
+                    &features,
                     Stop::RoundError,
                     0,
                     false,
-                    false,
+                    Selection::FirstAttempt,
                     false,
                     DecomposeRun::Absent,
                     1,
                     0,
                     None,
                     false,
+                    false,
+                    RunCost::of(&tally, false),
+                    receipt.spend(&tally),
                     false,
                 );
                 return Err(response);
@@ -1138,16 +1514,20 @@ pub(crate) async fn run(
                     model,
                     mode,
                     check_family,
+                    &features,
                     Stop::Deadline,
                     0,
                     false,
-                    false,
+                    Selection::FirstAttempt,
                     false,
                     DecomposeRun::Absent,
                     1,
                     0,
                     None,
                     false,
+                    false,
+                    RunCost::of(&tally, false),
+                    receipt.spend(&tally),
                     false,
                 );
                 return Err(super::error(
@@ -1179,22 +1559,28 @@ pub(crate) async fn run(
         // Nothing to judge or patch: the raw bytes go back with the
         // receipt saying the body was unreadable.
         receipt.stop = Stop::InvalidResponse.as_str();
+        receipt.close_stage(&tally);
+        receipt.engine_ms = tally.engine_ms();
         receipt.elapsed_ms = elapsed_ms(started);
         record_terminal(
             state,
             model,
             mode,
             check_family,
+            &features,
             Stop::InvalidResponse,
             0,
             false,
-            false,
+            Selection::FirstAttempt,
             think_used,
             decompose,
             calls,
             0,
             None,
             false,
+            false,
+            RunCost::of(&tally, false),
+            receipt.spend(&tally),
             false,
         );
         return Ok(RunOutcome {
@@ -1238,6 +1624,7 @@ pub(crate) async fn run(
             0,
             usage_total,
             receipt,
+            &tally,
             started,
             Stop::ToolHandoff,
             initial_selection,
@@ -1249,6 +1636,7 @@ pub(crate) async fn run(
             decompose,
             calls,
             0,
+            false,
         );
     }
     if !samples[0].response.status.is_success() {
@@ -1264,6 +1652,7 @@ pub(crate) async fn run(
             0,
             usage_total,
             receipt,
+            &tally,
             started,
             Stop::UpstreamError,
             initial_selection,
@@ -1275,6 +1664,7 @@ pub(crate) async fn run(
             decompose,
             calls,
             0,
+            false,
         );
     }
 
@@ -1307,6 +1697,7 @@ pub(crate) async fn run(
             0,
             usage_total,
             receipt,
+            &tally,
             started,
             Stop::FirstPass,
             initial_selection,
@@ -1318,6 +1709,7 @@ pub(crate) async fn run(
             decompose,
             calls,
             0,
+            false,
         );
     }
 
@@ -1332,6 +1724,14 @@ pub(crate) async fn run(
     let mut turn = TurnState::after_first(trusted_check, failing);
     let mut resampled = false;
     let mut contested = false;
+    // Set once an optional stage found the lane red; every optional
+    // stage behind it steps aside without another reading.
+    let mut refused = false;
+    // The terminal escalation is decided once: `escalated` marks the
+    // decision made (fired or skipped), `escalate_used` that a round
+    // was actually issued on the sibling lane.
+    let mut escalated = false;
+    let mut escalate_used = false;
     // Live receipt 2026-11-28: a reasoning prompt was answered `03:47`
     // (the right time is 03:45) at the first attempt and went out as
     // `stop=first_pass` - nothing could vouch for it, so nothing voted.
@@ -1352,14 +1752,12 @@ pub(crate) async fn run(
         // over.
         turn.referee = referee_due && samples.first().is_some_and(|sample| sample.key.is_some());
         turn.contested = contested;
+        turn.refused = refused;
+        turn.escalated = escalated;
         turn.remaining_ms = remaining_ms(deadline);
         match next_move(&plan, &turn) {
             Move::Repair => {
-                // The stage clock closes what came before the moment
-                // the ladder commits a round to repair; the round that
-                // follows bills to `repair`, whether it answers or
-                // dies at the transport level.
-                receipt.close_stage(started);
+                receipt.open_stage("repair", &tally);
                 receipt.route.push("repair");
                 receipt.stage = "repair";
                 let detail = samples[winner]
@@ -1369,6 +1767,7 @@ pub(crate) async fn run(
                     .take(512)
                     .collect::<String>();
                 let mut repair_request = request.clone();
+                cap_reask(&mut repair_request, think_allowance);
                 let assistant = samples[winner]
                     .body
                     .pointer("/choices/0/message")
@@ -1433,7 +1832,14 @@ pub(crate) async fn run(
                         }
                     }
                 }
-                let revised = match round_within(transport, &repair_request, deadline).await {
+                let revised = match round_within(
+                    transport,
+                    &repair_request,
+                    deadline,
+                    schema_prefill.as_deref(),
+                )
+                .await
+                {
                     Round::Response(response) => response,
                     Round::Lane(_) => {
                         tracing::warn!(
@@ -1482,13 +1888,22 @@ pub(crate) async fn run(
                 // (v2 §6); the repair answer joins the vote pool.
             }
             Move::Think => {
-                // Same clock discipline as repair: the mark closes the
-                // prior stage at the commit, the re-ask bills to `think`.
-                receipt.close_stage(started);
+                let live = transport.live_headroom();
+                if !stage_admitted(live, &mut refused, &mut receipt) {
+                    continue;
+                }
+                receipt.open_stage("think", &tally);
                 receipt.route.push("think");
                 receipt.stage = "think";
                 let stage_request = think_request(request, think_allowance);
-                let rethinked = match round_within(transport, &stage_request, deadline).await {
+                let rethinked = match round_within(
+                    transport,
+                    &stage_request,
+                    deadline,
+                    schema_prefill.as_deref(),
+                )
+                .await
+                {
                     Round::Response(response) => response,
                     Round::Lane(_) => {
                         tracing::warn!(
@@ -1555,23 +1970,37 @@ pub(crate) async fn run(
                 // pool; the first response stays the baseline (v2 §6).
             }
             Move::Samples { count } => {
-                receipt.close_stage(started);
+                let live = transport.live_headroom();
+                if !stage_admitted(live, &mut refused, &mut receipt) {
+                    continue;
+                }
+                receipt.open_stage("parallel", &tally);
                 receipt.route.push("parallel");
                 receipt.stage = "parallel";
-                receipt.parallel = receipt.parallel.max(count);
                 if trusted_check {
                     // Resample: one burst; the first candidate to pass
-                    // every applicable check wins (v2 §6).
-                    let burst =
-                        match issue_burst(transport, request, deadline, extra_samples, count).await
-                        {
-                            Burst::Rounds(burst) => burst,
-                            Burst::Deadline => {
-                                stop = Stop::Deadline;
-                                selection = Selection::FirstAttempt;
-                                break;
-                            }
-                        };
+                    // every applicable check wins (v2 §6). The burst
+                    // claims the seats it uses beyond the request's own.
+                    let (width, _claim) = admitted_width(state, model, live, count);
+                    receipt.parallel = receipt.parallel.max(width);
+                    let burst = match issue_burst(
+                        transport,
+                        request,
+                        deadline,
+                        extra_samples,
+                        width,
+                        think_allowance,
+                        schema_prefill.as_deref(),
+                    )
+                    .await
+                    {
+                        Burst::Rounds(burst) => burst,
+                        Burst::Deadline => {
+                            stop = Stop::Deadline;
+                            selection = Selection::FirstAttempt;
+                            break;
+                        }
+                    };
                     let number_base = extra_samples;
                     extra_samples = extra_samples.saturating_add(burst.attempts);
                     calls = calls.saturating_add(burst.attempts);
@@ -1625,7 +2054,16 @@ pub(crate) async fn run(
                     continue;
                 }
                 // Consensus: one extra first; agreement settles at 2/2.
-                let first = match issue_burst(transport, request, deadline, extra_samples, 1).await
+                let first = match issue_burst(
+                    transport,
+                    request,
+                    deadline,
+                    extra_samples,
+                    1,
+                    think_allowance,
+                    schema_prefill.as_deref(),
+                )
+                .await
                 {
                     Burst::Rounds(burst) => burst,
                     Burst::Deadline => {
@@ -1664,8 +2102,19 @@ pub(crate) async fn run(
                 let vote_ceiling = plan.budget.max_calls.saturating_sub(search_reserve(&plan));
                 while calls < vote_ceiling {
                     let size = burst_size(&plan, calls);
-                    let burst = match issue_burst(transport, request, deadline, extra_samples, size)
-                        .await
+                    // Every round of the vote claims its seats afresh: the
+                    // lane may have filled up since the last one.
+                    let (width, _claim) = admitted_width(state, model, live, size);
+                    let burst = match issue_burst(
+                        transport,
+                        request,
+                        deadline,
+                        extra_samples,
+                        width,
+                        think_allowance,
+                        schema_prefill.as_deref(),
+                    )
+                    .await
                     {
                         Burst::Rounds(burst) => burst,
                         Burst::Deadline => {
@@ -1673,7 +2122,7 @@ pub(crate) async fn run(
                             break;
                         }
                     };
-                    receipt.parallel = receipt.parallel.max(size);
+                    receipt.parallel = receipt.parallel.max(width);
                     let number_base = extra_samples;
                     extra_samples = extra_samples.saturating_add(burst.attempts);
                     calls = calls.saturating_add(burst.attempts);
@@ -1736,9 +2185,14 @@ pub(crate) async fn run(
                 break;
             }
             Move::Search => {
-                // Same clock discipline: the search's rounds bill to
-                // `search` from the commit on.
-                receipt.close_stage(started);
+                let live = transport.live_headroom();
+                if !stage_admitted(live, &mut refused, &mut receipt) {
+                    continue;
+                }
+                receipt.open_stage("search", &tally);
+                // The search's per-round fan-out holds its width for the
+                // whole stage, the way a burst holds its seats.
+                let (width, _claim) = admitted_width(state, model, live, plan.budget.max_parallel);
                 receipt.route.push("search");
                 receipt.stage = "search";
                 let outcome = super::search::search_stage(
@@ -1750,7 +2204,7 @@ pub(crate) async fn run(
                     &task,
                     deadline,
                     plan.budget.max_calls,
-                    plan.budget.max_parallel,
+                    width,
                     calls,
                     &mut usage_total,
                 )
@@ -1771,10 +2225,11 @@ pub(crate) async fn run(
                         model,
                         mode,
                         check_family,
+                        &features,
                         stop,
                         repairs,
                         repair_gained,
-                        rescued_by(stop, repair_gained, selection),
+                        selection,
                         think_used,
                         decompose,
                         outcome.calls,
@@ -1782,6 +2237,11 @@ pub(crate) async fn run(
                         None,
                         true,
                         true,
+                        // The search hands back an answer it verified, or
+                        // one two independent branches reached.
+                        RunCost::of(&tally, true),
+                        receipt.spend(&tally),
+                        false,
                     );
                     return Ok(settle_with_answer(
                         state,
@@ -1791,6 +2251,7 @@ pub(crate) async fn run(
                         body,
                         usage_total,
                         receipt,
+                        &tally,
                         started,
                         stop,
                         selection,
@@ -1799,6 +2260,113 @@ pub(crate) async fn run(
                     ));
                 }
                 break;
+            }
+            Move::Escalate => {
+                // The ladder is exhausted and the ask still fails. One
+                // hand-off to the warm sibling the operator named; the
+                // run loop owns the live checks (warm lane, saturation,
+                // budget, deadline, the pair's own gate) so `next_move`
+                // stays pure. Firing and skipping both mark the decision
+                // made. A request pinned off never reaches this code.
+                let Some(target_name) = config.adaptive.escalate_to.as_deref() else {
+                    escalated = true;
+                    continue;
+                };
+                let Some(target) = state
+                    .sup
+                    .live_http_endpoints()
+                    .into_iter()
+                    .find(|engine| engine.name == target_name)
+                else {
+                    escalated = true;
+                    receipt
+                        .route_reason
+                        .push(router::reason::ESCALATE_TARGET_COLD);
+                    continue;
+                };
+                if state.sup.slot_headroom(&target.name) == 0 {
+                    escalated = true;
+                    receipt
+                        .route_reason
+                        .push(router::reason::ESCALATE_TARGET_SATURATED);
+                    continue;
+                }
+                if calls + 1 > plan.budget.max_calls || Instant::now() >= deadline {
+                    escalated = true;
+                    continue;
+                }
+                if let Some(gate) = learned
+                    && !explores(gate.samples)
+                    && measured_fruitless(gate.escalate)
+                {
+                    escalated = true;
+                    receipt.route_reason.push(router::reason::ESCALATE_NO_GAIN);
+                    continue;
+                }
+                // Fire: one call on the sibling lane, tallied into the
+                // same ledger as every other round of this request.
+                escalated = true;
+                escalate_used = true;
+                receipt.open_stage("escalate", &tally);
+                receipt.route.push("escalate");
+                receipt.stage = "escalate";
+                // The call is spent when it is issued, like every burst.
+                calls = calls.saturating_add(1);
+                receipt.calls = calls;
+                let mut escalate_request = request.clone();
+                escalate_request["model"] = Value::String(target.name.clone());
+                // A fresh JSON round on a different lane: the child needs
+                // the content type, while the caller's own headers are
+                // not this round's to replay. Child auth is stamped from
+                // the target engine's own secret.
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("application/json"),
+                );
+                let escalation_lane =
+                    super::transport::LocalRounds::new(state, &target, &headers, None);
+                let escalation = CountedRounds {
+                    lane: &escalation_lane,
+                    tally: &tally,
+                };
+                // The escalated lane is its own gate: a target with a
+                // grammar decoder never sees a seed, an unconstrained
+                // sibling gets the same prefill every round of this run
+                // had.
+                let escalation_seed = schema_request
+                    .filter(|_| !super::capabilities::kind_constrains_decoding(target.kind))
+                    .and_then(checks::schema_seed);
+                if let Some(seed) = escalation_seed.as_deref() {
+                    checks::apply_schema_prefill(&mut escalate_request, seed);
+                }
+                if let Ok(response) = escalation.round(&escalate_request).await {
+                    let response = match escalation_seed.as_deref() {
+                        Some(seed) => rejoin_round(response, seed),
+                        None => response,
+                    };
+                    push_sample(
+                        state,
+                        &request_ctx,
+                        schema_request,
+                        verifier.as_ref(),
+                        expected.as_ref(),
+                        &task,
+                        response,
+                        &mut usage_total,
+                        &mut samples,
+                        0,
+                    )
+                    .await;
+                    if let Some(index) = samples.len().checked_sub(1)
+                        && samples[index].checks_passed
+                    {
+                        winner = index;
+                        stop = Stop::Escalated;
+                        selection = Selection::Escalated;
+                        break;
+                    }
+                }
             }
             Move::Finish(reason) => {
                 stop = reason;
@@ -1817,6 +2385,7 @@ pub(crate) async fn run(
         winner,
         usage_total,
         receipt,
+        &tally,
         started,
         stop,
         selection,
@@ -1828,6 +2397,7 @@ pub(crate) async fn run(
         decompose,
         calls,
         extra_samples,
+        escalate_used,
     )
 }
 
@@ -1855,23 +2425,29 @@ fn top_key_of(keys: &[Option<u64>]) -> Option<u64> {
 
 /// Record one finished request into the (model, task family) averages
 /// (v3 §5). Every adaptive request files exactly one outcome, whatever
-/// stop it ended on: the gain the learned gate reads is a share of
-/// recorded requests, so requests the controller could not save must
-/// count in the denominator. The family is derived from the request's
-/// shape, not its outcome, so one pair's numbers stay comparable.
-/// `reasoning_chars` is the first attempt's reasoning length when that
-/// attempt passed on its own, and `None` for every other stop. `decompose`
-/// says whether a decomposition ran and whether its answer is the caller's.
+/// stop it ended on: the request count is what the pair's gate rests
+/// on, and a request the controller could not save has to be among it.
+/// Each stage's gain is folded over the requests that ran that stage
+/// alone, so the outcome names the selection the run settled on next to
+/// the rescue over all requests. The family is derived from the
+/// request's shape, not its outcome, so one pair's numbers stay
+/// comparable. `reasoning_chars` is the first attempt's reasoning length
+/// when that attempt passed on its own, and `None` for every other stop.
+/// `decompose` says whether a decomposition ran and whether its answer
+/// is the caller's. `cost` is what the run's rounds reported - tokens and
+/// engine time, every stage's rounds included - and whether the run ended
+/// in an answer the lane stands behind.
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)] // one terminal recording; a struct would only relocate it, and the flags are the run's own outcome shape
 fn record_terminal(
     state: &Arc<AppState>,
     model: &str,
     mode: Mode,
     check_family: CheckFamily,
+    features: &super::router::features::RequestFeatures,
     stop: Stop,
     repairs: u32,
     repair_gained: bool,
-    rescued: bool,
+    selection: Selection,
     think_used: bool,
     decompose: DecomposeRun,
     calls: u32,
@@ -1879,6 +2455,9 @@ fn record_terminal(
     reasoning_chars: Option<u32>,
     search_used: bool,
     search_gained: bool,
+    cost: RunCost,
+    spend: super::cost::StageSpendLedger,
+    escalate_used: bool,
 ) {
     let first_pass = stop == Stop::FirstPass;
     let agreement = match stop {
@@ -1886,20 +2465,29 @@ fn record_terminal(
         Stop::NoConsensus | Stop::NoCandidate => Some(false),
         _ => None,
     };
-    let task_family = family_for(mode, check_family);
+    let task_family = family_for(state, model, mode, check_family, features);
     state.adaptive_runtime.record(
         StatsKey {
             model: model.to_string(),
             task_family: task_family.to_string(),
         },
         RequestOutcome {
+            accepted: cost.accepted,
+            prompt_tokens: cost.tokens.prompt,
+            completion_tokens: cost.tokens.completion,
+            engine_ms: cost.engine_ms,
+            stage_spend: spend,
             first_pass,
             repairs,
             repair_gained,
             samples: samples_issued,
             agreement,
-            rescued,
+            rescued: rescued_by(stop, repair_gained, selection),
+            parallel_gained: samples_issued > 0 && parallel_gained_by(stop, selection),
             think_used,
+            think_gained: think_gained_by(selection),
+            escalate_used,
+            escalate_gained: selection == Selection::Escalated,
             decompose_used: decompose != DecomposeRun::Absent,
             decompose_agent: matches!(
                 decompose,
@@ -1936,11 +2524,24 @@ fn first_attempt_reasoning(samples: &[Sample], stop: Stop) -> Option<u32> {
 }
 
 /// Gain derivation (v3 §5, documented on `FamilyStats::gain`): a stage
-/// rescued the request when the repair was accepted, or when a
-/// resample replaced the baseline - a passing sample, or a consensus
-/// plurality that replaced the first answer.
+/// rescued the request when the repair was accepted, or when the
+/// sampling stage's own candidate replaced the first answer.
 fn rescued_by(stop: Stop, repair_gained: bool, selection: Selection) -> bool {
-    repair_gained || matches!(stop, Stop::Resampled) || selection == Selection::Consensus
+    repair_gained || parallel_gained_by(stop, selection) || selection == Selection::Escalated
+}
+
+/// Whether the sampling stage's own candidate is the caller's answer: a
+/// passing resample, or a consensus plurality that replaced the first
+/// answer. A vote that kept the first answer paid nothing, whoever else's
+/// sample it counted.
+fn parallel_gained_by(stop: Stop, selection: Selection) -> bool {
+    matches!(stop, Stop::Resampled) || selection == Selection::Consensus
+}
+
+/// Whether the thinking re-ask's own answer settled the run: the one it
+/// produced when it passed, or a contested answer it agreed with.
+fn think_gained_by(selection: Selection) -> bool {
+    selection == Selection::Think
 }
 
 /// Settle the run and file its one outcome. Every terminal path of
@@ -1959,7 +2560,8 @@ fn settle_and_record(
     samples: Vec<Sample>,
     winner: usize,
     usage_total: Option<Value>,
-    receipt: AdaptiveReceipt,
+    mut receipt: AdaptiveReceipt,
+    tally: &RoundTally,
     started: Instant,
     stop: Stop,
     selection: Selection,
@@ -1971,7 +2573,9 @@ fn settle_and_record(
     mut decompose: DecomposeRun,
     calls: u32,
     extra_samples: u32,
+    escalate_used: bool,
 ) -> Result<RunOutcome, axum::response::Response> {
+    let features = features::inspect(request);
     // The decomposition's answer passed every check and settled the run,
     // on its own or by a 2/2 agreement: it is the caller's answer.
     if matches!(stop, Stop::FirstPass | Stop::Consensus)
@@ -1982,15 +2586,22 @@ fn settle_and_record(
             run => run,
         };
     }
+    // The lane stands behind an answer that passed every applicable
+    // check, or a tool handoff it passes on untouched.
+    let settled = &samples[winner];
+    let accepted = settled.response.status.is_success()
+        && (settled.checks_passed || stop == Stop::ToolHandoff);
+    receipt.accepted = accepted;
     record_terminal(
         state,
         model,
         mode,
         check_family,
+        &features,
         stop,
         repairs,
         repair_gained,
-        rescued_by(stop, repair_gained, selection),
+        selection,
         think_used,
         decompose,
         calls,
@@ -2005,8 +2616,10 @@ fn settle_and_record(
         },
         search_receipt.is_some(),
         selection == Selection::Search,
+        RunCost::of(tally, accepted),
+        receipt.spend(tally),
+        escalate_used,
     );
-    let settled = &samples[winner];
     if settled.response.status.is_success() && answer_is_blank(&settled.body) {
         return Err(blank_answer_error(settled, stop, selection));
     }
@@ -2018,6 +2631,7 @@ fn settle_and_record(
         winner,
         usage_total,
         receipt,
+        tally,
         started,
         stop,
         selection,
@@ -2064,19 +2678,53 @@ fn blank_answer_error(
     )
 }
 
-fn applicable_checks(schema: bool, arithmetic: bool, verifier: bool) -> Vec<&'static str> {
-    let mut checks = Vec::with_capacity(4);
+/// The set reads as one flat bool per armed check; the receipt line is
+/// the only consumer, and a struct here would outlive the call.
+#[allow(clippy::fn_params_excessive_bools)]
+fn applicable_checks(
+    schema: bool,
+    arithmetic: bool,
+    verifier: bool,
+    code_armed: bool,
+) -> Vec<&'static str> {
+    let mut checks = Vec::with_capacity(6);
     if schema {
         checks.push("schema");
     }
     checks.push("contract");
+    checks.push("steps");
     if arithmetic {
         checks.push("arithmetic");
+    }
+    if code_armed {
+        checks.push("code");
     }
     if verifier {
         checks.push("verifier");
     }
     checks
+}
+
+/// One stage's charge from what the tally read when the stage opened to
+/// what it reads now.
+fn stage_charge(
+    name: &'static str,
+    started: Instant,
+    tokens_before: Option<Tokens>,
+    engine_before: Option<u64>,
+    tally: &RoundTally,
+) -> super::cost::StageCost {
+    super::cost::StageCost {
+        name,
+        ms: elapsed_ms(started),
+        tokens: tally
+            .tokens()
+            .map(|after| after.since(tokens_before.unwrap_or_default())),
+        engine_ms: tally
+            .engine_ms()
+            .zip(engine_before)
+            .map(|(after, before)| after.saturating_sub(before)),
+    }
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -2099,6 +2747,7 @@ fn settle(
     winner: usize,
     usage_total: Option<Value>,
     receipt: AdaptiveReceipt,
+    tally: &RoundTally,
     started: Instant,
     stop: Stop,
     selection: Selection,
@@ -2114,6 +2763,7 @@ fn settle(
         sample.body,
         usage_total,
         receipt,
+        tally,
         started,
         stop,
         selection,
@@ -2131,6 +2781,7 @@ fn settle_with_answer(
     mut body: Value,
     usage_total: Option<Value>,
     mut receipt: AdaptiveReceipt,
+    tally: &RoundTally,
     started: Instant,
     stop: Stop,
     selection: Selection,
@@ -2140,6 +2791,8 @@ fn settle_with_answer(
     receipt.stop = stop.as_str();
     receipt.selection = selection.as_str();
     receipt.agreement = agreement;
+    receipt.close_stage(tally);
+    receipt.engine_ms = tally.engine_ms();
     receipt.elapsed_ms = elapsed_ms(started);
     patch_usage(&mut body, usage_total);
     response.body = axum::body::Bytes::from(
@@ -2160,13 +2813,48 @@ enum Round {
     Deadline,
 }
 
-async fn round_within(transport: &dyn ChatRound, request: &Value, deadline: Instant) -> Round {
+async fn round_within(
+    transport: &dyn ChatRound,
+    request: &Value,
+    deadline: Instant,
+    seed: Option<&str>,
+) -> Round {
     let remaining = deadline.saturating_duration_since(Instant::now());
-    match tokio::time::timeout(remaining, transport.round(request)).await {
-        Ok(Ok(response)) => Round::Response(response),
+    // The seed rides a copy, never the caller's request: every stage
+    // builds its own re-ask from the untouched original.
+    let seeded = seed.map(|seed| {
+        let mut seeded = request.clone();
+        checks::apply_schema_prefill(&mut seeded, seed);
+        seeded
+    });
+    let sent = seeded.as_ref().unwrap_or(request);
+    match tokio::time::timeout(remaining, transport.round(sent)).await {
+        Ok(Ok(response)) => {
+            let rejoined = match seed {
+                Some(seed) => rejoin_round(response, seed),
+                None => response,
+            };
+            Round::Response(rejoined)
+        }
         Ok(Err(response)) => Round::Lane(response),
         Err(_) => Round::Deadline,
     }
+}
+
+/// Rejoin one buffered round's answer with the prefill seed: the
+/// continuation an engine that honored the prefill returned parses
+/// once the seed goes back on the front, and anything else ships
+/// verbatim (the rejoin never invents an answer). Cost tallies and
+/// metadata read the raw bytes the lane produced; only the JSON
+/// choices' content is mended.
+fn rejoin_round(mut response: BufferedResponse, seed: &str) -> BufferedResponse {
+    if let Ok(mut body) = serde_json::from_slice::<Value>(&response.body)
+        && checks::rejoin_schema_prefill(&mut body, seed)
+        && let Ok(bytes) = serde_json::to_vec(&body)
+    {
+        response.body = axum::body::Bytes::from(bytes);
+    }
+    response
 }
 
 /// One concurrent burst of varied samples. Every round is individually
@@ -2190,6 +2878,8 @@ async fn issue_burst(
     deadline: Instant,
     sample_base: u32,
     count: u32,
+    reask_bound: u32,
+    seed: Option<&str>,
 ) -> Burst {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -2199,10 +2889,16 @@ async fn issue_burst(
     // every round is built from its issue index (sample numbering and
     // varied sampling included) and all of them run together.
     let sends = crate::burst::issue(count, |offset| {
-        let sample = varied_request(request, sample_base + 1 + offset);
+        let mut sample = varied_request(request, sample_base + 1 + offset, reask_bound);
+        if let Some(seed) = seed {
+            checks::apply_schema_prefill(&mut sample, seed);
+        }
         async move {
             match tokio::time::timeout(remaining, transport.round(&sample)).await {
-                Ok(Ok(response)) => Some(response),
+                Ok(Ok(response)) => Some(match seed {
+                    Some(seed) => rejoin_round(response, seed),
+                    None => response,
+                }),
                 Ok(Err(_)) | Err(_) => None,
             }
         }
@@ -2218,16 +2914,24 @@ async fn issue_burst(
 
 /// Extra samples need non-greedy sampling (v2 §6): a seeded request
 /// samples at `seed + index`, and a request without a temperature (or
-/// with zero) samples at 0.7. The first attempt is never modified.
-fn varied_request(base: &Value, index: u32) -> Value {
+/// with zero) samples on a low/medium/high ladder - 0.3, 0.7, 1.0 - so
+/// the samples of one burst do not agree merely because they sampled
+/// alike (the 2026-11-29 0.6B campaign measured a 0.19 payoff for
+/// bursts that all sampled at one flat 0.7). A temperature the caller
+/// set is kept as the caller set it. A sample the caller left uncapped
+/// lands on the re-ask bound. The first attempt is never modified.
+fn varied_request(base: &Value, index: u32, reask_bound: u32) -> Value {
     let mut sample = base.clone();
     if let Some(seed) = base.get("seed").and_then(Value::as_i64) {
         sample["seed"] = serde_json::json!(seed + i64::from(index));
     }
     let temperature = base.get("temperature").and_then(Value::as_f64);
     if temperature.is_none() || temperature == Some(0.0) {
-        sample["temperature"] = serde_json::json!(0.7);
+        const LADDER: [f64; 3] = [0.3, 0.7, 1.0];
+        let rung = LADDER[usize::try_from(index % 3).unwrap_or(0)];
+        sample["temperature"] = serde_json::json!(rung);
     }
+    cap_reask(&mut sample, reask_bound);
     sample
 }
 
@@ -2362,12 +3066,18 @@ async fn push_sample(
 }
 
 /// Evaluate every applicable trusted check on one buffered answer, in
-/// receipt order (schema, contract, arithmetic, verifier).
-/// Evaluate every applicable trusted check on one buffered answer, in
-/// receipt order (schema, contract, arithmetic, verifier). The
-/// arithmetic check sits after the contract one so a non-answer
-/// repairs as a non-answer first, and before the verifier one so the
-/// deterministic comparison never waits on an external call.
+/// receipt order (schema, contract, steps, arithmetic, code, verifier).
+/// Evaluate every applicable trusted check on one buffered answer. The
+/// arithmetic check sits after the contract one so a non-answer repairs
+/// as a non-answer first, and before the code and verifier ones so the
+/// deterministic comparison never waits on a child or an external call.
+/// The code check runs before the HTTP verifier - local execution
+/// before any egress - and reads its runner off the adaptive runtime,
+/// so every site that buffers a sample inherits it without carrying a
+/// parameter. The steps check judges the reasoning chain wherever the
+/// lane reported one: a chain that loops on a step fails even when the
+/// answer below it looks complete.
+#[allow(clippy::too_many_arguments)]
 async fn evaluate(
     state: &Arc<AppState>,
     ctx: &crate::sentinel::RequestCtx,
@@ -2379,17 +3089,34 @@ async fn evaluate(
     body: &Value,
 ) -> Vec<Verdict> {
     let inspection = inspect_body(state, ctx, response);
-    let mut verdicts = Vec::with_capacity(4);
+    let mut verdicts = Vec::with_capacity(6);
     if let Some(schema) = schema {
         verdicts.push(checks::schema(&state.sentinel, schema, &inspection));
     }
     verdicts.push(checks::contract(&inspection));
+    // The chain that produced the answer is judged wherever the lane
+    // reported one: a reasoning answer that loops step-wise fails here
+    // even when the answer below it looks complete.
+    if let Some(reasoning) = body
+        .pointer("/choices/0/message/reasoning_content")
+        .and_then(Value::as_str)
+    {
+        verdicts.push(checks::steps(reasoning));
+    }
     if let Some(expected) = expected {
         let answer = body
             .pointer("/choices/0/message/content")
             .and_then(Value::as_str)
             .unwrap_or_default();
         verdicts.push(checks::arithmetic(expected, answer));
+    }
+    if let Some(runner) = state.adaptive_runtime.code_checker() {
+        // A tool handoff is not code to run.
+        let answer = body
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        verdicts.push(runner.check(answer).await);
     }
     if let Some(verifier) = verifier {
         // A tool handoff is not an answer to verify.
@@ -2610,6 +3337,99 @@ pub(crate) mod tests {
     use blazar_core::{AdaptiveConfig, AdaptiveMode};
     use serde_json::json;
 
+    /// One lane that records every request it served and answers the
+    /// same canned content - enough to drive the round seam end to end.
+    struct CannedRound {
+        sent: std::sync::Mutex<Vec<Value>>,
+        content: String,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatRound for CannedRound {
+        async fn round(
+            &self,
+            request: &Value,
+        ) -> Result<BufferedResponse, axum::response::Response> {
+            self.sent
+                .lock()
+                .expect("sent log uncontended")
+                .push(request.clone());
+            let body = json!({
+                "choices": [{
+                    "message": {"role": "assistant", "content": self.content},
+                    "finish_reason": "stop"
+                }]
+            });
+            Ok(BufferedResponse {
+                status: reqwest::StatusCode::OK,
+                headers: reqwest::header::HeaderMap::new(),
+                body: axum::body::Bytes::from(serde_json::to_vec(&body).expect("body serializes")),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn unit__round_within__seeds_the_prefill_and_rejoins_the_continuation() {
+        let lane = CannedRound {
+            sent: std::sync::Mutex::new(Vec::new()),
+            // The engine honored the trailing assistant seed and
+            // returned only the continuation of the object.
+            content: "\"city\": \"Paris\"}".to_string(),
+        };
+        let request = json!({
+            "messages": [{"role": "user", "content": "Name the city as JSON."}],
+            "response_format": {"type": "json_object"}
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let round = round_within(&lane, &request, deadline, Some("{")).await;
+        let Round::Response(response) = round else {
+            panic!("the canned lane answers");
+        };
+        let sent = lane.sent.lock().expect("sent log").clone();
+        assert_eq!(sent.len(), 1, "one round, one request");
+        assert_eq!(
+            sent[0]["messages"].as_array().expect("messages").last(),
+            Some(&json!({"role": "assistant", "content": "{"})),
+            "the seed rides the last turn of the sent copy"
+        );
+        assert_eq!(
+            sent[0]["messages"].as_array().expect("messages").len(),
+            request["messages"].as_array().expect("messages").len() + 1,
+            "the caller's request is cloned, never mutated"
+        );
+        let body: Value = serde_json::from_slice(&response.body).expect("round body parses");
+        assert_eq!(
+            body["choices"][0]["message"]["content"],
+            json!("{\"city\": \"Paris\"}"),
+            "the continuation ships with the seed rejoined"
+        );
+    }
+
+    #[tokio::test]
+    async fn unit__round_within__without_a_seed_the_round_is_verbatim() {
+        let lane = CannedRound {
+            sent: std::sync::Mutex::new(Vec::new()),
+            content: "{\"city\": \"Paris\"}".to_string(),
+        };
+        let request = json!({
+            "messages": [{"role": "user", "content": "Name the city as JSON."}],
+            "response_format": {"type": "json_object"}
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let round = round_within(&lane, &request, deadline, None).await;
+        let Round::Response(response) = round else {
+            panic!("the canned lane answers");
+        };
+        let sent = lane.sent.lock().expect("sent log").clone();
+        assert_eq!(sent[0], request, "no seed: the request rides as-is");
+        let body: Value = serde_json::from_slice(&response.body).expect("round body parses");
+        assert_eq!(
+            body["choices"][0]["message"]["content"],
+            json!("{\"city\": \"Paris\"}"),
+            "a whole answer never gets a prefix"
+        );
+    }
+
     /// A routable plan drawn the way the controller draws it for a
     /// schema request: [Direct, Repair, Parallel] (thinking and
     /// decomposition never enter a C1 ladder).
@@ -2779,6 +3599,8 @@ pub(crate) mod tests {
             think_used: false,
             referee: false,
             contested: false,
+            refused: false,
+            escalated: false,
             remaining_ms: 60_000,
         }
     }
@@ -2794,6 +3616,8 @@ pub(crate) mod tests {
             think_used: false,
             referee: false,
             contested: false,
+            refused: false,
+            escalated: false,
             remaining_ms: 60_000,
         }
     }
@@ -2867,11 +3691,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn unit__think_request__without_a_cap_only_flips_thinking() {
+    fn unit__think_request__flips_thinking_and_lands_a_cap_where_the_caller_set_none() {
         let request = json!({"messages": [{"role": "user", "content": "hi"}]});
         let out = think_request(&request, 2048);
         assert_eq!(out["chat_template_kwargs"]["enable_thinking"], true);
-        assert!(out.get("max_tokens").is_none());
+        assert_eq!(out["max_tokens"], json!(2048));
         assert!(out.get("max_completion_tokens").is_none());
     }
 
@@ -2932,12 +3756,13 @@ pub(crate) mod tests {
             Move::Samples { count: 4 },
             "the vote rescues a failing first answer"
         );
-        // Once the vote ran its burst, the ladder is spent.
+        // Once the vote ran its burst, the ladder is spent - and the
+        // ask escalates once rather than repeating the vote.
         let spent = turn_resampled(false, true, 6);
         assert_eq!(
             next_move(&plan, &spent),
-            Move::Finish(Stop::NoTrustedCheck),
-            "the vote does not repeat"
+            Move::Escalate,
+            "the vote does not repeat - the ask escalates once"
         );
     }
 
@@ -3027,8 +3852,10 @@ pub(crate) mod tests {
             budget_source: super::super::budget::source::STATIC,
             reasons: vec![router::reason::NO_TRUSTED_CHECK],
         };
+        let mut decided = turn(false, true, 1, false);
+        decided.escalated = true;
         assert_eq!(
-            next_move(&auto_plain, &turn(false, true, 1, false)),
+            next_move(&auto_plain, &decided),
             Move::Finish(Stop::NoTrustedCheck)
         );
         // With a trusted check, the same exhaustion is the resample
@@ -3043,10 +3870,9 @@ pub(crate) mod tests {
             budget_source: super::super::budget::source::STATIC,
             reasons: vec![router::reason::TRUSTED_CHECK],
         };
-        assert_eq!(
-            next_move(&plan, &turn_resampled(true, true, 2)),
-            Move::Finish(Stop::NoCandidate)
-        );
+        let mut decided = turn_resampled(true, true, 2);
+        decided.escalated = true;
+        assert_eq!(next_move(&plan, &decided), Move::Finish(Stop::NoCandidate));
         // The consensus vote is terminal inside its own stage: the
         // loop breaks out of it, so an exhausted deep plan never asks
         // `next_move` again (covered end-to-end in tests/adaptive.rs).
@@ -3192,25 +4018,45 @@ pub(crate) mod tests {
             "temperature": 0.2,
             "messages": [{"role": "user", "content": "hi"}]
         });
-        let sample = varied_request(&seeded, 1);
+        let sample = varied_request(&seeded, 1, 2048);
         assert_eq!(sample["seed"], json!(8));
         assert_eq!(
             sample["temperature"],
             json!(0.2),
             "a set temperature is kept"
         );
-        let sample = varied_request(&seeded, 2);
+        let sample = varied_request(&seeded, 2, 2048);
         assert_eq!(sample["seed"], json!(9));
 
         let unseeded = json!({"messages": [{"role": "user", "content": "hi"}]});
-        let sample = varied_request(&unseeded, 1);
+        let sample = varied_request(&unseeded, 1, 2048);
+        assert_eq!(
+            sample["max_tokens"],
+            json!(2048),
+            "a sample the caller left uncapped lands on the re-ask bound"
+        );
+        let ladder: Vec<Value> = [0_u32, 1, 2, 3]
+            .iter()
+            .map(|index| varied_request(&unseeded, *index, 2048)["temperature"].clone())
+            .collect();
+        assert_eq!(
+            ladder,
+            vec![json!(0.3), json!(0.7), json!(1.0), json!(0.3)],
+            "samples without a caller temperature spread over the ladder"
+        );
+        let caller_capped = json!({
+            "max_tokens": 100,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let sample = varied_request(&caller_capped, 1, 2048);
+        assert_eq!(sample["max_tokens"], json!(100), "a caller's cap is kept");
         assert_eq!(sample["temperature"], json!(0.7));
 
         let frozen = json!({
             "temperature": 0,
             "messages": [{"role": "user", "content": "hi"}]
         });
-        let sample = varied_request(&frozen, 1);
+        let sample = varied_request(&frozen, 1, 2048);
         assert_eq!(
             sample["temperature"],
             json!(0.7),
@@ -3455,11 +4301,40 @@ pub(crate) mod tests {
             Some(&json!(true))
         );
         assert_eq!(request["max_tokens"], json!(6785));
-        // An absent cap stays absent - the engine default applies.
+        // An absent cap now lands on the allowance: a re-ask the caller
+        // left uncapped runs to the context ceiling on a rambling model
+        // (measured 2026-11-29: 108-second tails, a vote stage that
+        // burned 474k completion tokens).
         let mut uncapped = json!({"messages": []});
         enable_thinking_and_raise(&mut uncapped, 2048);
-        assert!(uncapped.get("max_tokens").is_none());
-        assert!(uncapped.get("max_completion_tokens").is_none());
+        assert_eq!(uncapped["max_tokens"], json!(2048));
+        // A cap in the other spelling is raised by the allowance, as it
+        // always was, and no second cap is added beside it.
+        let mut completion_capped = json!({"messages": [], "max_completion_tokens": 300});
+        enable_thinking_and_raise(&mut completion_capped, 2048);
+        assert!(completion_capped.get("max_tokens").is_none());
+        assert_eq!(completion_capped["max_completion_tokens"], json!(2348));
+    }
+
+    #[test]
+    fn unit__cap_reask__bounds_only_a_request_the_caller_left_uncapped() {
+        let mut uncapped = json!({"messages": []});
+        cap_reask(&mut uncapped, 2048);
+        assert_eq!(uncapped["max_tokens"], json!(2048));
+
+        // A null cap reads as absent: the bound replaces it.
+        let mut null_capped = json!({"messages": [], "max_tokens": null});
+        cap_reask(&mut null_capped, 2048);
+        assert_eq!(null_capped["max_tokens"], json!(2048));
+
+        let mut capped = json!({"messages": [], "max_tokens": 100});
+        cap_reask(&mut capped, 2048);
+        assert_eq!(capped["max_tokens"], json!(100), "a caller's cap is kept");
+
+        // A zero bound is no bound at all: nothing is written.
+        let mut unbounded = json!({"messages": []});
+        cap_reask(&mut unbounded, 0);
+        assert!(unbounded.get("max_tokens").is_none());
     }
 
     #[test]
@@ -3479,11 +4354,16 @@ pub(crate) mod tests {
             gain: "yes",
             stop: "resampled",
             elapsed_ms: 42,
-            stage_marks: vec![("direct", 10), ("repair", 20)],
+            stages: Vec::new(),
+            open: None,
+            engine_ms: None,
+            accepted: true,
+            admission: Some((Admission::Amber, Some("ttft"))),
         };
         let rendered = receipt.render();
         for expected in [
             "mode=auto",
+            "budget_source=header admission=amber:ttft checks=schema,contract",
             "route=direct>repair>parallel",
             "route_reason=trusted_check",
             "budget_source=header",
@@ -3497,7 +4377,7 @@ pub(crate) mod tests {
             "gain=yes",
             "stop=resampled",
             "elapsed_ms=42",
-            "stages=direct:10,repair:10,parallel:22",
+            "accepted=yes",
         ] {
             assert!(
                 rendered.contains(expected),
@@ -3517,23 +4397,196 @@ pub(crate) mod tests {
             tool_rounds: None,
             ..without
         };
-        assert!(!plain.render().contains("tool_rounds="));
-        // Stage spans are omitted when the run never left its first
-        // stage - a first-pass receipt stays byte-identical.
-        let unmarked = AdaptiveReceipt {
-            stage_marks: Vec::new(),
+        assert!(!plain.render().contains("tool_rounds=")); // The ledger and the engine time are omitted when nothing was
+        // measured; the acceptance is always stated.
+        assert!(!rendered.contains("stages="));
+        assert!(!rendered.contains("engine_ms="));
+        // A run that took no reading (a tail recovery) says so.
+        let un_read = AdaptiveReceipt {
+            admission: None,
             ..plain
         };
-        assert!(!unmarked.render().contains("stages="));
+        assert!(un_read.render().contains("admission=n/a"));
+    }
+
+    /// A receipt as `run` holds it after the first attempt passed: no
+    /// stage ledger yet, the acceptance already decided.
+    fn ledger_receipt(accepted: bool) -> AdaptiveReceipt {
+        AdaptiveReceipt {
+            mode: "auto",
+            route: vec!["direct"],
+            route_reason: vec!["trusted_check"],
+            budget_source: "header",
+            checks: vec!["schema"],
+            calls: 1,
+            parallel: 0,
+            stage: "direct",
+            selection: "first_attempt".into(),
+            tool_rounds: None,
+            agreement: None,
+            gain: "n/a",
+            stop: "first_pass",
+            elapsed_ms: 0,
+            stages: Vec::new(),
+            open: None,
+            engine_ms: None,
+            accepted,
+            admission: None,
+        }
+    }
+
+    fn round_body(prompt_tokens: u64, completion_tokens: u64, timings: Option<&str>) -> String {
+        let timings = timings.unwrap_or("");
+        format!(
+            "{{\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens}}}{timings}}}"
+        )
+    }
+
+    #[test]
+    fn unit__receipt__charges_each_stage_its_own_wall_time_and_tokens() {
+        let mut receipt = ledger_receipt(true);
+        let tally = RoundTally::default();
+        receipt.open_stage("first", &tally);
+        tally.add(
+            round_body(
+                5,
+                20,
+                Some(r#","timings":{"prompt_ms":10.0,"predicted_ms":5.0}"#),
+            )
+            .as_bytes(),
+        );
+        // Opening the next stage is what closes the one before it.
+        receipt.open_stage("repair", &tally);
+        tally.add(round_body(80, 30, None).as_bytes());
+        receipt.close_stage(&tally);
+        receipt.engine_ms = tally.engine_ms();
+
+        let labels: Vec<String> = receipt
+            .stages
+            .iter()
+            .map(super::super::cost::StageCost::label)
+            .collect();
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert!(
+            labels[0].starts_with("first:") && labels[0].ends_with("/5/20"),
+            "{}",
+            labels[0]
+        );
+        assert!(
+            labels[1].starts_with("repair:") && labels[1].ends_with("/80/30"),
+            "{}",
+            labels[1]
+        );
+        let rendered = receipt.render();
+        assert!(
+            rendered.contains("selection=first_attempt stages=first:"),
+            "{rendered}"
+        );
+        assert!(rendered.contains(",repair:"), "{rendered}");
+        assert!(rendered.contains(" engine_ms=15 "), "{rendered}");
+        assert!(rendered.contains(" accepted=yes"), "{rendered}");
+    }
+
+    #[test]
+    fn unit__receipt__spend_counts_the_open_stage_at_its_running_total() {
+        use super::super::cost::{StageSpend, StageSpendLedger};
+        let mut receipt = ledger_receipt(true);
+        let tally = RoundTally::default();
+        receipt.open_stage("first", &tally);
+        tally.add(
+            round_body(
+                5,
+                20,
+                Some(r#","timings":{"prompt_ms":10.0,"predicted_ms":5.0}"#),
+            )
+            .as_bytes(),
+        );
+        receipt.open_stage("repair", &tally);
+        tally.add(
+            round_body(
+                80,
+                30,
+                Some(r#","timings":{"prompt_ms":8.0,"predicted_ms":6.0}"#),
+            )
+            .as_bytes(),
+        );
+
+        // The repair is still open when the record is filed: it is read at
+        // its running total, and the first attempt is not an optional stage.
+        let spend = receipt.spend(&tally);
+        assert_eq!(
+            spend.repair,
+            StageSpend {
+                runs: 1,
+                prompt_tokens: 80,
+                completion_tokens: 30,
+                engine_ms: 14,
+                wall_ms: spend.repair.wall_ms,
+            }
+        );
+        assert_eq!(spend.think, StageSpend::default());
+        assert_eq!(spend.parallel.runs, 0);
+
+        // Closing the stage files the same tokens and engine time; its wall
+        // time can only have grown since.
+        receipt.close_stage(&tally);
+        let closed = StageSpendLedger::from_stages(&receipt.stages).repair;
+        assert_eq!(closed.runs, spend.repair.runs);
+        assert_eq!(closed.prompt_tokens, spend.repair.prompt_tokens);
+        assert_eq!(closed.completion_tokens, spend.repair.completion_tokens);
+        assert_eq!(closed.engine_ms, spend.repair.engine_ms);
+        assert!(closed.wall_ms >= spend.repair.wall_ms);
+    }
+
+    #[test]
+    fn unit__receipt__a_stage_that_reported_nothing_is_charged_time_alone() {
+        let mut receipt = ledger_receipt(false);
+        let tally = RoundTally::default();
+        receipt.open_stage("first", &tally);
+        assert!(receipt.open.is_some());
+        receipt.close_stage(&tally);
+        assert!(receipt.open.is_none(), "closing clears the open stage");
+        // Closing again charges nothing twice.
+        receipt.close_stage(&tally);
+        assert_eq!(receipt.stages.len(), 1);
+
+        let first = &receipt.stages[0];
+        assert_eq!(first.name, "first");
+        assert_eq!(first.tokens, None);
+        assert!(first.ms < 1_000, "an instant stage costs no visible time");
+        let rendered = receipt.render();
+        assert!(rendered.contains(" stages=first:"), "{rendered}");
+        assert!(!rendered.contains(" engine_ms="), "{rendered}");
+        assert!(rendered.contains(" accepted=no"), "{rendered}");
+        // A stage opened before any usage was reported charges the usage
+        // that arrives during it in full.
+        receipt.open_stage("repair", &tally);
+        tally.add(round_body(12, 3, None).as_bytes());
+        receipt.close_stage(&tally);
+        assert_eq!(
+            receipt.stages[1].tokens,
+            Some(Tokens {
+                prompt: 12,
+                completion: 3
+            })
+        );
     }
 
     #[test]
     fn unit__rescued_by__counts_repairs_and_replacements_only() {
-        // The gain numerator (v3 §5): the repair was accepted, or a
-        // resample replaced the baseline.
+        // A rescue: the repair was accepted, or the sampling stage
+        // replaced the first answer.
         assert!(rescued_by(Stop::Repaired, true, Selection::Repair));
         assert!(rescued_by(Stop::Resampled, false, Selection::Sample(2)));
         assert!(rescued_by(Stop::Consensus, false, Selection::Consensus));
+        assert!(
+            rescued_by(Stop::Escalated, false, Selection::Escalated),
+            "a settled escalation rescued the request"
+        );
+        // The escalation's win is its own: it never credits the sampling
+        // or thinking shares.
+        assert!(!parallel_gained_by(Stop::Escalated, Selection::Escalated));
+        assert!(!think_gained_by(Selection::Escalated));
         // A first answer that stands, a split vote, a search answer, or
         // an outright failure is never a rescue.
         assert!(!rescued_by(Stop::FirstPass, false, Selection::FirstAttempt));
@@ -3557,19 +4610,182 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn unit__family_for__names_the_statistic_pairs() {
-        use super::CheckFamily;
-        assert_eq!(family_for(Mode::Auto, CheckFamily::Schema), "schema");
-        assert_eq!(family_for(Mode::Deep, CheckFamily::Schema), "schema");
-        assert_eq!(family_for(Mode::Auto, CheckFamily::Verifier), "verifier");
-        assert_eq!(family_for(Mode::Deep, CheckFamily::Verifier), "verifier");
-        // A schema check outranks the verifier when both apply.
+    fn unit__parallel_gained_by__credits_a_passing_resample_or_a_replacing_plurality_only() {
+        // The sampling stage's own payoff: a resample that passed the
+        // checks, or a plurality that replaced the first answer.
+        assert!(parallel_gained_by(Stop::Resampled, Selection::Sample(2)));
+        assert!(parallel_gained_by(Stop::Consensus, Selection::Consensus));
+        // A vote that agrees with the first answer, a split vote, or a run
+        // the thinking re-ask settled is none of the sampling stage's doing.
+        assert!(!parallel_gained_by(
+            Stop::Consensus,
+            Selection::FirstAttempt
+        ));
+        assert!(!parallel_gained_by(
+            Stop::NoConsensus,
+            Selection::FirstAttempt
+        ));
+        assert!(!parallel_gained_by(Stop::Consensus, Selection::Think));
+        assert!(!parallel_gained_by(Stop::Think, Selection::Think));
+    }
+
+    #[test]
+    fn unit__think_gained_by__credits_only_the_reask_that_settled_the_run() {
+        assert!(think_gained_by(Selection::Think));
+        for other in [
+            Selection::FirstAttempt,
+            Selection::Repair,
+            Selection::Sample(1),
+            Selection::Consensus,
+            Selection::Search,
+        ] {
+            assert!(
+                !think_gained_by(other),
+                "{other:?} is another stage's answer"
+            );
+        }
+    }
+
+    #[test]
+    fn unit__next_move__a_decided_escalation_finishes_the_ladder() {
+        let plan = consensus_plan(7, 4);
+        let mut spent = turn_resampled(true, true, 6);
+        spent.escalated = true;
+        // The decision is made - fired or skipped - so the ladder ends
+        // where it ended, instead of proposing the escalation again.
+        assert!(matches!(
+            next_move(&plan, &spent),
+            Move::Finish(Stop::NoCandidate)
+        ));
+        assert!(
+            matches!(
+                next_move(&plan, &turn_resampled(true, true, 6)),
+                Move::Escalate
+            ),
+            "the undecided spent turn proposes the escalation once"
+        );
+    }
+
+    #[test]
+    fn unit__next_move__a_refused_turn_runs_no_optional_stage_but_still_repairs() {
+        let plan = search_plan(7);
+        let mut failing = turn(true, true, 1, false);
+        failing.refused = true;
+        // The repair round only rewrites what was asked: it still runs.
+        assert_eq!(next_move(&plan, &failing), Move::Repair);
+        // Behind it every optional stage steps aside.
+        let mut repaired = turn(true, true, 2, true);
+        repaired.refused = true;
+        assert_eq!(next_move(&plan, &repaired), Move::Finish(Stop::NoCandidate));
+        // The thinking re-ask steps aside like the rest.
         assert_eq!(
-            family_for(Mode::Deep, CheckFamily::schema_when(true)),
+            next_move(&think_plan(7), &repaired),
+            Move::Finish(Stop::NoCandidate)
+        );
+        // A passing answer owed the vote; the refusal settles it as it is.
+        let mut owed = turn(false, false, 1, false);
+        owed.referee = true;
+        owed.refused = true;
+        assert_eq!(next_move(&plan, &owed), Move::Finish(Stop::FirstPass));
+    }
+
+    #[test]
+    fn unit__tighten_admission__keeps_the_verdict_that_restrained_the_request_most() {
+        let mut verdict = None;
+        tighten_admission(&mut verdict, (Admission::Green, None));
+        assert_eq!(verdict, Some((Admission::Green, None)));
+        tighten_admission(&mut verdict, (Admission::Amber, Some("ttft")));
+        assert_eq!(verdict, Some((Admission::Amber, Some("ttft"))));
+        // A later, kinder reading loosens nothing.
+        tighten_admission(&mut verdict, (Admission::Green, None));
+        assert_eq!(verdict, Some((Admission::Amber, Some("ttft"))));
+        tighten_admission(&mut verdict, (Admission::Red, Some("queue")));
+        assert_eq!(verdict, Some((Admission::Red, Some("queue"))));
+        // The first red reading names the refusal.
+        tighten_admission(&mut verdict, (Admission::Red, Some("host_pressure")));
+        assert_eq!(verdict, Some((Admission::Red, Some("queue"))));
+    }
+
+    #[test]
+    fn unit__stage_admitted__a_red_lane_refuses_the_stage_and_every_one_behind_it() {
+        let mut refused = false;
+        let mut receipt = ledger_receipt(true);
+        // A lane that reports nothing (a remote) is never refused.
+        assert!(stage_admitted(None, &mut refused, &mut receipt));
+        assert_eq!(receipt.admission, None);
+        // An amber lane is noted and the stage runs, one call at a time.
+        let amber = headroom::derive(0, 4, 1, None, "degraded");
+        assert!(stage_admitted(Some(amber), &mut refused, &mut receipt));
+        assert!(!refused);
+        assert_eq!(
+            receipt.admission,
+            Some((Admission::Amber, Some("host_degraded")))
+        );
+        // A red lane refuses the stage, and the refusal stays.
+        let red = headroom::derive(2, 4, 1, None, "normal");
+        assert!(!stage_admitted(Some(red), &mut refused, &mut receipt));
+        assert!(refused);
+        assert_eq!(receipt.admission, Some((Admission::Red, Some("queue"))));
+        assert!(stage_admitted(None, &mut refused, &mut receipt));
+        assert!(refused);
+        assert_eq!(receipt.admission, Some((Admission::Red, Some("queue"))));
+    }
+
+    #[test]
+    fn unit__family_of__names_the_statistic_pairs() {
+        use super::CheckFamily;
+        assert_eq!(
+            family_of(Mode::Auto, CheckFamily::Schema, true, true, true),
             "schema"
         );
-        assert_eq!(family_for(Mode::Deep, CheckFamily::None), "consensus");
-        assert_eq!(family_for(Mode::Auto, CheckFamily::None), "plain");
+        assert_eq!(
+            family_of(Mode::Deep, CheckFamily::Verifier, false, false, false),
+            "verifier"
+        );
+        assert_eq!(
+            family_of(Mode::Auto, CheckFamily::Code, false, false, false),
+            "code"
+        );
+        // A schema check outranks the verifier when both apply.
+        assert_eq!(
+            family_of(
+                Mode::Deep,
+                CheckFamily::schema_when(true),
+                false,
+                false,
+                false
+            ),
+            "schema"
+        );
+        // A deep vote without a trusted check stays one family: its
+        // economics are the vote's, whatever the request shape.
+        assert_eq!(
+            family_of(Mode::Deep, CheckFamily::None, true, true, true),
+            "consensus"
+        );
+        // The plain split, by the ladder's own boundaries.
+        assert_eq!(
+            family_of(Mode::Auto, CheckFamily::None, false, false, false),
+            "chat"
+        );
+        assert_eq!(
+            family_of(Mode::Auto, CheckFamily::None, true, false, false),
+            "reasoning"
+        );
+        assert_eq!(
+            family_of(Mode::Auto, CheckFamily::None, false, true, false),
+            "tools"
+        );
+        // An input that cannot fit outranks the tool and reasoning
+        // shapes: decompose is the rescue it runs.
+        assert_eq!(
+            family_of(Mode::Auto, CheckFamily::None, true, true, true),
+            "context"
+        );
+        assert_eq!(
+            family_of(Mode::Auto, CheckFamily::None, true, false, true),
+            "context"
+        );
     }
 
     #[test]
@@ -3649,12 +4865,15 @@ pub(crate) mod tests {
                 queue_depth: 0,
                 ttft: None,
                 host_pressure: "normal",
+                admission: Admission::Green,
                 parallel: 4,
                 reason: None,
+                measured: true,
             },
             learned: None,
             first_attempt: FirstAttempt::Pending,
             verifier_configured: false,
+            code_checker_armed: false,
             prm_calibrated: false,
         };
         let plan = router::plan(&ctx);

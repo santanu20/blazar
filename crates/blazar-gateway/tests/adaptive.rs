@@ -924,7 +924,7 @@ async fn e2e__auto_without_a_trusted_check_returns_the_first_answer_unchanged() 
     );
     assert!(outcome.receipt.contains("mode=auto"), "{}", outcome.receipt);
     assert!(
-        outcome.receipt.contains("checks=contract"),
+        outcome.receipt.contains("checks=contract,steps"),
         "{}",
         outcome.receipt
     );
@@ -964,7 +964,7 @@ async fn e2e__schema_violation_is_repaired_once_with_the_detail_quoted() {
         "mode=auto",
         "route=direct>repair",
         "route_reason=trusted_check",
-        "checks=schema,contract",
+        "checks=schema,contract,steps",
         "calls=2",
         "stage=repair",
         "selection=repair",
@@ -994,6 +994,75 @@ async fn e2e__schema_violation_is_repaired_once_with_the_detail_quoted() {
     );
     assert!((snapshot[0].stats.repairs - 1.0).abs() < 1e-9);
     assert!(snapshot[0].stats.repair_gained >= 0.99);
+}
+
+/// 3b. Code checker: the first answer fences Python that crashes, the
+/// repair round quotes the traceback tail, the second answer runs
+/// clean. Where the host has no python3 the check abstains and the
+/// first attempt stands - asserted, not skipped.
+#[tokio::test]
+async fn e2e__steps__a_looping_reasoning_answer_is_not_the_winner() {
+    // A schema-valid answer wrapped in reasoning that spins on one
+    // step: the answer-side checks pass, the chain does not, so the
+    // direct attempt and the repair both fail the steps check and the
+    // think round's clean answer is the one that ships.
+    let dir = tempfile::tempdir().unwrap();
+    let looped = dir.path().join("loop.json");
+    std::fs::write(
+        &looped,
+        r#"{"content": "{\"city\":\"Paris\"}",
+            "reasoning_content": "So I check the map legend first. So I check the map legend first. So I check the map legend first. Then I read the capital off the marked point."}"#,
+    )
+    .unwrap();
+    let clean = dir.path().join("clean.txt");
+    std::fs::write(&clean, "{\"city\":\"Paris\"}").unwrap();
+    let ts = start_env(
+        auto_config(),
+        &[
+            ("STUB_LOOP_ON", "loop-token"),
+            ("STUB_LOOP_FILE", looped.to_str().unwrap()),
+            ("STUB_THINK_PASS_FILE", clean.to_str().unwrap()),
+            ("STUB_EMPTY", "1"),
+        ],
+    )
+    .await;
+    let request = json!({
+        "model": "m1",
+        "stream": false,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "city",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string", "enum": ["Paris"]}},
+                    "required": ["city"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "messages": [{"role": "user", "content": "What is the capital of France? loop-token"}]
+    });
+    let outcome = chat(&ts.base, &request, &[("x-blazar-adaptive", "auto")]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK, "{}", outcome.body);
+    assert_eq!(outcome.content(), "{\"city\":\"Paris\"}");
+    for expected in [
+        "calls=3",
+        "route=direct>repair>think",
+        "checks=schema,contract,steps",
+        "stage=think",
+        "selection=think",
+        "stop=think",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
 }
 
 /// 3b. A computable arithmetic ask: the wrong number fails the
@@ -1039,7 +1108,7 @@ async fn e2e__wrong_arithmetic_answer_is_repaired_with_the_computed_value() {
         "mode=auto",
         "route=direct>repair",
         "route_reason=trusted_check",
-        "checks=contract,arithmetic",
+        "checks=contract,steps,arithmetic",
         "calls=2",
         "stage=repair",
         "selection=repair",
@@ -1048,6 +1117,74 @@ async fn e2e__wrong_arithmetic_answer_is_repaired_with_the_computed_value() {
         assert!(
             outcome.receipt.contains(expected),
             "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+}
+
+#[tokio::test]
+async fn e2e__code_checker__a_crashing_block_is_repaired_once_with_the_tail_quoted() {
+    let python3 = std::process::Command::new("python3")
+        .arg("-I")
+        .arg("-B")
+        .arg("-c")
+        .arg("pass")
+        .output()
+        .is_ok_and(|probe| probe.status.success());
+    let remote = spawn_scripted(vec![
+        Reply::completion("Here it is:\n```python\nraise ValueError('the units are wrong')\n```"),
+        Reply::completion("Fixed:\n```python\nprint(42)\n```"),
+    ]);
+    let mut cfg = auto_config();
+    cfg.code_checker = Some(blazar_core::CodeCheckerConfig::default());
+    let cfg = with_remote(cfg, "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(&ts.base, &plain_request("Write a Python one-liner."), &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    if python3 {
+        assert_eq!(remote.calls(), 2, "one attempt plus one targeted repair");
+        assert_eq!(outcome.content(), "Fixed:\n```python\nprint(42)\n```");
+        let repair_turn = last_user_message(&remote.request(1));
+        assert!(
+            repair_turn.contains("python block 1"),
+            "the repair request quotes the failing block: {repair_turn}"
+        );
+        assert!(
+            repair_turn.contains("the units are wrong"),
+            "the repair request quotes the traceback tail: {repair_turn}"
+        );
+        for expected in [
+            "mode=auto",
+            "route=direct>repair",
+            "route_reason=trusted_check",
+            "checks=contract,steps,code",
+            "calls=2",
+            "stage=repair",
+            "selection=repair",
+            "stop=repaired",
+        ] {
+            assert!(
+                outcome.receipt.contains(expected),
+                "receipt must contain {expected}: {}",
+                outcome.receipt
+            );
+        }
+        let snapshot = ts
+            .state
+            .adaptive_runtime
+            .snapshot()
+            .expect("statistics are readable");
+        let pair = snapshot
+            .iter()
+            .find(|pair| pair.model == "far:m1" && pair.task_family == "code")
+            .expect("the code-checker family records its own pair");
+        assert!((pair.stats.repairs - 1.0).abs() < 1e-9);
+    } else {
+        assert_eq!(remote.calls(), 1, "an abstained check never repairs");
+        assert!(
+            outcome.receipt.contains("route=direct"),
+            "no repair without a verdict: {}",
             outcome.receipt
         );
     }
@@ -1313,7 +1450,7 @@ async fn e2e__verifier_feedback_drives_the_repair() {
         "the repair turn quotes the verifier feedback: {repair_turn}"
     );
     for expected in [
-        "checks=contract,verifier",
+        "checks=contract,steps,verifier",
         "calls=2",
         "stage=repair",
         "selection=repair",
@@ -1804,6 +1941,195 @@ async fn e2e__usage_is_the_sum_over_every_call() {
     assert_eq!(outcome.body["usage"]["total_tokens"], json!(30));
 }
 
+/// A scripted completion with the usage and the llama-server `timings`
+/// the cost ledger reads.
+fn costed_reply(
+    content: &str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    prompt_ms: f64,
+    predicted_ms: f64,
+) -> Reply {
+    Reply::json(
+        "200 OK",
+        json!({
+            "id": "chatcmpl-scripted",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "m1",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "logprobs": null,
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens},
+            "timings": {"prompt_ms": prompt_ms, "predicted_ms": predicted_ms}
+        })
+        .to_string(),
+    )
+}
+
+/// A remote lane has no local slots, queue or first-token sample to
+/// read. Its receipt says the admission was not applicable instead of
+/// printing a green verdict that nothing measured.
+#[tokio::test]
+async fn e2e__a_remote_lane_reports_its_admission_as_not_applicable() {
+    let remote = spawn_scripted(vec![Reply::completion(r#"{"city": "Oslo"}"#)]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(&ts.base, &schema_request("Name one city."), &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert!(
+        outcome.receipt.contains(" admission=n/a "),
+        "{}",
+        outcome.receipt
+    );
+    assert!(
+        !outcome.receipt.contains("admission=green"),
+        "{}",
+        outcome.receipt
+    );
+}
+
+/// 11b. The receipt carries a cost ledger: every stage is charged its
+/// own wall time and the tokens its rounds reported, the engine time
+/// sums the rounds whose engine reported timings, and the run states
+/// whether the lane stands behind its answer. The pair's statistics
+/// total the same cost, so the cost per accepted answer can be read off
+/// the stats endpoint.
+#[tokio::test]
+async fn e2e__receipt_ledgers_each_stage_with_its_own_time_tokens_and_engine_time() {
+    // Each round reports its own usage. First attempt: 100/7 tokens,
+    // 12.4 + 3.2 = 15.6 ms of engine time. Repair: 30/2 tokens, 14 ms.
+    let remote = spawn_scripted(vec![
+        costed_reply("not json", 100, 7, 12.4, 3.2),
+        costed_reply(r#"{"city": "Oslo"}"#, 30, 2, 8.0, 6.0),
+    ]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(&ts.base, &schema_request("Name one city."), &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(remote.calls(), 2);
+    let receipt = &outcome.receipt;
+    for expected in [
+        "calls=2",
+        "route=direct>repair",
+        "stop=repaired",
+        "accepted=yes",
+    ] {
+        assert!(
+            receipt.contains(expected),
+            "{receipt} must contain {expected}"
+        );
+    }
+    let stages = receipt
+        .split_whitespace()
+        .find(|field| field.starts_with("stages="))
+        .unwrap_or_else(|| panic!("no stage ledger: {receipt}"));
+    let stages: Vec<&str> = stages.trim_start_matches("stages=").split(',').collect();
+    assert_eq!(stages.len(), 2, "{stages:?}");
+    assert!(
+        stages[0].starts_with("first:") && stages[0].ends_with("/100/7"),
+        "{}",
+        stages[0]
+    );
+    assert!(
+        stages[1].starts_with("repair:") && stages[1].ends_with("/30/2"),
+        "{receipt}"
+    );
+    // 16 ms (15.6 rounded) + 14 ms.
+    assert!(receipt.contains(" engine_ms=30 "), "{receipt}");
+    // The client-visible usage stays the returned answer's own.
+    assert_eq!(outcome.body["usage"]["prompt_tokens"], json!(130));
+    assert_eq!(outcome.body["usage"]["completion_tokens"], json!(9));
+
+    let pairs = stats_pairs(&ts.base).await;
+    let pair = pairs
+        .iter()
+        .find(|pair| pair["model"] == "far:m1" && pair["task_family"] == "schema")
+        .unwrap_or_else(|| panic!("no pair for far:m1/schema: {pairs:?}"));
+    for (key, expected) in [
+        ("requests", 1),
+        ("calls", 2),
+        ("accepted", 1),
+        ("prompt_tokens", 130),
+        ("completion_tokens", 9),
+        ("engine_ms", 30),
+    ] {
+        assert_eq!(pair[key], json!(expected), "{key} of {pair}");
+    }
+    // The repair round alone is priced apart, at its own tokens and
+    // engine time; the first attempt is every request's cost, not a stage.
+    let repair = &pair["stage_spend"]["repair"];
+    for (key, expected) in [
+        ("runs", 1),
+        ("prompt_tokens", 30),
+        ("completion_tokens", 2),
+        ("engine_ms", 14),
+    ] {
+        assert_eq!(repair[key], json!(expected), "{key} of {repair}");
+    }
+    assert!(
+        repair["wall_ms"].is_u64(),
+        "the repair's wall time is counted: {repair}"
+    );
+    assert_eq!(pair["stage_spend"]["think"]["runs"], json!(0));
+}
+
+/// 11c. A run the lane cannot stand behind is not an accepted answer,
+/// though its cost is still totalled: the receipt says so, and the
+/// pair's accepted count stays at zero while every round the ladder
+/// spent - the first attempt, the repair and the sampling burst - is
+/// counted exactly once.
+#[tokio::test]
+async fn e2e__a_run_that_never_passes_is_costed_but_not_accepted() {
+    let remote = spawn_scripted(vec![Reply::completion("not json")]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(&ts.base, &schema_request("Name one city."), &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    let rounds = remote.calls();
+    assert!(
+        rounds >= 2,
+        "the repair at least ran: {rounds} rounds, receipt {}",
+        outcome.receipt
+    );
+    let receipt = &outcome.receipt;
+    assert!(receipt.contains("accepted=no"), "{receipt}");
+    assert!(
+        receipt.contains(&format!(" calls={rounds} ")),
+        "the receipt counts every round: {receipt}"
+    );
+    // The scripted rounds report usage but no timings: tokens are
+    // totalled, engine time is absent rather than zero.
+    assert!(!receipt.contains("engine_ms="), "{receipt}");
+
+    let pairs = stats_pairs(&ts.base).await;
+    let pair = pairs
+        .iter()
+        .find(|pair| pair["model"] == "far:m1" && pair["task_family"] == "schema")
+        .unwrap_or_else(|| panic!("no pair for far:m1/schema: {pairs:?}"));
+    // Each scripted round reports 10 prompt / 5 completion tokens.
+    let rounds_u64 = u64::try_from(rounds).unwrap();
+    for (key, expected) in [
+        ("requests", json!(1)),
+        ("calls", json!(rounds_u64)),
+        ("accepted", json!(0)),
+        ("prompt_tokens", json!(10 * rounds_u64)),
+        ("completion_tokens", json!(5 * rounds_u64)),
+        ("engine_ms", json!(0)),
+    ] {
+        assert_eq!(pair[key], expected, "{key} of {pair}");
+    }
+}
+
 /// 12. Best-of-N keeps its own lane: the adaptive header and the
 /// best-of knob coexist, best-of refusing on the byte-faithful chat
 /// lane exactly as before (its working lanes are covered by the
@@ -2050,6 +2376,132 @@ fn assert_receipt_comment_after_done(outcome: &StreamOutcome, expected: &[&str])
     }
 }
 
+/// 14c. The optimistic tail-check lane, opted in: a streamed request
+/// under a trusted check alone keeps the lane's own stream instead of
+/// the buffered synthesized one. The role and reasoning frames are the
+/// caller's the moment they exist; the answer is held from its first
+/// content token and judged at the stream's end. Here the held answer
+/// violates the request's schema, so one buffered repair round
+/// replaces it in the tail and the receipt rides an SSE comment after
+/// [DONE] naming the checks that judged it.
+#[tokio::test]
+async fn e2e__optimistic_stream__a_failed_check_repairs_the_held_answer_in_the_tail() {
+    let remote = spawn_scripted(vec![
+        Reply::thinking_stream("reasoning it through", "Paris"),
+        Reply::completion("{\"city\":\"Paris\"}"),
+    ]);
+    let mut cfg = with_remote(auto_config(), "far", &remote.base);
+    cfg.adaptive.optimistic_stream = true;
+    let ts = start(cfg).await;
+    let mut request = schema_request("Name one city.");
+    request["stream"] = json!(true);
+    let outcome = chat_stream(
+        &ts.base,
+        &request,
+        &[
+            ("x-blazar-adaptive", "auto"),
+            (
+                "x-blazar-adaptive-budget",
+                "max_calls=4;max_parallel=3;deadline_ms=30000",
+            ),
+        ],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert!(
+        outcome.content_type.starts_with("text/event-stream"),
+        "content type: {}",
+        outcome.content_type
+    );
+    assert_eq!(
+        outcome.content(),
+        "{\"city\":\"Paris\"}",
+        "the repaired answer"
+    );
+    assert!(
+        outcome.raw.contains("reasoning it through"),
+        "the reasoning streams live under the optimistic lane: {}",
+        outcome.raw
+    );
+    assert!(
+        !outcome.raw.contains("\"content\":\"Paris\""),
+        "the failed held answer never reaches the caller: {}",
+        outcome.raw
+    );
+    assert!(
+        outcome.raw.contains("\"finish_reason\":\"stop\""),
+        "the caller sees the repaired terminal frame: {}",
+        outcome.raw
+    );
+    assert_receipt_comment_after_done(
+        &outcome,
+        &[
+            "mode=auto",
+            "route=direct>repair",
+            "checks=schema,contract,steps",
+            "calls=2",
+            "stage=repair",
+            "selection=repair",
+            "stop=repaired",
+        ],
+    );
+}
+
+/// 14d. The optimistic lane on a passing answer: the held bytes are
+/// released verbatim - same frames, same timing, no receipt comment,
+/// because nothing was repaired and no check failed.
+#[tokio::test]
+async fn e2e__optimistic_stream__a_passing_check_releases_the_held_bytes_verbatim() {
+    let remote = spawn_scripted(vec![Reply::thinking_stream(
+        "sure of this one",
+        "{\"city\":\"Paris\"}",
+    )]);
+    let mut cfg = with_remote(auto_config(), "far", &remote.base);
+    cfg.adaptive.optimistic_stream = true;
+    let ts = start(cfg).await;
+    let mut request = schema_request("Name one city.");
+    request["stream"] = json!(true);
+    let outcome = chat_stream(
+        &ts.base,
+        &request,
+        &[
+            ("x-blazar-adaptive", "auto"),
+            (
+                "x-blazar-adaptive-budget",
+                "max_calls=4;max_parallel=3;deadline_ms=30000",
+            ),
+        ],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(outcome.content(), "{\"city\":\"Paris\"}");
+    assert!(
+        outcome.raw.contains("sure of this one"),
+        "the reasoning streams live: {}",
+        outcome.raw
+    );
+    assert!(
+        outcome
+            .raw
+            .contains("\"content\":\"{\\\"city\\\":\\\"Paris\\\"}\""),
+        "the passing answer's own frames are released verbatim: {}",
+        outcome.raw
+    );
+    assert!(
+        !outcome.raw.contains("x-blazar-adaptive-result"),
+        "a passing optimistic stream carries no receipt: {}",
+        outcome.raw
+    );
+    assert_eq!(
+        outcome.events.last(),
+        Some(&"[DONE]".to_string()),
+        "the stream terminates: {:?}",
+        outcome.events
+    );
+}
+
 /// 14a. Streaming under `auto` with no trusted check on the remote lane:
 /// the first stream rambles - it opens the turn, thinks, and is cut off
 /// by the token limit without answering. The gateway forwards the
@@ -2113,9 +2565,11 @@ async fn e2e__streaming_auto_repairs_a_rambling_first_attempt_in_the_tail() {
             "mode=auto",
             "route=direct>repair",
             "route_reason=no_trusted_check,repair_after_contract_failure",
-            "checks=contract",
+            "checks=contract,steps",
             "calls=2",
             "selection=repair",
+            "stages=repair:",
+            "accepted=yes",
             "stop=repaired",
         ],
     );
@@ -2409,6 +2863,53 @@ async fn e2e__streaming_local_auto_direct_only_is_byte_identical_legacy() {
     assert_eq!(adaptive.receipt, String::new());
 }
 
+/// 19a. A Direct-only stream still files its cost: the usage frame the
+/// stub sends behind its finish reason (the caller asked for one) lands
+/// in the pair's token totals, though no stage ledger exists for a
+/// stream the lane itself framed.
+#[tokio::test]
+async fn e2e__streaming_direct_only_files_the_usage_frame_in_the_pair_totals() {
+    let ts = start(auto_config()).await;
+    let request = json!({
+        "model": "m1",
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "messages": [{"role": "user", "content": "a plain streamed answer"}],
+    });
+    let outcome = chat_stream(&ts.base, &request, &[("x-blazar-adaptive", "auto")]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(outcome.content(), "stub:m1:a plain streamed answer");
+
+    let pairs = stats_pairs(&ts.base).await;
+    let pair = pairs
+        .iter()
+        .find(|pair| pair["model"] == "m1" && pair["task_family"] == "chat")
+        .expect("the streamed request is filed under its pair");
+    assert_eq!(pair["requests"], json!(1), "{pair}");
+    assert_eq!(pair["calls"], json!(1), "{pair}");
+    assert_eq!(pair["accepted"], json!(1), "{pair}");
+    let prompt = pair["prompt_tokens"]
+        .as_u64()
+        .expect("prompt_tokens is a count");
+    let completion = pair["completion_tokens"]
+        .as_u64()
+        .expect("completion_tokens is a count");
+    assert!(
+        prompt > 0,
+        "the usage frame behind the finish reason is read: {pair}"
+    );
+    assert!(
+        completion > 0,
+        "the usage frame behind the finish reason is read: {pair}"
+    );
+    assert_eq!(
+        pair["engine_ms"],
+        json!(0),
+        "a stream reports no engine time"
+    );
+}
+
 /// 20. The stats endpoint: pairs and evaluator breakers as JSON, under
 /// the `/api` family's key policy (admin reads, a scoped inference key
 /// is refused, a missing key is a 401 from the shared middleware).
@@ -2561,7 +3062,7 @@ async fn e2e__one_model_under_two_spellings_feeds_one_learned_pair() {
     assert_eq!(pairs.len(), 1, "one model, one pair: {pairs:?}");
     assert_eq!(pairs[0]["model"], json!("m1"));
     assert_eq!(pairs[0]["requests"], json!(2));
-    assert_eq!(pairs[0]["task_family"], json!("plain"));
+    assert_eq!(pairs[0]["task_family"], json!("chat"));
 }
 
 /// The headers of a streaming `auto` request in the reasoning-cut tests.
@@ -2658,7 +3159,7 @@ async fn e2e__a_midstream_client_disconnect_is_recorded_and_does_not_wedge_the_g
     // through `spawn_blocking` and the runtime stays free to answer.
     let addr_string = addr.to_string();
     let vanished = tokio::task::spawn_blocking(move || {
-        let result = (|| {
+        (|| {
             let mut caller =
                 TcpStream::connect(addr_string).map_err(|e| format!("connect: {e}"))?;
             caller
@@ -2691,8 +3192,7 @@ async fn e2e__a_midstream_client_disconnect_is_recorded_and_does_not_wedge_the_g
                 .shutdown(Shutdown::Both)
                 .map_err(|e| format!("shutdown: {e}"))?;
             Ok(seen)
-        })();
-        result
+        })()
     });
     vanished
         .await
@@ -3057,8 +3557,8 @@ async fn e2e__ollama_streaming_without_adaptive_delivers_the_ramble_untouched() 
 
 /// 21. The pass-B skip: `headroom::snapshot` reads live state off a
 /// real `AppState` - an idle gateway has no resident instance, no queue
-/// and no TTFT sample; a warmed lane reports its free slots and a fresh
-/// TTFT.
+/// and no first-token sample; a buffered answer leaves none either, and
+/// a streamed one leaves the sample the admission verdict reads.
 #[tokio::test]
 async fn e2e__headroom_snapshot_reads_live_state_off_the_app_state() {
     let ts = start(config_with_keys()).await;
@@ -3071,12 +3571,12 @@ async fn e2e__headroom_snapshot_reads_live_state_off_the_app_state() {
     assert_eq!(idle.ttft, None, "no sample yet");
     assert_eq!(idle.request_load, 0);
 
-    // One warm (legacy-path) request: a TTFT sample lands and the
-    // lane's readings stay coherent. The instance idles to `Sleeping`
-    // once the response drained, and `slot_headroom` counts `Ready`
-    // replicas only (a sleeping one must be woken before it serves) -
-    // so the warm reading stays 0 while the TTFT the burst sizer reads
-    // is now live.
+    // A buffered warm request leaves no first-token sample: its first
+    // byte is its whole answer, which measures answer length, not
+    // responsiveness. The instance idles to `Sleeping` once the
+    // response drained, and `slot_headroom` counts `Ready` replicas
+    // only (a sleeping one must be woken before it serves), so the warm
+    // reading stays 0.
     let outcome = chat(
         &ts.base,
         &json!({
@@ -3087,8 +3587,27 @@ async fn e2e__headroom_snapshot_reads_live_state_off_the_app_state() {
         &[],
     )
     .await;
-    ts.state.sup.shutdown_all().await.unwrap();
     assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    let buffered = blazar_gateway::adaptive::router::headroom::snapshot(&ts.state, "m1");
+    assert_eq!(
+        buffered.ttft, None,
+        "a buffered answer measures no first token: {buffered:?}"
+    );
+
+    // A streamed request does: its first frame lands at the first-token
+    // latency the admission verdict reads.
+    let streamed = chat_stream(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "stream": true,
+            "messages": [{"role": "user", "content": "warm the lane"}],
+        }),
+        &[],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(streamed.status, reqwest::StatusCode::OK);
     let warm = blazar_gateway::adaptive::router::headroom::snapshot(&ts.state, "m1");
     assert_eq!(warm.queue_depth, 0);
     assert_eq!(
@@ -3097,7 +3616,9 @@ async fn e2e__headroom_snapshot_reads_live_state_off_the_app_state() {
     );
     assert_eq!(warm.parallel, 0);
     assert_eq!(warm.reason, Some("headroom"));
-    let ttft = warm.ttft.expect("the warm request left a TTFT sample");
+    let ttft = warm
+        .ttft
+        .expect("the streamed request left a first-token sample");
     assert!(
         ttft.within_target(),
         "the stub answers inside the target: {ttft:?}"
@@ -3107,12 +3628,201 @@ async fn e2e__headroom_snapshot_reads_live_state_off_the_app_state() {
     assert_eq!(warm.request_load, 0, "the request finished");
 }
 
-/// 22. Learned gating end to end (v3 §2): a deep-consensus pair whose
-/// vote never changes the answer measures zero gain; once the sample
-/// floor is past, the router strips the vote, the burst disappears and
-/// the receipt says the statistics did it.
+/// 21b. Admission at spend time, on a lane whose capacity is known. A
+/// schema request nothing can answer runs the resample burst; its width
+/// is the live free slots (the request's own seat excluded) up to the
+/// plan's ceiling, and the receipt names the verdict. A host under
+/// pressure refuses the burst outright; a degraded host, like a lane
+/// with one seat to spare, runs it one call at a time.
 #[tokio::test]
-async fn e2e__learned_gating_strips_the_vote_once_the_gain_measures_zero() {
+async fn e2e__admission_sizes_the_burst_to_the_live_lane_and_names_the_verdict() {
+    async fn resample(slots: u32, host: Option<u8>) -> Outcome {
+        let mut cfg = auto_config();
+        cfg.slots = slots;
+        let ts = start_env(cfg, &[("STUB_SCHEMA_VIOLATION", "1")]).await;
+        if let Some(level) = host {
+            ts.state.sup.pin_host_pressure(Some(level));
+        }
+        let request = json!({
+            "model": "m1",
+            "stream": false,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "city", "schema": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                }}
+            },
+            "messages": [{"role": "user", "content": "Name one city."}],
+        });
+        let outcome = chat(&ts.base, &request, &[]).await;
+        ts.state.sup.shutdown_all().await.unwrap();
+        outcome
+    }
+    fn admits(outcome: &Outcome, expected: &[&str]) {
+        assert_eq!(outcome.status, reqwest::StatusCode::OK, "{}", outcome.body);
+        for expected in expected {
+            assert!(
+                outcome.receipt.contains(expected),
+                "receipt must contain {expected}: {}",
+                outcome.receipt
+            );
+        }
+    }
+
+    // Four slots, the request's own among them: a three-wide burst.
+    admits(
+        &resample(4, None).await,
+        &[
+            "route=direct>repair>parallel",
+            "budget_source=headroom admission=green",
+            "parallel=3",
+            "calls=5",
+        ],
+    );
+    // Two slots leave one free: no burst fits beside the request.
+    admits(
+        &resample(2, None).await,
+        &[
+            "route=direct>repair>parallel",
+            "admission=amber:headroom",
+            "parallel=1",
+            "calls=3",
+        ],
+    );
+    // A pressed host refuses the burst: the repair still ran, nothing
+    // optional did.
+    let pressed = resample(4, Some(2)).await;
+    admits(
+        &pressed,
+        &[
+            "route=direct>repair ",
+            "admission=red:host_pressure",
+            "parallel=0",
+            "calls=2",
+        ],
+    );
+    assert!(
+        !pressed.receipt.contains("parallel>"),
+        "no optional stage ran: {}",
+        pressed.receipt
+    );
+    // A degraded host admits the resample one call at a time.
+    admits(
+        &resample(4, Some(1)).await,
+        &[
+            "route=direct>repair>parallel",
+            "admission=amber:host_degraded",
+            "parallel=1",
+            "calls=3",
+        ],
+    );
+}
+
+/// 21a. The ladder exhausted and still failing hands the ask to the
+/// warm sibling the operator named: one call, its own stage in the
+/// ledger, and the pair's own learned share carries the outcome. A
+/// sibling that is not warm is named in the receipt and the ladder
+/// stands as it ran.
+#[tokio::test]
+async fn e2e__escalation_hands_a_failed_ask_to_the_warm_sibling() {
+    let mut cfg = auto_config();
+    cfg.adaptive.escalate_to = Some("m2".into());
+    cfg.adaptive.repair = false;
+    cfg.adaptive.parallel = false;
+    let ts = start_env(cfg, &[("STUB_FAIL_UNLESS_MODEL", "m2")]).await;
+    ts.state.sup.ensure("m2").await.unwrap();
+    let request = json!({
+        "model": "m1",
+        "stream": false,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "city", "schema": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }}
+        },
+        "messages": [{"role": "user", "content": "{\"city\": \"Paris\"}"}],
+    });
+    let outcome = chat(&ts.base, &request, &[]).await;
+    let pairs = stats_pairs(&ts.base).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK, "{}", outcome.body);
+    assert!(
+        outcome.receipt.contains("route=direct>escalate"),
+        "receipt must show the escalation: {}",
+        outcome.receipt
+    );
+    for expected in [
+        "selection=escalated",
+        "stop=escalated",
+        "accepted=yes",
+        "calls=2",
+        "stage=escalate",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+    let pair = pairs
+        .iter()
+        .find(|pair| pair["model"] == "m1" && pair["task_family"] == "schema")
+        .expect("the escalated run is filed under its own pair");
+    assert_eq!(pair["escalate_runs"], json!(1), "{pair}");
+    assert_eq!(pair["escalate_gain"], json!(1.0), "{pair}");
+}
+
+#[tokio::test]
+async fn e2e__a_cold_sibling_is_named_and_the_ladder_stands() {
+    let mut cfg = auto_config();
+    cfg.adaptive.escalate_to = Some("m2".into());
+    cfg.adaptive.repair = false;
+    cfg.adaptive.parallel = false;
+    let ts = start_env(cfg, &[("STUB_FAIL_UNLESS_MODEL", "m2")]).await;
+    let request = json!({
+        "model": "m1",
+        "stream": false,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "city", "schema": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }}
+        },
+        "messages": [{"role": "user", "content": "Name one city."}],
+    });
+    let outcome = chat(&ts.base, &request, &[]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK, "{}", outcome.body);
+    assert!(
+        outcome.receipt.contains("escalate_target_cold"),
+        "receipt must name the cold sibling: {}",
+        outcome.receipt
+    );
+    assert!(
+        !outcome.receipt.contains("route=direct>escalate"),
+        "no escalation fired: {}",
+        outcome.receipt
+    );
+    assert!(outcome.receipt.contains("calls=1"), "{}", outcome.receipt);
+    assert!(
+        outcome.receipt.contains("accepted=no"),
+        "{}",
+        outcome.receipt
+    );
+}
+
+/// 22. Learned gating end to end (v3 §2): a pair whose every request
+/// passes on the first attempt never runs its vote, so the vote has no
+/// record of its own and stays in the ladder - however many requests
+/// the pair saw. Only what a stage itself did may cut it.
+#[tokio::test]
+async fn e2e__learned_gating_keeps_the_vote_of_a_pair_that_never_needs_it() {
     let ts = start(deep_config()).await;
     let request = json!({
         "model": "m1",
@@ -3120,10 +3830,9 @@ async fn e2e__learned_gating_strips_the_vote_once_the_gain_measures_zero() {
         "messages": [{"role": "user", "content": "settled answer"}],
     });
     // The stub's answer passes the contract check, so the rescue-only vote
-    // never runs - a rescue never happens, yet every finished request still
-    // records a sample for the pair. MIN_SAMPLES is 30, so the 31st request
-    // is the first one the gate may judge.
-    let floor = blazar_gateway::adaptive::router::learned::MIN_SAMPLES;
+    // never runs. MIN_SAMPLES is 30, so the 31st request is the first one
+    // the gate may judge.
+    let floor = usize::try_from(blazar_gateway::adaptive::router::learned::MIN_SAMPLES).unwrap();
     for _ in 0..floor {
         let outcome = chat(&ts.base, &request, &[]).await;
         assert_eq!(outcome.status, reqwest::StatusCode::OK);
@@ -3138,33 +3847,145 @@ async fn e2e__learned_gating_strips_the_vote_once_the_gain_measures_zero() {
         .adaptive_runtime
         .gate("m1", "consensus")
         .expect("the pair is measured by now");
-    assert_eq!(gate.samples, floor);
-    assert!(
-        gate.gain < 0.01,
-        "the vote never rescued anything: {gate:?}"
+    assert_eq!(usize::try_from(gate.samples).unwrap(), floor);
+    assert_eq!(
+        (gate.parallel.samples, gate.parallel.gain),
+        (0, 0.0),
+        "the vote never ran, so it has no record: {gate:?}"
     );
 
-    let gated = chat(&ts.base, &request, &[]).await;
+    let judged = chat(&ts.base, &request, &[]).await;
     ts.state.sup.shutdown_all().await.unwrap();
-    assert_eq!(gated.status, reqwest::StatusCode::OK);
+    assert_eq!(judged.status, reqwest::StatusCode::OK);
     for expected in [
         "route=direct",
-        "route_reason=no_trusted_check,deep_consensus,learned_no_gain",
-        "budget_source=learned",
-        "gain=yes",
+        "route_reason=no_trusted_check,deep_consensus",
         "calls=1",
         "stop=first_pass",
     ] {
         assert!(
-            gated.receipt.contains(expected),
-            "the gated receipt must contain {expected}: {}",
-            gated.receipt
+            judged.receipt.contains(expected),
+            "the receipt must contain {expected}: {}",
+            judged.receipt
         );
     }
     assert!(
-        !gated.receipt.contains("agreement="),
-        "no vote was taken: {}",
-        gated.receipt
+        !judged.receipt.contains("learned_no_gain")
+            && !judged.receipt.contains("budget_source=learned"),
+        "nothing was measured about the vote, so nothing was cut: {}",
+        judged.receipt
+    );
+}
+
+/// A vote that runs and never changes the answer is cut on its own
+/// record; every fourth request afterwards runs it again, so a pair whose
+/// work changed is measured again instead of being written off for good.
+#[tokio::test]
+async fn e2e__learned_gating_cuts_a_fruitless_vote_and_probes_every_fourth_request() {
+    // Every reply is the same cut-off answer: the first attempt fails the
+    // contract, the repair fails it the same way, and the vote's one
+    // sample agrees with the first attempt (2/2). The vote ran on every
+    // request and replaced nothing: three calls per request while it is in.
+    let remote = spawn_scripted(vec![Reply::cut_off("cut answer")]);
+    let cfg = with_remote(deep_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let budget = [(
+        "x-blazar-adaptive-budget",
+        "max_calls=4;max_parallel=3;deadline_ms=5000",
+    )];
+    // The vote must run past the Wilson bar before the pair is allowed
+    // to cut it: 73 zero-payoff runs put its 95 percent bound under the
+    // minimum gain.
+    let floor =
+        usize::try_from(blazar_gateway::adaptive::router::learned::WILSON_CUT_RUNS).unwrap();
+    let every = usize::try_from(blazar_gateway::adaptive::router::learned::EXPLORE_EVERY).unwrap();
+    for _ in 0..floor {
+        let outcome = chat(&ts.base, &plain_request("Pick a number."), &budget).await;
+        assert_eq!(outcome.status, reqwest::StatusCode::OK, "{}", outcome.body);
+        assert!(
+            outcome.receipt.contains("agreement=2/2") && outcome.receipt.contains("calls=3"),
+            "the vote runs and agrees with the first attempt: {}",
+            outcome.receipt
+        );
+    }
+    assert_eq!(
+        remote.calls(),
+        3 * floor,
+        "the first attempt, the repair and one vote sample per request"
+    );
+    let gate = ts
+        .state
+        .adaptive_runtime
+        .gate("far:m1", "consensus")
+        .expect("the pair is measured by now");
+    assert_eq!(usize::try_from(gate.samples).unwrap(), floor);
+    assert_eq!(
+        (gate.parallel.samples, gate.parallel.gain),
+        (u64::try_from(floor).unwrap(), 0.0),
+        "the vote ran on every request and paid off on none: {gate:?}"
+    );
+    let pair = stats_pairs(&ts.base)
+        .await
+        .into_iter()
+        .find(|pair| pair["model"] == "far:m1" && pair["task_family"] == "consensus")
+        .expect("the stats endpoint lists the pair");
+    for (key, value) in [
+        ("requests", json!(floor)),
+        ("parallel_runs", json!(floor)),
+        ("parallel_gain", json!(0.0)),
+        ("parallel_paid", json!(0)),
+    ] {
+        assert_eq!(
+            pair[key], value,
+            "the stats endpoint carries the stage's own record: {pair}"
+        );
+    }
+
+    let mut expected_calls = 3 * floor;
+    for seen in floor..floor + 2 * every {
+        let outcome = chat(&ts.base, &plain_request("Pick a number."), &budget).await;
+        assert_eq!(outcome.status, reqwest::StatusCode::OK, "{}", outcome.body);
+        if blazar_gateway::adaptive::router::learned::explores(u64::try_from(seen).unwrap()) {
+            for expected in ["agreement=2/2", "calls=3"] {
+                assert!(
+                    outcome.receipt.contains(expected),
+                    "the probe runs the vote again ({expected}): {}",
+                    outcome.receipt
+                );
+            }
+            assert!(
+                !outcome.receipt.contains("learned_no_gain"),
+                "a probe is not a cut request: {}",
+                outcome.receipt
+            );
+            expected_calls += 3;
+        } else {
+            for expected in [
+                "route=direct>repair",
+                "deep_consensus,learned_no_gain",
+                "budget_source=learned",
+                "gain=yes",
+                "calls=2",
+            ] {
+                assert!(
+                    outcome.receipt.contains(expected),
+                    "the cut receipt must contain {expected}: {}",
+                    outcome.receipt
+                );
+            }
+            assert!(
+                !outcome.receipt.contains("agreement="),
+                "no vote was taken: {}",
+                outcome.receipt
+            );
+            expected_calls += 2;
+        }
+    }
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(
+        remote.calls(),
+        expected_calls,
+        "a cut request spends no call on the vote; a probe spends the vote's three"
     );
 }
 
@@ -3302,7 +4123,7 @@ async fn e2e__mcp_adaptive_stamps_the_budget_receipt_and_legacy_does_not() {
         .expect("statistics are readable");
     assert_eq!(snapshot.len(), 1, "one (model, family) pair: {snapshot:?}");
     assert_eq!(snapshot[0].model, "m1");
-    assert_eq!(snapshot[0].task_family, "plain");
+    assert_eq!(snapshot[0].task_family, "tools");
     assert_eq!(snapshot[0].stats.requests, 1);
     assert!((snapshot[0].stats.first_pass - 1.0).abs() < 1e-12);
 
@@ -3883,7 +4704,7 @@ async fn e2e__ollama_upstream_500_error_path_carries_the_receipt_and_releases_th
     assert_eq!(second.content(), "stub:m1:plain follow-up");
 }
 
-/// 31b. Stream-fault fallback (OpenAI lane): a transient child 500 on
+/// 31b. Stream-fault fallback (the `OpenAI` lane): a transient child 500 on
 /// the FIRST attempt of an armed Direct-only stream re-enters the
 /// buffered controller ladder - the finished answer streams back as SSE
 /// with its receipt, instead of relaying the raw fault. A tightened
@@ -4243,7 +5064,7 @@ async fn e2e__anthropic_config_switch_drives_adaptive_budget_and_receipts() {
     assert!(
         snapshot
             .iter()
-            .any(|pair| pair.model == "m1" && pair.task_family == "plain"),
+            .any(|pair| pair.model == "m1" && pair.task_family == "chat"),
         "the anthropic request was recorded: {snapshot:?}"
     );
 }
@@ -4430,7 +5251,8 @@ async fn e2e__cancelled_burst_leaks_no_tasks_and_the_lane_serves_after() {
 /// usable verifier configured, `schema` and `verifier` pairs; without
 /// one, `schema`, `consensus` and `plain`.
 #[tokio::test]
-async fn e2e__stats_task_family_vocabulary_is_schema_verifier_consensus_plain() {
+#[allow(clippy::too_many_lines)]
+async fn e2e__stats_task_family_vocabulary_keys_on_request_shape() {
     // With a usable verifier: a plain request lands under `verifier`
     // (its only trusted check), a schema request under `schema`.
     let verifier = spawn_scripted(vec![Reply::json(
@@ -4483,8 +5305,14 @@ async fn e2e__stats_task_family_vocabulary_is_schema_verifier_consensus_plain() 
         "with a usable verifier: {families:?}"
     );
 
-    // Without a verifier: deep votes land under `consensus`, a
-    // header-driven auto request under `plain`, schema under `schema`.
+    // Without a verifier: deep votes land under `consensus`, an auto
+    // reasoning-shaped ask under `reasoning`, an auto plain chat under
+    // `chat`, a schema request under `schema`, and an ask with a
+    // computable answer under `arithmetic` (the merged tree treats a
+    // determinate sum as its own trusted check, ahead of the reasoning
+    // shape). A tools-carrying body stays on the legacy lane here (the
+    // router never admits caller tools); the mediated MCP loop files
+    // those under `tools`, pinned by the MCP stamp test.
     let ts = start(deep_config()).await;
     let deep = chat(
         &ts.base,
@@ -4502,6 +5330,26 @@ async fn e2e__stats_task_family_vocabulary_is_schema_verifier_consensus_plain() 
             "model": "m1",
             "stream": false,
             "messages": [{"role": "user", "content": "hello plain"}],
+        }),
+        &[("x-blazar-adaptive", "auto")],
+    )
+    .await;
+    let reasoning = chat(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "stream": false,
+            "messages": [{"role": "user", "content": "Why do rivers meander across plains?"}],
+        }),
+        &[("x-blazar-adaptive", "auto")],
+    )
+    .await;
+    let arithmetic = chat(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "stream": false,
+            "messages": [{"role": "user", "content": "What is 2 + 2?"}],
         }),
         &[("x-blazar-adaptive", "auto")],
     )
@@ -4527,13 +5375,17 @@ async fn e2e__stats_task_family_vocabulary_is_schema_verifier_consensus_plain() 
     ts.state.sup.shutdown_all().await.unwrap();
     assert_eq!(deep.status, reqwest::StatusCode::OK);
     assert_eq!(auto.status, reqwest::StatusCode::OK);
+    assert_eq!(reasoning.status, reqwest::StatusCode::OK);
+    assert_eq!(arithmetic.status, reqwest::StatusCode::OK);
     assert_eq!(schema.status, reqwest::StatusCode::OK);
     let families = stats_families(&ts.base).await;
     assert_eq!(
         families,
         vec![
+            "arithmetic".to_string(),
+            "chat".to_string(),
             "consensus".to_string(),
-            "plain".to_string(),
+            "reasoning".to_string(),
             "schema".to_string(),
         ],
         "without a verifier: {families:?}"
@@ -4727,8 +5579,8 @@ async fn e2e__oversized_remote_prompt_decomposes_into_extracts_and_a_reduce_call
 }
 
 /// A grounded map-reduce answer - one that quotes the material it was
-/// shown - returns from the verified stage without spending a single
-/// extra call: the recursion only exists for unverified answers.
+/// shown - returns from the recursing stage without spending a single
+/// extra call: the recursion only exists for unquoted answers.
 #[tokio::test]
 async fn e2e__grounded_decompose_answer_returns_without_recursion() {
     let remote = spawn_scripted(vec![
@@ -4780,17 +5632,17 @@ async fn e2e__grounded_decompose_answer_returns_without_recursion() {
 }
 
 /// The three-chunk material keeps the call arithmetic exact: six extracts
-/// and one reduce above, three extracts, one reduce and one unverified
-/// retry here. The budget leaves two calls, which the verified stage
+/// and one reduce above, three extracts, one reduce and one unquoted
+/// retry here. The budget leaves two calls, which the recursing stage
 /// spends on one analysis per half; agreeing halves settle the answer.
 #[tokio::test]
-async fn e2e__unverified_decompose_recurses_into_agreeing_halves() {
+async fn e2e__unquoted_decompose_recurses_into_agreeing_halves() {
     let remote = spawn_scripted(vec![
         Reply::completion("note one"),
         Reply::completion("note two"),
         Reply::completion("note three"),
-        // Reduce and its unverified retry: no evidence line, so the
-        // first answer stands unverified and the recursion fires.
+        // Reduce and its unquoted retry: no evidence line, so the
+        // first answer stands unquoted and the recursion fires.
         Reply::completion("110"),
         Reply::completion("110"),
         // One single-round analysis per half, agreeing on the answer.
@@ -4808,7 +5660,7 @@ async fn e2e__unverified_decompose_recurses_into_agreeing_halves() {
     cfg.adaptive.decompose_mode = blazar_core::DecomposeMode::MapReduce;
     let ts = start(cfg).await;
     // repeat(60) is about three chunks at this context size, so the plain
-    // stage spends five calls (three extracts, reduce, unverified retry)
+    // stage spends five calls (three extracts, reduce, unquoted retry)
     // and the budget header leaves exactly two for the halves.
     let prompt = format!(
         "{}\n\nWhat is the quota?",
@@ -4853,7 +5705,7 @@ async fn e2e__unverified_decompose_recurses_into_agreeing_halves() {
     }
 }
 
-/// Three distinct answers - the unverified first attempt and two halves
+/// Three distinct answers - the unquoted first attempt and two halves
 /// that disagree - go to one arbitration round, which re-derives and
 /// picks the candidate whose answer it repeats.
 #[tokio::test]
@@ -4862,7 +5714,7 @@ async fn e2e__disagreeing_halves_go_to_one_arbitration_round() {
         Reply::completion("note one"),
         Reply::completion("note two"),
         Reply::completion("note three"),
-        // The reduce and its unverified retry.
+        // The reduce and its unquoted retry.
         Reply::completion("110"),
         Reply::completion("110"),
         // The halves disagree...
@@ -4936,7 +5788,7 @@ async fn e2e__disagreeing_halves_go_to_one_arbitration_round() {
 }
 
 /// Without two calls left there is nothing to recurse with: the
-/// unverified first attempt stands, and the receipt carries exactly the
+/// unquoted first attempt stands, and the receipt carries exactly the
 /// plain stage's cost.
 #[tokio::test]
 async fn e2e__no_recursion_without_budget_for_two_halves() {
@@ -4944,7 +5796,7 @@ async fn e2e__no_recursion_without_budget_for_two_halves() {
         Reply::completion("note one"),
         Reply::completion("note two"),
         Reply::completion("note three"),
-        // The reduce and its unverified retry spend the whole budget.
+        // The reduce and its unquoted retry spend the whole budget.
         Reply::completion("110"),
         Reply::completion("110"),
     ]);
@@ -5117,7 +5969,10 @@ async fn e2e__auto_decompose_hands_an_input_map_reduce_cannot_cover_to_the_agent
 
 /// A prompt just past the fit ratio is one chunk, so a cold pair runs the
 /// fitted map-reduce; every fourth recorded request explores the other mode
-/// so the pair learns which decomposition actually answers.
+/// so the pair learns which decomposition actually answers. The task family
+/// keys on the request's shape, so the warm-ups are overflowing requests
+/// too - each one runs the fitted map-reduce and grounds in two calls - to
+/// file under the same `context` pair the explored request counts against.
 #[tokio::test]
 async fn e2e__auto_decompose_explores_the_other_mode_every_fourth_request() {
     let just_over = format!(
@@ -5168,20 +6023,18 @@ async fn e2e__auto_decompose_explores_the_other_mode_every_fourth_request() {
     );
 
     let remote = spawn_scripted(vec![
-        Reply::completion("fine"),
-        Reply::completion("fine"),
-        Reply::completion("fine"),
+        Reply::completion("note one"),
+        Reply::completion("Answer: reduce answer\nEvidence: note one"),
+        Reply::completion("note two"),
+        Reply::completion("Answer: reduce answer\nEvidence: note two"),
+        Reply::completion("note three"),
+        Reply::completion("Answer: reduce answer\nEvidence: note three"),
         tool_call_reply(),
         Reply::quoting_tool_result("final answer"),
     ]);
     let ts = start(pin(&remote.base)).await;
     for _ in 0..3 {
-        let warm = chat(
-            &ts.base,
-            &plain_request("What is the capital of France?"),
-            &headers,
-        )
-        .await;
+        let warm = chat(&ts.base, &overflow, &headers).await;
         assert_eq!(warm.status, reqwest::StatusCode::OK, "{}", warm.body);
     }
     let explored = chat(&ts.base, &overflow, &headers).await;
@@ -5191,8 +6044,8 @@ async fn e2e__auto_decompose_explores_the_other_mode_every_fourth_request() {
     assert_eq!(explored.content(), "final answer");
     assert_eq!(
         remote.calls(),
-        5,
-        "three warm-ups, a tool round and a plain answer: {}",
+        8,
+        "three fitted warm-ups, a tool round and a plain answer: {}",
         explored.receipt
     );
     assert!(

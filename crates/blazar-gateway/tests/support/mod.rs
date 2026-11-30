@@ -115,20 +115,13 @@ pub fn start_env<'a>(
     Box::pin(start_env_inner(config, stub_env))
 }
 
-async fn start_env_inner(config: Config, stub_env: &[(&str, &str)]) -> TestServer {
-    let tmp = tempfile::tempdir().unwrap();
-    let dirs = BlazarDirs {
-        config_dir: tmp.path().join("c"),
-        data_dir: tmp.path().join("d"),
-    };
-    dirs.ensure().unwrap();
-    let gguf = dirs.models_dir().join("m1-q4_k_m.gguf");
-    write_gguf(&gguf);
-    let store = blazar_core::Store::open(&dirs).unwrap();
+/// One stub-shaped model row. `m1` is the resident lane; `m2` shares
+/// its blob so an escalation e2e can warm a sibling on the same engine.
+fn upsert_stub_model(store: &blazar_core::Store, gguf: &std::path::Path, name: &str, repo: &str) {
     store
         .upsert_model(&blazar_core::ModelRow {
-            name: "m1".into(),
-            repo: "o/m1".into(),
+            name: name.into(),
+            repo: repo.into(),
             quant: "Q4_K_M".into(),
             path: gguf.display().to_string(),
             bytes: 500_000_000,
@@ -141,10 +134,25 @@ async fn start_env_inner(config: Config, stub_env: &[(&str, &str)]) -> TestServe
             ctx_train: Some(40_960),
             pulled_at: 1,
             last_used_at: 1,
-
             license: None,
         })
         .unwrap();
+}
+
+async fn start_env_inner(config: Config, stub_env: &[(&str, &str)]) -> TestServer {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = BlazarDirs {
+        config_dir: tmp.path().join("c"),
+        data_dir: tmp.path().join("d"),
+    };
+    dirs.ensure().unwrap();
+    let gguf = dirs.models_dir().join("m1-q4_k_m.gguf");
+    write_gguf(&gguf);
+    let store = blazar_core::Store::open(&dirs).unwrap();
+    upsert_stub_model(&store, &gguf, "m1", "o/m1");
+    // A second model on the same blob: the escalation e2e warms this
+    // lane as the sibling the first model hands a failed ask to.
+    upsert_stub_model(&store, &gguf, "m2", "o/m2");
     // Production always has an active engine row (engine-manager); the
     // #20 identity manifest build reads it.
     store
@@ -183,6 +191,9 @@ async fn start_env_inner(config: Config, stub_env: &[(&str, &str)]) -> TestServe
         Arc::new(engine),
     );
     s.reaper_interval = Duration::from_hours(1);
+    // The host label otherwise follows the build box's free memory; a
+    // pinned `normal` keeps every admission verdict hermetic.
+    s.pin_host_pressure(Some(0));
     let sup = Arc::new(s);
     let reaper = sup.spawn_reaper();
     let state = Arc::new(AppState::new(

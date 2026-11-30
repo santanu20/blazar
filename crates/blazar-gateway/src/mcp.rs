@@ -1296,6 +1296,7 @@ pub(crate) async fn chat_via_mcp(
     framing: Option<AdaptiveFraming>,
 ) -> Result<reqwest::Response, Response> {
     let budget = std::time::Duration::from_secs(state.mcp.max_request_secs());
+    crate::adaptive::note_engine_identity(state, engine);
     match tokio::time::timeout(
         budget,
         chat_via_mcp_inner(state, engine, openai_body, sel, key, framing),
@@ -1438,6 +1439,17 @@ async fn chat_via_mcp_inner(
         None
     };
 
+    // The mediated loop's schema prefill fallback: a lane whose decoder
+    // ignores `response_format` (the kind gate) gets the schema's
+    // opening token as a trailing assistant turn on every round, and
+    // the answer side rejoins it only when the join repairs the parse.
+    // Lanes with request-side grammar, and a loop without a schema
+    // demand, never see a seed.
+    let schema_prefill = openai_body
+        .get("response_format")
+        .and_then(crate::adaptive::checks::SchemaRequest::from_response_format)
+        .filter(|_| !crate::adaptive::capabilities::kind_constrains_decoding(engine.kind))
+        .and_then(crate::adaptive::checks::schema_seed);
     let url = format!(
         "{}/v1/chat/completions",
         crate::proxy::child_base(&engine.endpoint)
@@ -1451,7 +1463,16 @@ async fn chat_via_mcp_inner(
     let mut tool_calls_total = 0usize;
     let mut verification_retries = 0usize;
     let mut schema_verified = None;
+    // Every round the loop sends is counted, so the pair's cost totals
+    // cover the mediated lane like the controller's ladder.
+    let tally = crate::adaptive::cost::RoundTally::default();
     loop {
+        if let Some(seed) = schema_prefill.as_deref() {
+            // Idempotent per round: the retain-strip drops the previous
+            // round's seed, tool results and repair turns keep their
+            // order, and the fresh seed rides last at generation time.
+            crate::adaptive::checks::apply_schema_prefill(openai_body, seed);
+        }
         let bytes = serde_json::to_vec(openai_body).unwrap_or_default();
         let send = crate::proxy::child_auth(
             client
@@ -1471,10 +1492,11 @@ async fn chat_via_mcp_inner(
         };
         let status = resp.status();
         let headers = resp.headers().clone();
-        let body_bytes = resp
+        let mut body_bytes = resp
             .bytes()
             .await
             .map_err(|e| teaching_error(StatusCode::BAD_GATEWAY, &format!("engine body: {e}")))?;
+        tally.add(&body_bytes);
         if !status.is_success() {
             crate::metadata_card::persist_from_response(
                 state,
@@ -1494,6 +1516,8 @@ async fn chat_via_mcp_inner(
                     rounds,
                     verification_retries,
                     schema_verified,
+                    &tally,
+                    false,
                 );
             }
             return Ok(rebuild(
@@ -1511,7 +1535,13 @@ async fn chat_via_mcp_inner(
                 },
             ));
         }
-        let parsed: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+        let mut parsed: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+        if let Some(seed) = schema_prefill.as_deref()
+            && crate::adaptive::checks::rejoin_schema_prefill(&mut parsed, seed)
+            && let Ok(mended) = serde_json::to_vec(&parsed)
+        {
+            body_bytes = axum::body::Bytes::from(mended);
+        }
         let calls = parsed
             .pointer("/choices/0/message/tool_calls")
             .and_then(Value::as_array)
@@ -1593,6 +1623,8 @@ async fn chat_via_mcp_inner(
                     rounds,
                     verification_retries,
                     schema_verified,
+                    &tally,
+                    true,
                 );
             }
             return Ok(rebuild(
@@ -1637,6 +1669,8 @@ async fn chat_via_mcp_inner(
                     rounds,
                     verification_retries,
                     schema_verified,
+                    &tally,
+                    false,
                 );
             }
             return Err(teaching_error(StatusCode::BAD_GATEWAY, &hint));
@@ -1765,6 +1799,7 @@ async fn chat_via_mcp_inner(
 /// `model` is the resolved pair identity (the engine's name), never the
 /// request's spelling. The family keys on the loop's own trusted check
 /// - the schema it verifies - never on the outcome.
+#[allow(clippy::too_many_arguments)] // one outcome assembly, like the controller's own; a struct would only relocate it
 fn record_adaptive_outcome(
     state: &Arc<AppState>,
     model: &str,
@@ -1773,6 +1808,8 @@ fn record_adaptive_outcome(
     rounds: usize,
     repairs: usize,
     schema_verified: Option<bool>,
+    tally: &crate::adaptive::cost::RoundTally,
+    answered: bool,
 ) {
     let schema_requested = openai_body
         .pointer("/response_format/json_schema/schema")
@@ -1782,11 +1819,18 @@ fn record_adaptive_outcome(
     let calls = u32::try_from(rounds + repairs + 1).unwrap_or(u32::MAX);
     let first_pass = repairs == 0 && schema_verified != Some(false);
     let rescued = repairs > 0 && schema_verified == Some(true);
+    let cost = crate::adaptive::cost::RunCost::of(tally, answered && (first_pass || rescued));
     state.adaptive_runtime.record(
         crate::adaptive::stats::StatsKey {
             model: model.to_string(),
-            task_family: crate::adaptive::controller::family_for(framing.mode, check_family)
-                .to_string(),
+            task_family: crate::adaptive::controller::family_for(
+                state,
+                model,
+                framing.mode,
+                check_family,
+                &crate::adaptive::router::features::inspect(openai_body),
+            )
+            .to_string(),
         },
         crate::adaptive::stats::RequestOutcome {
             first_pass,
@@ -1795,7 +1839,11 @@ fn record_adaptive_outcome(
             samples: 0,
             agreement: None,
             rescued,
+            parallel_gained: false,
             think_used: false,
+            escalate_used: false,
+            escalate_gained: false,
+            think_gained: false,
             decompose_used: false,
             decompose_agent: false,
             decompose_gained: false,
@@ -1805,6 +1853,12 @@ fn record_adaptive_outcome(
             reasoning_cut_gained: false,
             search_used: false,
             search_gained: false,
+            accepted: cost.accepted,
+            prompt_tokens: cost.tokens.prompt,
+            completion_tokens: cost.tokens.completion,
+            engine_ms: cost.engine_ms,
+            // Tool rounds are the caller's loop, not an adaptive stage.
+            stage_spend: crate::adaptive::cost::StageSpendLedger::default(),
         },
     );
 }

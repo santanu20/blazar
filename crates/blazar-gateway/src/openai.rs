@@ -998,14 +998,27 @@ pub async fn openai_proxy(
                 .get("stream")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
-            if wants_stream
-                && !crate::adaptive::controller::streaming_enters_controller(
+            // The optimistic tail-check lane applies here exactly as on
+            // the local lane: the byte-faithful forward stays, the
+            // answer is held from its first content token, and the
+            // tail watcher runs the trusted checks on it.
+            let optimistic = wants_stream
+                && crate::adaptive::controller::optimistic_stream_applies(
                     &state,
                     mode,
                     &model,
                     request,
                     budget_ceilings,
-                )
+                );
+            if wants_stream
+                && (optimistic
+                    || !crate::adaptive::controller::streaming_enters_controller(
+                        &state,
+                        mode,
+                        &model,
+                        request,
+                        budget_ceilings,
+                    ))
             {
                 // F1: arm the tail watcher before the forward moves the
                 // body, then wrap the upstream stream with it.
@@ -1019,6 +1032,13 @@ pub async fn openai_proxy(
                     budget_ceilings,
                 );
                 let can_repair = state.cfg().adaptive.repair && plan.budget.max_calls >= 2;
+                let family = crate::adaptive::controller::family_for(
+                    &state,
+                    &model,
+                    mode,
+                    crate::adaptive::controller::CheckFamily::None,
+                    &crate::adaptive::router::features::inspect(request),
+                );
                 let arm = crate::adaptive::stream_recover::RecoverArm {
                     state: state.clone(),
                     lane: crate::adaptive::stream_recover::Lane::Remote {
@@ -1035,15 +1055,23 @@ pub async fn openai_proxy(
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false),
                     plan,
+                    family,
                     // chat_template_kwargs is not an OpenAI field: a remote
                     // retry is a plain re-ask.
                     toggles: &[],
                     // A remote engine takes no reasoning control: a cut
                     // can only be answered by a repair round.
                     reasoning: crate::adaptive::stream_recover::RecoverArm::reasoning_budget(
-                        &state, mode, &model, can_repair, false,
+                        &state, &model, family, can_repair, false,
                     ),
                     control: None,
+                    optimistic: if optimistic {
+                        crate::adaptive::stream_recover::RecoverArm::optimistic_checks(
+                            &state, request,
+                        )
+                    } else {
+                        None
+                    },
                 };
                 let forwarded = crate::remotes::forward_with_health(
                     &state,
@@ -1480,13 +1508,7 @@ pub async fn openai_proxy(
     // ladder, which re-renders the finished answer as the SSE stream
     // the caller asked for; the receipt records the rescue. Unarmed
     // (legacy) requests capture nothing and relay the fault verbatim.
-    let mut stream_fault_fallback: Option<(
-        crate::adaptive::Mode,
-        serde_json::Value,
-        bool,
-        Option<Extension<crate::keys::KeyCtx>>,
-        Option<crate::adaptive::budget::BudgetCeilings>,
-    )> = None;
+    let mut stream_fault_fallback: Option<StreamFaultFallback> = None;
     if uri.path().ends_with("/chat/completions")
         && let Some(v) = parsed_body.as_mut()
     {
@@ -1503,15 +1525,31 @@ pub async fn openai_proxy(
         // same timing, no receipt, byte-identical - except that the
         // tail watcher below repairs an objective non-answer.
         let wants_stream = v["stream"].as_bool().unwrap_or(false);
-        let adaptive_enters = adaptive_mode.is_some_and(|mode| {
-            !wants_stream
-                || crate::adaptive::controller::streaming_enters_controller(
+        // v3 §3, the opt-in optimistic lane: a streamed request under a
+        // trusted check alone may keep the legacy stream - role and
+        // reasoning frames live, the answer's first content token
+        // held - and let the tail watcher judge and repair it, instead
+        // of answering buffered and synthesizing the whole stream.
+        let optimistic = adaptive_mode.is_some_and(|mode| {
+            wants_stream
+                && crate::adaptive::controller::optimistic_stream_applies(
                     &state,
                     mode,
                     &model_name,
                     v,
                     budget_ceilings,
                 )
+        });
+        let adaptive_enters = adaptive_mode.is_some_and(|mode| {
+            !wants_stream
+                || (!optimistic
+                    && crate::adaptive::controller::streaming_enters_controller(
+                        &state,
+                        mode,
+                        &model_name,
+                        v,
+                        budget_ceilings,
+                    ))
         });
         if let (true, false, None, None, Some(mode)) = (
             wants_stream,
@@ -1525,7 +1563,7 @@ pub async fn openai_proxy(
             // the request for one repair round and the plan's budget
             // to bound it. Recipe lanes are a pinned legacy dialect
             // and stay out of scope.
-            let (arm, armed) = crate::adaptive::stream_recover::RecoverArm::local_stream(
+            let (mut arm, armed) = crate::adaptive::stream_recover::RecoverArm::local_stream(
                 &state,
                 &engine,
                 v,
@@ -1535,6 +1573,10 @@ pub async fn openai_proxy(
                 key_ext.as_deref(),
                 budget_ceilings,
             );
+            if optimistic && let Some(arm) = &mut arm {
+                arm.optimistic =
+                    crate::adaptive::stream_recover::RecoverArm::optimistic_checks(&state, v);
+            }
             stream_recover_arm = arm;
             reasoning_armed = armed;
             // The same ask as a buffered copy with its stream flag
@@ -3363,6 +3405,18 @@ pub async fn healthz() -> impl IntoResponse {
 /// Type alias to satisfy the router signature expectations.
 pub type BodyBytes = Bytes;
 pub type StreamBody = Body;
+
+/// What a stream's live first attempt leaves for the buffered ladder when the
+/// child answers it with a 500: the adaptive mode, the same ask with its
+/// stream flag dropped, whether the caller wants usage frames, the caller's
+/// key, and the ceilings the budget header set.
+type StreamFaultFallback = (
+    crate::adaptive::Mode,
+    serde_json::Value,
+    bool,
+    Option<Extension<crate::keys::KeyCtx>>,
+    Option<crate::adaptive::budget::BudgetCeilings>,
+);
 
 #[cfg(test)]
 #[allow(non_snake_case)]

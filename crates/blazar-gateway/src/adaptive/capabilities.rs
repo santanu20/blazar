@@ -59,6 +59,37 @@ fn local(state: &Arc<AppState>, model: &str) -> ModelCapabilities {
     }
 }
 
+/// Whether a lane's decoder hard-constrains a structured-output
+/// request: the grammar arrives with the request and the engine's
+/// sampler enforces it token by token (llama.cpp grammars, sglang
+/// xgrammar, vllm guided decoding - the capability matrix's
+/// `structured_output` rows). Lanes without that surface (mlx and
+/// mistralrs decorate their JSON - the fence normalizer's own live
+/// note - and `LiteRT-LM` speaks the field without the decoder behind it)
+/// take the schema prefill fallback instead. Audio and diffusion lanes
+/// never serve a schema request, so their value here is never read.
+#[must_use]
+pub(crate) fn kind_constrains_decoding(kind: blazar_core::engine_kind::EngineKind) -> bool {
+    use blazar_core::engine_kind::EngineKind;
+    matches!(
+        kind,
+        EngineKind::LlamaCpp | EngineKind::Sglang | EngineKind::Vllm
+    )
+}
+
+/// Whether the lane that would serve this model hard-constrains
+/// structured output. Remotes answer true - their native
+/// `response_format` handling is the constraint, and seeding an
+/// assistant turn into a provider's strict conversation shape is not
+/// ours to do. A lane that cannot be resolved reads true too: an
+/// unknown lane gets no prefill, never a guess.
+pub(crate) fn lane_constrains_decoding(state: &Arc<AppState>, model: &str) -> bool {
+    if crate::remotes::split_remote(model, &state.cfg()).is_some() {
+        return true;
+    }
+    crate::proxy::routed_kind_for(state, model).is_none_or(kind_constrains_decoding)
+}
+
 /// Remotes: no template, no slots, no probe to read. The thinking
 /// re-ask stays a local-lane stage (v3 §1), so the router never draws
 /// it here. Tool calling is unknown rather than provably absent: the
@@ -127,6 +158,27 @@ mod tests {
         assert_eq!(remote(&pinned, "far:m1").usable_context_tokens, Some(2048));
         // A pin on a different name never leaks onto this model.
         assert_eq!(remote(&pinned, "far:other").usable_context_tokens, None);
+    }
+
+    #[test]
+    fn unit__kind_constrains_decoding__the_grammar_lanes_say_yes() {
+        use blazar_core::engine_kind::EngineKind;
+        for constrained in [EngineKind::LlamaCpp, EngineKind::Sglang, EngineKind::Vllm] {
+            assert!(
+                kind_constrains_decoding(constrained),
+                "{constrained:?} constrains its decoder"
+            );
+        }
+        for unconstrained in [
+            EngineKind::MistralRs,
+            EngineKind::Mlx,
+            EngineKind::OpenAiHost,
+        ] {
+            assert!(
+                !kind_constrains_decoding(unconstrained),
+                "{unconstrained:?} needs the prefill fallback"
+            );
+        }
     }
 
     #[test]

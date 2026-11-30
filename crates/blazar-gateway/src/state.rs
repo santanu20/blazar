@@ -295,13 +295,25 @@ pub struct AppState {
     pub service_ewma_local: std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, (f64, std::time::Instant)>>,
     >,
-    /// Local-lane time-to-first-token EWMA per model (milliseconds),
-    /// stamped by the usage tap at the first observed stream byte and
-    /// consumed by pool scoring: local members multiply their queue
-    /// waves by this measured TTFT instead of the declared default.
-    /// Same tuple shape as `service_ewma_local` so staleness decay
-    /// applies uniformly.
+    /// Local-lane time-to-first-byte EWMA per model (milliseconds):
+    /// request entry to the first body chunk the client receives,
+    /// stamped for every response. On a token stream that is the
+    /// user-felt time to first token; on a buffered response the first
+    /// chunk is the whole answer, so the sample carries the answer's
+    /// length as much as the lane's responsiveness. Consumed by pool
+    /// scoring: local members multiply their queue waves by this
+    /// measured value instead of the declared default. Same tuple shape
+    /// as `service_ewma_local` so staleness decay applies uniformly.
     pub ttft_ewma_local: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, (f64, std::time::Instant)>>,
+    >,
+    /// Time to the first token of a streamed response, per model
+    /// (milliseconds), stamped only for line-framed streams. A buffered
+    /// response's first byte is its whole body, so that time measures
+    /// answer length rather than responsiveness; adaptive admission reads
+    /// this map so its TTFT band means what it says. Same tuple shape as
+    /// `ttft_ewma_local`.
+    pub ttft_first_token_local: std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, (f64, std::time::Instant)>>,
     >,
     /// Per-prefix cache affinity for adaptive pools: conversation
@@ -666,6 +678,13 @@ impl AppState {
         let requests = std::sync::Arc::new(crate::requests::RequestRuntime::new());
         // Usage meter opens its own WAL connection before `dirs` moves.
         let usage = std::sync::Arc::new(crate::usage::UsageMeter::new(&dirs));
+        // The code checker arms before the first request: the runtime
+        // reads it per buffered sample, so no request-path plumbing
+        // carries it.
+        let mut adaptive_runtime = Arc::new(crate::adaptive::runtime::AdaptiveRuntime::new());
+        if let Some(runner) = Arc::get_mut(&mut adaptive_runtime) {
+            runner.configure_code_checker(config.code_checker.as_ref());
+        }
         Self {
             dirs,
             sup,
@@ -701,6 +720,7 @@ impl AppState {
             pools_sticky: std::sync::Arc::default(),
             service_ewma_local: std::sync::Arc::default(),
             ttft_ewma_local: std::sync::Arc::default(),
+            ttft_first_token_local: std::sync::Arc::default(),
             pools_affinity: std::sync::Arc::default(),
             pools_ops: std::sync::Arc::default(),
             pools_affinity_hits: std::sync::Arc::default(),
@@ -720,7 +740,7 @@ impl AppState {
             mcp,
             usage,
             admission: Arc::new(AdmissionAccuracy::default()),
-            adaptive_runtime: Arc::new(crate::adaptive::runtime::AdaptiveRuntime::new()),
+            adaptive_runtime,
             singleflight: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),

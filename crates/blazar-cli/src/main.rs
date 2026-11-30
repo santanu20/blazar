@@ -23416,7 +23416,7 @@ fn tune_child_headroom_mib(
         blazar_core::ModelMeta::Gguf(gguf) => {
             blazar_core::profile::resident_overhead_bytes(gguf, ctx)
         }
-        _ => None,
+        blazar_core::ModelMeta::Hf(_) => None,
     };
     headroom_from_overhead(derived, lane_headroom_mib)
 }
@@ -28896,37 +28896,69 @@ async fn fit(target: &str, json: bool) -> Result<()> {
     let models_path = dirs().models_dir();
     let disk_free = storage::disk_free_bytes(&models_path);
     if json {
-        // One object per row (JSONL contract). vram_bytes and repo ride on
-        // every row like doctor's group field - `fits_vram` is meaningless
-        // without the machine context that produced it. Disk context rides
-        // the same way: a row that fits VRAM can still fail the pull gate.
-        for r in &rows {
-            let mut v = serde_json::to_value(r).map_err(|e| anyhow!("serialize fit row: {e}"))?;
-            v["repo"] = serde_json::json!(parsed.repo);
-            v["vram_bytes"] = serde_json::json!(vram_bytes);
-            v["disk_free_bytes"] = serde_json::json!(disk_free);
-            v["disk_fits"] = serde_json::json!(storage::disk_verdict(
-                r.bytes + storage::REQUIRED_SLACK_BYTES,
-                disk_free,
-            ));
-            let measured = pulled.as_ref().is_some_and(|row| {
-                std::path::Path::new(&r.file)
-                    .file_name()
-                    .and_then(|f| f.to_str())
-                    == Some(pulled_file_name(row))
-            });
-            v["evidence"] = serde_json::json!(if measured { "measured" } else { "predicted" });
-            println!("{v}");
-        }
-        return Ok(());
+        return print_fit_json(&rows, &parsed.repo, vram_bytes, disk_free, pulled.as_ref());
     }
+    print_fit_table(
+        &rows,
+        &parsed.repo,
+        vram_bytes,
+        disk_free,
+        &models_path,
+        pulled.as_ref(),
+        hub_unreachable.as_deref(),
+    );
+    Ok(())
+}
 
+/// One object per row (JSONL contract). `vram_bytes` and `repo` ride on
+/// every row like doctor's group field - `fits_vram` is meaningless
+/// without the machine context that produced it. Disk context rides
+/// the same way: a row that fits VRAM can still fail the pull gate.
+fn print_fit_json(
+    rows: &[blazar_runtime::hf::FitRow],
+    repo: &str,
+    vram_bytes: u64,
+    disk_free: Option<u64>,
+    pulled: Option<&blazar_core::store::ModelRow>,
+) -> Result<()> {
+    use blazar_runtime::storage;
+    for r in rows {
+        let mut v = serde_json::to_value(r).map_err(|e| anyhow!("serialize fit row: {e}"))?;
+        v["repo"] = serde_json::json!(repo);
+        v["vram_bytes"] = serde_json::json!(vram_bytes);
+        v["disk_free_bytes"] = serde_json::json!(disk_free);
+        v["disk_fits"] = serde_json::json!(storage::disk_verdict(
+            r.bytes + storage::REQUIRED_SLACK_BYTES,
+            disk_free,
+        ));
+        let measured = pulled.is_some_and(|row| {
+            std::path::Path::new(&r.file)
+                .file_name()
+                .and_then(|f| f.to_str())
+                == Some(pulled_file_name(row))
+        });
+        v["evidence"] = serde_json::json!(if measured { "measured" } else { "predicted" });
+        println!("{v}");
+    }
+    Ok(())
+}
+
+fn print_fit_table(
+    rows: &[blazar_runtime::hf::FitRow],
+    repo: &str,
+    vram_bytes: u64,
+    disk_free: Option<u64>,
+    models_path: &std::path::Path,
+    pulled: Option<&blazar_core::store::ModelRow>,
+    hub_unreachable: Option<&str>,
+) {
+    use blazar_runtime::storage;
     println!(
         "fit preview for {} (local VRAM: {}) - predicted, analytic estimates, not measured",
-        parsed.repo,
+        repo,
         humansize(i64::try_from(vram_bytes).unwrap_or(i64::MAX))
     );
-    if let Some(row) = &pulled {
+    if let Some(row) = pulled {
         println!(
             "# pulled here as {} - its SIZE is the file on disk (measured)",
             row.name
@@ -28936,7 +28968,7 @@ async fn fit(target: &str, json: bool) -> Result<()> {
         "{:<10} {:>10} {:>8} {:>12} {:>12}  FILE",
         "QUANT", "SIZE", "FITS", "REC_CTX", "CTX@KV_Q8"
     );
-    for r in &rows {
+    for r in rows {
         println!(
             "{:<10} {:>10} {:>8} {:>12} {:>12}  {}",
             r.quant,
@@ -28958,7 +28990,7 @@ async fn fit(target: &str, json: bool) -> Result<()> {
         );
         println!(
             "  + slack:          {}",
-            humansize(i64::try_from(blazar_runtime::storage::REQUIRED_SLACK_BYTES).unwrap_or(0))
+            humansize(i64::try_from(storage::REQUIRED_SLACK_BYTES).unwrap_or(0))
         );
         match disk_free {
             Some(free) => {
@@ -28986,7 +29018,6 @@ async fn fit(target: &str, json: bool) -> Result<()> {
     } else if rows.is_empty() {
         println!("\n# no sized GGUF or safetensors weights in this repo - nothing to preview");
     }
-    Ok(())
 }
 
 /// Resident model names from a live daemon, so `prune --unused` and the
@@ -33549,7 +33580,7 @@ mod tests {
         assert_eq!(human_ctx(4_000_000), "3M");
     }
 
-    /// PARAMS cell: decimal ladder (k/M/B) with human_count's
+    /// PARAMS cell: decimal ladder (k/M/B) with `human_count`'s
     /// round-half-up and carry-promotion boundaries, scaled x1000.
     #[test]
     fn unit__human_params__b_m_k_tiers_and_carry_boundaries() {

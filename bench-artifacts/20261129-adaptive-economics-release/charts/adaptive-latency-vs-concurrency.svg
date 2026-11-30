@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="358" viewBox="0 0 880 358" role="img">
+<text x="0" y="16" font-family="Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#111111">Adaptive inference: end-to-end latency p95 vs concurrency</text>
+<text x="0" y="34" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#777777">qwen3-4b | buffered requests | harness v6 | run fac0e6ac5300eead</text>
+<line x1="58" y1="133.9" x2="834.72" y2="133.9" stroke="#EBEBEB" stroke-width="1"/>
+<text x="50" y="137.9" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">500</text>
+<text x="58.0" y="312" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">1.0</text>
+<text x="196.7" y="312" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">1.2</text>
+<text x="335.4" y="312" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">1.4</text>
+<text x="474.1" y="312" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">1.6</text>
+<text x="612.8" y="312" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">1.8</text>
+<text x="751.5" y="312" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">2.0</text>
+<line x1="58" y1="56" x2="58" y2="296" stroke="#C9C9C9" stroke-width="1"/>
+<line x1="58" y1="296" x2="834.72" y2="296" stroke="#C9C9C9" stroke-width="1"/>
+<text x="58" y="46" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#777777">latency p95 (ms)</text>
+<text x="446.4" y="330" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#777777" text-anchor="middle">concurrent requests</text>
+<polyline points="58.0,189.9 751.5,162.2" fill="none" stroke="#999999" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="58.0" cy="189.9" r="4" fill="#FFFFFF" stroke="#999999" stroke-width="2"/>
+<circle cx="751.5" cy="162.2" r="4" fill="#FFFFFF" stroke="#999999" stroke-width="2"/>
+<text x="760.5" y="166.2" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#999999" font-weight="600">off</text>
+<polyline points="58.0,190.4 751.5,163.7" fill="none" stroke="#0072B2" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="58.0" cy="190.4" r="4" fill="#FFFFFF" stroke="#0072B2" stroke-width="2"/>
+<circle cx="751.5" cy="163.7" r="4" fill="#FFFFFF" stroke="#0072B2" stroke-width="2"/>
+<text x="760.5" y="167.7" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#0072B2" font-weight="600">auto</text>
+<polyline points="58.0,189.8 751.5,161.6" fill="none" stroke="#E69F00" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="58.0" cy="189.8" r="4" fill="#FFFFFF" stroke="#E69F00" stroke-width="2"/>
+<circle cx="751.5" cy="161.6" r="4" fill="#FFFFFF" stroke="#E69F00" stroke-width="2"/>
+<text x="760.5" y="165.6" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#E69F00" font-weight="600">deep</text>
+<text x="0" y="352" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#999999">Each point pools every task of the mode at that level. Lower is better.</text>
+</svg>

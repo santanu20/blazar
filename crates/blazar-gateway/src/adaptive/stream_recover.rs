@@ -54,6 +54,7 @@ use crate::state::AppState;
 use super::Mode;
 use super::checks;
 use super::controller::{self, AdaptiveReceipt};
+use super::cost::{RoundTally, RunCost, StageSpendLedger};
 use super::reasoning_control::ReasoningEnd;
 use super::router::RoutePlan;
 use super::router::learned;
@@ -94,6 +95,20 @@ pub(crate) enum Cut {
     Abort,
 }
 
+/// The trusted checks an optimistic stream judges at stream end, in
+/// the controller's own order. Carried by a lane that opted a
+/// trusted-checked streaming request out of the buffered answer and
+/// into its live stream; the schema half reads the request the arm
+/// already holds. `None` of these means no trusted check exists and
+/// the stream stays on the Direct-only watcher instead.
+pub(crate) struct OptimisticChecks {
+    /// The configured reasoning verifier, resolved once the way the
+    /// controller resolves it.
+    verifier: Option<super::verifier::HttpVerifier>,
+    /// The armed code checker, when the section is present.
+    code: Option<super::code::CodeRunner>,
+}
+
 /// Which lane the held stream's repair round must travel.
 pub(crate) enum Lane {
     /// The local engine behind the streamed response.
@@ -124,14 +139,39 @@ pub(crate) struct RecoverArm {
     /// The toggle variables the model's chat template reads to turn
     /// thinking off; the retry of a non-answer states them.
     pub(crate) toggles: &'static [&'static str],
+    /// The task family this request's shape files under: the pair the
+    /// tail recovery's record and gate reads key on, derived once from
+    /// the request the same way the controller derives it.
+    pub(crate) family: &'static str,
     /// The reasoning budget in characters this lane learned for the
     /// request's pair; `None` leaves the reasoning watch disarmed.
     pub(crate) reasoning: Option<u32>,
     /// The engine's live reasoning control, when the lane takes it.
     pub(crate) control: Option<ReasoningEnd>,
+    /// The trusted checks an optimistic stream judges at stream end;
+    /// `None` on the Direct-only watcher, whose judgment is the
+    /// contract and step checks alone.
+    pub(crate) optimistic: Option<OptimisticChecks>,
 }
 
 impl RecoverArm {
+    /// The trusted checks an optimistic tail judges: the requested
+    /// schema, the configured verifier, the armed code checker. Some
+    /// trusted check must exist, or there is nothing to verify and the
+    /// request keeps the buffered answer the controller gives it.
+    pub(crate) fn optimistic_checks(
+        state: &Arc<AppState>,
+        request: &Value,
+    ) -> Option<OptimisticChecks> {
+        let schema = request.get("response_format").is_some();
+        let verifier = state.cfg().reasoning_verifier.as_ref().and_then(|config| {
+            super::verifier::HttpVerifier::from_config(config, state.adaptive_runtime.eval()).ok()
+        });
+        let code = state.adaptive_runtime.code_checker().cloned();
+        (schema || verifier.is_some() || code.is_some())
+            .then_some(OptimisticChecks { verifier, code })
+    }
+
     /// The reasoning budget a streaming recovery watches, for a lane
     /// that can act on it: through a repair round, or by ending the
     /// reasoning in place. `None` when neither is possible - a cut
@@ -140,15 +180,14 @@ impl RecoverArm {
     /// a passing first attempt reasons.
     pub(crate) fn reasoning_budget(
         state: &AppState,
-        mode: Mode,
         model: &str,
+        family: &str,
         can_repair: bool,
         can_end_in_place: bool,
     ) -> Option<u32> {
         if !can_repair && !can_end_in_place {
             return None;
         }
-        let family = controller::family_for(mode, controller::CheckFamily::None);
         learned::reasoning_budget(state.adaptive_runtime.gate(model, family))
     }
 
@@ -171,6 +210,7 @@ impl RecoverArm {
     ) -> (Option<Box<Self>>, bool) {
         let mut recover_request = request.clone();
         recover_request["stream"] = Value::Bool(false);
+        super::note_engine_identity(state, engine);
         let plan = controller::direct_only_plan(state, mode, model, request, budget_ceilings);
         let capabilities = super::capabilities::resolve(state, model);
         let control = super::reasoning_control::handle(state, engine, capabilities.can_think);
@@ -178,6 +218,9 @@ impl RecoverArm {
             request["reasoning_control"] = Value::Bool(true);
         }
         let can_repair = state.cfg().adaptive.repair && plan.budget.max_calls >= 2;
+        let features = super::router::features::inspect(request);
+        let family =
+            controller::family_for(state, model, mode, controller::CheckFamily::None, &features);
         let arm = RecoverArm {
             state: Arc::clone(state),
             lane: Lane::Local(engine.clone()),
@@ -191,9 +234,11 @@ impl RecoverArm {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             plan,
+            family,
             toggles: capabilities.thinking_toggles,
-            reasoning: Self::reasoning_budget(state, mode, model, can_repair, control.is_some()),
+            reasoning: Self::reasoning_budget(state, model, family, can_repair, control.is_some()),
             control,
+            optimistic: None,
         };
         let armed = arm.control.is_some();
         (Some(Box::new(arm)), armed)
@@ -262,11 +307,17 @@ async fn recover_task<S, E>(
     E: std::fmt::Display,
 {
     let started = Instant::now();
+    let hold = if arm.optimistic.is_some() {
+        HoldPoint::FirstContent
+    } else {
+        HoldPoint::Terminal
+    };
     let mut forwarder = Forwarder {
         tx: &tx,
         buffer: Vec::new(),
         held: Vec::new(),
         holding: false,
+        hold,
         answer: StreamedAnswer::default(),
         watch: ReasoningWatch::armed(arm.reasoning),
     };
@@ -282,13 +333,23 @@ async fn recover_task<S, E>(
     } else {
         forwarder.flush_remainder().await;
     }
-    let outcome = judge_and_repair(&arm, &mut forwarder, started, dropped).await;
+    let tally = RoundTally::default();
+    let mut cost = RecoveryCost {
+        tally: &tally,
+        repair: None,
+    };
+    let outcome = judge_and_repair(&arm, &mut forwarder, started, dropped, &mut cost).await;
+    // A streamed attempt reports its usage only when the caller asked for
+    // usage frames; one that did not is still counted by its calls.
+    if let Some(usage) = &forwarder.answer.usage {
+        tally.add_usage(usage);
+    }
     let cut = forwarder.watch.cut();
     // A length the lane forced is not the length the model chose: only
     // an uncut pass teaches the learned budget.
     let reasoning_chars = (matches!(outcome, TailOutcome::Passed) && cut.is_none())
         .then(|| characters_in(&forwarder.answer.reasoning_content));
-    record_outcome(&arm, &arm.model, outcome, reasoning_chars, cut);
+    record_outcome(&arm, &arm.model, outcome, reasoning_chars, cut, &cost);
     // A passing tail is the legacy stream, byte for byte: no comment,
     // no synthesized framing. The receipt rides only on a tail the
     // recovery actually touched — an SSE comment line after [DONE],
@@ -298,8 +359,14 @@ async fn recover_task<S, E>(
             arm.mode,
             receipt_reasons(&arm.plan, outcome, cut).as_slice(),
             arm.plan.budget_source,
+            tail_checks(
+                arm.optimistic.as_ref(),
+                arm.request.get("response_format").is_some(),
+            ),
             outcome,
             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            cost.repair.as_ref(),
+            cost.tally.engine_ms(),
         );
         let comment = receipt.render();
         // The same record in the log: a lane whose framing has no room
@@ -468,6 +535,25 @@ fn repair_has_time(deadline_ms: u64, started: Instant) -> bool {
     deadline_ms.saturating_sub(elapsed_ms) > reserve_ms
 }
 
+/// The checks a tail recovery judged, for its receipt: the contract
+/// and step checks every tail runs, plus the trusted set an optimistic
+/// arm carried, in the controller's own order.
+fn tail_checks(optimistic: Option<&OptimisticChecks>, schema: bool) -> Vec<&'static str> {
+    let mut checks = vec!["contract", "steps"];
+    if let Some(optimistic) = optimistic {
+        if schema {
+            checks.insert(0, "schema");
+        }
+        if optimistic.code.is_some() {
+            checks.push("code");
+        }
+        if optimistic.verifier.is_some() {
+            checks.push("verifier");
+        }
+    }
+    checks
+}
+
 /// The reasons for a tail-recovery receipt: the plan's own vocabulary
 /// plus the repair marker when a repair round ran, and the cut marker
 /// when the reasoning was cut.
@@ -560,15 +646,30 @@ enum Step {
     Tripped,
 }
 
+/// Where a forwarder starts holding the stream back for judgment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoldPoint {
+    /// Hold from the terminal frame onward: the Direct-only watcher,
+    /// whose judgment can only replace a stream that never answered.
+    Terminal,
+    /// Hold from the first answer token onward: the optimistic
+    /// trusted-check mode, whose judgment may replace the answer
+    /// because the caller never received it. Reasoning frames keep
+    /// flowing, so a thinking model's chain stays live.
+    FirstContent,
+}
+
 /// Byte-forwarding with hold-back, sized to the same bound the
 /// controller places on any adaptive response.
 struct Forwarder<'a> {
     tx: &'a mpsc::Sender<Result<Bytes, std::io::Error>>,
     /// Raw bytes not yet split into complete SSE frames.
     buffer: Vec<u8>,
-    /// Frames from the terminal one onward, held for judgment.
+    /// Frames from the hold point onward, held for judgment.
     held: Vec<u8>,
     holding: bool,
+    /// Where this stream's hold-back begins.
+    hold: HoldPoint,
     answer: StreamedAnswer,
     watch: ReasoningWatch,
 }
@@ -586,12 +687,22 @@ impl Forwarder<'_> {
                     );
                     return Step::StoodDown;
                 }
+                self.answer.absorb_usage(&frame);
                 self.held.extend_from_slice(&frame);
                 continue;
             }
             let terminal = is_terminal(&frame);
             self.answer.absorb_frame(&frame);
             if terminal {
+                self.holding = true;
+                self.held.extend_from_slice(&frame);
+                continue;
+            }
+            // The optimistic hold-back starts at the stream's first
+            // answer token: everything before it - the role frame and
+            // the reasoning - is the caller's the moment it exists,
+            // and everything from it on is judged before delivery.
+            if self.hold == HoldPoint::FirstContent && carries_answer_content(&frame) {
                 self.holding = true;
                 self.held.extend_from_slice(&frame);
                 continue;
@@ -678,8 +789,31 @@ fn is_terminal(frame: &[u8]) -> bool {
     false
 }
 
+/// Whether an SSE frame carries the stream's first answer token: any
+/// delta whose `content` is a non-empty string. Reasoning deltas and
+/// empty content deltas keep flowing to the caller.
+fn carries_answer_content(frame: &[u8]) -> bool {
+    data_frames(frame).iter().any(|value| {
+        value
+            .pointer("/choices/0/delta/content")
+            .and_then(Value::as_str)
+            .is_some_and(|content| !content.is_empty())
+    })
+}
+
 /// The answer a stream assembled, reconstructed into the buffered
 /// shape the check and repair machinery already speaks.
+/// The JSON chunks one SSE frame carries, in order.
+fn data_frames(frame: &[u8]) -> Vec<Value> {
+    let text = String::from_utf8_lossy(frame).into_owned();
+    text.lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(|data| data.strip_prefix(' ').unwrap_or(data).trim())
+        .filter(|data| *data != "[DONE]" && !data.is_empty())
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .collect()
+}
+
 #[derive(Default)]
 struct StreamedAnswer {
     id: Option<String>,
@@ -698,17 +832,18 @@ struct StreamedAnswer {
 impl StreamedAnswer {
     /// Read one complete frame's contribution to the answer.
     fn absorb_frame(&mut self, frame: &[u8]) {
-        let text = String::from_utf8_lossy(frame);
-        for line in text.lines() {
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.strip_prefix(' ').unwrap_or(data).trim();
-            if data == "[DONE]" || data.is_empty() {
-                continue;
-            }
-            if let Ok(chunk) = serde_json::from_str::<Value>(data) {
-                self.absorb_chunk(&chunk);
+        for chunk in data_frames(frame) {
+            self.absorb_chunk(&chunk);
+        }
+    }
+
+    /// Read only a frame's usage report. Frames held for judgment are
+    /// not answer text, but the usage frame rides behind the finish
+    /// reason and is the one place a streamed attempt states its cost.
+    fn absorb_usage(&mut self, frame: &[u8]) {
+        for chunk in data_frames(frame) {
+            if let Some(usage) = chunk.get("usage").filter(|usage| usage.is_object()) {
+                self.usage = Some(usage.clone());
             }
         }
     }
@@ -810,6 +945,14 @@ enum Judgment {
     Failed(String),
 }
 
+/// What the recovery spent, kept for its receipt and its record: the
+/// tally every round feeds, and the repair round's own charge once it
+/// answered - the one stage this recovery ledgers.
+struct RecoveryCost<'a> {
+    tally: &'a RoundTally,
+    repair: Option<super::cost::StageCost>,
+}
+
 /// Run the objective contract check on the assembled answer and, when
 /// it failed, one bounded repair round. The held bytes decide the
 /// delivery: released untouched for anything but a repaired answer. A
@@ -820,6 +963,7 @@ async fn judge_and_repair(
     forwarder: &mut Forwarder<'_>,
     started: Instant,
     dropped: bool,
+    cost: &mut RecoveryCost<'_>,
 ) -> TailOutcome {
     let body = forwarder.answer.as_body(&arm.model);
     let request_bytes = serde_json::to_vec(&arm.request).unwrap_or_default();
@@ -831,19 +975,35 @@ async fn judge_and_repair(
         None,
         true,
     );
-    let detail = match judge(arm, &body, &ctx, dropped) {
-        Judgment::Passed => {
-            forwarder.release(dropped).await;
-            return TailOutcome::Passed;
-        }
-        Judgment::Failed(detail) => detail,
+    // An optimistic stream judges the trusted set it carries in the
+    // controller's own order; the Direct-only watcher judges the
+    // contract and step checks alone.
+    let detail = match &arm.optimistic {
+        Some(checks) => match judge_optimistic(arm, checks, &body, &ctx, dropped).await {
+            Judgment::Passed => {
+                forwarder.release(dropped).await;
+                return TailOutcome::Passed;
+            }
+            Judgment::Failed(detail) => detail,
+        },
+        None => match judge(arm, &body, &ctx, dropped) {
+            Judgment::Passed => {
+                forwarder.release(dropped).await;
+                return TailOutcome::Passed;
+            }
+            Judgment::Failed(detail) => detail,
+        },
     };
     // Whatever already streamed is rendered on the caller's side. A
     // truncated answer that showed content cannot be repaired without
     // stitching two answers together, so it is delivered exactly as the
     // lane produced it. Only a stream that never showed an answer token
-    // is recoverable.
-    if !dropped && (forwarder.answer.hands_off_tools() || !forwarder.answer.content.is_empty()) {
+    // is recoverable - which an optimistic stream is by construction:
+    // its content was held from the first token and never delivered.
+    if !dropped
+        && (forwarder.answer.hands_off_tools()
+            || (arm.optimistic.is_none() && !forwarder.answer.content.is_empty()))
+    {
         forwarder.release(dropped).await;
         return TailOutcome::Passed;
     }
@@ -878,11 +1038,82 @@ async fn judge_and_repair(
     {
         controller::retry_without_thinking(&mut repair_request, arm.toggles);
     }
-    repair_and_stream(arm, forwarder, &repair_request, &ctx, started, dropped).await
+    repair_and_stream(
+        arm,
+        forwarder,
+        &repair_request,
+        &ctx,
+        started,
+        dropped,
+        cost,
+    )
+    .await
 }
 
-/// The contract check on the streamed answer; a dropped attempt fails
-/// it by construction, since it never reached an answer.
+/// The full check set an optimistic stream judges at stream end, in
+/// the controller's own order: the requested schema, the contract, the
+/// step-wise reasoning chain, then the armed code and verifier checks.
+/// A dropped attempt fails by construction. The first failure's detail
+/// rides the repair prompt, exactly as a buffered round's would.
+async fn judge_optimistic(
+    arm: &RecoverArm,
+    checks: &OptimisticChecks,
+    body: &Value,
+    ctx: &crate::sentinel::RequestCtx,
+    dropped: bool,
+) -> Judgment {
+    if dropped {
+        return Judgment::Failed("the reasoning outran its budget before any answer".to_string());
+    }
+    let body_bytes = serde_json::to_vec(body).unwrap_or_default();
+    let inspection = arm.state.sentinel.inspect(ctx, &body_bytes, 200);
+    if let Some(format) = arm.request.get("response_format")
+        && let Some(schema) = checks::SchemaRequest::from_response_format(format)
+    {
+        let verdict = checks::schema(&arm.state.sentinel, schema, &inspection);
+        if verdict.failed() {
+            return Judgment::Failed(verdict.detail);
+        }
+    }
+    let verdict = checks::contract(&inspection);
+    if verdict.failed() {
+        return Judgment::Failed(verdict.detail);
+    }
+    if let Some(reasoning) = body
+        .pointer("/choices/0/message/reasoning_content")
+        .and_then(Value::as_str)
+    {
+        let verdict = checks::steps(reasoning);
+        if verdict.failed() {
+            return Judgment::Failed(verdict.detail);
+        }
+    }
+    // A tool handoff is not an answer to run or verify.
+    let answer = body
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if let Some(runner) = &checks.code {
+        let verdict = runner.check(answer).await;
+        if verdict.failed() {
+            return Judgment::Failed(verdict.detail);
+        }
+    }
+    if let Some(verifier) = &checks.verifier {
+        let verdict = verifier
+            .verify(&controller::task_context(&arm.request), answer)
+            .await;
+        if verdict.failed() {
+            return Judgment::Failed(verdict.detail);
+        }
+    }
+    Judgment::Passed
+}
+
+/// The contract and step checks on the streamed answer; a dropped
+/// attempt fails by construction, since it never reached an answer.
+/// The reasoning chain judges step-wise only after the answer under it
+/// clears the contract, the same order the buffered ladder uses.
 fn judge(
     arm: &RecoverArm,
     body: &Value,
@@ -896,9 +1127,21 @@ fn judge(
     let inspection = arm.state.sentinel.inspect(ctx, &body_bytes, 200);
     let verdict = checks::contract(&inspection);
     if verdict.failed() {
-        Judgment::Failed(verdict.detail)
-    } else {
-        Judgment::Passed
+        return Judgment::Failed(verdict.detail);
+    }
+    match body
+        .pointer("/choices/0/message/reasoning_content")
+        .and_then(Value::as_str)
+    {
+        None => Judgment::Passed,
+        Some(reasoning) => {
+            let verdict = checks::steps(reasoning);
+            if verdict.failed() {
+                Judgment::Failed(verdict.detail)
+            } else {
+                Judgment::Passed
+            }
+        }
     }
 }
 
@@ -911,6 +1154,7 @@ async fn repair_and_stream(
     ctx: &crate::sentinel::RequestCtx,
     started: Instant,
     dropped: bool,
+    cost: &mut RecoveryCost<'_>,
 ) -> TailOutcome {
     let unrepaired = |message: String| {
         tracing::warn!(
@@ -918,6 +1162,9 @@ async fn repair_and_stream(
             "stream tail recovery released the held tail: {message}"
         );
     };
+    let round_started = Instant::now();
+    let tokens_before = cost.tally.tokens();
+    let engine_before = cost.tally.engine_ms();
     let revised = match repair_round(arm, repair_request, started).await {
         Ok(revised) => revised,
         Err(message) => {
@@ -936,11 +1183,37 @@ async fn repair_and_stream(
             return TailOutcome::Unrepaired;
         }
     };
+    // The round answered, so it was spent whatever the check says next.
+    cost.tally.add(&revised.body);
+    cost.repair = Some(super::cost::StageCost {
+        name: "repair",
+        ms: u64::try_from(round_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        tokens: cost
+            .tally
+            .tokens()
+            .map(|after| after.since(tokens_before.unwrap_or_default())),
+        engine_ms: cost
+            .tally
+            .engine_ms()
+            .zip(engine_before)
+            .map(|(after, before)| after.saturating_sub(before)),
+    });
     let inspection = arm
         .state
         .sentinel
         .inspect(ctx, &revised.body, revised.status.as_u16());
     if checks::contract(&inspection).failed() {
+        forwarder.release(dropped).await;
+        return TailOutcome::Unrepaired;
+    }
+    // The repair round's reasoning judges the same way the streamed
+    // attempt's did: a chain that loops on one step did not settle
+    // the recovery, and the tail the caller saw still stands.
+    if let Some(reasoning) = value
+        .pointer("/choices/0/message/reasoning_content")
+        .and_then(Value::as_str)
+        && checks::steps(reasoning).failed()
+    {
         forwarder.release(dropped).await;
         return TailOutcome::Unrepaired;
     }
@@ -1009,22 +1282,28 @@ async fn repair_round(
 /// repair round changed the delivered answer. A stream that passed on
 /// its own reports how long it reasoned, in characters; a cut is
 /// counted, and counts as gained when the request still ended with an
-/// answer.
+/// answer. `tally` carries what the turn's rounds reported: the repair
+/// round's body, and the streamed attempt's usage frame when the caller
+/// asked for one.
 fn record_outcome(
     arm: &RecoverArm,
     model: &str,
     outcome: TailOutcome,
     reasoning_chars: Option<u32>,
     cut: Option<Cut>,
+    cost: &RecoveryCost,
 ) {
     let repair_ran = !matches!(outcome, TailOutcome::Passed);
     let rescued = matches!(outcome, TailOutcome::Repaired);
     let cut = cut.is_some();
+    let run_cost = RunCost::of(
+        cost.tally,
+        matches!(outcome, TailOutcome::Passed | TailOutcome::Repaired),
+    );
     arm.state.adaptive_runtime.record(
         StatsKey {
             model: model.to_string(),
-            task_family: controller::family_for(arm.mode, controller::CheckFamily::None)
-                .to_string(),
+            task_family: arm.family.to_string(),
         },
         RequestOutcome {
             first_pass: !repair_ran,
@@ -1033,7 +1312,11 @@ fn record_outcome(
             samples: 0,
             agreement: None,
             rescued,
+            parallel_gained: false,
             think_used: false,
+            escalate_used: false,
+            escalate_gained: false,
+            think_gained: false,
             decompose_used: false,
             decompose_agent: false,
             decompose_gained: false,
@@ -1043,6 +1326,13 @@ fn record_outcome(
             reasoning_cut_gained: cut && !matches!(outcome, TailOutcome::Unrepaired),
             search_used: false,
             search_gained: false,
+            accepted: run_cost.accepted,
+            prompt_tokens: run_cost.tokens.prompt,
+            completion_tokens: run_cost.tokens.completion,
+            engine_ms: run_cost.engine_ms,
+            stage_spend: cost.repair.as_ref().map_or_else(Default::default, |stage| {
+                StageSpendLedger::from_stages(std::slice::from_ref(stage))
+            }),
         },
     );
 }
@@ -1066,6 +1356,136 @@ mod tests {
         };
         answer.absorb_chunk(&json!({"choices": [{"delta": {"reasoning_content": reasoning}}]}));
         answer
+    }
+
+    #[test]
+    fn unit__carries_answer_content__only_answer_tokens_carry() {
+        let frame = |delta: &str| {
+            format!(
+                "data: {{\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{delta},\"finish_reason\":null}}]}}\n\n"
+            )
+        };
+        assert!(carries_answer_content(
+            frame("{\"content\":\"Paris\"}").as_bytes()
+        ));
+        assert!(!carries_answer_content(
+            frame("{\"content\":\"\"}").as_bytes()
+        ));
+        assert!(!carries_answer_content(
+            frame("{\"role\":\"assistant\"}").as_bytes()
+        ));
+        assert!(!carries_answer_content(
+            frame("{\"reasoning_content\":\"thinking\"}").as_bytes()
+        ));
+        assert!(!carries_answer_content(b"data: [DONE]\n\n"));
+    }
+
+    #[tokio::test]
+    async fn unit__forwarder__holds_from_the_first_answer_token_not_the_reasoning() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut forwarder = Forwarder {
+            tx: &tx,
+            buffer: Vec::new(),
+            held: Vec::new(),
+            holding: false,
+            hold: HoldPoint::FirstContent,
+            answer: StreamedAnswer::default(),
+            watch: ReasoningWatch::armed(None),
+        };
+        let frame = |delta: &str| {
+            format!(
+                "data: {{\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{delta},\"finish_reason\":null}}]}}\n\n"
+            )
+        };
+        // Role and reasoning frames are the caller's the moment they
+        // exist; the first answer token starts the hold.
+        for delta in [
+            "{\"role\":\"assistant\"}",
+            "{\"reasoning_content\":\"thinking it through\"}",
+        ] {
+            let step = forwarder.absorb(Bytes::from(frame(delta))).await;
+            assert!(matches!(step, Step::Continue));
+        }
+        let step = forwarder
+            .absorb(Bytes::from(frame("{\"content\":\"Paris\"}")))
+            .await;
+        assert!(matches!(step, Step::Continue));
+        let step = forwarder.absorb(Bytes::from("data: [DONE]\n\n")).await;
+        assert!(matches!(step, Step::Continue));
+        // The live half: role and reasoning, nothing else.
+        let mut live = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            if let Ok(frame) = frame {
+                live.push(String::from_utf8_lossy(&frame).to_string());
+            }
+        }
+        assert_eq!(live.len(), 2, "role and reasoning forward live: {live:?}");
+        assert!(live[0].contains("\"role\":\"assistant\""));
+        assert!(live[1].contains("thinking it through"));
+        // The held half: content and terminal, judged before delivery.
+        assert!(
+            String::from_utf8_lossy(&forwarder.held).contains("\"content\":\"Paris\""),
+            "the answer is held back: {}",
+            String::from_utf8_lossy(&forwarder.held)
+        );
+        assert!(forwarder.held.windows(6).any(|window| window == b"[DONE]"));
+        assert_eq!(forwarder.answer.content, "Paris");
+    }
+
+    #[test]
+    fn unit__tail_checks__name_what_the_tail_judges() {
+        assert_eq!(tail_checks(None, true), ["contract", "steps"]);
+        let bare = OptimisticChecks {
+            verifier: None,
+            code: None,
+        };
+        assert_eq!(tail_checks(Some(&bare), false), ["contract", "steps"]);
+        assert_eq!(
+            tail_checks(Some(&bare), true),
+            ["schema", "contract", "steps"]
+        );
+        let checker = OptimisticChecks {
+            verifier: None,
+            code: Some(crate::adaptive::code::CodeRunner::from_config(
+                &blazar_core::CodeCheckerConfig::default(),
+            )),
+        };
+        assert_eq!(
+            tail_checks(Some(&checker), false),
+            ["contract", "steps", "code"]
+        );
+    }
+
+    #[test]
+    fn unit__streamed_answer__the_usage_frame_behind_the_finish_reason_is_read() {
+        let mut answer = StreamedAnswer::default();
+        answer.absorb_frame(
+            b"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"60 minutes\"},\"finish_reason\":null}]}\n\n",
+        );
+        answer.absorb_frame(
+            b"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        );
+        assert_eq!(answer.usage, None, "no usage report yet");
+
+        // The usage frame arrives once the finish reason is held back.
+        answer.absorb_usage(
+            b"data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":9,\"total_tokens\":49}}\n\n",
+        );
+        assert_eq!(
+            answer.usage,
+            Some(json!({"prompt_tokens": 40, "completion_tokens": 9, "total_tokens": 49}))
+        );
+        assert_eq!(answer.content, "60 minutes", "the usage frame adds no text");
+
+        // A held frame that carries no usage leaves the report alone.
+        answer.absorb_usage(b"data: [DONE]\n\n");
+        assert_eq!(
+            answer
+                .usage
+                .as_ref()
+                .and_then(|usage| usage["prompt_tokens"].as_u64()),
+            Some(40)
+        );
     }
 
     #[test]

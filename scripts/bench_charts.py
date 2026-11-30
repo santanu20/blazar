@@ -1495,3 +1495,118 @@ def render_campaign_charts(
     )
 
     return charts
+
+
+# ---------------------------------------------------------------------------
+# adaptive inference harness (scripts/bench_adaptive.py)
+
+# One stable color per adaptive mode across every chart of a run; the
+# off baseline stays grey so the two adaptive modes read as the series.
+MODE_COLOR = {"off": "#999999", "auto": "#0072B2", "deep": "#E69F00"}
+ADAPTIVE_MODES = ("off", "auto", "deep")
+ADAPTIVE_CHART_FILES = (
+    "adaptive-latency-vs-concurrency.svg",
+    "adaptive-ttft-vs-concurrency.svg",
+    "adaptive-calls-per-accepted.svg",
+)
+
+
+def render_adaptive_charts(report: dict, out_dir: Path) -> list[str]:
+    """Render the adaptive harness chart set into <out_dir>/charts/ from the
+    report's per-level totals and pooled economics.
+
+    Returns the file names written; a chart whose reading the run cannot
+    carry (TTFT on a buffered run, no accepted answer) is skipped and its
+    earlier file removed, so the directory never holds a stale image.
+    """
+    charts_dir = Path(out_dir) / "charts"
+    charts_dir.mkdir(parents=True, exist_ok=True)
+    for stale in sorted(charts_dir.glob("*.svg")):
+        if stale.name in ADAPTIVE_CHART_FILES:
+            stale.unlink()
+    receipt = report.get("receipt", {})
+    subtitle = (
+        f"{receipt.get('model', '?')} | {receipt.get('request_mode', 'stream')} requests "
+        f"| harness v{receipt.get('harness_version', '?')} | run {receipt.get('run_key', '?')}"
+    )
+    totals = report.get("level_totals", {})
+    levels = sorted(int(level) for level in report.get("wall_secs_by_concurrency", {}))
+    written: list[str] = []
+
+    def write(name: str, svg: str | None) -> None:
+        if svg is not None:
+            (charts_dir / name).write_text(svg)
+            written.append(name)
+
+    def series_of(key: str) -> list[tuple]:
+        series: list[tuple] = []
+        for mode in ADAPTIVE_MODES:
+            points = [
+                (float(level), totals[f"c{level}|{mode}"].get(key)) for level in levels
+            ]
+            if points and all(point[1] is not None for point in points):
+                series.append((mode, points, MODE_COLOR[mode]))
+        return series
+
+    latency = series_of("latency_p95_ms")
+    write(
+        "adaptive-latency-vs-concurrency.svg",
+        line_svg(
+            "Adaptive inference: end-to-end latency p95 vs concurrency",
+            subtitle,
+            latency,
+            "concurrent requests",
+            "latency p95 (ms)",
+            log_y=True,
+            footnote="Each point pools every task of the mode at that level. "
+            "Lower is better.",
+        )
+        if latency
+        else None,
+    )
+    ttft = series_of("ttft_p95_ms")
+    write(
+        "adaptive-ttft-vs-concurrency.svg",
+        line_svg(
+            "Adaptive inference: time to first token p95 vs concurrency",
+            subtitle,
+            ttft,
+            "concurrent requests",
+            "TTFT p95 (ms)",
+            log_y=True,
+            footnote="Streamed requests only. Lower is better.",
+        )
+        if ttft
+        else None,
+    )
+    economics = report.get("economics", {})
+    bars = [
+        (
+            mode,
+            entry["calls_per_accepted"],
+            entry["calls_per_accepted"],
+            entry["calls_per_accepted"],
+            MODE_COLOR[mode],
+        )
+        for mode, entry in economics.items()
+        if isinstance(entry, dict) and entry.get("calls_per_accepted") is not None
+    ]
+    bars.sort(key=lambda bar: bar[1])
+    baseline = economics.get("off", {}).get("calls_per_accepted")
+    write(
+        "adaptive-calls-per-accepted.svg",
+        hbar_svg(
+            "Adaptive inference: model calls per accepted answer",
+            subtitle,
+            bars,
+            "calls",
+            baseline=("off", baseline) if baseline is not None else None,
+            footnote="Everything the mode spent divided by the answers the "
+            "deterministic checkers accepted, pooled over the ladder. "
+            "Lower is better.",
+            value_nd=2,
+        )
+        if bars
+        else None,
+    )
+    return written

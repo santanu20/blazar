@@ -1356,6 +1356,42 @@ impl Drop for HostReservation {
     }
 }
 
+/// RAII release of a burst's slot claim: dropping hands the granted
+/// slots back to the ledger. A claim spans exactly one burst of rounds
+/// (or one search stage), so every exit path - completion, deadline,
+/// error, a dropped future - releases through this Drop alone, and a
+/// claim can never outlive the rounds it reserved for.
+#[derive(Debug)]
+pub struct BurstClaim {
+    model: String,
+    slots: u32,
+    ledger: std::sync::Arc<DashMap<String, u32>>,
+}
+
+impl BurstClaim {
+    /// Slots granted beyond the request's own seat.
+    #[must_use]
+    pub fn slots(&self) -> u32 {
+        self.slots
+    }
+}
+
+impl Drop for BurstClaim {
+    fn drop(&mut self) {
+        if self.slots == 0 {
+            return;
+        }
+        if let Some(mut held) = self.ledger.get_mut(&self.model) {
+            let left = held.value().saturating_sub(self.slots);
+            *held.value_mut() = left;
+            if left == 0 {
+                drop(held);
+                self.ledger.remove(&self.model);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Instance {
     pub name: String,
@@ -2289,9 +2325,18 @@ impl Supervisor {
     /// every replica is full (or none is up). The best-of-N fan-out
     /// guard reads this so extra candidates never queue behind live
     /// traffic - same definition `spec_model_saturated` walks, exposed
-    /// as a number instead of a boolean.
+    /// as a number instead of a boolean. The slots adaptive bursts
+    /// hold are already taken out of it.
     #[must_use]
     pub fn slot_headroom(&self, model: &str) -> u32 {
+        self.unclaimed_slot_headroom(model)
+            .saturating_sub(self.held_burst_slots(model))
+    }
+
+    /// The widest replica headroom before burst claims are counted.
+    /// Only [`Self::claim_burst_slots`] reads it, under its entry lock,
+    /// so each claim is sized against what the earlier claims left.
+    fn unclaimed_slot_headroom(&self, model: &str) -> u32 {
         let mut best = 0u32;
         for e in &self.instances {
             if model_of_key(e.key()) != model {
@@ -2318,6 +2363,47 @@ impl Supervisor {
             best = best.max(u32::try_from(free.max(0)).unwrap_or(0));
         }
         best
+    }
+
+    /// Slots adaptive bursts hold for `model` (base or replica
+    /// spelling) right now.
+    #[must_use]
+    pub fn held_burst_slots(&self, model: &str) -> u32 {
+        self.burst_claims
+            .get(model_of_key(model))
+            .map_or(0, |held| *held)
+    }
+
+    /// Reserve up to `extra` decode slots for one burst of `model`,
+    /// atomically against every other burst. The entry lock is taken
+    /// first and the free slots are counted under it, so two bursts
+    /// reading the same free slots cannot both be granted them: the
+    /// second sees the first's claim. A burst's own request already
+    /// holds one seat, so `extra` is what it needs BEYOND that seat,
+    /// and the returned guard reports what was granted - possibly
+    /// nothing, when the model is full, has no live replica, or asks
+    /// for nothing. Dropping the guard releases the claim.
+    pub fn claim_burst_slots(&self, model: &str, extra: u32) -> BurstClaim {
+        let base = model_of_key(model).to_string();
+        let ledger = std::sync::Arc::clone(&self.burst_claims);
+        let slots = if extra == 0 {
+            0
+        } else {
+            let mut held = ledger.entry(base.clone()).or_insert(0);
+            let free = self.unclaimed_slot_headroom(&base);
+            let granted = extra.min(free.saturating_sub(*held));
+            *held.value_mut() += granted;
+            if *held.value() == 0 {
+                drop(held);
+                ledger.remove(&base);
+            }
+            granted
+        };
+        BurstClaim {
+            model: base,
+            slots,
+            ledger,
+        }
     }
 
     /// Queue a dense/spec restore respawn for every live replica of the
@@ -3015,6 +3101,23 @@ pub struct Supervisor {
     /// with hysteresis - see `host_pressure_tick`. Admissions pause in
     /// the armed states (see the spawn guard).
     host_pressure: std::sync::atomic::AtomicU8,
+    /// Decode slots adaptive bursts hold beyond their requests' own
+    /// seats, per base model (replica suffixes canonicalized). A
+    /// request counts as ONE in-flight unit however many rounds its
+    /// recovery runs, so a sampling burst is invisible to
+    /// `slot_headroom` - and to every other request sizing a burst
+    /// against the same free slots. [`Self::claim_burst_slots`] grants
+    /// a claim atomically and the RAII [`BurstClaim`] releases it;
+    /// `slot_headroom` subtracts the live claims so every reader sees
+    /// one capacity. Nothing else is touched: neither `in_flight`
+    /// (the reaper's saturation predicate reads it) nor the admission
+    /// gauge, which would read a burst as queued demand.
+    burst_claims: std::sync::Arc<DashMap<String, u32>>,
+    /// Harness pin of the host pressure label, `test-util` builds
+    /// only: integration tests need an admission verdict that does not
+    /// follow the build box's free RAM. `u8::MAX` means no pin.
+    #[cfg(feature = "test-util")]
+    host_pressure_pin: std::sync::atomic::AtomicU8,
     /// Test injection point for the host probes (cfg(test) only): the
     /// live box's real `MemAvailable` is not steerable from a unit test.
     #[cfg(test)]
@@ -3309,6 +3412,9 @@ impl Supervisor {
             )),
             host_reservations: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_pressure: std::sync::atomic::AtomicU8::new(0),
+            burst_claims: std::sync::Arc::new(DashMap::new()),
+            #[cfg(feature = "test-util")]
+            host_pressure_pin: std::sync::atomic::AtomicU8::new(u8::MAX),
             #[cfg(test)]
             test_mem_available_mib: None,
             sessions: crate::sessionreg::SessionRegistry::new(),
@@ -3516,13 +3622,43 @@ impl Supervisor {
     }
 
     /// Current host pressure label for observers (ps / capacity /
-    /// gateway cards).
+    /// gateway cards). A harness pin (`test-util` builds) stands in
+    /// for the live state.
     #[must_use]
     pub fn host_pressure_label(&self) -> &'static str {
-        match self.host_pressure.load(std::sync::atomic::Ordering::SeqCst) {
+        #[cfg(feature = "test-util")]
+        if let Some(level) = self.pinned_host_pressure() {
+            return Self::host_pressure_name(level);
+        }
+        Self::host_pressure_name(self.host_pressure.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    const fn host_pressure_name(level: u8) -> &'static str {
+        match level {
             0 => "normal",
             1 => "degraded",
             _ => "pressure",
+        }
+    }
+
+    /// Hold the host pressure label at `level` (0 normal / 1 degraded
+    /// / 2 pressure), or follow the live state again on `None`.
+    #[cfg(feature = "test-util")]
+    pub fn pin_host_pressure(&self, level: Option<u8>) {
+        self.host_pressure_pin.store(
+            level.unwrap_or(u8::MAX),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+
+    #[cfg(feature = "test-util")]
+    fn pinned_host_pressure(&self) -> Option<u8> {
+        match self
+            .host_pressure_pin
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            u8::MAX => None,
+            level => Some(level),
         }
     }
 
@@ -16608,6 +16744,129 @@ mod routing_tests {
         assert_eq!(sup.host_reserved_bytes(), baseline);
     }
 
+    // ---- adaptive burst slot claims (the sampling vote's reservations) ----
+
+    /// Registers one Ready replica of `m` with four decode slots and
+    /// `load` requests seated on it; the caller owns the returned pid.
+    fn four_slot_replica(sup: &Supervisor, load: i64) -> u32 {
+        let (mut inst, ph) = fake_instance("m", InstanceState::Ready, load);
+        Arc::get_mut(&mut inst).expect("sole owner").argv =
+            vec!["llama-server".into(), "-np".into(), "4".into()];
+        sup.instances.insert("m".into(), inst);
+        ph
+    }
+
+    #[tokio::test]
+    async fn unit__burst_claim__grants_only_what_is_free_beyond_the_seats_in_use() {
+        let sup = routing_sup(1);
+        let ph = four_slot_replica(&sup, 1);
+        // Four slots, one request seated: three are free for bursts.
+        assert_eq!(sup.slot_headroom("m"), 3);
+        let first = sup.claim_burst_slots("m", 2);
+        assert_eq!(first.slots(), 2);
+        assert_eq!(sup.held_burst_slots("m"), 2);
+        // The reading every other burst is sized against shrinks.
+        assert_eq!(sup.slot_headroom("m"), 1);
+        let second = sup.claim_burst_slots("m", 3);
+        assert_eq!(second.slots(), 1, "only the last free slot is left");
+        // Full: a third burst gets nothing and leaves no entry behind.
+        let third = sup.claim_burst_slots("m", 1);
+        assert_eq!(third.slots(), 0);
+        assert_eq!(sup.slot_headroom("m"), 0);
+        drop(first);
+        assert_eq!(sup.held_burst_slots("m"), 1);
+        drop(second);
+        assert_eq!(sup.held_burst_slots("m"), 0, "released in any order");
+        assert!(
+            sup.burst_claims.get("m").is_none(),
+            "an empty ledger holds no entry"
+        );
+        assert_eq!(sup.slot_headroom("m"), 3);
+        drop(third);
+        kill_all(&[ph]);
+    }
+
+    #[tokio::test]
+    async fn unit__burst_claim__concurrent_bursts_never_overbook_the_free_slots() {
+        let sup = routing_sup(1);
+        let ph = four_slot_replica(&sup, 0);
+        assert_eq!(sup.slot_headroom("m"), 4);
+        // Eight requests each want two extra slots against four free
+        // ones, all held at once: exactly four are granted, whichever
+        // threads win the race for the entry lock.
+        let barrier = std::sync::Barrier::new(8);
+        let grants: u32 = std::thread::scope(|scope| {
+            let claimants: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let claim = sup.claim_burst_slots("m", 2);
+                        let granted = claim.slots();
+                        barrier.wait();
+                        assert!(
+                            sup.held_burst_slots("m") <= 4,
+                            "claims never exceed the free slots"
+                        );
+                        drop(claim);
+                        granted
+                    })
+                })
+                .collect();
+            claimants
+                .into_iter()
+                .map(|claimant| claimant.join().expect("claimant thread"))
+                .sum()
+        });
+        assert_eq!(grants, 4);
+        assert_eq!(sup.held_burst_slots("m"), 0);
+        assert_eq!(sup.slot_headroom("m"), 4);
+        kill_all(&[ph]);
+    }
+
+    #[tokio::test]
+    async fn unit__burst_claim__a_replica_spelling_charges_its_base_model() {
+        let sup = routing_sup(1);
+        let ph = four_slot_replica(&sup, 0);
+        let claim = sup.claim_burst_slots("m#2", 4);
+        assert_eq!(claim.slots(), 4);
+        assert_eq!(sup.held_burst_slots("m"), 4);
+        assert_eq!(sup.slot_headroom("m"), 0);
+        kill_all(&[ph]);
+    }
+
+    #[tokio::test]
+    async fn unit__burst_claim__an_empty_ask_or_a_model_without_slots_gets_nothing() {
+        let sup = routing_sup(1);
+        let ph = four_slot_replica(&sup, 0);
+        let none = sup.claim_burst_slots("m", 0);
+        assert_eq!(none.slots(), 0);
+        assert!(
+            sup.burst_claims.get("m").is_none(),
+            "no entry for an empty claim"
+        );
+        drop(none);
+        // A model with no Ready replica has nothing to reserve.
+        let absent = sup.claim_burst_slots("elsewhere", 3);
+        assert_eq!(absent.slots(), 0);
+        assert!(sup.burst_claims.is_empty());
+        kill_all(&[ph]);
+    }
+
+    #[cfg(feature = "test-util")]
+    #[tokio::test]
+    async fn unit__host_pressure_pin__holds_the_label_until_released() {
+        let (sup, _root) = dual_gpu_sup();
+        sup.pin_host_pressure(Some(2));
+        assert_eq!(sup.host_pressure_label(), "pressure");
+        sup.pin_host_pressure(Some(1));
+        assert_eq!(sup.host_pressure_label(), "degraded");
+        sup.pin_host_pressure(None);
+        assert_eq!(
+            sup.host_pressure_label(),
+            "normal",
+            "a fresh supervisor follows the live state, which is normal"
+        );
+    }
+
     #[tokio::test]
     #[allow(non_snake_case)]
     async fn unit__host_reservation__concurrent_spawns_stack_into_committed() {
@@ -18375,7 +18634,12 @@ mod routing_tests {
         let mut stale = ModelOverride::default();
         sup.burst_shape.insert(
             "stale".to_string(),
-            (4, Instant::now() - window - Duration::from_secs(1)),
+            (
+                4,
+                Instant::now()
+                    .checked_sub(window.saturating_add(Duration::from_secs(1)))
+                    .unwrap(),
+            ),
         );
         sup.seed_slots_from_history("stale", &mut stale);
         assert_eq!(

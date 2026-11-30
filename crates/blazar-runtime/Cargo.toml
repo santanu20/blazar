@@ -6,7 +6,6 @@ edition.workspace = true
 license.workspace = true
 description = "Blazar runtime: engine installer, HF client, process supervisor, event bus, bench runner"
 repository = "https://github.com/santanu20/blazar"
-homepage = "https://github.com/santanu20/blazar"
 readme = "README.md"
 keywords = ["llm", "inference", "llama-cpp", "sglang", "whisper"]
 categories = ["science"]
@@ -42,7 +41,6 @@ base64 = "0.23"
 tracing = { workspace = true }
 futures = { workspace = true }
 async-trait = { workspace = true }
-tokio-stream = { workspace = true }
 zip = { version = "9.0.4", default-features = false, features = ["deflate"] }
 sysinfo.workspace = true
 libc = { workspace = true }

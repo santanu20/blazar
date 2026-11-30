@@ -6,7 +6,6 @@ edition.workspace = true
 license.workspace = true
 description = "The control plane for local AI inference: one Rust binary uniting OpenAI, Ollama, and Anthropic APIs over llama.cpp, mistral.rs, SGLang, and MLX engines, with resource-aware orchestration and multimodal serving"
 repository = "https://github.com/santanu20/blazar"
-homepage = "https://santanu20.github.io/blazar/"
 documentation = "https://santanu20.github.io/blazar/"
 readme = "../../README.md"
 keywords = ["llm", "inference", "ollama", "openai", "local-ai"]

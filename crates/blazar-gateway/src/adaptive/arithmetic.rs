@@ -418,7 +418,7 @@ struct Parser<'a> {
     position: usize,
 }
 
-impl<'a> Parser<'a> {
+impl Parser<'_> {
     fn peek(&self) -> Option<Token> {
         self.tokens.get(self.position).copied()
     }
@@ -588,7 +588,7 @@ mod tests {
         let item = expected_answer("compute 250 * 1.2 * 0.9").unwrap();
         let (passed, detail) = compare(&item, "270").unwrap();
         assert!(passed);
-        assert!(detail.is_empty());
+        assert_eq!(detail, "", "a passing comparison reports no detail");
         let (passed, detail) = compare(&item, "225").unwrap();
         assert!(!passed);
         assert!(detail.contains("250*1.2*0.9"));

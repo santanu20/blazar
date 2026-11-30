@@ -718,12 +718,37 @@ fn stall_body_response() -> axum::response::Response {
 fn stub_knob_text(state: &AppState, req: &ChatRequest) -> String {
     if let Some(pass) = think_pass_reply(req) {
         pass
+    } else if let Some(reply) = fail_unless_model_reply(req) {
+        reply
     } else if env_flag("STUB_EMPTY") {
         String::new()
     } else if env_flag("STUB_SCHEMA_VIOLATION") {
         "not json at all".to_string()
     } else {
         reply_text(state, &req.messages)
+    }
+}
+
+/// `STUB_FAIL_UNLESS_MODEL=<model>` reply: every model other than the
+/// named one answers `not json at all`; the named one answers with the
+/// last user message verbatim, so a schema prompt that carries its own
+/// JSON is answered exactly. Keyed on the request's model, never on a
+/// round index, so warmup rounds and concurrent bursts cannot shift
+/// which reply lands where.
+fn fail_unless_model_reply(req: &ChatRequest) -> Option<String> {
+    let expected = std::env::var("STUB_FAIL_UNLESS_MODEL").ok()?;
+    let asked = req.model.as_deref().unwrap_or_default();
+    if asked == expected {
+        let last_user = req
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .map(|m| content_text(&m.content))
+            .unwrap_or_default();
+        Some(last_user)
+    } else {
+        Some("not json at all".to_string())
     }
 }
 
@@ -1041,6 +1066,64 @@ async fn chat_completions(
                 },
             });
             return axum::Json(starved).into_response();
+        }
+        // `STUB_LOOP_ON`: a buffered re-ask whose text carries the marker,
+        // already holds an assistant turn (a repair re-ask quotes the
+        // failed candidate), and does NOT ask the child to think answers
+        // with the `STUB_LOOP_FILE`'s `content` and `reasoning_content` -
+        // the shape a hybrid model produces when its chain spins on one
+        // step while the answer below it reads complete. The think
+        // control stays the escape hatch out of the knob, same doctrine
+        // as STARVE: the deterministic trigger is the control the stage
+        // under test flips.
+        let repair_shaped = req
+            .messages
+            .iter()
+            .any(|message| message.role == "assistant");
+        if let Ok(marker) = std::env::var("STUB_LOOP_ON")
+            && !marker.is_empty()
+            && req_text.contains(&marker)
+            && repair_shaped
+            && !asks_to_think(&req)
+        {
+            let looped = std::env::var("STUB_LOOP_FILE")
+                .ok()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .map(|reply| {
+                    let content = reply
+                        .get("content")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let reasoning = reply
+                        .get("reasoning_content")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let reasoning_tokens = count_tokens(reasoning);
+                    serde_json::json!({
+                        "id": format!("chatcmpl-stub-{}", std::process::id()),
+                        "object": "chat.completion",
+                        "created": 0_u64,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": content,
+                                "reasoning_content": reasoning,
+                            },
+                            "finish_reason": "stop",
+                        }],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": reasoning_tokens,
+                            "total_tokens": prompt_tokens + reasoning_tokens,
+                        },
+                    })
+                });
+            if let Some(looped) = looped {
+                return axum::Json(looped).into_response();
+            }
         }
         // Choice fan-out for the n-choices contract: the gateway verifies
         // the engine honored `n`. Tests select the returned count via

@@ -40,7 +40,7 @@ use learned::LearnedGate;
 /// drawn from, echoed verbatim in the receipt's `route_reason=`.
 pub mod reason {
     /// Every reason, for receipts and for tests that check membership.
-    pub const ALL: [&str; 24] = [
+    pub const ALL: [&str; 28] = [
         MODE_OFF,
         CALLER_TOOLS,
         MULTI_COMPLETION,
@@ -63,6 +63,10 @@ pub mod reason {
         DEEP_CONSENSUS,
         SEARCH,
         LEARNED_NO_GAIN,
+        LEARNED_THINK_NO_GAIN,
+        ESCALATE_TARGET_COLD,
+        ESCALATE_TARGET_SATURATED,
+        ESCALATE_NO_GAIN,
         REASONING_CUT_ENGINE,
         REASONING_CUT_ABORT,
     ];
@@ -115,8 +119,20 @@ pub mod reason {
     /// Search is allowed, scored where a candidate can be scored, and
     /// joins the ladder as its last resort.
     pub const SEARCH: &str = "search";
-    /// The statistics of this pair measured no gain, so sampling and thinking are skipped.
+    /// The pair's sampling runs measured no gain, so the sampling stage
+    /// is skipped and the burst collapses to one call.
     pub const LEARNED_NO_GAIN: &str = "learned_no_gain";
+    /// The pair's thinking re-asks measured no gain, so the thinking
+    /// stage is skipped.
+    pub const LEARNED_THINK_NO_GAIN: &str = "learned_think_no_gain";
+    /// The escalation target's lane is not warm, so the ask stays on
+    /// this model's own ladder.
+    pub const ESCALATE_TARGET_COLD: &str = "escalate_target_cold";
+    /// The escalation target's lane is busy with its own work.
+    pub const ESCALATE_TARGET_SATURATED: &str = "escalate_target_saturated";
+    /// The pair's escalation runs measured no gain, so the ask stays on
+    /// this model's own ladder.
+    pub const ESCALATE_NO_GAIN: &str = "escalate_no_gain";
     /// A streamed first attempt's reasoning outran the pair's learned
     /// budget; the engine ended it and answered in the same stream.
     pub const REASONING_CUT_ENGINE: &str = "reasoning_cut_engine";
@@ -225,7 +241,7 @@ pub struct ModelCapabilities {
 }
 
 /// Everything the router needs for one request.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RouteContext<'a> {
     /// The request's mode: its header's, else the server switch.
     pub mode: AdaptiveMode,
@@ -246,6 +262,9 @@ pub struct RouteContext<'a> {
     pub first_attempt: FirstAttempt,
     /// A verifier endpoint is configured, so its verdict is a trusted check.
     pub verifier_configured: bool,
+    /// The code-execution checker is armed, so a fenced-block failure
+    /// is a trusted check.
+    pub code_checker_armed: bool,
     /// A process-reward model with a calibration pin is configured, so
     /// search has a value signal.
     pub prm_calibrated: bool,
@@ -259,7 +278,7 @@ pub fn effective_mode(header: Option<AdaptiveMode>, configured: AdaptiveMode) ->
 }
 
 /// An input above this share of the usable context does not fit.
-const FIT_PERCENT: u128 = 85;
+pub(crate) const FIT_PERCENT: u128 = 85;
 
 /// Draw the plan for one request from what is known right now.
 #[must_use]
@@ -383,7 +402,10 @@ fn decomposition(
 /// Rules 3 to 5, after the optional decomposition.
 fn escalation(ctx: &RouteContext, reasons: &mut Vec<&'static str>) -> Vec<Stage> {
     let mut ladder = vec![Stage::Direct];
-    if ctx.features.schema_requested() || ctx.features.computable_answer || ctx.verifier_configured
+    if ctx.features.schema_requested()
+        || ctx.features.computable_answer
+        || ctx.verifier_configured
+        || ctx.code_checker_armed
     {
         reasons.push(reason::TRUSTED_CHECK);
         if ctx.server.repair {
@@ -492,6 +514,11 @@ fn append_search(ctx: &RouteContext, reasons: &mut Vec<&'static str>, ladder: &m
 mod tests {
     #![allow(non_snake_case)] // suite convention: unit__scenario__expected
 
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn paid_of(runs: u64, gain: f64) -> u64 {
+        (f64::from(u32::try_from(runs).unwrap_or(u32::MAX)) * gain).round() as u64
+    }
+
     use super::*;
     use features::inspect;
     use serde_json::json;
@@ -520,8 +547,10 @@ mod tests {
             queue_depth: 0,
             ttft: None,
             host_pressure: "normal",
+            admission: super::headroom::Admission::Green,
             parallel: 4,
             reason: None,
+            measured: true,
         }
     }
 
@@ -541,6 +570,7 @@ mod tests {
             learned: None,
             first_attempt: FirstAttempt::Pending,
             verifier_configured: false,
+            code_checker_armed: false,
             prm_calibrated: false,
         }
     }
@@ -585,6 +615,7 @@ mod tests {
         let ctx = RouteContext {
             mode: AdaptiveMode::Deep,
             verifier_configured: true,
+            code_checker_armed: false,
             ..context(&f)
         };
         assert_eq!(plan(&ctx).ladder, [Stage::Direct]);
@@ -710,7 +741,7 @@ mod tests {
                 usable_context_tokens: None,
                 ..ctx.capabilities
             },
-            ..ctx
+            ..ctx.clone()
         };
         assert_eq!(plan(&unknown).ladder, [Stage::Direct]);
     }
@@ -838,7 +869,7 @@ mod tests {
                 max_parallel: 2,
                 deadline_ms: 60_000,
             }),
-            ..ctx
+            ..ctx.clone()
         };
         assert_eq!(
             plan(&tight).ladder,
@@ -895,7 +926,7 @@ mod tests {
         // A model without tools loses nothing when the budget covers.
         let covered_plain = RouteContext {
             capabilities: without_tools.capabilities,
-            ..ctx
+            ..ctx.clone()
         };
         assert_eq!(
             reasons_of(&covered_plain),
@@ -918,10 +949,12 @@ mod tests {
                 agent: learned::Share {
                     samples: agent.0,
                     gain: agent.1,
+                    paid: paid_of(agent.0, agent.1),
                 },
                 map: learned::Share {
                     samples: map.0,
                     gain: map.1,
+                    paid: paid_of(map.0, map.1),
                 },
             },
             ..LearnedGate::default()
@@ -969,7 +1002,7 @@ mod tests {
         );
         let exploring = RouteContext {
             learned: Some(LearnedGate {
-                samples: learned::DECOMPOSE_EXPLORE_EVERY - 1,
+                samples: learned::EXPLORE_EVERY - 1,
                 ..cold
             }),
             ..fitted
@@ -987,6 +1020,7 @@ mod tests {
             let ctx = RouteContext {
                 mode: AdaptiveMode::Auto,
                 verifier_configured: true,
+                code_checker_armed: false,
                 ..context(features)
             };
             assert_eq!(
@@ -997,10 +1031,26 @@ mod tests {
             );
             assert_eq!(reasons_of(&ctx), [reason::TRUSTED_CHECK]);
         }
+        // The armed code checker is a trusted check too: an answer
+        // whose fenced code crashes owes a repair round like a schema
+        // violation does.
+        let plain = ask("What is 2 + 2?");
+        let code_checker_only = RouteContext {
+            mode: AdaptiveMode::Auto,
+            verifier_configured: false,
+            code_checker_armed: true,
+            ..context(&plain)
+        };
+        assert_eq!(
+            plan(&code_checker_only).ladder,
+            [Stage::Direct, Stage::Repair, Stage::Parallel]
+        );
+        assert_eq!(reasons_of(&code_checker_only), [reason::TRUSTED_CHECK]);
         // The schema alone is a trusted check too.
         let schema_only = RouteContext {
             mode: AdaptiveMode::Auto,
             verifier_configured: false,
+            code_checker_armed: false,
             ..context(&schema)
         };
         assert_eq!(
@@ -1013,6 +1063,7 @@ mod tests {
         let deep = RouteContext {
             mode: AdaptiveMode::Deep,
             verifier_configured: false,
+            code_checker_armed: false,
             ..context(&schema)
         };
         assert_eq!(
@@ -1043,7 +1094,7 @@ mod tests {
                 can_think: false,
                 ..failed.capabilities
             },
-            ..failed
+            ..failed.clone()
         };
         assert_eq!(
             plan(&cannot_think).ladder,
@@ -1062,7 +1113,7 @@ mod tests {
                 think: false,
                 ..AdaptiveConfig::default()
             },
-            ..failed
+            ..failed.clone()
         };
         assert_eq!(
             reasons_of(&think_off),
@@ -1136,7 +1187,7 @@ mod tests {
                 repair: false,
                 ..AdaptiveConfig::default()
             },
-            ..failed
+            ..failed.clone()
         };
         assert_eq!(plan(&repair_off).ladder, [Stage::Direct]);
         assert_eq!(
@@ -1150,18 +1201,27 @@ mod tests {
         // `deep` gets the repair round ahead of its consensus vote.
         let deep = RouteContext {
             mode: AdaptiveMode::Deep,
-            ..failed
+            ..failed.clone()
         };
         assert_eq!(
             plan(&deep).ladder,
             [Stage::Direct, Stage::Repair, Stage::Parallel, Stage::Think]
         );
-        // The learned gate strips the vote and the thinking re-ask, but
-        // never the repair of an objective non-answer.
+        // The learned gate strips a vote and a thinking re-ask that both
+        // measured fruitless, but never the repair of an objective
+        // non-answer.
         let gated = RouteContext {
             learned: Some(LearnedGate {
-                gain: 0.0,
-                samples: learned::MIN_SAMPLES,
+                parallel: learned::Share {
+                    samples: learned::WILSON_CUT_RUNS,
+                    gain: 0.0,
+                    paid: 0,
+                },
+                think: learned::Share {
+                    samples: learned::WILSON_CUT_RUNS,
+                    gain: 0.0,
+                    paid: 0,
+                },
                 ..LearnedGate::default()
             }),
             ..deep
@@ -1207,7 +1267,7 @@ mod tests {
                 can_think: false,
                 ..ctx.capabilities
             },
-            ..ctx
+            ..ctx.clone()
         };
         assert_eq!(plan(&cannot_think).ladder, [Stage::Direct, Stage::Parallel]);
         assert_eq!(
@@ -1225,7 +1285,7 @@ mod tests {
                 think: false,
                 ..AdaptiveConfig::default()
             },
-            ..ctx
+            ..ctx.clone()
         };
         assert_eq!(
             reasons_of(&think_off),
@@ -1242,7 +1302,7 @@ mod tests {
                 parallel: false,
                 ..AdaptiveConfig::default()
             },
-            ..ctx
+            ..ctx.clone()
         };
         assert_eq!(plan(&no_parallel).ladder, [Stage::Direct, Stage::Think]);
     }
@@ -1259,6 +1319,7 @@ mod tests {
                 },
                 prm_calibrated: prm,
                 verifier_configured: verifier,
+                code_checker_armed: false,
                 learned,
                 ..context(&f)
             };
@@ -1287,6 +1348,7 @@ mod tests {
             search: learned::Share {
                 samples: learned::MIN_SAMPLES,
                 gain: 0.0,
+                paid: paid_of(learned::MIN_SAMPLES, 0.0),
             },
             ..LearnedGate::default()
         };
@@ -1375,6 +1437,7 @@ mod tests {
             search: learned::Share {
                 samples: learned::MIN_SAMPLES,
                 gain: learned::SEARCH_MIN_GAIN,
+                paid: paid_of(learned::MIN_SAMPLES, learned::SEARCH_MIN_GAIN),
             },
             ..LearnedGate::default()
         };
@@ -1383,6 +1446,7 @@ mod tests {
             search: learned::Share {
                 samples: learned::MIN_SAMPLES,
                 gain: 0.0,
+                paid: paid_of(learned::MIN_SAMPLES, 0.0),
             },
             ..LearnedGate::default()
         };
@@ -1396,6 +1460,7 @@ mod tests {
         let ctx = RouteContext {
             headroom: Headroom {
                 slot_headroom: 0,
+                admission: super::headroom::Admission::Amber,
                 parallel: 0,
                 reason: Some("headroom"),
                 ..idle_headroom()
@@ -1420,13 +1485,18 @@ mod tests {
             plan(&failed).ladder,
             [Stage::Direct, Stage::Repair, Stage::Think, Stage::Parallel]
         );
+        let fruitless = learned::Share {
+            samples: learned::WILSON_CUT_RUNS,
+            gain: 0.0,
+            paid: 0,
+        };
         let no_gain = RouteContext {
             learned: Some(LearnedGate {
-                gain: 0.0,
-                samples: learned::MIN_SAMPLES,
+                parallel: fruitless,
+                think: fruitless,
                 ..LearnedGate::default()
             }),
-            ..failed
+            ..failed.clone()
         };
         let gated = plan(&no_gain);
         assert_eq!(gated.ladder, [Stage::Direct, Stage::Repair]);
@@ -1437,18 +1507,92 @@ mod tests {
             [
                 reason::TRUSTED_CHECK,
                 reason::CONTRACT_FAILURE_THINK,
-                reason::LEARNED_NO_GAIN
+                reason::LEARNED_NO_GAIN,
+                reason::LEARNED_THINK_NO_GAIN
             ]
         );
+        // The stages are judged apart: a fruitless thinking record alone
+        // leaves the vote and the burst as drawn.
+        let ungated = plan(&failed);
+        let think_only = RouteContext {
+            learned: Some(LearnedGate {
+                think: fruitless,
+                ..LearnedGate::default()
+            }),
+            ..failed.clone()
+        };
+        let think_cut = plan(&think_only);
+        assert_eq!(
+            think_cut.ladder,
+            [Stage::Direct, Stage::Repair, Stage::Parallel]
+        );
+        assert_eq!(think_cut.budget.max_parallel, ungated.budget.max_parallel);
+        assert_eq!(think_cut.budget_source, ungated.budget_source);
+        assert_eq!(
+            think_cut.reasons,
+            [
+                reason::TRUSTED_CHECK,
+                reason::CONTRACT_FAILURE_THINK,
+                reason::LEARNED_THINK_NO_GAIN
+            ]
+        );
+    }
+
+    /// 96 of 100 requests of a strong pair passed on the first attempt,
+    /// and the four that sampled paid off half the time. The share of
+    /// rescued requests over the whole hundred is 0.02, which must not
+    /// cost the pair its escalations.
+    #[test]
+    fn unit__plan__a_strong_pair_keeps_its_stages_however_many_requests_passed() {
+        let f = schema_ask("Return an object.");
+        let failed = RouteContext {
+            first_attempt: FirstAttempt::ContractFailed,
+            ..context(&f)
+        };
+        let strong = RouteContext {
+            learned: Some(LearnedGate {
+                samples: 100,
+                parallel: learned::Share {
+                    samples: 4,
+                    gain: 0.5,
+                    paid: 2,
+                },
+                ..LearnedGate::default()
+            }),
+            ..failed.clone()
+        };
+        let kept = plan(&strong);
+        assert_eq!(
+            kept.ladder,
+            [Stage::Direct, Stage::Repair, Stage::Think, Stage::Parallel]
+        );
+        assert_eq!(
+            kept.budget.max_parallel,
+            plan(&failed).budget.max_parallel,
+            "an unjudged stage bursts as drawn"
+        );
+        assert_eq!(kept.reasons, plan(&failed).reasons);
+    }
+
+    #[test]
+    fn unit__plan__a_paying_sampling_record_only_shrinks_the_burst_and_an_unjudged_one_leaves_it() {
+        let f = schema_ask("Return an object.");
+        let failed = RouteContext {
+            first_attempt: FirstAttempt::ContractFailed,
+            ..context(&f)
+        };
         // A real gain keeps every stage and only shrinks the burst: twice
         // 0.375 is 0.75, and three quarters of four is three.
         let some_gain = RouteContext {
             learned: Some(LearnedGate {
-                gain: 0.375,
-                samples: learned::MIN_SAMPLES,
+                parallel: learned::Share {
+                    samples: learned::MIN_SAMPLES,
+                    gain: 0.375,
+                    paid: paid_of(learned::MIN_SAMPLES, 0.375),
+                },
                 ..LearnedGate::default()
             }),
-            ..failed
+            ..failed.clone()
         };
         let scaled = plan(&some_gain);
         assert_eq!(
@@ -1457,16 +1601,35 @@ mod tests {
         );
         assert_eq!(scaled.budget.max_parallel, 3);
         assert_eq!(scaled.budget_source, budget::source::LEARNED);
-        // One request short of the sample floor is still a cold start.
-        let cold = RouteContext {
-            learned: Some(LearnedGate {
-                gain: 0.0,
+        // One sampling run short of the floor is still a cold start, and
+        // so is a pair that answered enough requests but never sampled.
+        for cold_read in [
+            learned::Share {
                 samples: learned::MIN_SAMPLES - 1,
-                ..LearnedGate::default()
-            }),
-            ..failed
-        };
-        assert_eq!(plan(&cold).budget_source, budget::source::STATIC);
+                gain: 0.0,
+                paid: paid_of(learned::MIN_SAMPLES - 1, 0.0),
+            },
+            learned::Share {
+                samples: 0,
+                gain: 0.0,
+                paid: 0,
+            },
+        ] {
+            let cold = RouteContext {
+                learned: Some(LearnedGate {
+                    samples: learned::MIN_SAMPLES,
+                    parallel: cold_read,
+                    ..LearnedGate::default()
+                }),
+                ..failed.clone()
+            };
+            let cold_plan = plan(&cold);
+            assert_eq!(cold_plan.budget_source, budget::source::STATIC);
+            assert_eq!(
+                cold_plan.ladder,
+                [Stage::Direct, Stage::Repair, Stage::Think, Stage::Parallel]
+            );
+        }
     }
 
     #[test]
@@ -1500,9 +1663,10 @@ mod tests {
                         for (verifier, prm) in [(false, false), (true, false), (false, true)] {
                             let ctx = RouteContext {
                                 mode,
-                                server,
+                                server: server.clone(),
                                 first_attempt,
                                 verifier_configured: verifier,
+                                code_checker_armed: false,
                                 prm_calibrated: prm,
                                 ..context(features)
                             };
