@@ -3196,8 +3196,20 @@ enum RepairClass {
     Draft,
 }
 
+/// A finish-at-length clip that caught less reasoning than this never
+/// got the think started: it is the template's opening stub cut by a
+/// tiny completion cap (a warmup ping asks for a handful of tokens and
+/// the reasoning dies before the first sentence), not a starved think.
+/// Raising the cap and keeping thinking on would turn the ping into a
+/// minute-long spiral - the live shape: a 20-char clip in 186 ms was
+/// classified starved, the re-ask thought for 45.8 s and still never
+/// answered - so a clip this short retries with thinking off instead
+/// and answers immediately.
+const STARVED_THINK_MIN_REASONING_CHARS: usize = 256;
+
 /// Classify a failed attempt for the repair re-ask. A starved think is
-/// the finish cut (`length`) on an attempt that really reasoned, on a
+/// the finish cut (`length`) on an attempt that really reasoned - enough
+/// reasoning accumulated that the cut stopped a thought mid-run, on a
 /// model whose template has a thinking switch the caller left at its
 /// default: an explicitly stated `off` is a preference the gateway
 /// keeps, so that attempt is an ordinary non-answer instead.
@@ -3208,7 +3220,10 @@ fn repair_class(
     toggles: usize,
     thinking_explicitly_off: bool,
 ) -> RepairClass {
-    if finish == Some("length") && !reasoning.is_empty() && toggles > 0 && !thinking_explicitly_off
+    if finish == Some("length")
+        && reasoning.chars().count() >= STARVED_THINK_MIN_REASONING_CHARS
+        && toggles > 0
+        && !thinking_explicitly_off
     {
         return RepairClass::StarvedThink;
     }
@@ -4186,27 +4201,39 @@ pub(crate) mod tests {
     fn unit__repair_class__a_budget_starved_think_is_its_own_class() {
         use super::RepairClass::*;
         // The live battery shape: the token limit stopped a real
-        // reasoning run, on a template with a thinking switch.
+        // reasoning run (thousands of chars of accumulated thought), on
+        // a template with a thinking switch.
+        let long_thought = "the derivation so far ".repeat(20);
         assert_eq!(
-            repair_class("", Some("length"), "the derivation so far", 1, false),
+            repair_class("", Some("length"), &long_thought, 1, false),
             StarvedThink
         );
-        // Truncated mid-answer with reasoning behind it - still a
+        // Truncated mid-answer with real reasoning behind it - still a
         // starved think: the thought was cut, not the draft judged.
         assert_eq!(
-            repair_class("The capital of", Some("length"), "reasoning", 1, false),
+            repair_class("The capital of", Some("length"), &long_thought, 1, false),
             StarvedThink
         );
         // No thinking switch the retry could keep: an ordinary
         // non-answer.
         assert_eq!(
-            repair_class("", Some("length"), "the derivation so far", 0, false),
+            repair_class("", Some("length"), &long_thought, 0, false),
             NonAnswer
         );
         // An explicitly stated off is the caller's preference: the
         // retry keeps honoring it.
         assert_eq!(
-            repair_class("", Some("length"), "the derivation so far", 1, true),
+            repair_class("", Some("length"), &long_thought, 1, true),
+            NonAnswer
+        );
+        // A clip that caught only the template's opening think stub -
+        // the tiny-completion-cap ping shape - never got the think
+        // started, so the starved retry must not fire: the retry
+        // re-asks with thinking off and answers (lane-B warmup shape:
+        // a 20-char clip misclassified starved turned the ping into a
+        // 45.8 s spiral).
+        assert_eq!(
+            repair_class("", Some("length"), "clipped think stub", 1, false),
             NonAnswer
         );
         // Nothing reasoned - the empty class the retry has always
@@ -4216,7 +4243,7 @@ pub(crate) mod tests {
         // A present draft that failed a check is a correction target.
         assert_eq!(repair_class("not json", Some("stop"), "", 1, false), Draft);
         assert_eq!(
-            repair_class("a draft", Some("stop"), "and its reasoning", 1, false),
+            repair_class("a draft", Some("stop"), &long_thought, 1, false),
             Draft
         );
     }

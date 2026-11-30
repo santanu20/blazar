@@ -5000,6 +5000,80 @@ async fn e2e__starved_first_attempt_repairs_with_thinking_and_a_raised_budget() 
     );
 }
 
+/// 31b. A clip that caught only the template's opening think stub (the
+/// tiny-completion-cap ping shape) must repair with thinking OFF: the
+/// starved think-on retry would turn a ping into a minute-long spiral
+/// (live lane-B warmup: 20-char clip misclassified starved, 45.8 s of
+/// re-thinking, still no answer, 502).
+#[tokio::test]
+async fn e2e__clipped_stub_ping_repairs_with_thinking_off() {
+    let diag = std::env::temp_dir().join(format!("adaptive-clip-diag-{}.log", std::process::id()));
+    let _ = std::fs::remove_file(&diag);
+    let ts = start_env(
+        auto_config(),
+        &[
+            ("STUB_CLIP_ON", "stub-clip"),
+            ("STUB_DIAG_FILE", diag.to_str().unwrap_or_default()),
+            ("STUB_THINK_WRAP", "reflect"),
+        ],
+    )
+    .await;
+    let outcome = chat(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "max_tokens": 2048,
+            "messages": [{
+                "role": "user",
+                "content": "stub-clip: reply with the answer"
+            }],
+        }),
+        &[],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+
+    assert_eq!(
+        outcome.status,
+        reqwest::StatusCode::OK,
+        "the clipped retry answers: {}",
+        outcome.body
+    );
+    for expected in ["mode=auto", "stage=repair", "stop=repaired", "calls=2"] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+    // The repair re-ask carried the thinking switch explicitly off -
+    // the reflected controls the child received prove the branch, in
+    // the answer text and in the per-round diag alike.
+    assert!(
+        outcome.content().contains("kwargs=off"),
+        "the repaired answer reflects the off switch: {}",
+        outcome.body
+    );
+    let diag_text = std::fs::read_to_string(&diag).unwrap_or_default();
+    let _ = std::fs::remove_file(&diag);
+    let rounds: Vec<&str> = diag_text
+        .lines()
+        .filter(|line| line.contains("chat [think-reflect"))
+        .collect();
+    assert!(
+        rounds.len() >= 2,
+        "the clipped attempt and its repair both ran: {diag_text}"
+    );
+    assert!(
+        rounds[0].contains("kwargs=unset"),
+        "the first attempt asked for no thinking: {diag_text}"
+    );
+    assert!(
+        rounds[rounds.len() - 1].contains("kwargs=off"),
+        "the repair re-ask switched thinking off: {diag_text}"
+    );
+}
+
 /// 32. The anthropic lane: the config switch drives adaptive with no
 /// header (v3 §1), the receipt lands on the translated anthropic body,
 /// the budget header is wired into the plan, and a malformed one is a

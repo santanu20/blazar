@@ -1067,6 +1067,45 @@ async fn chat_completions(
             });
             return axum::Json(starved).into_response();
         }
+        // `STUB_CLIP_ON`: a buffered chat request whose text carries
+        // the marker, does NOT ask the child to think, and carries
+        // exactly one message answers the way a tiny completion cap
+        // clips a hybrid-thinking model's opening think stub - a
+        // stub of reasoning, no answer, cut off by the token limit.
+        // The gateway's clipped retry re-asks with thinking off (a
+        // plain answer), which carries three messages and falls past
+        // this knob into the normal reply path: the message count is
+        // the deterministic control that separates the two rounds.
+        if let Ok(marker) = std::env::var("STUB_CLIP_ON")
+            && !marker.is_empty()
+            && req_text.contains(&marker)
+            && !asks_to_think(&req)
+            && req.messages.len() == 1
+        {
+            let reasoning = "clipped think stub";
+            let reasoning_tokens = count_tokens(reasoning);
+            let clipped = serde_json::json!({
+                "id": format!("chatcmpl-stub-{}", std::process::id()),
+                "object": "chat.completion",
+                "created": 0_u64,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "reasoning_content": reasoning,
+                    },
+                    "finish_reason": "length",
+                }],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": reasoning_tokens,
+                    "total_tokens": prompt_tokens + reasoning_tokens,
+                },
+            });
+            return axum::Json(clipped).into_response();
+        }
         // `STUB_LOOP_ON`: a buffered re-ask whose text carries the marker,
         // already holds an assistant turn (a repair re-ask quotes the
         // failed candidate), and does NOT ask the child to think answers
