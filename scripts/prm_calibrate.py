@@ -35,12 +35,17 @@ Stdlib only, matching the service it measures.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import sys
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+
+# Shared canonicalization with the service: the manifest's derived id must
+# hash exactly the bytes both scripts agree on.
+from prm_service import RUBRIC_VERSION, canonical_bytes, derive_calibration_id
 
 # (task, good partial state, bad partial state). The good states show the
 # correct intermediate arithmetic; the bad states are the classic process
@@ -133,18 +138,31 @@ BATTERY: list[tuple[str, str, str]] = [
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    # --print-battery-hash is a standalone query: no service needed.
+    argv_list = sys.argv[1:] if argv is None else argv
+    standalone = "--print-battery-hash" in argv_list
     parser = argparse.ArgumentParser(
         description="Measure good/bad separation of a judge-service PRM.",
     )
     parser.add_argument(
         "--service-url",
-        required=True,
+        required=not standalone,
         help="base URL of the running prm_service.py, e.g. http://127.0.0.1:8907",
     )
     parser.add_argument(
         "--output",
         default="prm-calibration-receipt.json",
         help="path for the JSON receipt (default ./prm-calibration-receipt.json)",
+    )
+    parser.add_argument(
+        "--manifest-output",
+        default="prm-calibration-manifest.json",
+        help="path for the calibration manifest written on a passing battery (default ./prm-calibration-manifest.json)",
+    )
+    parser.add_argument(
+        "--print-battery-hash",
+        action="store_true",
+        help="print the battery hash this script would put in a manifest and exit",
     )
     parser.add_argument(
         "--margin",
@@ -201,8 +219,41 @@ def call_service(
     return (float(score), True)
 
 
+def battery_sha256() -> str:
+    """Hash of the battery exactly as this script holds it.
+
+    A manifest carries this hash, so the id derived from it binds the
+    battery that was actually measured - edit a case and every manifest
+    id changes.
+    """
+    canonical = json.dumps(
+        [list(case) for case in BATTERY],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def fetch_meta(base_url: str, timeout: float) -> dict[str, object] | None:
+    """Ask the running service who it is judging through.
+
+    The manifest records the judge identity the service reports, not one
+    the operator retypes - the two can drift, and the manifest is the
+    record that must not.
+    """
+    request = urllib.request.Request(base_url.rstrip("/") + "/meta", method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+        return None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.print_battery_hash:
+        print(battery_sha256())
+        return 0
     rows: list[dict[str, object]] = []
     good_scores: list[float] = []
     bad_scores: list[float] = []
@@ -332,6 +383,50 @@ def main(argv: list[str] | None = None) -> int:
             "Do NOT pin this judge: leave [reasoning_prm] calibration_id unset "
             "or point it at a different judge."
         )
+        return 1
+
+    # A passing battery earns a manifest, and the manifest earns the id:
+    # hash of the battery, identity of the judge as the live service
+    # reports it, the rubric it scored under, and the measured separation.
+    # The id is derived FROM these bytes - never written into them - so it
+    # stays a commitment the service can re-derive at boot.
+    meta = fetch_meta(args.service_url, args.timeout)
+    if meta is None:
+        print(
+            "service /meta unreachable: cannot record the judge identity, "
+            "so no manifest is written - pin nothing until a rerun can",
+            file=sys.stderr,
+        )
+        return 1
+    manifest = {
+        "schema_version": 1,
+        "battery_sha256": battery_sha256(),
+        "battery_cases": len(BATTERY),
+        "judge_model": meta.get("judge_model", "unknown"),
+        "judge_base_url": meta.get("judge_base_url", "unknown"),
+        "rubric_version": meta.get("rubric_version", RUBRIC_VERSION),
+        "calibration": {
+            "pairs_won": wins,
+            "pairs_scored": pairs,
+            "sign_test_p": sign_p,
+            "mean_margin": mean_margin,
+            "abstains": abstains,
+            "abstain_rate": abstain_rate,
+            "verdict": verdict,
+        },
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    derived_id = derive_calibration_id(manifest)
+    with open(args.manifest_output, "w", encoding="utf-8") as handle:
+        json.dump(manifest, handle, indent=2)
+        handle.write("\n")
+    print(f"manifest written to {args.manifest_output}")
+    print(
+        f"derived calibration id: {derived_id}\n"
+        f"restart the service with --manifest {args.manifest_output}, then pin\n"
+        f'[reasoning_prm] calibration_id = "{derived_id}" - the service refuses\n'
+        "to serve that id from any other manifest"
+    )
     return 0 if passed else 1
 
 

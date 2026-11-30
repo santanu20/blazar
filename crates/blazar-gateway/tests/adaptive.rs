@@ -769,7 +769,7 @@ fn deep_config() -> blazar_core::Config {
     cfg
 }
 
-const UNIT_PROMPT: &str = "What is 60 * 60 seconds in minutes?";
+const UNIT_PROMPT: &str = "What is the capital of France?";
 
 /// 1. Default (unset) config and no header on a remote lane: the unset
 /// switch resolves to off for remotes, so one upstream call, no receipt
@@ -1056,6 +1056,63 @@ async fn e2e__steps__a_looping_reasoning_answer_is_not_the_winner() {
         "stage=think",
         "selection=think",
         "stop=think",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+}
+
+/// 3b. A computable arithmetic ask: the wrong number fails the
+/// deterministic check, the repair round quotes the computed value,
+/// and the corrected answer is returned with the check named in the
+/// receipt. No model judgment sits in the loop - the expectation is
+/// computed from the task itself.
+#[tokio::test]
+async fn e2e__wrong_arithmetic_answer_is_repaired_with_the_computed_value() {
+    let remote = spawn_scripted(vec![
+        Reply::completion("336412"),
+        Reply::completion("335412"),
+    ]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let outcome = chat(
+        &ts.base,
+        &json!({
+            "model": "far:m1",
+            "stream": false,
+            "messages": [{
+                "role": "user",
+                "content": "Compute 847 * 396. Reply with only the final number."
+            }],
+        }),
+        &[],
+    )
+    .await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert_eq!(remote.calls(), 2, "one attempt plus one targeted repair");
+    assert_eq!(outcome.content(), "335412");
+    let repair_turn = last_user_message(&remote.request(1));
+    assert!(
+        repair_turn.contains("336412"),
+        "the repair request quotes the wrong number: {repair_turn}"
+    );
+    assert!(
+        repair_turn.contains("847*396 = 335412") || repair_turn.contains("847 * 396 = 335412"),
+        "the repair request quotes the computed value: {repair_turn}"
+    );
+    for expected in [
+        "mode=auto",
+        "route=direct>repair",
+        "route_reason=trusted_check",
+        "checks=contract,steps,arithmetic",
+        "calls=2",
+        "stage=repair",
+        "selection=repair",
+        "stop=repaired",
     ] {
         assert!(
             outcome.receipt.contains(expected),
@@ -1592,6 +1649,11 @@ async fn e2e__auto_search_ranks_a_plain_request_with_a_calibrated_prm() {
     assert!(
         outcome.search.contains("prm_calibrated_nodes="),
         "the PRM scored the nodes: {}",
+        outcome.search
+    );
+    assert!(
+        outcome.search.contains("prm_calls="),
+        "the receipt counts the PRM estimate calls: {}",
         outcome.search
     );
     assert!(prm.calls() >= 1, "the PRM was consulted");
@@ -2452,7 +2514,7 @@ async fn e2e__streaming_auto_repairs_a_rambling_first_attempt_in_the_tail() {
     let remote = spawn_scripted(vec![Reply::rambling_stream(), Reply::completion("111")]);
     let cfg = with_remote(auto_config(), "far", &remote.base);
     let ts = start(cfg).await;
-    let mut request = plain_request("37 * 3 = ?");
+    let mut request = plain_request("why is the sky blue?");
     request["stream"] = json!(true);
     let outcome = chat_stream(
         &ts.base,
@@ -2549,7 +2611,7 @@ async fn e2e__streaming_auto_releases_a_partially_shown_answer_untouched() {
     let remote = spawn_scripted(vec![Reply::truncated_stream("1"), Reply::completion("111")]);
     let cfg = with_remote(auto_config(), "far", &remote.base);
     let ts = start(cfg).await;
-    let mut request = plain_request("37 * 3 = ?");
+    let mut request = plain_request("why is the sky blue?");
     request["stream"] = json!(true);
     let out = chat_stream(&ts.base, &request, &[("x-blazar-adaptive", "auto")]).await;
 
@@ -3015,7 +3077,7 @@ fn streaming_auto_headers() -> Vec<(&'static str, &'static str)> {
 }
 
 async fn stream_auto(base: &str) -> StreamOutcome {
-    let mut request = plain_request("37 * 3 = ?");
+    let mut request = plain_request("why is the sky blue?");
     request["stream"] = json!(true);
     chat_stream(base, &request, &streaming_auto_headers()).await
 }
@@ -3052,6 +3114,128 @@ async fn stats_pairs(base: &str) -> Vec<Value> {
         .await
         .unwrap();
     stats["pairs"].as_array().expect("pairs is a list").clone()
+}
+
+/// 20d. A caller that vanishes mid-delivery leaves no orphaned work:
+/// the run finishes server-side, the pair stats record it, and the
+/// very next request is served as if nothing happened. This is the
+/// healthy-path half of the long-stall evidence: a dropped client is
+/// a delivery failure, never a daemon wedge, and every internal round
+/// stays correlatable in the log by its run id.
+#[tokio::test]
+async fn e2e__a_midstream_client_disconnect_is_recorded_and_does_not_wedge_the_gateway() {
+    // The first reply streams a partial answer and then stalls for
+    // three seconds before its connection closes (a cut-off stream);
+    // the reply after it repairs cleanly.
+    let stalling = Reply::stream_of(
+        &[json!({"content": "partial answer"})],
+        None,
+        Some(Duration::from_secs(3)),
+    );
+    let script = vec![stalling, Reply::completion("next answer")];
+    let remote = spawn_scripted(script);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+
+    // A raw socket plays the real client: ask for a stream, read until
+    // the first SSE frame is on the wire, then hang up on the gateway.
+    let addr: SocketAddr = ts
+        .base
+        .trim_start_matches("http://")
+        .parse()
+        .expect("the test gateway binds a loopback host:port");
+    let mut request = plain_request("why is the sky blue?");
+    request["stream"] = json!(true);
+    let body = serde_json::to_string(&request).expect("the request serializes");
+    let ask = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\n\
+         Authorization: Bearer plm_admin\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nx-blazar-adaptive: auto\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    // The raw client runs as blocking work off the async runtime: a
+    // current-thread test runtime cannot serve the very request a
+    // blocked caller is waiting on, so the socket dance is awaited
+    // through `spawn_blocking` and the runtime stays free to answer.
+    let addr_string = addr.to_string();
+    let vanished = tokio::task::spawn_blocking(move || {
+        (|| {
+            let mut caller =
+                TcpStream::connect(addr_string).map_err(|e| format!("connect: {e}"))?;
+            caller
+                .write_all(ask.as_bytes())
+                .map_err(|e| format!("send: {e}"))?;
+            caller
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .map_err(|e| format!("timeout: {e}"))?;
+            let mut seen = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !seen.windows(6).any(|window| window == b"data: ") {
+                match caller.read(&mut byte) {
+                    Ok(1) => seen.push(byte[0]),
+                    Ok(_) => {
+                        return Err(format!(
+                            "the stream ended before its first frame: {}",
+                            String::from_utf8_lossy(&seen)
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(format!(
+                            "reading the first frame failed after {} bytes: {error}",
+                            seen.len()
+                        ));
+                    }
+                }
+            }
+            let seen = seen.len();
+            caller
+                .shutdown(Shutdown::Both)
+                .map_err(|e| format!("shutdown: {e}"))?;
+            Ok(seen)
+        })()
+    });
+    vanished
+        .await
+        .expect("the raw client task completes")
+        .expect("the raw client saw a stream frame and vanished");
+
+    // The dropped run still terminates server-side: the pair stats
+    // record it once the stalled reply finishes (a bounded wait - a
+    // hang here is exactly the wedge this test exists to catch).
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let pairs = stats_pairs(&ts.base).await;
+        let recorded = pairs
+            .first()
+            .and_then(|pair| pair.get("requests"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if recorded >= 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the dropped request never terminated: {pairs:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // The next request is served exactly as if nothing happened. The
+    // framing is not the contract here - recovery is - so the answer is
+    // asserted on the raw body whichever framing the lane chose.
+    let outcome = stream_auto(&ts.base).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK);
+    assert!(
+        outcome.raw.contains("next answer"),
+        "the follow-up is answered: {}",
+        outcome.raw
+    );
+    assert_eq!(
+        remote.calls(),
+        2,
+        "the dropped attempt and the follow-up are the only child calls"
+    );
 }
 
 /// 20b. A first attempt that reasons past the learned budget and then
@@ -5123,10 +5307,12 @@ async fn e2e__stats_task_family_vocabulary_keys_on_request_shape() {
 
     // Without a verifier: deep votes land under `consensus`, an auto
     // reasoning-shaped ask under `reasoning`, an auto plain chat under
-    // `chat`, and a schema request under `schema`. A tools-carrying
-    // body stays on the legacy lane here (the router never admits
-    // caller tools); the mediated MCP loop files those under `tools`,
-    // pinned by the MCP stamp test.
+    // `chat`, a schema request under `schema`, and an ask with a
+    // computable answer under `arithmetic` (the merged tree treats a
+    // determinate sum as its own trusted check, ahead of the reasoning
+    // shape). A tools-carrying body stays on the legacy lane here (the
+    // router never admits caller tools); the mediated MCP loop files
+    // those under `tools`, pinned by the MCP stamp test.
     let ts = start(deep_config()).await;
     let deep = chat(
         &ts.base,
@@ -5149,6 +5335,16 @@ async fn e2e__stats_task_family_vocabulary_keys_on_request_shape() {
     )
     .await;
     let reasoning = chat(
+        &ts.base,
+        &json!({
+            "model": "m1",
+            "stream": false,
+            "messages": [{"role": "user", "content": "Why do rivers meander across plains?"}],
+        }),
+        &[("x-blazar-adaptive", "auto")],
+    )
+    .await;
+    let arithmetic = chat(
         &ts.base,
         &json!({
             "model": "m1",
@@ -5180,11 +5376,13 @@ async fn e2e__stats_task_family_vocabulary_keys_on_request_shape() {
     assert_eq!(deep.status, reqwest::StatusCode::OK);
     assert_eq!(auto.status, reqwest::StatusCode::OK);
     assert_eq!(reasoning.status, reqwest::StatusCode::OK);
+    assert_eq!(arithmetic.status, reqwest::StatusCode::OK);
     assert_eq!(schema.status, reqwest::StatusCode::OK);
     let families = stats_families(&ts.base).await;
     assert_eq!(
         families,
         vec![
+            "arithmetic".to_string(),
             "chat".to_string(),
             "consensus".to_string(),
             "reasoning".to_string(),

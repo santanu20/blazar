@@ -1,0 +1,11 @@
+[2m2026-11-29T14:38:02.364648Z[0m [32m INFO[0m adaptive_round [3mrun[0m[2m=[0mar-0 [3mengine[0m[2m=[0mqwen3-0.6b:q4_0 [3mstatus[0m[2m=[0m200 [3melapsed_ms[0m[2m=[0m88994
+[2m2026-11-29T14:38:59.774872Z[0m [32m INFO[0m adaptive_round [3mrun[0m[2m=[0mar-0 [3mengine[0m[2m=[0mqwen3-0.6b:q4_0 [3mstatus[0m[2m=[0m200 [3melapsed_ms[0m[2m=[0m57377
+[2m2026-11-29T14:40:21.555732Z[0m [32m INFO[0m adaptive_round [3mrun[0m[2m=[0mar-0 [3mengine[0m[2m=[0mqwen3-0.6b:q4_0 [3mstatus[0m[2m=[0m200 [3melapsed_ms[0m[2m=[0m81771
+[2m2026-11-29T14:42:05.162611Z[0m [32m INFO[0m adaptive_round [3mrun[0m[2m=[0mar-1 [3mengine[0m[2m=[0mqwen3-0.6b:q4_0 [3mstatus[0m[2m=[0m200 [3melapsed_ms[0m[2m=[0m1261
+[2m2026-11-29T14:42:05.518640Z[0m [32m INFO[0m adaptive_round [3mrun[0m[2m=[0mar-1 [3mengine[0m[2m=[0mqwen3-0.6b:q4_0 [3mstatus[0m[2m=[0m200 [3melapsed_ms[0m[2m=[0m354
+[2m2026-11-29T14:42:06.873058Z[0m [32m INFO[0m adaptive_round [3mrun[0m[2m=[0mar-1 [3mengine[0m[2m=[0mqwen3-0.6b:q4_0 [3mstatus[0m[2m=[0m200 [3melapsed_ms[0m[2m=[0m1344
+[2m2026-11-29T14:42:07.767893Z[0m [32m INFO[0m adaptive_round [3mrun[0m[2m=[0mar-1 [3mengine[0m[2m=[0mqwen3-0.6b:q4_0 [3mstatus[0m[2m=[0m200 [3melapsed_ms[0m[2m=[0m886
+[2m2026-11-29T14:44:25.169240Z[0m [32m INFO[0m adaptive_round [3mrun[0m[2m=[0mar-2 [3mengine[0m[2m=[0mqwen3-0.6b:q4_0 [3mstatus[0m[2m=[0m200 [3melapsed_ms[0m[2m=[0m561
+[2m2026-11-29T14:44:25.454665Z[0m [32m INFO[0m adaptive_round [3mrun[0m[2m=[0mar-2 [3mengine[0m[2m=[0mqwen3-0.6b:q4_0 [3mstatus[0m[2m=[0m200 [3melapsed_ms[0m[2m=[0m270
+[2m2026-11-29T14:44:25.975803Z[0m [32m INFO[0m adaptive_round [3mrun[0m[2m=[0mar-2 [3mengine[0m[2m=[0mqwen3-0.6b:q4_0 [3mstatus[0m[2m=[0m200 [3melapsed_ms[0m[2m=[0m519
+[2m2026-11-29T14:44:26.453003Z[0m [32m INFO[0m adaptive_round [3mrun[0m[2m=[0mar-2 [3mengine[0m[2m=[0mqwen3-0.6b:q4_0 [3mstatus[0m[2m=[0m200 [3melapsed_ms[0m[2m=[0m475

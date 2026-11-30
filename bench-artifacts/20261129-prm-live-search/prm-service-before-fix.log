@@ -1,0 +1,77 @@
+[2026-11-29T20:03:23] manifest_bound path=/tmp/opencode/prm-live/prm-calibration-manifest.json calibration_id=sha256-23df31011936 battery_sha256=86774df7beb04743 rubric_version=2
+[2026-11-29T20:03:25] serving host=127.0.0.1 port=11598 judge_model=qwen3-0.6b:q4_0 calibration_id=sha256-23df31011936 manifest_verified=True max_concurrency=8
+[2026-11-29T20:12:12] judge_round_failed reason=TimeoutError('timed out')
+[2026-11-29T20:12:12] judge_round_failed reason=TimeoutError('timed out')
+[2026-11-29T20:12:12] reward verdict=abstain score=0.500 elapsed_ms=5007 task_head=A printing factory produces exactly 583471 pages
+[2026-11-29T20:12:12] reward verdict=abstain score=0.500 elapsed_ms=5014 task_head=A printing factory produces exactly 583471 pages
+----------------------------------------
+Exception occurred during processing of request from ('127.0.0.1', 50410)
+----------------------------------------
+Exception occurred during processing of request from ('127.0.0.1', 50400)
+[2026-11-29T20:12:12] judge_round_failed reason=TimeoutError('timed out')
+[2026-11-29T20:12:12] reward verdict=abstain score=0.500 elapsed_ms=5023 task_head=A printing factory produces exactly 583471 pages
+----------------------------------------
+Exception occurred during processing of request from ('127.0.0.1', 50420)
+Traceback (most recent call last):
+Traceback (most recent call last):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/socketserver.py", line 692, in process_request_thread
+    self.finish_request(request, client_address)
+  File "/usr/lib/python3.12/socketserver.py", line 692, in process_request_thread
+    self.finish_request(request, client_address)
+  File "/usr/lib/python3.12/socketserver.py", line 362, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+  File "/usr/lib/python3.12/socketserver.py", line 362, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+  File "/usr/lib/python3.12/socketserver.py", line 761, in __init__
+    self.handle()
+  File "/usr/lib/python3.12/socketserver.py", line 761, in __init__
+    self.handle()
+  File "/usr/lib/python3.12/http/server.py", line 436, in handle
+    self.handle_one_request()
+  File "/usr/lib/python3.12/http/server.py", line 436, in handle
+    self.handle_one_request()
+  File "/usr/lib/python3.12/http/server.py", line 424, in handle_one_request
+    method()
+  File "/usr/lib/python3.12/http/server.py", line 424, in handle_one_request
+    method()
+  File "/home/santanu/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 430, in do_POST
+    self.score(request["task"], request["partial_state"])
+  File "/home/santanu/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 430, in do_POST
+    self.score(request["task"], request["partial_state"])
+  File "/home/santanu/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 480, in score
+    self.reply(
+  File "/home/santanu/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 480, in score
+    self.reply(
+  File "/home/santanu/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 495, in reply
+    self.wfile.write(payload)
+  File "/home/santanu/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 495, in reply
+    self.wfile.write(payload)
+  File "/usr/lib/python3.12/socketserver.py", line 840, in write
+    self._sock.sendall(b)
+  File "/usr/lib/python3.12/socketserver.py", line 840, in write
+    self._sock.sendall(b)
+BrokenPipeError: [Errno 32] Broken pipe
+BrokenPipeError: [Errno 32] Broken pipe
+----------------------------------------
+----------------------------------------
+  File "/usr/lib/python3.12/socketserver.py", line 692, in process_request_thread
+    self.finish_request(request, client_address)
+  File "/usr/lib/python3.12/socketserver.py", line 362, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+  File "/usr/lib/python3.12/socketserver.py", line 761, in __init__
+    self.handle()
+  File "/usr/lib/python3.12/http/server.py", line 436, in handle
+    self.handle_one_request()
+  File "/usr/lib/python3.12/http/server.py", line 424, in handle_one_request
+    method()
+  File "/home/santanu/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 430, in do_POST
+    self.score(request["task"], request["partial_state"])
+  File "/home/santanu/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 480, in score
+    self.reply(
+  File "/home/santanu/Projects/blazar-pr17-adaptive/scripts/prm_service.py", line 495, in reply
+    self.wfile.write(payload)
+  File "/usr/lib/python3.12/socketserver.py", line 840, in write
+    self._sock.sendall(b)
+BrokenPipeError: [Errno 32] Broken pipe
+----------------------------------------

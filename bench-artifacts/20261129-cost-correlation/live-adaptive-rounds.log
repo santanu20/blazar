@@ -1,0 +1,9 @@
+[2m2026-11-29T13:19:04.318306Z[0m [32m INFO[0m adaptive_round [3mrun[0m[2m=[0mar-0 [3mengine[0m[2m=[0mqwen3-0.6b:q4_0 [3mstatus[0m[2m=[0m200 [3melapsed_ms[0m[2m=[0m525
+[2m2026-11-29T13:19:04.382511Z[0m [32m INFO[0m adaptive_round [3mrun[0m[2m=[0mar-0 [3mengine[0m[2m=[0mqwen3-0.6b:q4_0 [3mstatus[0m[2m=[0m200 [3melapsed_ms[0m[2m=[0m64
+[2m2026-11-29T13:19:19.367461Z[0m [32m INFO[0m adaptive_round [3mrun[0m[2m=[0mar-1 [3mengine[0m[2m=[0mqwen3-0.6b:q4_0 [3mstatus[0m[2m=[0m200 [3melapsed_ms[0m[2m=[0m531
+[2m2026-11-29T13:19:30.948940Z[0m [32m INFO[0m adaptive_round [3mrun[0m[2m=[0mar-2 [3mengine[0m[2m=[0mqwen3-0.6b:q4_0 [3mstatus[0m[2m=[0m200 [3melapsed_ms[0m[2m=[0m853
+[2m2026-11-29T13:19:31.023456Z[0m [32m INFO[0m adaptive_round [3mrun[0m[2m=[0mar-2 [3mengine[0m[2m=[0mqwen3-0.6b:q4_0 [3mstatus[0m[2m=[0m200 [3melapsed_ms[0m[2m=[0m74
+[2m2026-11-29T13:19:31.773799Z[0m [32m INFO[0m adaptive_round [3mrun[0m[2m=[0mar-3 [3mengine[0m[2m=[0mqwen3-0.6b:q4_0 [3mstatus[0m[2m=[0m200 [3melapsed_ms[0m[2m=[0m637
+[2m2026-11-29T13:19:31.853440Z[0m [32m INFO[0m adaptive_round [3mrun[0m[2m=[0mar-3 [3mengine[0m[2m=[0mqwen3-0.6b:q4_0 [3mstatus[0m[2m=[0m200 [3melapsed_ms[0m[2m=[0m79
+[2m2026-11-29T13:19:32.663078Z[0m [32m INFO[0m adaptive_round [3mrun[0m[2m=[0mar-4 [3mengine[0m[2m=[0mqwen3-0.6b:q4_0 [3mstatus[0m[2m=[0m200 [3melapsed_ms[0m[2m=[0m720
+[2m2026-11-29T13:19:32.765559Z[0m [32m INFO[0m adaptive_round [3mrun[0m[2m=[0mar-4 [3mengine[0m[2m=[0mqwen3-0.6b:q4_0 [3mstatus[0m[2m=[0m200 [3melapsed_ms[0m[2m=[0m102

@@ -1,0 +1,15 @@
+port = 8907
+
+[adaptive]
+max_extra_calls = 12
+deadline_secs = 300
+reasoning_search = "on"
+
+[reasoning_prm]
+url = "http://127.0.0.1:11598"
+calibration_id = "sha256-23df31011936"
+timeout_ms = 5000
+
+[reasoning_verifier]
+url = "http://127.0.0.1:11599/verify"
+timeout_ms = 5000
