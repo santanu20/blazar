@@ -559,6 +559,11 @@ const DECODE_FRESH_WINDOW: Duration = Duration::from_secs(600);
 /// [`SLOTS_PINNED_TEACH_DEDUP`]): a decode-bound lane under sustained
 /// load re-teaches at most this often.
 const DECODE_BOUND_TEACH_DEDUP: Duration = Duration::from_secs(600);
+/// Reshape-defer teach dedup: a lane whose respawn keeps refusing the
+/// post-evict free share explains itself at most this often while the
+/// queue retries silently (the retry is arithmetic on a cached census,
+/// not a dial).
+const RESHAPE_DEFER_DEDUP: Duration = Duration::from_secs(600);
 /// Prewarm cutover: attempts to take sole ownership of the warm child's
 /// Arc before the re-key. Transient holders (a gauge snapshot
 /// mid-iteration) clear in microseconds; each attempt is spaced by
@@ -3037,6 +3042,11 @@ pub struct Supervisor {
     /// Per-model moment of the last "growth refused for want of VRAM"
     /// teach, so a full card explains itself once per window.
     growth_bound_warned_at: DashMap<String, std::time::Instant>,
+    /// Per-model moment of the last "reshape deferred - the respawn
+    /// would refuse the post-evict free share" teach. The queue stays
+    /// armed and retries silently each tick; the explain is once per
+    /// window.
+    reshape_deferred_warned_at: DashMap<String, std::time::Instant>,
     /// LC4 respawn queue: model -> instance key adopted this pass. The
     /// reaper drain respawns each entry once its streams drain
     /// (in-flight = 0), so a slot-heavy reshape never kills live
@@ -3400,6 +3410,7 @@ impl Supervisor {
             adopted_slots: DashMap::new(),
             burst_shape: DashMap::new(),
             growth_bound_warned_at: DashMap::new(),
+            reshape_deferred_warned_at: DashMap::new(),
             reshape_queue: DashMap::new(),
             reshape_nudge: Notify::new(),
             slot_pressure: DashMap::new(),
@@ -12687,7 +12698,72 @@ drop them from rpc_servers in config.toml",
         terminate_group(warm.pid, self.shutdown_grace, &mut child).await
     }
 
+    /// Would the reshape's respawn be refused by the profile compiler?
+    /// Mirrors the gate the gateway's num_ctx preflight runs (same
+    /// post-evict budget class: live census free VRAM plus the
+    /// resident's measured settled footprint, which frees on evict)
+    /// against the demand `ensure`'s compile will judge: weights plus
+    /// the KV ladder at the ctx the respawn pins (a queued per-request
+    /// `num_ctx` first, else the shape the resident runs today, read
+    /// from the resident's own row). False when the census is inert
+    /// (no GPU) or the shape is not derivable: the caller keeps
+    /// today's reshape behavior.
+    fn reshape_respawn_would_refuse(&self, model: &str, key: &str) -> bool {
+        let live_free = self.live_free_vram_mib();
+        if live_free == 0 {
+            return false;
+        }
+        let Some(resident) = self.instances.get(key) else {
+            return false;
+        };
+        let settled = resident
+            .settled_mib
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let queued = self.pending_ctx.get(model).map(|c| i64::from(*c.value()));
+        let target_ctx: i64 = queued.unwrap_or_else(|| i64::from(resident.profile_ctx));
+        let weights = u64::try_from(resident.model.bytes.max(0)).unwrap_or(u64::MAX);
+        let path = resident.model.path.clone();
+        let name = resident.model.name.clone();
+        drop(resident);
+        if target_ctx == 0 {
+            return false;
+        }
+        let Ok(meta) = blazar_core::read_metadata_file(std::path::Path::new(&path)) else {
+            return false;
+        };
+        let Some(kv_f16) = meta.kv_f16_bytes(u64::try_from(target_ctx).unwrap_or(u64::MAX)) else {
+            return false;
+        };
+        let (eff_k, eff_v) = self.cfg().effective_cache_type_kv(&name);
+        let budget = blazar_core::profile::post_evict_budget_mib(live_free, settled);
+        !blazar_core::profile::kv_ladder_fits(weights, kv_f16, &eff_k, &eff_v, budget, target_ctx)
+    }
+
     async fn fallback_reshape(&self, model: &str, key: &str, slots: u32) {
+        if self.reshape_respawn_would_refuse(model, key) {
+            // The pre-warm spawn already refused once; gambling the
+            // healthy resident on a respawn the compile will also
+            // refuse kills the lane (pinned ctx sovereignty turns the
+            // child-less window into teaching 400s until VRAM frees -
+            // live receipt 20261130-9b-geokit-adaptive lane-a-v4).
+            // Keep the resident warm and the queue armed: the retry is
+            // budget arithmetic on a cached census, and the reshape
+            // lands at the quiesce where free VRAM allows it.
+            let teachable = self
+                .reshape_deferred_warned_at
+                .get(model)
+                .is_none_or(|t| t.elapsed() >= RESHAPE_DEFER_DEDUP);
+            if teachable {
+                self.reshape_deferred_warned_at
+                    .insert(model.to_string(), Instant::now());
+                tracing::info!(
+                    model = %model,
+                    slots,
+                    "adaptive slots: reshape deferred - the respawn would refuse the post-evict free share (pin, ctx, and co-tenants at blazar ps); the warm resident keeps serving and the reshape lands when free VRAM allows"
+                );
+            }
+            return;
+        }
         tracing::warn!(
             model = %model,
             slots,
@@ -18612,6 +18688,34 @@ mod routing_tests {
             "a reshape evicts its own model to respawn it at the adopted count"
         );
         kill_all(&[ph_reshaping]);
+    }
+
+    /// The reshape gate's inert contract: no census (headless), no
+    /// resident, or a resident whose row carries no readable metadata
+    /// must all judge "proceed" - the defer path needs a derivable
+    /// pinned shape and a live census to refuse it. The refusing
+    /// arithmetic itself is pinned by the `kv_ladder_fits` matrix in
+    /// the gateway's num_ctx preflight tests; the defer wiring is
+    /// proven live (the lane-a-v4 co-tenancy episode on 2026-11-30:
+    /// a resident kept serving while the respawn would have refused).
+    #[tokio::test]
+    #[allow(non_snake_case)]
+    async fn unit__reshape_gate__inert_paths_keep_todays_reshape_behavior() {
+        let (sup, _root) = gpu_sup();
+        let (resident, ph) = fake_instance("m", InstanceState::Ready, 0);
+        sup.instances.insert("m".to_string(), resident);
+        // Fabricated row: no metadata file behind `path`, so the shape
+        // is not derivable - proceed regardless of census state.
+        assert!(
+            !sup.reshape_respawn_would_refuse("m", "m"),
+            "an underivable shape must not defer the reshape"
+        );
+        // Nothing resident: there is no healthy child to protect.
+        assert!(
+            !sup.reshape_respawn_would_refuse("m", "ghost"),
+            "a missing resident must not defer the reshape"
+        );
+        kill_all(&[ph]);
     }
 
     /// A spawn inside the quiet-decay window starts at the shape the

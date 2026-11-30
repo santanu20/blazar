@@ -2731,61 +2731,8 @@ fn idle_upgrade_would_refuse_post_evict(state: &AppState, model: &str, want: i64
         crate::preflight::kv_f16_mib(&meta, u64::try_from(want).unwrap_or(u64::MAX)) * 1024 * 1024;
     let weights = u64::try_from(row.bytes.max(0)).unwrap_or(u64::MAX);
     let (eff_k, eff_v) = state.cfg().effective_cache_type_kv(model);
-    let budget = post_evict_budget_mib(live_free, settled);
-    !kv_ladder_fits(weights, kv_f16, &eff_k, &eff_v, budget, want)
-}
-
-/// Post-evict VRAM budget in MiB: the live free share plus the resident's
-/// settled footprint (which frees on evict). `None` when there is no live
-/// census - the gate is inert on headless boxes.
-fn post_evict_budget_mib(live_free_mib: u64, resident_settled_mib: u64) -> Option<u64> {
-    (live_free_mib > 0).then_some(live_free_mib + resident_settled_mib)
-}
-
-/// Does any rung of the kv ladder fit `want` ctx inside `budget` MiB?
-/// Mirrors the preflight refuse pass (explicit pair sovereign,
-/// otherwise f16 -> q8_0 -> q8_0/q4_0 -> q4_0). An inert gate (budget
-/// `None`) always "fits" so the caller keeps today's behavior.
-fn kv_ladder_fits(
-    weights_bytes: u64,
-    kv_f16_bytes: u64,
-    eff_k: &str,
-    eff_v: &str,
-    budget_mib: Option<u64>,
-    want_ctx: i64,
-) -> bool {
-    let Some(budget) = budget_mib else {
-        return true;
-    };
-    let pair_set = !eff_k.is_empty() || !eff_v.is_empty();
-    let ladder: Vec<Option<(String, String)>> = if pair_set {
-        vec![Some((eff_k.to_string(), eff_v.to_string()))]
-    } else {
-        vec![
-            None,
-            Some(("q8_0".to_string(), "q8_0".to_string())),
-            Some(("q8_0".to_string(), "q4_0".to_string())),
-            Some(("q4_0".to_string(), "q4_0".to_string())),
-        ]
-    };
-    for pair in ladder {
-        let kv_bytes = match &pair {
-            Some((k, v)) => blazar_core::profile::scale_kv_pair(kv_f16_bytes, k, v),
-            None => kv_f16_bytes,
-        };
-        if matches!(
-            blazar_core::profile::unified_ctx_verdict(
-                weights_bytes,
-                kv_bytes,
-                budget * 1024 * 1024,
-                u32::try_from(want_ctx).unwrap_or(u32::MAX),
-            ),
-            blazar_core::profile::UnifiedCtxVerdict::Fit
-        ) {
-            return true;
-        }
-    }
-    false
+    let budget = blazar_core::profile::post_evict_budget_mib(live_free, settled);
+    !blazar_core::profile::kv_ladder_fits(weights, kv_f16, &eff_k, &eff_v, budget, want)
 }
 
 /// Per-request spec-mode override (`options.spec`, `X-Blazar-Spec`,
@@ -6101,6 +6048,7 @@ mod tests {
 
     #[test]
     fn unit__post_evict_budget__census_shapes() {
+        use blazar_core::profile::post_evict_budget_mib;
         // Post-evict budget = live free + the resident's settled footprint.
         assert_eq!(post_evict_budget_mib(1500, 6651), Some(8151));
         assert_eq!(post_evict_budget_mib(1500, 2000), Some(3500));
@@ -6113,6 +6061,7 @@ mod tests {
 
     #[test]
     fn unit__kv_ladder_fits__post_evict_shapes() {
+        use blazar_core::profile::kv_ladder_fits;
         // The 2026-11-30 live oscillation, verbatim: a 9B Q4_K_M resident
         // (weights 5366 MiB) pinned to num_ctx 32768 (KV 1024 MiB at f16)
         // on a card with 8188 MiB total. The preflight ladder passed on

@@ -9610,6 +9610,65 @@ pub fn scale_kv_pair(f16_bytes: u64, k: &str, v: &str) -> u64 {
     f16_bytes.saturating_mul(nk * dv + nv * dk) / (2 * dk * dv)
 }
 
+/// Post-evict VRAM budget in MiB: the live census free share plus the
+/// resident's settled footprint (which frees on evict). `None` when
+/// there is no live census - the callers' gates run inert on headless
+/// boxes and keep their boot-hardware behavior.
+#[must_use]
+pub fn post_evict_budget_mib(live_free_mib: u64, resident_settled_mib: u64) -> Option<u64> {
+    (live_free_mib > 0).then_some(live_free_mib + resident_settled_mib)
+}
+
+/// Does any rung of the KV ladder fit `want_ctx` inside `budget` MiB?
+/// Mirrors the preflight refuse pass (an explicit (K, V) pair is
+/// sovereign - one rung, never overridden; otherwise f16 -> q8_0 ->
+/// q8_0/q4_0 -> q4_0). An inert budget (`None`) always "fits" so the
+/// caller keeps its no-census behavior. Shared by the gateway's
+/// num_ctx preflight and the supervisor's reshape gate so an evict
+/// decision and the spawn it pays for judge the same budget class.
+#[must_use]
+pub fn kv_ladder_fits(
+    weights_bytes: u64,
+    kv_f16_bytes: u64,
+    eff_k: &str,
+    eff_v: &str,
+    budget_mib: Option<u64>,
+    want_ctx: i64,
+) -> bool {
+    let Some(budget) = budget_mib else {
+        return true;
+    };
+    let pair_set = !eff_k.is_empty() || !eff_v.is_empty();
+    let ladder: Vec<Option<(String, String)>> = if pair_set {
+        vec![Some((eff_k.to_string(), eff_v.to_string()))]
+    } else {
+        vec![
+            None,
+            Some(("q8_0".to_string(), "q8_0".to_string())),
+            Some(("q8_0".to_string(), "q4_0".to_string())),
+            Some(("q4_0".to_string(), "q4_0".to_string())),
+        ]
+    };
+    for pair in ladder {
+        let kv_bytes = match &pair {
+            Some((k, v)) => scale_kv_pair(kv_f16_bytes, k, v),
+            None => kv_f16_bytes,
+        };
+        if matches!(
+            unified_ctx_verdict(
+                weights_bytes,
+                kv_bytes,
+                budget * 1024 * 1024,
+                u32::try_from(want_ctx).unwrap_or(u32::MAX),
+            ),
+            UnifiedCtxVerdict::Fit
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 /// f16 KV-cache bytes at `ctx` for this model, when the GGUF carries
 /// enough geometry (shared by the KV ladder and the offload resolver).
 /// Formula lives on `GgufMeta::kv_f16_bytes` (MLA/SWA-aware) so every
