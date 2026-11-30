@@ -1,9 +1,0 @@
-HTTP/1.1 500 Internal Server Error
-content-type: application/json
-x-blazar-request-id: req_18ecd746d1ebdf48_2
-vary: origin
-access-control-expose-headers: x-blazar-trace-id
-x-blazar-trace-id: plm-1a22cc222b4-3
-transfer-encoding: chunked
-date: Mon, 30 Nov 2026 14:00:50 GMT
-

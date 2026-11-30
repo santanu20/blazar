@@ -1,1 +1,0 @@
-{"models":[{"details":{"context_length":262144,"family":"qwen35","parameter_size":"9.3B","quantization_level":"Q4_K_M"},"digest":"cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13","engine":"local","model":"qwen3.5:9b:q4_k_m","modified_at":"2026-11-30T13:32:42Z","name":"qwen3.5:9b:q4_k_m","size":5627044256,"vision":null}]}

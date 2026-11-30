@@ -1,9 +1,0 @@
-  Production system prompt: 17148 chars (~4287 tokens)
-B1_correct_selection: want=compute_geochem called=['read_data'] MISS (12.3s)
-B4_arg_extraction: want=compute_geochem called=['read_data'] MISS (0.9s)
-B5_error_path: want=compute_geochem called=[] MISS (5.2s)
-B6_long_range_arg: want=compute_geochem called=['compute_geochem'] PASS (1.1s)
-B7_conceptual_then_tool: want=compute_geochem called=['compute_geochem'] PASS (1.4s)
-TE8_tool_then_interpret: want=compute_geochem called=['read_data'] MISS (0.9s)
-
-revision-arm total: 2/6
