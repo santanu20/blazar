@@ -600,6 +600,20 @@ const SPEC_GOV_RECOVER_STREAK: u32 = 10;
 /// B2 spec governor: acceptance rate below this counts as collapsed
 /// (draft overhead is pure waste when almost nothing is accepted).
 const SPEC_GOV_ACCEPT_FLOOR: f64 = 0.15;
+/// B2 spec governor: restore-hold ladder, indexed by re-parks within
+/// one episode (a park that follows a restore of the same model). The
+/// first park of an episode keeps the baseline
+/// [`SPEC_GOV_RECOVER_STREAK`] quiet windows; the second park must
+/// outlast 30, the third 120, later ones 480. A dense child reports no
+/// spec counters, so its silence alone is not evidence speculation
+/// would help - each restore that collapses again must buy stronger
+/// evidence, or a thinking-shaped workload (ngram acceptance near zero
+/// while reasoning, dense silence while parked) flip-flops the model
+/// between child shapes forever, every edge a respawn. A watching
+/// streak of [`SPEC_GOV_RECOVER_STREAK`] healthy windows clears the
+/// ladder: a restored child that proved sustained speculation health
+/// closed the episode.
+const SPEC_GOV_HOLD_LADDER: [u32; 3] = [30, 120, 480];
 /// D1 ubatch governor: consecutive saturated windows before prefill
 /// shaping escalates one tier.
 const UBATCH_GOV_SAT_STREAK: u32 = 2;
@@ -2220,8 +2234,10 @@ impl Supervisor {
         if overlay.spec.is_some() || self.cfg().spec == "off" {
             // A user pin (or a dense global config) shadows the governor
             // permanently - clear any stale state so the gauge never
-            // reports a model it cannot act on.
+            // reports a model it cannot act on. The pin is an operator
+            // action: the hold ladder starts a fresh episode after it.
             self.spec_gov.remove(model);
+            self.spec_re_parks.remove(model);
             self.spec_override.remove(model);
             return;
         }
@@ -2234,12 +2250,31 @@ impl Supervisor {
             // pure waste at these rates).
             let accept_collapsed = accept.is_some_and(|a| a < SPEC_GOV_ACCEPT_FLOOR);
             if !(saturated || accept_collapsed) {
-                self.spec_gov.remove(model);
+                // Healthy window while watching. A model that never
+                // collapsed stays stateless - only an existing watch
+                // entry accrues the good streak (a restored child that
+                // proves sustained speculation health closes the
+                // episode and resets the hold ladder). The off-streak
+                // still breaks on any healthy window, exactly as
+                // before.
+                let episode_closes = match self.spec_gov.get_mut(model) {
+                    Some(mut s) => {
+                        s.off_streak = 0;
+                        s.good_streak += 1;
+                        s.good_streak >= SPEC_GOV_RECOVER_STREAK
+                    }
+                    None => false,
+                };
+                if episode_closes {
+                    self.spec_gov.remove(model);
+                    self.spec_re_parks.remove(model);
+                }
                 return;
             }
             let fired = {
                 let mut s = self.spec_gov.entry(model.to_string()).or_default();
                 s.off_streak += 1;
+                s.good_streak = 0;
                 s.off_streak >= SPEC_GOV_OFF_STREAK
             };
             if fired {
@@ -2249,6 +2284,8 @@ impl Supervisor {
                     "acceptance"
                 };
                 self.spec_gov.remove(model);
+                let mut re_parks = self.spec_re_parks.entry(model.to_string()).or_insert(0);
+                *re_parks.value_mut() += 1;
                 self.spec_override.insert(model.to_string(), "off".into());
                 self.queue_spec_reshape(model);
                 tracing::warn!(
@@ -2264,21 +2301,35 @@ impl Supervisor {
             return;
         }
         // Parked path: restore only after a sustained fully-quiet streak
-        // (asymmetric hysteresis - see SPEC_GOV_RECOVER_STREAK). A dense
-        // child reports no spec counters; `None` acceptance counts as
-        // quiet on that axis.
+        // (asymmetric hysteresis - see SPEC_GOV_RECOVER_STREAK), and
+        // only after outlasting the episode's restore hold
+        // (`spec_restore_hold` - a re-parked model must earn stronger
+        // evidence than its first restore did). A dense child reports
+        // no spec counters; `None` acceptance counts as quiet on that
+        // axis.
         let quiet = !saturated && accept.is_none_or(|a| a >= SPEC_GOV_ACCEPT_FLOOR);
         if !quiet {
             self.spec_gov.remove(model);
             return;
         }
+        let hold = self.spec_restore_hold(model);
         let recovered = {
             let mut s = self.spec_gov.entry(model.to_string()).or_default();
             s.recover_streak += 1;
-            s.recover_streak >= SPEC_GOV_RECOVER_STREAK
+            s.recover_streak >= SPEC_GOV_RECOVER_STREAK && s.recover_streak >= hold
         };
         if recovered {
-            self.spec_gov.remove(model);
+            // Keep a reset watch entry after restore: the recovered
+            // child must still prove sustained health (good streak over
+            // the baseline window count) before the episode's re-park
+            // count is forgiven; a collapse in the meantime counts
+            // toward the next park from this same entry.
+            {
+                let mut s = self.spec_gov.entry(model.to_string()).or_default();
+                s.off_streak = 0;
+                s.good_streak = 0;
+                s.recover_streak = 0;
+            }
             self.spec_override.remove(model);
             self.queue_spec_reshape(model);
             tracing::info!(
@@ -2288,6 +2339,21 @@ impl Supervisor {
             self.bus.publish(BlazarEvent::SpecGovernorRecovered {
                 model: model.to_string(),
             });
+        }
+    }
+
+    /// Quiet windows a parked model must outlast before speculation is
+    /// restored again. The first park of an episode keeps the baseline
+    /// [`SPEC_GOV_RECOVER_STREAK`]; every re-park escalates through
+    /// [`SPEC_GOV_HOLD_LADDER`] (capped at its last rung), so a model
+    /// whose restores keep collapsing into the next park settles into
+    /// stable dense serving instead of flip-flopping child shapes.
+    fn spec_restore_hold(&self, model: &str) -> u32 {
+        match self.spec_re_parks.get(model).map(|v| *v.value()) {
+            None | Some(0) | Some(1) => SPEC_GOV_RECOVER_STREAK,
+            Some(n) => {
+                SPEC_GOV_HOLD_LADDER[usize::min((n - 2) as usize, SPEC_GOV_HOLD_LADDER.len() - 1)]
+            }
         }
     }
 
@@ -2556,11 +2622,15 @@ impl Supervisor {
 }
 
 /// B2 spec governor streak bookkeeping per model (which side of the
-/// state machine the streak belongs to depends on the override).
+/// state machine the streak belongs on depends on the override).
+/// `good_streak` counts consecutive healthy windows while watching, so
+/// a restored child can prove sustained speculation health and reset
+/// the re-park hold ladder.
 #[derive(Debug, Default)]
 struct SpecGovState {
     off_streak: u32,
     recover_streak: u32,
+    good_streak: u32,
 }
 
 /// D1 ubatch governor streak bookkeeping per model.
@@ -2886,6 +2956,12 @@ pub struct Supervisor {
     /// B2 spec governor: window streaks per model (park-side or
     /// recover-side depending on the override above).
     spec_gov: DashMap<String, SpecGovState>,
+    /// B2 spec governor: parks-per-episode per model (a park that
+    /// follows a restore of the same model). Indexes the
+    /// [`SPEC_GOV_HOLD_LADDER`] restore hold; cleared by a sustained
+    /// healthy watching streak. Daemon-lifetime memory like
+    /// `spec_override`.
+    spec_re_parks: DashMap<String, u32>,
     ubatch_gov: DashMap<String, UbatchGovState>,
     /// Post-spawn effective-config verification snapshot per model
     /// (surface + findings + time): written at the `effective::probe`
@@ -3358,6 +3434,7 @@ impl Supervisor {
             model_hints: DashMap::new(),
             spec_override: DashMap::new(),
             ubatch_override: DashMap::new(),
+            spec_re_parks: DashMap::new(),
             spec_gov: DashMap::new(),
             ubatch_gov: DashMap::new(),
             effective_cfg: DashMap::new(),
@@ -21045,6 +21122,161 @@ mod routing_tests {
             sup.reshape_queue.get("m").map(|v| v.value().clone()),
             Some("m".to_string()),
             "recovery queues the restore reshape"
+        );
+        kill_all(&[ph]);
+    }
+
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    #[tokio::test]
+    async fn unit__spec_governor__re_park_escalates_the_restore_hold() {
+        let sup = routing_sup(1);
+        sup.mut_config(|c| c.spec_auto_manage = true);
+        let (mut inst, ph) = fake_instance("m", InstanceState::Ready, 0);
+        Arc::get_mut(&mut inst).expect("sole owner").argv = vec![
+            "llama-server".into(),
+            "-np".into(),
+            "4".into(),
+            "--ctx-size".into(),
+            "65536".into(),
+        ];
+        sup.instances.insert("m".into(), inst);
+
+        // First park of the episode: two collapse windows park it, and
+        // the baseline quiet streak restores it (today's behavior).
+        for _ in 0..SPEC_GOV_OFF_STREAK {
+            sup.spec_governor_window("m", Some(0.01));
+        }
+        assert!(sup.spec_override.get("m").is_some(), "parked first");
+        for _ in 0..SPEC_GOV_RECOVER_STREAK {
+            sup.spec_governor_window("m", Some(0.9));
+        }
+        assert!(
+            sup.spec_override.get("m").is_none(),
+            "first park recovers at the baseline streak"
+        );
+
+        // The workload collapses again right after the restore: the
+        // re-park must now outlast the first hold-ladder rung.
+        for _ in 0..SPEC_GOV_OFF_STREAK {
+            sup.spec_governor_window("m", Some(0.01));
+        }
+        assert!(sup.spec_override.get("m").is_some(), "re-parked");
+        for _ in 0..SPEC_GOV_RECOVER_STREAK {
+            sup.spec_governor_window("m", Some(0.9));
+        }
+        assert!(
+            sup.spec_override.get("m").is_some(),
+            "the baseline streak no longer restores a re-parked model"
+        );
+        for _ in 0..(SPEC_GOV_HOLD_LADDER[0] - SPEC_GOV_RECOVER_STREAK - 1) {
+            sup.spec_governor_window("m", Some(0.9));
+        }
+        assert!(
+            sup.spec_override.get("m").is_some(),
+            "one window short of the rung-1 hold"
+        );
+        sup.spec_governor_window("m", Some(0.9));
+        assert!(
+            sup.spec_override.get("m").is_none(),
+            "outlasting the rung-1 hold restores it"
+        );
+        kill_all(&[ph]);
+    }
+
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    #[tokio::test]
+    async fn unit__spec_governor__hold_ladder_caps_at_the_last_rung() {
+        let sup = routing_sup(1);
+        sup.mut_config(|c| c.spec_auto_manage = true);
+        let (mut inst, ph) = fake_instance("m", InstanceState::Ready, 0);
+        Arc::get_mut(&mut inst).expect("sole owner").argv = vec![
+            "llama-server".into(),
+            "-np".into(),
+            "4".into(),
+            "--ctx-size".into(),
+            "65536".into(),
+        ];
+        sup.instances.insert("m".into(), inst);
+        // A far-along episode: five parks already happened. The hold
+        // reads the ladder's capped last rung, not an out-of-range
+        // index.
+        sup.spec_override.insert("m".into(), "off".into());
+        sup.spec_re_parks.insert("m".to_string(), 5);
+
+        for _ in 0..(SPEC_GOV_HOLD_LADDER[2] - 1) {
+            sup.spec_governor_window("m", Some(0.9));
+        }
+        assert!(
+            sup.spec_override.get("m").is_some(),
+            "one window short of the capped hold"
+        );
+        sup.spec_governor_window("m", Some(0.9));
+        assert!(
+            sup.spec_override.get("m").is_none(),
+            "the capped rung is the deepest hold the ladder asks for"
+        );
+        kill_all(&[ph]);
+    }
+
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    #[tokio::test]
+    async fn unit__spec_governor__sustained_health_resets_the_hold_ladder() {
+        let sup = routing_sup(1);
+        sup.mut_config(|c| c.spec_auto_manage = true);
+        let (mut inst, ph) = fake_instance("m", InstanceState::Ready, 0);
+        Arc::get_mut(&mut inst).expect("sole owner").argv = vec![
+            "llama-server".into(),
+            "-np".into(),
+            "4".into(),
+            "--ctx-size".into(),
+            "65536".into(),
+        ];
+        sup.instances.insert("m".into(), inst);
+
+        // Park once and escalate the ladder with a re-park.
+        for _ in 0..SPEC_GOV_OFF_STREAK {
+            sup.spec_governor_window("m", Some(0.01));
+        }
+        for _ in 0..SPEC_GOV_RECOVER_STREAK {
+            sup.spec_governor_window("m", Some(0.9));
+        }
+        assert!(sup.spec_override.get("m").is_none());
+        for _ in 0..SPEC_GOV_OFF_STREAK {
+            sup.spec_governor_window("m", Some(0.01));
+        }
+        assert!(sup.spec_override.get("m").is_some(), "re-parked");
+        assert!(
+            sup.spec_re_parks.get("m").is_some_and(|v| *v.value() >= 2),
+            "the episode remembers its re-parks"
+        );
+
+        // The restore lands, then the child proves sustained
+        // speculation health while watching: a full healthy streak
+        // closes the episode.
+        for _ in 0..SPEC_GOV_HOLD_LADDER[0] {
+            sup.spec_governor_window("m", Some(0.9));
+        }
+        assert!(sup.spec_override.get("m").is_none(), "restored");
+        for _ in 0..SPEC_GOV_RECOVER_STREAK {
+            sup.spec_governor_window("m", Some(0.9));
+        }
+        assert!(
+            sup.spec_re_parks.get("m").is_none(),
+            "sustained health cleared the ladder"
+        );
+
+        // The next park is a fresh episode: the baseline streak
+        // restores it again.
+        for _ in 0..SPEC_GOV_OFF_STREAK {
+            sup.spec_governor_window("m", Some(0.01));
+        }
+        assert!(sup.spec_override.get("m").is_some(), "fresh episode parked");
+        for _ in 0..SPEC_GOV_RECOVER_STREAK {
+            sup.spec_governor_window("m", Some(0.9));
+        }
+        assert!(
+            sup.spec_override.get("m").is_none(),
+            "a fresh episode recovers at the baseline streak"
         );
         kill_all(&[ph]);
     }
