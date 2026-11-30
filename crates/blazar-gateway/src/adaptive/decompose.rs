@@ -53,6 +53,11 @@ const SEARCH_MAX_RESULTS: usize = 8;
 /// quoted line may show.
 const SEARCH_HITS_PER_CHUNK: usize = 6;
 const SEARCH_LINE_CHARS: usize = 200;
+/// Verbatim document lines the reduce call sees next to the extract notes.
+/// Twelve full-width lines: room for a needle and its near misses.
+const RETRIEVED_LINES_CHARS: usize = 2_400;
+/// Heading the reduce prompt gives the retrieved lines.
+const RETRIEVED_HEADING: &str = "\nDocument lines that share words with the question:\n";
 
 const TOOL_PROBE: &str = "blazar__context_probe";
 const TOOL_SEARCH: &str = "blazar__context_search";
@@ -216,6 +221,70 @@ impl ContextStore {
             .map(|chunk| chunk.text.as_str())
     }
 
+    /// The passages of the whole store that share the rarest words with the
+    /// query, verbatim and ranked. Map-reduce extracts only the chunks its
+    /// budget covers, so a line outside them never reached the reduce call
+    /// (live receipt 2026-11-28: a maintenance window was reported as
+    /// absent). This retrieval costs no model call. A passage qualifies
+    /// when it shares two query words, or one word that over half the
+    /// chunks lack; the question's own echo is left out; ties keep document
+    /// order.
+    fn retrieved_lines(&self, query: &str, char_cap: usize) -> String {
+        let words = query_words(query);
+        if words.is_empty() {
+            return String::new();
+        }
+        let chunk_total = u32::try_from(self.chunks.len()).unwrap_or(u32::MAX);
+        // A word every chunk holds weighs 1, a word one chunk holds weighs
+        // the chunk count: the rare words decide the ranking.
+        let rarity: Vec<u32> = words
+            .iter()
+            .map(|word| {
+                let holders = self
+                    .chunks
+                    .iter()
+                    .filter(|chunk| chunk.text.to_lowercase().contains(word.as_str()))
+                    .count();
+                u32::try_from(self.chunks.len() - holders + 1).unwrap_or(u32::MAX)
+            })
+            .collect();
+        let query_lower = query.trim().to_lowercase();
+        let leave_out_echo = query_lower.chars().count() >= 16;
+        let mut ranked: Vec<(u32, u32, usize, &str)> = Vec::new();
+        for chunk in &self.chunks {
+            for (no, passage) in passages(&chunk.text).into_iter().enumerate() {
+                let lower = passage.to_lowercase();
+                if leave_out_echo && lower.contains(&query_lower) {
+                    continue;
+                }
+                let mut score = 0u32;
+                let mut distinct = 0usize;
+                let mut rarest = 0u32;
+                for (word, weight) in words.iter().zip(&rarity) {
+                    if lower.contains(word.as_str()) {
+                        score = score.saturating_add(*weight);
+                        distinct += 1;
+                        rarest = rarest.max(*weight);
+                    }
+                }
+                if distinct >= 2 || (distinct == 1 && rarest > chunk_total / 2) {
+                    ranked.push((score, chunk.id, no, passage));
+                }
+            }
+        }
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let mut out = String::new();
+        for (_, id, no, passage) in ranked {
+            let shown: String = passage.trim().chars().take(SEARCH_LINE_CHARS).collect();
+            let entry = format!("  chunk {id} P{}: {shown}\n", no + 1);
+            if out.len() + entry.len() > char_cap {
+                break;
+            }
+            out.push_str(&entry);
+        }
+        out
+    }
+
     fn tool_result(&self, name: &str, args: &Value) -> String {
         match name {
             TOOL_PROBE => self.probe(),
@@ -295,6 +364,36 @@ fn matching_lines(text: &str, words: &[String]) -> String {
     out
 }
 
+/// The passages a chunk is retrieved by: a sentence, or, when a sentence
+/// runs longer than a line, word-bounded runs of at most a line. The pieces
+/// joined again are the original text, so a quoted passage is verbatim.
+fn passages(text: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    for sentence in text.split_inclusive(['.', '?', '!', '\n']) {
+        if sentence.trim().is_empty() {
+            continue;
+        }
+        let long = sentence.len() > SEARCH_LINE_CHARS;
+        let mut start = 0;
+        let mut cut = None;
+        for (idx, ch) in sentence.char_indices() {
+            let end = idx + ch.len_utf8();
+            if long && end - start > SEARCH_LINE_CHARS {
+                let at = cut.filter(|at| *at > start).unwrap_or(end);
+                out.push(&sentence[start..at]);
+                start = at;
+                cut = None;
+            }
+            if ch.is_whitespace() {
+                cut = Some(end);
+            }
+        }
+        if !sentence[start..].trim().is_empty() {
+            out.push(&sentence[start..]);
+        }
+    }
+    out
+}
 fn query_words(query: &str) -> Vec<String> {
     let mut words: Vec<String> = query
         .to_lowercase()
@@ -891,7 +990,15 @@ async fn map_reduce(
 
     let notes_cap = notes_char_cap(usable_context_tokens);
     let notes = cap_notes(&all_notes, notes_cap);
-    let joined = format!("{notes}\n{GROUNDED_ANSWER_NOW}");
+    // The extracts cover `budget - 1` chunks; the retrieved lines bring the
+    // matching lines of every other chunk to the same call, at no model cost.
+    let retrieved = store.retrieved_lines(&question, RETRIEVED_LINES_CHARS);
+    let material = format!("{notes}\n{retrieved}");
+    let joined = if retrieved.is_empty() {
+        format!("{notes}\n{GROUNDED_ANSWER_NOW}")
+    } else {
+        format!("{notes}\n{RETRIEVED_HEADING}{retrieved}{GROUNDED_ANSWER_NOW}")
+    };
 
     let mut reduce_request = json!({
         "messages": [
@@ -908,7 +1015,7 @@ async fn map_reduce(
     let (response, grounded) = reduce_with_evidence(
         transport,
         &mut reduce_request,
-        &notes,
+        &material,
         budget,
         &mut calls,
         deadline,
@@ -1887,5 +1994,96 @@ mod tests {
         let requests = transport.requests();
         let third = requests[2]["messages"].as_array().unwrap();
         assert_eq!(third.last().unwrap()["content"], json!(UNVERIFIED_REPLY));
+    }
+
+    /// A document whose one relevant sentence sits among forty filler ones.
+    fn needle_request(question: &str) -> Value {
+        let mut document =
+            String::from("The backup window opens on Thursday at 03:40 and closes at 04:15.\n");
+        for no in 0..40 {
+            document.push_str(&format!("quota report context line {no}.\n"));
+        }
+        json!({"messages": [{"role": "user", "content": format!(
+            "{document}\n\nQuestion: {question}")}]})
+    }
+
+    #[test]
+    fn unit__passages__a_long_sentence_is_cut_at_word_boundaries_without_loss() {
+        let sentence = format!("{}.", "lorem ipsum dolor sit amet ".repeat(12));
+        let pieces = passages(&sentence);
+        assert!(pieces.len() > 1, "{pieces:?}");
+        assert!(
+            pieces.iter().all(|piece| piece.len() <= SEARCH_LINE_CHARS),
+            "{pieces:?}"
+        );
+        assert!(
+            pieces.iter().all(|piece| !piece.starts_with(' ')),
+            "a piece never starts on a space: {pieces:?}"
+        );
+        assert_eq!(pieces.concat(), sentence);
+    }
+
+    #[test]
+    fn unit__retrieved_lines__returns_the_matching_passages_verbatim_and_ranked() {
+        let question = "In which window is the backup taken, from what time to what time?";
+        let store = ContextStore::new(&conversation_text(&needle_request(question)), 64);
+        let lines = store.retrieved_lines(question, RETRIEVED_LINES_CHARS);
+        let needle = lines
+            .lines()
+            .find(|line| line.contains("Thursday at 03:40 and closes at 04:15"))
+            .expect("the needle passage is retrieved");
+        assert!(
+            needle.starts_with("  chunk 0 P1: user: The backup window opens"),
+            "{needle}"
+        );
+        assert!(
+            !lines.contains("quota report context line"),
+            "a passage sharing no query word is not retrieved: {lines}"
+        );
+        assert!(
+            !lines.contains("Question:"),
+            "the question's echo is left out: {lines}"
+        );
+        assert!(lines.len() <= RETRIEVED_LINES_CHARS);
+    }
+
+    #[test]
+    fn unit__retrieved_lines__a_cap_too_small_for_one_passage_returns_nothing() {
+        let question = "when does the train arrive?";
+        let store = lookup_store(question);
+        assert_eq!(store.retrieved_lines(question, 10), "");
+        assert_eq!(store.retrieved_lines("", RETRIEVED_LINES_CHARS), "");
+    }
+
+    #[tokio::test]
+    async fn unit__map_reduce__the_reduce_sees_passages_the_extracts_never_wrote_down() {
+        let question = "In which window is the backup taken, from what time to what time?";
+        let request = needle_request(question);
+        let store = ContextStore::new(&conversation_text(&request), 64);
+        let extracts = store.chunks.len();
+        let mut replies = vec![reply_with("nothing relevant"); extracts];
+        replies.push(reply_with(
+            "Answer: Thursday, 03:40 to 04:15\nEvidence: The backup window opens on Thursday at 03:40 and closes at 04:15.",
+        ));
+        let transport = MockRound::new(replies);
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let outcome = map_reduce(&transport, &request, &store, 4096, 2, 60, deadline)
+            .await
+            .unwrap();
+        assert!(
+            outcome.grounded,
+            "the quote comes from a retrieved passage, not from a note"
+        );
+        assert_eq!(content_of(&outcome), "Thursday, 03:40 to 04:15");
+        let requests = transport.requests();
+        let reduce = requests.last().unwrap()["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(reduce.contains(RETRIEVED_HEADING), "{reduce}");
+        assert!(
+            reduce.contains("Thursday at 03:40 and closes at 04:15"),
+            "{reduce}"
+        );
     }
 }
