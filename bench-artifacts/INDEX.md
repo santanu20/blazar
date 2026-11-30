@@ -84,3 +84,4 @@
 | 20261130-tool-accuracy-research | 20261130 | tools,quality,research,sota,llamacpp | 2 | tree (tool-accuracy research commit) |
 | 20261130-revision-lever | 20261130 | tools,quality,revision,model-class,llamacpp | 2 | tree (revision-lever commit) |
 | 20261130-geokit-quality-batteries | 20261130 | quality,conversation,tools,multiturn,llamacpp,geokit-harness | 2 | tree (geokit-quality-batteries commit) |
+| 20261130-fix-wave | 20261130 | quality,preflight,error-content,recovery,geokit-harness | 2 | tree (fix-wave commit) |

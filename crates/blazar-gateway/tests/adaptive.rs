@@ -5892,11 +5892,7 @@ async fn e2e__decompose_retrieval_brings_a_needle_the_extracts_missed() {
         outcome.receipt
     );
     assert_eq!(outcome.content(), "02:00 UTC");
-    for expected in [
-        "route=decompose",
-        "selection=map_reduce",
-        "calls=7",
-    ] {
+    for expected in ["route=decompose", "selection=map_reduce", "calls=7"] {
         assert!(
             outcome.receipt.contains(expected),
             "receipt must contain {expected}: {}",
@@ -6755,6 +6751,55 @@ async fn e2e__local_auto_without_a_trusted_check_makes_one_call_and_keeps_the_an
         outcome.receipt.contains("calls=1"),
         "the receipt must report exactly one call: {}",
         outcome.receipt
+    );
+}
+
+#[tokio::test]
+async fn e2e__fit_refusal_names_the_request_num_ctx_when_it_caps_the_window() {
+    // A request pinning its own window below the model's configured one is
+    // the binding constraint: the refusal must say so, or the operator
+    // chases config knobs their own request overrides (the geokit
+    // condensation_stress chain, 2026-11-30). The pin rides the
+    // X-Blazar-Num-Ctx header here: request 1 applies it (child restarts
+    // at the pinned window), request 2 is refused AT it.
+    let mut cfg = config_with_keys();
+    cfg.adaptive.mode = Some(blazar_core::AdaptiveMode::Off);
+    cfg.default_ctx = 4096;
+    let server = start(cfg).await;
+
+    let small = json!({
+        "model": "m1",
+        "stream": false,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let applied = chat(&server.base, &small, &[("x-blazar-num-ctx", "64")]).await;
+    assert_eq!(applied.status, reqwest::StatusCode::OK);
+
+    let big = format!(
+        "{}
+
+What is this about?",
+        "context ".repeat(3000)
+    );
+    let request = json!({
+        "model": "m1",
+        "stream": false,
+        "messages": [{"role": "user", "content": big}]
+    });
+    let refused = chat(&server.base, &request, &[("x-blazar-num-ctx", "64")]).await;
+    server.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(refused.status, reqwest::StatusCode::BAD_REQUEST);
+    let message = refused.body["error"]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        message.contains("exceeds the") && message.contains("64-token context"),
+        "refusal body: {message}"
+    );
+    assert!(
+        message.contains("the request's own X-Blazar-Num-Ctx")
+            && message.contains("model is configured for 4096"),
+        "the refusal must name the binding knob: {message}"
     );
 }
 

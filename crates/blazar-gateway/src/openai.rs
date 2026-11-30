@@ -1289,6 +1289,15 @@ pub async fn openai_proxy(
             );
         }
         let eff = crate::preflight::admission_ctx(&state, &model);
+        // The request's own X-Blazar-Num-Ctx pin, for the refusal's
+        // "which knob binds" note: parsed here (best-effort - malformed
+        // headers fail with their own 400 below), applied at the
+        // restart step under the same name.
+        let request_pin = headers
+            .get("x-blazar-num-ctx")
+            .and_then(|raw| raw.to_str().ok())
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .map(|v| (v, "X-Blazar-Num-Ctx"));
         // An absorbed overflow falls through into the adaptive
         // controller, which decomposes before any model call. Only
         // the chat-completions path can absorb: the adaptive lane
@@ -1302,7 +1311,8 @@ pub async fn openai_proxy(
             ) {
             false
         } else {
-            match crate::preflight::enforce_prompt_fits(&state, &model, &v, eff).await {
+            match crate::preflight::enforce_prompt_fits(&state, &model, &v, eff, request_pin).await
+            {
                 Ok(needed) => needed,
                 Err(resp) => return *resp,
             }
@@ -1412,7 +1422,18 @@ pub async fn openai_proxy(
     };
     if recheck_prompt
         && let Some(v) = parsed_body.as_ref()
-        && let Err(resp) = crate::preflight::recheck_prompt_fits(&state, &model, v, &engine).await
+        && let Err(resp) = crate::preflight::recheck_prompt_fits(
+            &state,
+            &model,
+            v,
+            &engine,
+            headers
+                .get("x-blazar-num-ctx")
+                .and_then(|raw| raw.to_str().ok())
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .map(|pin| (pin, "X-Blazar-Num-Ctx")),
+        )
+        .await
     {
         return *resp;
     }

@@ -1,0 +1,41 @@
+  Ollama: UP | Model: qwen3.5:9b:q4_k_m
+  Loaded: bulk.csv | Shape: (32, 46)
+
+── Step 1/4 — Setup + path discovery ─────────────────────────
+  7 architectural-gap scenarios × real _ChatWorker (Ollama)
+  Total paths to execute: 7
+
+── Step 2/4 — Execute 7 paths ─────────────────────────
+Tool read_data argument validation failed: bad_column
+  ✓ geochem_workflow (40.2s, 2 rounds)
+    Gap scores: GAP1_state_delta=0.0, GAP2_condensation=-1.0, GAP3_token_budget=1.0, GAP4_schema_refresh=1.0, GAP5_workflow=0.5, GAP6_validation=0.7
+  ✓ condensation_chain (132.5s, 3 rounds)
+    Gap scores: GAP1_state_delta=0.0, GAP2_condensation=-1.0, GAP3_token_budget=1.0, GAP4_schema_refresh=0.7, GAP5_workflow=0.5, GAP6_validation=1.0
+Tool compute_discrimination returned error [calc_error] in 2ms: Calculation failed: 'diagram=VALUE'
+  ✓ token_budget_stress (134.8s, 2 rounds)
+    Gap scores: GAP1_state_delta=0.0, GAP2_condensation=-1.0, GAP3_token_budget=1.0, GAP4_schema_refresh=1.0, GAP5_workflow=0.5, GAP6_validation=0.7
+Tool docs_search returned error [no_provider] in 0ms: Docs search provider not available.
+  ✓ domain_switch (66.8s, 2 rounds)
+    Gap scores: GAP1_state_delta=0.0, GAP2_condensation=-1.0, GAP3_token_budget=1.0, GAP4_schema_refresh=1.0, GAP5_workflow=0.5, GAP6_validation=1.0
+  ✓ semantic_validation (27.5s, 1 rounds)
+    Gap scores: GAP1_state_delta=0.0, GAP2_condensation=-1.0, GAP3_token_budget=1.0, GAP4_schema_refresh=1.0, GAP5_workflow=1.0, GAP6_validation=1.0
+  ✓ baseline_no_tools (74.3s, 2 rounds)
+    Gap scores: GAP1_state_delta=0.0, GAP2_condensation=-1.0, GAP3_token_budget=1.0, GAP4_schema_refresh=1.0, GAP5_workflow=0.5, GAP6_validation=1.0
+Tool read_data returned error [bad_args] in 7ms: column query requires exactly one column name. Available columns: SiO2, TiO2, Al2O3, Fe2O3, FeO, MnO, MgO, CaO, Na2O, K2
+  ✓ condensation_stress (103.7s, 7 rounds)
+    Gap scores: GAP1_state_delta=0.0, GAP2_condensation=-1.0, GAP3_token_budget=1.0, GAP4_schema_refresh=0.7, GAP5_workflow=1.0, GAP6_validation=0.7
+  Total execution: 580.4s (0.0 paths/s)
+
+── Step 3/4 — Coverage report ─────────────────────────
+  Total paths:      7 (runnable: 7, skipped: 0)
+  PASS:             7 (100.0% of total)
+  FAIL (new):       0
+  Path coverage:    100.0% (PASS + KNOWN-ISSUE) / (TOTAL - SKIP)
+
+── Step 4/4 — Export artifacts ─────────────────────────
+  JSON  → /home/santanu/Projects/geokit/artifacts/live_chat_simulation/live_chat_simulation.json
+  CSV   → /home/santanu/Projects/geokit/artifacts/live_chat_simulation/live_chat_simulation_coverage.csv
+
+============================================================
+Artifacts written to: /home/santanu/Projects/geokit/artifacts/live_chat_simulation
+RESULT: PASS  (0 known issues pinned)

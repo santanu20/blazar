@@ -1,0 +1,47 @@
+
+████████████████████████████████████████████████████████████
+█  Chat Quality Harness
+█  T1: multi-turn | T2: parity | T3: ctx budget | T4: condensation | T5: recovery
+████████████████████████████████████████████████████████████
+  Ollama: UP | Model: qwen3.5:9b:q4_k_m
+
+── Step 1/4 — Setup + path discovery ─────────────────────────
+  12 chat quality paths: multi-turn + parity + context-budget + condensation + recovery
+  Total paths to execute: 12
+
+── Step 2/4 — Execute 12 paths ─────────────────────────
+    turn1 response: 1421 chars
+    turn2 response: 374 chars (references Mg# ✓)
+    turn2 answered SiO2 question: 'SiO₂ is silicon dioxide, the primary chemical constituent of silicate minerals and the dominant oxid'
+    Mg# parity: 32/32 tool values match direct API
+    CIPW parity: 6 minerals in output, 37 columns in direct API
+    64K budget: condense=52428, overflow=58982
+    8K budget: condense=6553, overflow=7372
+    4K budget correctly identifies overflow at 5000 tokens
+    Raw: 5426 chars → Model: 659 chars (12.1% of original)
+    Small result (25 chars) passed through unchanged
+    Raw: 13776 → Model: 661 (5%), store: 1 entries
+Tool compute_norms returned error [ambiguous] in 0ms: Unknown normative calculation: 'norm'. Available:
+  • cipw_norm — CIPW normative calculation
+  • niggli — Niggli values
+
+    Ambiguous 'norm' → suggests cipw_norm/niggli ✓
+Tool compute_geochem argument validation failed: bad_args
+    Error → recovery: bad='bad_args' → good=ok
+Tool read_data returned error [bad_args] in 2ms: column query requires exactly one column name. Available columns: SiO2, TiO2, Al2O3, Fe2O3, FeO, MnO, MgO, CaO, Na2O, K2
+    Live recovery: 8 tool events, response=2511 chars
+  Total execution: 189.8s (0.1 paths/s)
+
+── Step 3/4 — Coverage report ─────────────────────────
+  Total paths:      12 (runnable: 12, skipped: 0)
+  PASS:             12 (100.0% of total)
+  FAIL (new):       0
+  Path coverage:    100.0% (PASS + KNOWN-ISSUE) / (TOTAL - SKIP)
+
+── Step 4/4 — Export artifacts ─────────────────────────
+  JSON  → /home/santanu/Projects/geokit/artifacts/chat_quality_harness/chat_quality_harness.json
+  CSV   → /home/santanu/Projects/geokit/artifacts/chat_quality_harness/chat_quality_harness_coverage.csv
+
+============================================================
+Artifacts written to: /home/santanu/Projects/geokit/artifacts/chat_quality_harness
+RESULT: PASS  (0 known issues pinned)

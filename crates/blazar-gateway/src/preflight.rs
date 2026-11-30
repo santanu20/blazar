@@ -300,11 +300,18 @@ pub fn verdict_metrics() -> String {
 /// (arrays used to tokenize as empty text and bypass the fit check
 /// entirely). `/api/generate` bodies carry the prompt under `prompt`
 /// (F13 - the exact count must not silently see "").
+/// The request's own context pin, when it sent one: `(num_ctx, knob)`.
+/// The ollama lane pins via `options.num_ctx`, the OpenAI lane via the
+/// `X-Blazar-Num-Ctx` header. The refusal names the knob when it - not
+/// the model's configured window - is the binding limit.
+pub type RequestCtxPin = Option<(u64, &'static str)>;
+
 pub async fn enforce_prompt_fits(
     state: &crate::state::AppState,
     model: &str,
     body: &serde_json::Value,
     effective_ctx: u32,
+    request_pin: RequestCtxPin,
 ) -> Result<bool, Box<axum::response::Response>> {
     if !state.cfg().prompt_preflight || effective_ctx == 0 {
         return Ok(false);
@@ -318,7 +325,7 @@ pub async fn enforce_prompt_fits(
     }
     // Near or past the limit: a running child gives the exact count.
     if let Some(engine) = crate::tokenize::resident(state, model)
-        && let Some(verdict) = exact_verdict(state, model, &engine, body, ctx).await
+        && let Some(verdict) = exact_verdict(state, model, &engine, body, ctx, request_pin).await
     {
         note_verdict(if verdict.is_ok() {
             VERDICT_EXACT_FIT
@@ -332,7 +339,7 @@ pub async fn enforce_prompt_fits(
     if low >= ctx {
         note_verdict(VERDICT_ESTIMATED_REFUSE);
         return Err(Box::new(
-            prompt_too_long(state, model, low, "estimated", ctx).into_response(),
+            prompt_too_long(state, model, low, "estimated", ctx, request_pin).into_response(),
         ));
     }
     note_verdict(VERDICT_UNCERTAIN);
@@ -349,6 +356,7 @@ pub async fn recheck_prompt_fits(
     model: &str,
     body: &serde_json::Value,
     engine: &blazar_runtime::EngineRef,
+    request_pin: RequestCtxPin,
 ) -> Result<(), Box<axum::response::Response>> {
     if !state.cfg().prompt_preflight {
         return Ok(());
@@ -361,7 +369,7 @@ pub async fn recheck_prompt_fits(
     if high.saturating_mul(10) < ctx * 9 {
         return Ok(());
     }
-    match exact_verdict(state, model, engine, body, ctx).await {
+    match exact_verdict(state, model, engine, body, ctx, request_pin).await {
         Some(Err(response)) => {
             note_verdict(VERDICT_EXACT_REFUSE);
             Err(response)
@@ -382,6 +390,7 @@ async fn exact_verdict(
     engine: &blazar_runtime::EngineRef,
     body: &serde_json::Value,
     ctx: u64,
+    request_pin: RequestCtxPin,
 ) -> Option<Result<(), Box<axum::response::Response>>> {
     let (text, images) = prompt_text_and_images(body);
     let text_tokens = match crate::tokenize::count_prompt(state, engine, &text).await {
@@ -401,7 +410,7 @@ async fn exact_verdict(
     let tokens = text_tokens + tools_low + images * IMAGE_TOKEN_EST;
     Some(if tokens >= ctx {
         Err(Box::new(
-            prompt_too_long(state, model, tokens, "exact", ctx).into_response(),
+            prompt_too_long(state, model, tokens, "exact", ctx, request_pin).into_response(),
         ))
     } else {
         Ok(())
@@ -409,18 +418,31 @@ async fn exact_verdict(
 }
 
 /// The refusal: the count, the real limit, and what the engine would
-/// have done with the prompt.
+/// have done with the prompt. When the binding limit is the request's
+/// own context pin — smaller than the window the model is configured
+/// for — that is named too: "raise ctx" alone sends the operator to
+/// config knobs their request silently overrides.
 fn prompt_too_long(
     state: &crate::state::AppState,
     model: &str,
     tokens: u64,
     how: &str,
     ctx: u64,
+    request_pin: RequestCtxPin,
 ) -> axum::response::Response {
     let engine_side = if state.cfg().context_shift {
         "context shift is on, so the engine would silently drop the oldest tokens to make room"
     } else {
         "context shift is off, so the engine would reject it (nothing is truncated silently)"
+    };
+    let configured = u64::from(state.cfg().effective_ctx(model));
+    let request_side = match request_pin {
+        Some((pin, knob)) if pin == ctx && configured > ctx => format!(
+            " Note: the {ctx}-token window here is the request's own {knob} - the \
+             model is configured for {configured}; raise or drop {knob} in the \
+             request to use that window."
+        ),
+        _ => String::new(),
     };
     crate::proxy::openai_error_code(
         crate::error_codes::BlazarCode::PromptTooLong,
@@ -428,7 +450,7 @@ fn prompt_too_long(
             "prompt {tokens} tokens ({how}) exceeds the {ctx}-token context for {model:?} - the \
              engine cannot serve it as sent: {engine_side}. Shorten the prompt, raise ctx \
              (config/[model_overrides] ctx or X-Blazar-Num-Ctx), or set prompt_preflight = false \
-             to let the engine answer it"
+             to let the engine answer it{request_side}"
         ),
     )
     .into_response()

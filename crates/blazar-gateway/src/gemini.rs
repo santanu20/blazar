@@ -284,11 +284,18 @@ pub async fn generate_content(
     let eff = crate::preflight::admission_ctx(&state, &model);
     // A cold model with a straddling estimate is counted exactly once
     // loaded (right after the admission below).
-    let recheck_prompt =
-        match crate::preflight::enforce_prompt_fits(&state, &model, &openai_body, eff).await {
-            Ok(needed) => needed,
-            Err(resp) => return *resp,
-        };
+    let recheck_prompt = match crate::preflight::enforce_prompt_fits(
+        &state,
+        &model,
+        &openai_body,
+        eff,
+        None,
+    )
+    .await
+    {
+        Ok(needed) => needed,
+        Err(resp) => return *resp,
+    };
     let priority = Priority::from_header(
         headers
             .get("x-blazar-priority")
@@ -326,7 +333,7 @@ pub async fn generate_content(
     };
     if recheck_prompt
         && let Err(resp) =
-            crate::preflight::recheck_prompt_fits(&state, &model, &openai_body, &engine).await
+            crate::preflight::recheck_prompt_fits(&state, &model, &openai_body, &engine, None).await
     {
         return *resp;
     }

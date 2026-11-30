@@ -1,0 +1,37 @@
+{
+  "chat.geochem_workflow": {
+    "samples": 2,
+    "tag": "PASS",
+    "duration_ms": 40657.7
+  },
+  "chat.condensation_chain": {
+    "samples": 3,
+    "tag": "PASS",
+    "duration_ms": 132541.4
+  },
+  "chat.token_budget_stress": {
+    "samples": 2,
+    "tag": "PASS",
+    "duration_ms": 134791.7
+  },
+  "chat.domain_switch": {
+    "samples": 2,
+    "tag": "PASS",
+    "duration_ms": 66858.8
+  },
+  "chat.semantic_validation": {
+    "samples": 1,
+    "tag": "PASS",
+    "duration_ms": 27486.0
+  },
+  "chat.baseline_no_tools": {
+    "samples": 2,
+    "tag": "PASS",
+    "duration_ms": 74362.8
+  },
+  "chat.condensation_stress": {
+    "samples": 7,
+    "tag": "PASS",
+    "duration_ms": 103668.0
+  }
+}

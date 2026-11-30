@@ -296,7 +296,7 @@ pub async fn messages(
     ) {
         false
     } else {
-        match crate::preflight::enforce_prompt_fits(&state, &model, &openai_body, eff).await {
+        match crate::preflight::enforce_prompt_fits(&state, &model, &openai_body, eff, None).await {
             Ok(needed) => needed,
             Err(resp) => return *resp,
         }
@@ -338,7 +338,7 @@ pub async fn messages(
     };
     if recheck_prompt
         && let Err(resp) =
-            crate::preflight::recheck_prompt_fits(&state, &model, &openai_body, &engine).await
+            crate::preflight::recheck_prompt_fits(&state, &model, &openai_body, &engine, None).await
     {
         return *resp;
     }

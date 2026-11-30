@@ -1786,11 +1786,12 @@ pub async fn chat(
     // Prompt-fit preflight (num_ctx request override counts). A cold
     // model with a straddling estimate is counted exactly once loaded.
     let recheck_prompt = {
-        let eff = match req
+        let request_pin = req
             .pointer("/options/num_ctx")
             .and_then(serde_json::Value::as_u64)
-        {
-            Some(v) => v,
+            .map(|v| (v, "options.num_ctx"));
+        let eff = match request_pin {
+            Some((v, _)) => v,
             // Live limit when resident (auto-fit may have narrowed it,
             // unified KV widened it); config estimate only for cold lanes.
             None => u64::from(crate::preflight::admission_ctx(&state, &row.name)),
@@ -1814,6 +1815,7 @@ pub async fn chat(
                 &row.name,
                 &req,
                 u32::try_from(eff).unwrap_or(u32::MAX),
+                request_pin,
             )
             .await
             {
@@ -2075,8 +2077,16 @@ pub async fn chat(
         Err(resp) => return *resp,
     };
     if recheck_prompt
-        && let Err(resp) =
-            crate::preflight::recheck_prompt_fits(&state, &row.name, &req, &engine).await
+        && let Err(resp) = crate::preflight::recheck_prompt_fits(
+            &state,
+            &row.name,
+            &req,
+            &engine,
+            req.pointer("/options/num_ctx")
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| (v, "options.num_ctx")),
+        )
+        .await
     {
         return *resp;
     }
@@ -4607,15 +4617,20 @@ pub async fn generate(
     // F13: prompt-fit preflight (num_ctx request override counts) - the
     // same pre-hoc contract /api/chat enforces.
     let recheck_prompt = {
-        let eff = req
+        let request_pin = req
             .pointer("/options/num_ctx")
             .and_then(serde_json::Value::as_u64)
-            .unwrap_or_else(|| u64::from(crate::preflight::admission_ctx(&state, &row.name)));
+            .map(|v| (v, "options.num_ctx"));
+        let eff = request_pin.map_or(
+            u64::from(crate::preflight::admission_ctx(&state, &row.name)),
+            |(v, _)| v,
+        );
         match crate::preflight::enforce_prompt_fits(
             &state,
             &row.name,
             &req,
             u32::try_from(eff).unwrap_or(u32::MAX),
+            request_pin,
         )
         .await
         {
@@ -4716,8 +4731,16 @@ pub async fn generate(
         Err(resp) => return *resp,
     };
     if recheck_prompt
-        && let Err(resp) =
-            crate::preflight::recheck_prompt_fits(&state, &row.name, &req, &engine).await
+        && let Err(resp) = crate::preflight::recheck_prompt_fits(
+            &state,
+            &row.name,
+            &req,
+            &engine,
+            req.pointer("/options/num_ctx")
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| (v, "options.num_ctx")),
+        )
+        .await
     {
         return *resp;
     }
