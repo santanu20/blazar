@@ -2670,17 +2670,36 @@ pub(crate) async fn apply_num_ctx(
     // If an instance exists at a smaller ctx and is idle: recycle it; the
     // next ensure recompiles with the config/overlay ctx. To honor the
     // per-request value, set the runtime ctx via the supervisor seam.
+    // Split-brain guard (2026-11-30, live-reproduced): the refuse ladder
+    // above judges BOOT-total VRAM ("could this pin ever fit"), but the
+    // spawn compiler judges the LIVE free share - so an idle-upgrade evict
+    // can chase a pin the very next spawn will refuse, and the fallback
+    // respawns at the default ctx only for the next request to evict
+    // again: a 5-9s flip-flop loop that ate 51 evicts and 39 request
+    // failures in one harness run. Before evicting, re-judge the same
+    // ladder against the post-evict budget (live free + the resident's
+    // measured settled VRAM). A verdict of Refuse keeps the warm resident
+    // (the pin is honored at the next spawn where free VRAM allows).
     let running = state.sup.ps().into_iter().find(|p| p.name == model);
     if let Some(p) = running {
         if i64::from(p.ctx) < want && p.in_flight == 0 {
-            if let Err(e) = state.sup.evict_model(&model).await {
-                tracing::warn!(
-                    "idle-recycle evict failed for {model}: {e}; idle evictor will retry"
+            if idle_upgrade_would_refuse_post_evict(state, &model, want) {
+                tracing::info!(
+                    model = %model,
+                    want,
+                    resident_ctx = p.ctx,
+                    "idle-upgrade to ctx {want} would refuse on the post-evict free share - keeping the warm resident (ctx clamps to the pinned ask); honored at the next spawn where free VRAM allows"
                 );
+            } else {
+                if let Err(e) = state.sup.evict_model(&model).await {
+                    tracing::warn!(
+                        "idle-recycle evict failed for {model}: {e}; idle evictor will retry"
+                    );
+                }
+                state
+                    .sup
+                    .set_next_ctx(&model, u32::try_from(want).unwrap_or(u32::MAX));
             }
-            state
-                .sup
-                .set_next_ctx(&model, u32::try_from(want).unwrap_or(u32::MAX));
         }
     } else {
         state
@@ -2688,6 +2707,85 @@ pub(crate) async fn apply_num_ctx(
             .set_next_ctx(&model, u32::try_from(want).unwrap_or(u32::MAX));
     }
     Ok(())
+}
+
+/// Would the idle-upgrade evict leave the NEXT spawn a budget the pinned
+/// ctx would refuse? Re-judges the same kv ladder the preflight refuse
+/// pass used, but against the post-evict free share (live census free
+/// VRAM plus the resident's measured settled VRAM - what actually comes
+/// back when the resident is evicted). `false` means the gate is inert
+/// (no live GPU census): the caller keeps today's evict behavior.
+fn idle_upgrade_would_refuse_post_evict(state: &AppState, model: &str, want: i64) -> bool {
+    let live_free = state.sup.live_free_vram_mib();
+    if live_free == 0 {
+        return false;
+    }
+    let settled = state.sup.settled_vram_mib(model).unwrap_or(0);
+    let Some(row) = state.read_store_or_absent("models.get", |s| s.get_model(model)) else {
+        return false;
+    };
+    let Ok(meta) = blazar_core::read_metadata_file(std::path::Path::new(&row.path)) else {
+        return false;
+    };
+    let kv_f16 =
+        crate::preflight::kv_f16_mib(&meta, u64::try_from(want).unwrap_or(u64::MAX)) * 1024 * 1024;
+    let weights = u64::try_from(row.bytes.max(0)).unwrap_or(u64::MAX);
+    let (eff_k, eff_v) = state.cfg().effective_cache_type_kv(model);
+    let budget = post_evict_budget_mib(live_free, settled);
+    !kv_ladder_fits(weights, kv_f16, &eff_k, &eff_v, budget, want)
+}
+
+/// Post-evict VRAM budget in MiB: the live free share plus the resident's
+/// settled footprint (which frees on evict). `None` when there is no live
+/// census - the gate is inert on headless boxes.
+fn post_evict_budget_mib(live_free_mib: u64, resident_settled_mib: u64) -> Option<u64> {
+    (live_free_mib > 0).then_some(live_free_mib + resident_settled_mib)
+}
+
+/// Does any rung of the kv ladder fit `want` ctx inside `budget` MiB?
+/// Mirrors the preflight refuse pass (explicit pair sovereign,
+/// otherwise f16 -> q8_0 -> q8_0/q4_0 -> q4_0). An inert gate (budget
+/// `None`) always "fits" so the caller keeps today's behavior.
+fn kv_ladder_fits(
+    weights_bytes: u64,
+    kv_f16_bytes: u64,
+    eff_k: &str,
+    eff_v: &str,
+    budget_mib: Option<u64>,
+    want_ctx: i64,
+) -> bool {
+    let Some(budget) = budget_mib else {
+        return true;
+    };
+    let pair_set = !eff_k.is_empty() || !eff_v.is_empty();
+    let ladder: Vec<Option<(String, String)>> = if pair_set {
+        vec![Some((eff_k.to_string(), eff_v.to_string()))]
+    } else {
+        vec![
+            None,
+            Some(("q8_0".to_string(), "q8_0".to_string())),
+            Some(("q8_0".to_string(), "q4_0".to_string())),
+            Some(("q4_0".to_string(), "q4_0".to_string())),
+        ]
+    };
+    for pair in ladder {
+        let kv_bytes = match &pair {
+            Some((k, v)) => blazar_core::profile::scale_kv_pair(kv_f16_bytes, k, v),
+            None => kv_f16_bytes,
+        };
+        if matches!(
+            blazar_core::profile::unified_ctx_verdict(
+                weights_bytes,
+                kv_bytes,
+                budget * 1024 * 1024,
+                u32::try_from(want_ctx).unwrap_or(u32::MAX),
+            ),
+            blazar_core::profile::UnifiedCtxVerdict::Fit
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Per-request spec-mode override (`options.spec`, `X-Blazar-Spec`,
@@ -5973,6 +6071,55 @@ mod tests {
             "# TYPE blazar_adaptive_stats_available gauge\nblazar_adaptive_stats_available 1\n"
         ));
         assert!(!out.contains("blazar_adaptive_pair_requests{"));
+    }
+
+    #[test]
+    fn unit__post_evict_budget__census_shapes() {
+        // Post-evict budget = live free + the resident's settled footprint.
+        assert_eq!(post_evict_budget_mib(1500, 6651), Some(8151));
+        assert_eq!(post_evict_budget_mib(1500, 2000), Some(3500));
+        // Cold resident (unsettled, settles at 0) judges the live share alone.
+        assert_eq!(post_evict_budget_mib(1500, 0), Some(1500));
+        // No live GPU census: the gate must go inert, not "zero budget".
+        assert_eq!(post_evict_budget_mib(0, 6651), None);
+        assert_eq!(post_evict_budget_mib(0, 0), None);
+    }
+
+    #[test]
+    fn unit__kv_ladder_fits__post_evict_shapes() {
+        // The 2026-11-30 live oscillation, verbatim: a 9B Q4_K_M resident
+        // (weights 5366 MiB) pinned to num_ctx 32768 (KV 1024 MiB at f16)
+        // on a card with 8188 MiB total. The preflight ladder passed on
+        // boot-total VRAM, but the post-evict free share could not host
+        // the upgrade the evict was about to force.
+        let weights = 5366 * 1024 * 1024;
+        let kv_f16 = 1024 * 1024 * 1024;
+        // Post-evict budget of 3500 MiB (tight co-tenancy): no rung fits -
+        // weights alone exceed the budget - so the evict must be skipped.
+        assert!(!kv_ladder_fits(weights, kv_f16, "", "", Some(3500), 32768));
+        // A roomy post-evict budget hosts the f16 rung: evict proceeds.
+        assert!(kv_ladder_fits(weights, kv_f16, "", "", Some(8151), 32768));
+        // Inert gate (headless census): the ladder "fits" so the caller
+        // keeps today's evict behavior.
+        assert!(kv_ladder_fits(weights, kv_f16, "", "", None, 32768));
+        // An explicit cache pair is sovereign - judged as configured, no
+        // ladder: a pair that does not fit the budget skips the evict.
+        assert!(!kv_ladder_fits(
+            weights,
+            kv_f16,
+            "f16",
+            "f16",
+            Some(3500),
+            32768
+        ));
+        assert!(kv_ladder_fits(
+            weights,
+            kv_f16,
+            "f16",
+            "f16",
+            Some(8151),
+            32768
+        ));
     }
 
     #[test]

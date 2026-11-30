@@ -11472,6 +11472,26 @@ drop them from rpc_servers in config.toml",
         crate::probe::hardware_census(Vec::new(), manifest)
     }
 
+    /// Live free VRAM across all census-visible cards, in MiB (the
+    /// census TTL cache rides `live_hardware`). Zero when the census
+    /// sees no GPU: callers must treat that as "gate inert", not
+    /// "zero budget" - a headless box has no free-share to judge and
+    /// keeps its boot-hardware behavior.
+    pub fn live_free_vram_mib(&self) -> u64 {
+        self.live_hardware().free_vram_mib()
+    }
+
+    /// The resident instance's measured settled VRAM in MiB (the
+    /// card free-VRAM delta the post-spawn settle task recorded;
+    /// 0 until the first settle). `None` when nothing is resident.
+    /// Telemetry-grade by design: a stale or unsettle value only
+    /// shifts one gate decision by one request cycle.
+    pub fn settled_vram_mib(&self, model: &str) -> Option<u64> {
+        self.instances
+            .get(model)
+            .map(|i| i.settled_mib.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     /// (at most once per minute - the probe spawns `--list-devices`) and
     /// teach loudly when any card runs over 95% committed. Card-LEVEL by
     /// design: a co-resident squatter (ollama, a desktop app) counts the
