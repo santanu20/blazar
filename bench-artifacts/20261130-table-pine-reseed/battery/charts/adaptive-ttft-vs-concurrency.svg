@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="358" viewBox="0 0 880 358" role="img">
+<text x="0" y="16" font-family="Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#111111">Adaptive inference: time to first token p95 vs concurrency</text>
+<text x="0" y="34" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#777777">qwen3-0.6b:q4_0 | stream requests | harness v6 | run 29b91773f126ce23</text>
+<line x1="58" y1="356.3" x2="834.72" y2="356.3" stroke="#EBEBEB" stroke-width="1"/>
+<text x="50" y="360.3" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">1e1</text>
+<line x1="58" y1="274.2" x2="834.72" y2="274.2" stroke="#EBEBEB" stroke-width="1"/>
+<text x="50" y="278.2" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">1e2</text>
+<line x1="58" y1="192.1" x2="834.72" y2="192.1" stroke="#EBEBEB" stroke-width="1"/>
+<text x="50" y="196.1" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">1e3</text>
+<line x1="58" y1="110.0" x2="834.72" y2="110.0" stroke="#EBEBEB" stroke-width="1"/>
+<text x="50" y="114.0" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">1e4</text>
+<line x1="58" y1="27.9" x2="834.72" y2="27.9" stroke="#EBEBEB" stroke-width="1"/>
+<text x="50" y="31.9" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">1e5</text>
+<text x="161.8" y="312" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">2.0</text>
+<text x="369.5" y="312" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">4.0</text>
+<text x="577.2" y="312" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">6.0</text>
+<text x="784.9" y="312" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">8.0</text>
+<line x1="58" y1="56" x2="58" y2="296" stroke="#C9C9C9" stroke-width="1"/>
+<line x1="58" y1="296" x2="834.72" y2="296" stroke="#C9C9C9" stroke-width="1"/>
+<text x="58" y="46" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#777777">TTFT p95 (ms)</text>
+<text x="446.4" y="330" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#777777" text-anchor="middle">concurrent requests</text>
+<polyline points="58.0,285.3 161.8,173.7 369.5,108.6 784.9,100.5" fill="none" stroke="#999999" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="58.0" cy="285.3" r="4" fill="#FFFFFF" stroke="#999999" stroke-width="2"/>
+<circle cx="161.8" cy="173.7" r="4" fill="#FFFFFF" stroke="#999999" stroke-width="2"/>
+<circle cx="369.5" cy="108.6" r="4" fill="#FFFFFF" stroke="#999999" stroke-width="2"/>
+<circle cx="784.9" cy="100.5" r="4" fill="#FFFFFF" stroke="#999999" stroke-width="2"/>
+<text x="793.9" y="104.5" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#999999" font-weight="600">off</text>
+<polyline points="58.0,178.9 161.8,117.6 369.5,103.9 784.9,79.8" fill="none" stroke="#0072B2" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="58.0" cy="178.9" r="4" fill="#FFFFFF" stroke="#0072B2" stroke-width="2"/>
+<circle cx="161.8" cy="117.6" r="4" fill="#FFFFFF" stroke="#0072B2" stroke-width="2"/>
+<circle cx="369.5" cy="103.9" r="4" fill="#FFFFFF" stroke="#0072B2" stroke-width="2"/>
+<circle cx="784.9" cy="79.8" r="4" fill="#FFFFFF" stroke="#0072B2" stroke-width="2"/>
+<text x="793.9" y="83.8" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#0072B2" font-weight="600">auto</text>
+<polyline points="58.0,102.3 161.8,66.7 369.5,99.2 784.9,78.2" fill="none" stroke="#E69F00" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="58.0" cy="102.3" r="4" fill="#FFFFFF" stroke="#E69F00" stroke-width="2"/>
+<circle cx="161.8" cy="66.7" r="4" fill="#FFFFFF" stroke="#E69F00" stroke-width="2"/>
+<circle cx="369.5" cy="99.2" r="4" fill="#FFFFFF" stroke="#E69F00" stroke-width="2"/>
+<circle cx="784.9" cy="78.2" r="4" fill="#FFFFFF" stroke="#E69F00" stroke-width="2"/>
+<text x="793.9" y="82.2" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#E69F00" font-weight="600">deep</text>
+<text x="0" y="352" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#999999">Streamed requests only. Lower is better.</text>
+</svg>

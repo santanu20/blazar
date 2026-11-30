@@ -75,3 +75,4 @@
 | 20261130-9b-geokit-adaptive | 20261130 | adaptive,quality,ab,tools,llamacpp,geokit | 5 | tree (clip-repair commit) |
 | 20261130-tools-split | 20261130 | tools,quality,compat,split,llamacpp,geokit | 2 | tree (tools-split receipt commit) |
 | 20261130-spec-hold | 20261130 | reliability,speculation,governor,adaptive,llamacpp | 2 | tree (hold-ladder commit) |
+| 20261130-table-pine-reseed | 20261130 | adaptive,quality,battery,noise,llamacpp | 3 | tree (reseed receipt commit) |

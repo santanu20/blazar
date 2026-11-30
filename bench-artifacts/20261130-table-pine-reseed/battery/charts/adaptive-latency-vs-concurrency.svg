@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="358" viewBox="0 0 880 358" role="img">
+<text x="0" y="16" font-family="Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#111111">Adaptive inference: end-to-end latency p95 vs concurrency</text>
+<text x="0" y="34" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#777777">qwen3-0.6b:q4_0 | stream requests | harness v6 | run 29b91773f126ce23</text>
+<line x1="58" y1="245.7" x2="834.72" y2="245.7" stroke="#EBEBEB" stroke-width="1"/>
+<text x="50" y="249.7" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">5000</text>
+<line x1="58" y1="195.9" x2="834.72" y2="195.9" stroke="#EBEBEB" stroke-width="1"/>
+<text x="50" y="199.9" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">1e4</text>
+<line x1="58" y1="146.1" x2="834.72" y2="146.1" stroke="#EBEBEB" stroke-width="1"/>
+<text x="50" y="150.1" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">20000</text>
+<line x1="58" y1="80.2" x2="834.72" y2="80.2" stroke="#EBEBEB" stroke-width="1"/>
+<text x="50" y="84.2" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">50000</text>
+<text x="161.8" y="312" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">2.0</text>
+<text x="369.5" y="312" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">4.0</text>
+<text x="577.2" y="312" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">6.0</text>
+<text x="784.9" y="312" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">8.0</text>
+<line x1="58" y1="56" x2="58" y2="296" stroke="#C9C9C9" stroke-width="1"/>
+<line x1="58" y1="296" x2="834.72" y2="296" stroke="#C9C9C9" stroke-width="1"/>
+<text x="58" y="46" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#777777">latency p95 (ms)</text>
+<text x="446.4" y="330" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#777777" text-anchor="middle">concurrent requests</text>
+<polyline points="58.0,274.4 161.8,178.4 369.5,175.6 784.9,77.6" fill="none" stroke="#999999" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="58.0" cy="274.4" r="4" fill="#FFFFFF" stroke="#999999" stroke-width="2"/>
+<circle cx="161.8" cy="178.4" r="4" fill="#FFFFFF" stroke="#999999" stroke-width="2"/>
+<circle cx="369.5" cy="175.6" r="4" fill="#FFFFFF" stroke="#999999" stroke-width="2"/>
+<circle cx="784.9" cy="77.6" r="4" fill="#FFFFFF" stroke="#999999" stroke-width="2"/>
+<text x="793.9" y="81.6" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#999999" font-weight="600">off</text>
+<polyline points="58.0,170.3 161.8,211.1 369.5,176.5 784.9,108.4" fill="none" stroke="#0072B2" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="58.0" cy="170.3" r="4" fill="#FFFFFF" stroke="#0072B2" stroke-width="2"/>
+<circle cx="161.8" cy="211.1" r="4" fill="#FFFFFF" stroke="#0072B2" stroke-width="2"/>
+<circle cx="369.5" cy="176.5" r="4" fill="#FFFFFF" stroke="#0072B2" stroke-width="2"/>
+<circle cx="784.9" cy="108.4" r="4" fill="#FFFFFF" stroke="#0072B2" stroke-width="2"/>
+<text x="793.9" y="112.4" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#0072B2" font-weight="600">auto</text>
+<polyline points="58.0,180.3 161.8,108.6 369.5,174.1 784.9,131.7" fill="none" stroke="#E69F00" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="58.0" cy="180.3" r="4" fill="#FFFFFF" stroke="#E69F00" stroke-width="2"/>
+<circle cx="161.8" cy="108.6" r="4" fill="#FFFFFF" stroke="#E69F00" stroke-width="2"/>
+<circle cx="369.5" cy="174.1" r="4" fill="#FFFFFF" stroke="#E69F00" stroke-width="2"/>
+<circle cx="784.9" cy="131.7" r="4" fill="#FFFFFF" stroke="#E69F00" stroke-width="2"/>
+<text x="793.9" y="135.7" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#E69F00" font-weight="600">deep</text>
+<text x="0" y="352" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#999999">Each point pools every task of the mode at that level. Lower is better.</text>
+</svg>
