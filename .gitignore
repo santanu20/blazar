@@ -13,7 +13,8 @@ __pycache__/
 # personal agent working files — never leave this machine
 /AGENTS.md
 /MEMORY.md
-/MEMORY-archive-*.md
+/MEMORY.md.bak-*
+/MEMORY-archive*.md
 
 # nuclear-audit working ledgers
 /.audit/
