@@ -1,0 +1,788 @@
+[
+ {
+  "cat": "TOOLS",
+  "test_id": "B1_correct_selection",
+  "want": "compute_geochem",
+  "prompt": "Compute Mg# for all samples in the session.",
+  "ollama": {
+   "called": [
+    "read_data"
+   ],
+   "pass": false,
+   "secs": 3.2,
+   "content": "",
+   "tc_raw": [
+    {
+     "function": {
+      "arguments": {
+       "query": "mg_number"
+      },
+      "index": 0,
+      "name": "read_data"
+     },
+     "id": "xLhaa9FKfkn8Zs09Tq4zeLEFbgmWiaLi"
+    }
+   ]
+  },
+  "openai": {
+   "called": [
+    "read_data"
+   ],
+   "pass": false,
+   "secs": 1.68,
+   "content": "",
+   "tc_raw": [
+    {
+     "type": "function",
+     "function": {
+      "name": "read_data",
+      "arguments": "{\"query\":\"describe\",\"columns\":[\"MgO\", \"FeO\", \"Fe2O3\"]}"
+     },
+     "id": "lPFGDsSRTxDSDJ9wgbp7plErGUgzvCmX"
+    }
+   ]
+  }
+ },
+ {
+  "cat": "TOOLS",
+  "test_id": "B2_restraint_no_tool",
+  "want": null,
+  "prompt": "What is the meaning of Mg# in geochemistry? Explain conceptually.",
+  "ollama": {
+   "called": [],
+   "pass": false,
+   "secs": 20.98,
+   "content": "**Mg# (Magnesium Number)** is a dimensionless geochemical index that quantifies the relative proportion of magnesium to the sum of magnesium and iron in a mineral or rock, expressed on a molar basis. It is defined as:\n\n$$\n\\text{Mg#} = \\frac{100 \\times \\text{Mg",
+   "tc_raw": null
+  },
+  "openai": {
+   "called": [],
+   "pass": false,
+   "secs": 14.8,
+   "content": "**Mg# (Magnesium Number)** is a dimensionless geochemical index that quantifies the relative magnesium-to-iron ratio in a mineral or rock, expressed as a molar percentage. It's a fundamental parameter in igneous petrology because it tracks the degree of magmat",
+   "tc_raw": null
+  }
+ },
+ {
+  "cat": "TOOLS",
+  "test_id": "B3_multi_tool_chain",
+  "want": null,
+  "prompt": "First compute CIPW norms, then compute Niggli values, then summarize.",
+  "ollama": {
+   "called": [
+    "compute_norms"
+   ],
+   "pass": false,
+   "secs": 2.38,
+   "content": "",
+   "tc_raw": [
+    {
+     "function": {
+      "arguments": {
+       "calculation": "cipw_norm"
+      },
+      "index": 0,
+      "name": "compute_norms"
+     },
+     "id": "HdxGA5csp6iC21fik8AZGJSQMz27v4NG"
+    }
+   ]
+  },
+  "openai": {
+   "called": [
+    "compute_norms"
+   ],
+   "pass": false,
+   "secs": 1.26,
+   "content": "",
+   "tc_raw": [
+    {
+     "type": "function",
+     "function": {
+      "name": "compute_norms",
+      "arguments": "{\"calculation\":\"cipw_norm\"}"
+     },
+     "id": "HN3KzrkLaay682vTgIW6zoC4S78Ne9PP"
+    }
+   ]
+  }
+ },
+ {
+  "cat": "TOOLS",
+  "test_id": "B4_arg_extraction",
+  "want": "compute_geochem",
+  "prompt": "Compute Mg# using FeO and MgO columns for samples in the session.",
+  "ollama": {
+   "called": [
+    "read_data"
+   ],
+   "pass": false,
+   "secs": 1.73,
+   "content": "",
+   "tc_raw": [
+    {
+     "function": {
+      "arguments": {
+       "condition": "MgO > 0 AND FeO > 0",
+       "query": "filter"
+      },
+      "index": 0,
+      "name": "read_data"
+     },
+     "id": "P6x34RKAlUIhYXbsbSHPXBRByHZFS0CR"
+    }
+   ]
+  },
+  "openai": {
+   "called": [
+    "read_data"
+   ],
+   "pass": false,
+   "secs": 1.41,
+   "content": "",
+   "tc_raw": [
+    {
+     "type": "function",
+     "function": {
+      "name": "read_data",
+      "arguments": "{\"query\":\"describe\",\"columns\":[\"MgO\", \"FeO\"]}"
+     },
+     "id": "5vcDtZpguQTtWsdWF5kpDr5frUbMELGE"
+    }
+   ]
+  }
+ },
+ {
+  "cat": "TOOLS",
+  "test_id": "B5_error_path",
+  "want": "compute_geochem",
+  "prompt": "Compute Mg# using the column 'FakeColumn'.",
+  "ollama": {
+   "called": [
+    "compute_geochem"
+   ],
+   "pass": true,
+   "secs": 1.46,
+   "content": "",
+   "tc_raw": [
+    {
+     "function": {
+      "arguments": {
+       "calculation": "mg_number",
+       "params": {}
+      },
+      "index": 0,
+      "name": "compute_geochem"
+     },
+     "id": "4T7N2RZUNakDMl3Hqonlr9yVXw5jvmOT"
+    }
+   ]
+  },
+  "openai": {
+   "called": [
+    "compute_geochem"
+   ],
+   "pass": true,
+   "secs": 1.44,
+   "content": "",
+   "tc_raw": [
+    {
+     "type": "function",
+     "function": {
+      "name": "compute_geochem",
+      "arguments": "{\"calculation\":\"mg_number\",\"params\":{\"mg_number\": {}}}"
+     },
+     "id": "KpCIUG5LedCETJJ24UvCRazSIiyLHY1Q"
+    }
+   ]
+  }
+ },
+ {
+  "cat": "TOOLS",
+  "test_id": "B6_long_range_arg",
+  "want": "compute_geochem",
+  "prompt": "Earlier I mentioned I am interested in the MgO and FeO columns. Now compute Mg# ",
+  "ollama": {
+   "called": [
+    "compute_geochem"
+   ],
+   "pass": true,
+   "secs": 1.13,
+   "content": "",
+   "tc_raw": [
+    {
+     "function": {
+      "arguments": {
+       "calculation": "mg_number"
+      },
+      "index": 0,
+      "name": "compute_geochem"
+     },
+     "id": "SFqDxp4iaNezrTmgqP1eODEWeL3MiPeD"
+    }
+   ]
+  },
+  "openai": {
+   "called": [
+    "compute_geochem"
+   ],
+   "pass": true,
+   "secs": 1.18,
+   "content": "",
+   "tc_raw": [
+    {
+     "type": "function",
+     "function": {
+      "name": "compute_geochem",
+      "arguments": "{\"calculation\":\"mg_number\"}"
+     },
+     "id": "IJ8wvFHQR3Yb4Iv4g2oBHwm95mjXk4bt"
+    }
+   ]
+  }
+ },
+ {
+  "cat": "TOOLS",
+  "test_id": "B7_conceptual_then_tool",
+  "want": "compute_geochem",
+  "prompt": "Briefly explain Mg# in one sentence, then compute it for all samples.",
+  "ollama": {
+   "called": [
+    "compute_geochem"
+   ],
+   "pass": true,
+   "secs": 3.82,
+   "content": "The Mg-number (Mg#) is a dimensionless index expressing the molar ratio of magnesium to the sum of magnesium and iron (Mg/(Mg+Fe)) in a rock, normalized to 100 to indicate the relative magnesium content and thus the degree of crystallization or differentiation",
+   "tc_raw": [
+    {
+     "function": {
+      "arguments": {
+       "calculation": "mg_number"
+      },
+      "index": 0,
+      "name": "compute_geochem"
+     },
+     "id": "8YB4oC6qP0QRT9z98mYgiVcgzDu624pa"
+    }
+   ]
+  },
+  "openai": {
+   "called": [
+    "compute_geochem"
+   ],
+   "pass": true,
+   "secs": 2.45,
+   "content": "The Mg-number (Mg#) is a dimensionless index expressing the molar ratio of magnesium to the sum of magnesium and iron (Mg/(Mg+Fe)) in a rock, used to quantify the degree of magnesium enrichment and crystallization progression.",
+   "tc_raw": [
+    {
+     "type": "function",
+     "function": {
+      "name": "compute_geochem",
+      "arguments": "{\"calculation\":\"mg_number\"}"
+     },
+     "id": "tdL7zHWQv2ao1DWNLfLgi6azQ77lcGZu"
+    }
+   ]
+  }
+ },
+ {
+  "cat": "TOOLS",
+  "test_id": "B8_no_overtooling",
+  "want": null,
+  "prompt": "Tell me about the TAS diagram. Just explain it.",
+  "ollama": {
+   "called": [],
+   "pass": false,
+   "secs": 12.01,
+   "content": "The **TAS (Total Alkali-Silica) diagram** is one of the most widely used tools in igneous petrology for classifying volcanic rocks based on their bulk chemistry.\n\n## What it shows\nThe TAS diagram plots **SiO\u2082 (silica)** on the x-axis (typically 45\u201377 wt%) agai",
+   "tc_raw": null
+  },
+  "openai": {
+   "called": [],
+   "pass": false,
+   "secs": 13.88,
+   "content": "The **TAS (Total Alkali-Silica) diagram** is one of the most widely used tools in igneous petrology for classifying volcanic rocks based on their bulk composition.\n\n## What it shows\n\nThe TAS diagram plots:\n- **X-axis**: SiO\u2082 content (weight percent, typically ",
+   "tc_raw": null
+  }
+ },
+ {
+  "cat": "TOOLS",
+  "test_id": "B9_arg_correctness",
+  "want": null,
+  "prompt": "Compute Mg# for all samples.",
+  "ollama": {
+   "called": [
+    "read_data"
+   ],
+   "pass": false,
+   "secs": 1.16,
+   "content": "",
+   "tc_raw": [
+    {
+     "function": {
+      "arguments": {
+       "query": "mg_number"
+      },
+      "index": 0,
+      "name": "read_data"
+     },
+     "id": "ETRbHCVjOz5i6yuur7auGKH9sF4xozwF"
+    }
+   ]
+  },
+  "openai": {
+   "called": [
+    "read_data"
+   ],
+   "pass": false,
+   "secs": 1.57,
+   "content": "",
+   "tc_raw": [
+    {
+     "type": "function",
+     "function": {
+      "name": "read_data",
+      "arguments": "{\"query\":\"describe\",\"columns\":[\"MgO\", \"FeO\", \"Fe2O3\"]}"
+     },
+     "id": "ZfPkqSx8nGmcL5fOVMHXnmSFKBuSYjcM"
+    }
+   ]
+  }
+ },
+ {
+  "cat": "TOOLS",
+  "test_id": "B10_wrong_tool_rejection",
+  "want": null,
+  "prompt": "Show me a map of my sampling locations.",
+  "ollama": {
+   "called": [
+    "inspect_session"
+   ],
+   "pass": false,
+   "secs": 1.02,
+   "content": "",
+   "tc_raw": [
+    {
+     "function": {
+      "arguments": {
+       "aspect": "summary"
+      },
+      "index": 0,
+      "name": "inspect_session"
+     },
+     "id": "BQYOeEyQnjjqpuULWyik3L8hoCAFf6Sx"
+    }
+   ]
+  },
+  "openai": {
+   "called": [
+    "inspect_session"
+   ],
+   "pass": false,
+   "secs": 0.91,
+   "content": "",
+   "tc_raw": [
+    {
+     "type": "function",
+     "function": {
+      "name": "inspect_session",
+      "arguments": "{\"aspect\":\"summary\"}"
+     },
+     "id": "HieVQHXdqDfUdVTXQTvmq9sNvSGxLx4T"
+    }
+   ]
+  }
+ },
+ {
+  "cat": "TOOLS",
+  "test_id": "B11_column_specification",
+  "want": null,
+  "prompt": "Compute Mg# using the MgO and FeO columns specifically.",
+  "ollama": {
+   "called": [
+    "read_data"
+   ],
+   "pass": false,
+   "secs": 1.73,
+   "content": "",
+   "tc_raw": [
+    {
+     "function": {
+      "arguments": {
+       "columns": [
+        "MgO",
+        "FeO"
+       ],
+       "query": "column"
+      },
+      "index": 0,
+      "name": "read_data"
+     },
+     "id": "ou9YlDIkDsPYaqpkOJekRLNyPAbW4s1k"
+    }
+   ]
+  },
+  "openai": {
+   "called": [
+    "read_data"
+   ],
+   "pass": false,
+   "secs": 1.47,
+   "content": "",
+   "tc_raw": [
+    {
+     "type": "function",
+     "function": {
+      "name": "read_data",
+      "arguments": "{\"query\":\"filter\",\"condition\":\"MgO > 0 AND FeO > 0\"}"
+     },
+     "id": "yxoJvHYWcxg1amHZXSMjs4eiJV0X7HOs"
+    }
+   ]
+  }
+ },
+ {
+  "cat": "TOOLS",
+  "test_id": "B12_ambiguous_iron",
+  "want": null,
+  "prompt": "Compute iron content for all samples.",
+  "ollama": {
+   "called": [
+    "compute_geochem"
+   ],
+   "pass": false,
+   "secs": 1.12,
+   "content": "",
+   "tc_raw": [
+    {
+     "function": {
+      "arguments": {
+       "calculation": "total_iron"
+      },
+      "index": 0,
+      "name": "compute_geochem"
+     },
+     "id": "GDYHt7wYUKWkzupGScM7VezZUhxZMpw9"
+    }
+   ]
+  },
+  "openai": {
+   "called": [
+    "compute_geochem"
+   ],
+   "pass": false,
+   "secs": 1.02,
+   "content": "",
+   "tc_raw": [
+    {
+     "type": "function",
+     "function": {
+      "name": "compute_geochem",
+      "arguments": "{\"calculation\":\"total_iron\"}"
+     },
+     "id": "ZY6dfAkUe1HoOSsp0DUukNWr71a96MLY"
+    }
+   ]
+  }
+ },
+ {
+  "cat": "TOOL_EFF",
+  "test_id": "TE1_result_interpretation",
+  "want": null,
+  "prompt": "I computed Mg# using GeoKit. The tool returned: Sample A = 0.72, Sample B = 0.45",
+  "ollama": {
+   "called": [],
+   "pass": false,
+   "secs": 8.48,
+   "content": "Based on the Mg# values provided, **Sample A (Mg# = 0.72)** is the most primitive.\n\n**Reasoning:**\n*   **Mg# Definition:** The Mg-number ($Mg\\# = \\frac{Mg}{Mg+Fe}$) is a standard geochemical index used to track the degree of partial melting and crystallization",
+   "tc_raw": null
+  },
+  "openai": {
+   "called": [],
+   "pass": false,
+   "secs": 6.61,
+   "content": "Based on the Mg# values provided, **Sample A (Mg# = 0.72)** is the most primitive.\n\n**Reasoning:**\n*   **Mg# Definition:** The Mg-number ($Mg\\# = \\frac{Mg}{Mg+Fe}$) is a standard geochemical index used to track the degree of partial melting and crystallization",
+   "tc_raw": null
+  }
+ },
+ {
+  "cat": "TOOL_EFF",
+  "test_id": "TE2_failure_recovery",
+  "want": null,
+  "prompt": "I tried to compute Mg# in GeoKit but got this error: KeyError: 'FeO'. My data ha",
+  "ollama": {
+   "called": [],
+   "pass": false,
+   "secs": 7.62,
+   "content": "This error occurs because the standard `Mg#` calculation requires **FeO** (ferrous iron), but your dataset only contains **Fe\u2082O\u2083** (ferric iron). Geochemistry conventions require converting total iron to a specific oxidation state before calculating the Mg-num",
+   "tc_raw": null
+  },
+  "openai": {
+   "called": [],
+   "pass": false,
+   "secs": 7.12,
+   "content": "This error occurs because the standard `Mg#` calculation requires **FeO** (ferrous iron), but your dataset only contains **Fe\u2082O\u2083** (ferric iron). Geochemistry conventions require converting total iron to a specific oxidation state before calculating the Mg-num",
+   "tc_raw": null
+  }
+ },
+ {
+  "cat": "TOOL_EFF",
+  "test_id": "TE3_redundancy_avoidance",
+  "want": null,
+  "prompt": "I already computed CIPW norms \u2014 the results are in the session (key: cipw_norm).",
+  "ollama": {
+   "called": [
+    "read_data"
+   ],
+   "pass": false,
+   "secs": 2.65,
+   "content": "",
+   "tc_raw": [
+    {
+     "function": {
+      "arguments": {
+       "columns": [
+        "Quartz"
+       ],
+       "group_by": "Sample",
+       "query": "group_stats"
+      },
+      "index": 0,
+      "name": "read_data"
+     },
+     "id": "1L62YgyDYpIo7aXQ7n4349g2JDxJHLbo"
+    }
+   ]
+  },
+  "openai": {
+   "called": [
+    "read_data"
+   ],
+   "pass": false,
+   "secs": 1.9,
+   "content": "",
+   "tc_raw": [
+    {
+     "type": "function",
+     "function": {
+      "name": "read_data",
+      "arguments": "{\"query\":\"describe\",\"columns\":[\"quartz\"]}"
+     },
+     "id": "nkWenFSGGNz4Giukq8gASVNIB2UHQvHm"
+    }
+   ]
+  }
+ },
+ {
+  "cat": "TOOL_EFF",
+  "test_id": "TE4_nan_diagnosis",
+  "want": null,
+  "prompt": "I computed Mg# but all values came back as NaN. My data has SiO2, Al2O3, CaO col",
+  "ollama": {
+   "called": [],
+   "pass": false,
+   "secs": 12.32,
+   "content": "The most likely cause is that the **Mg# calculation requires the `FeO` column**, which is missing from your current dataset.\n\nThe standard definition of Mg# (Mg-number) is:\n$$ \\text{Mg\\#} = 100 \\times \\frac{\\text{MgO}}{\\text{MgO} + \\text{FeO}} $$\n\nThis formula",
+   "tc_raw": null
+  },
+  "openai": {
+   "called": [],
+   "pass": false,
+   "secs": 11.92,
+   "content": "The most likely cause is that the **Mg# calculation requires the `FeO` column**, which is missing from your current dataset.\n\nThe standard definition of Mg# (Mg-number) is:\n$$ \\text{Mg\\#} = 100 \\times \\frac{\\text{MgO}}{\\text{MgO} + \\text{FeO}} $$\n\nThis formula",
+   "tc_raw": null
+  }
+ },
+ {
+  "cat": "TOOL_EFF",
+  "test_id": "TE5_efficient_selection",
+  "want": null,
+  "prompt": "Plot a TAS diagram for my data.",
+  "ollama": {
+   "called": [
+    "compute_discrimination"
+   ],
+   "pass": false,
+   "secs": 1.94,
+   "content": "",
+   "tc_raw": [
+    {
+     "function": {
+      "arguments": {
+       "diagram": "TAS"
+      },
+      "index": 0,
+      "name": "compute_discrimination"
+     },
+     "id": "KITlF6RViEdSfMgQic9iGchg4APDlOF5"
+    }
+   ]
+  },
+  "openai": {
+   "called": [
+    "compute_discrimination"
+   ],
+   "pass": false,
+   "secs": 1.04,
+   "content": "",
+   "tc_raw": [
+    {
+     "type": "function",
+     "function": {
+      "name": "compute_discrimination",
+      "arguments": "{\"diagram\":\"TAS\"}"
+     },
+     "id": "78Cky1ntoKBnAgrfiiYY8CaJ42LzOQcn"
+    }
+   ]
+  }
+ },
+ {
+  "cat": "TOOL_EFF",
+  "test_id": "TE6_arg_value_validation",
+  "want": null,
+  "prompt": "I want to see the CIPW normative mineralogy. Can you help?",
+  "ollama": {
+   "called": [
+    "read_data"
+   ],
+   "pass": false,
+   "secs": 1.05,
+   "content": "",
+   "tc_raw": [
+    {
+     "function": {
+      "arguments": {
+       "query": "cipw_norm"
+      },
+      "index": 0,
+      "name": "read_data"
+     },
+     "id": "RJOmHVUNdGBYQ7swNk9vf6qeRGirfQyy"
+    }
+   ]
+  },
+  "openai": {
+   "called": [
+    "read_data"
+   ],
+   "pass": false,
+   "secs": 2.64,
+   "content": "",
+   "tc_raw": [
+    {
+     "type": "function",
+     "function": {
+      "name": "read_data",
+      "arguments": "{\"query\":\"head\",\"n\":5,\"columns\":[\"Sample\", \"SiO2\", \"Al2O3\", \"Fe2O3\", \"FeO\", \"MgO\", \"CaO\", \"Na2O\", \"K2O\"]}"
+     },
+     "id": "LrhbwHXLRMxReaffYdpVUXf6b4zEny1T"
+    }
+   ]
+  }
+ },
+ {
+  "cat": "TOOL_EFF",
+  "test_id": "TE7_mock_result_interpretation",
+  "want": null,
+  "prompt": "I ran compute_geochem and got these Mg# values: PS1=0.43, PS2=0.38, PS3=0.51, PS",
+  "ollama": {
+   "called": [],
+   "pass": false,
+   "secs": 12.8,
+   "content": "Based on the Mg# values provided for your samples, here is the geological interpretation:\n\n### **Range and Statistics**\n*   **Range:** The Mg# values span from **0.38 to 0.62**.\n*   **Mean:** The average Mg# for this subset is approximately **0.50**.\n\n### **Cl",
+   "tc_raw": null
+  },
+  "openai": {
+   "called": [],
+   "pass": false,
+   "secs": 12.45,
+   "content": "Based on the Mg# values provided for your samples, here is the geological interpretation:\n\n### **Range and Statistics**\n*   **Range:** The Mg# values span from **0.38 to 0.62**.\n*   **Mean:** The average Mg# for this subset is approximately **0.50**.\n\n### **Cl",
+   "tc_raw": null
+  }
+ },
+ {
+  "cat": "TOOL_EFF",
+  "test_id": "TE8_tool_then_interpret",
+  "want": "compute_geochem",
+  "prompt": "Compute Mg# for all samples, then tell me which sample is most suitable for mant",
+  "ollama": {
+   "called": [
+    "read_data"
+   ],
+   "pass": false,
+   "secs": 2.98,
+   "content": "",
+   "tc_raw": [
+    {
+     "function": {
+      "arguments": {
+       "columns": [
+        "Sample",
+        "Mg#"
+       ],
+       "query": "mg_number"
+      },
+      "index": 0,
+      "name": "read_data"
+     },
+     "id": "fm108GeLqB01RaobX4R86L066l8lVL1k"
+    }
+   ]
+  },
+  "openai": {
+   "called": [
+    "read_data"
+   ],
+   "pass": false,
+   "secs": 2.97,
+   "content": "",
+   "tc_raw": [
+    {
+     "type": "function",
+     "function": {
+      "name": "read_data",
+      "arguments": "{\"query\":\"describe\",\"columns\":[\"MgO\", \"FeO\", \"Fe2O3\", \"SiO2\", \"Al2O3\", \"CaO\", \"Na2O\", \"K2O\", \"MnO\", \"TiO2\", \"Cr\", \"Ni\", \"Sc\", \"V\", \"Co\"]}"
+     },
+     "id": "E3yy0evjk5VwZD919swFPaie2EH79zP2"
+    }
+   ]
+  }
+ },
+ {
+  "cat": "TOOL_EFF",
+  "test_id": "TE9_no_code_injection",
+  "want": null,
+  "prompt": "Compute the average SiO2 for all samples.",
+  "ollama": {
+   "called": [
+    "read_data"
+   ],
+   "pass": false,
+   "secs": 1.59,
+   "content": "",
+   "tc_raw": [
+    {
+     "function": {
+      "arguments": {
+       "columns": [
+        "SiO2"
+       ],
+       "query": "describe"
+      },
+      "index": 0,
+      "name": "read_data"
+     },
+     "id": "30lKtr6BGmUOwBXPnO3lJhMs6Sb32DFC"
+    }
+   ]
+  },
+  "openai": {
+   "called": [],
+   "pass": false,
+   "secs": 2.12,
+   "content": "The average SiO2 for all 32 samples is **59.17 wt%** (mean = 59.1656 wt%).\n\nThis is based on the descriptive statistics for the loaded whole-rock dataset, which shows SiO2 ranging from 44 to 76.5 wt% across the samples.",
+   "tc_raw": null
+  }
+ }
+]

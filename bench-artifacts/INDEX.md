@@ -73,3 +73,4 @@
 | 20261129-adaptive-metrics-baseline | 20261129 | adaptive,observability,metrics,quality,llamacpp | 3 | tree (adaptive-metrics commit) |
 
 | 20261130-9b-geokit-adaptive | 20261130 | adaptive,quality,ab,tools,llamacpp,geokit | 5 | tree (clip-repair commit) |
+| 20261130-tools-split | 20261130 | tools,quality,compat,split,llamacpp,geokit | 2 | tree (tools-split receipt commit) |
