@@ -17355,11 +17355,19 @@ mod routing_tests {
             .spawn()
             .expect("spawn sleep");
         #[cfg(windows)]
-        return tokio::process::Command::new("cmd")
-            .args(["/C", "pause"])
+        // `pause` is EOF-fragile: CI closes stdin, the child dies the
+        // moment it starts, and every listener-liveness assertion sees a
+        // corpse. `ping -n 31 127.0.0.1` is the canonical ~30 s windows
+        // sleeper; its output goes to the null device to keep test logs
+        // clean.
+        return tokio::process::Command::new("ping")
+            .args(["-n", "31", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .expect("spawn cmd");
+            .expect("spawn ping");
     }
 
     /// Fabricated children are real OS processes: reap them so the test
@@ -17374,7 +17382,15 @@ mod routing_tests {
             }
             #[cfg(not(unix))]
             {
-                let _ = pid;
+                // Windows has no posix signal: taskkill /T force-terminates
+                // the fabricated child (and any process it owns). Output is
+                // nulled - taskkill prints a SUCCESS line per pid that would
+                // otherwise flood the test log.
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &pid.to_string()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
             }
         }
     }

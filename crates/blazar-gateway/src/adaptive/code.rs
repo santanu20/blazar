@@ -207,20 +207,28 @@ fn harden_child(command: &mut Command) {
 #[allow(unsafe_code)] // setrlimit(2) only; no pointers escape the closure
 #[allow(clippy::unnecessary_wraps)] // pre_exec demands a Result-returning closure
 fn harden() -> std::io::Result<()> {
-    fn limit(resource: libc::c_uint, soft: libc::rlim_t, hard: libc::rlim_t) {
-        let bounds = libc::rlimit {
-            rlim_cur: soft,
-            rlim_max: hard,
-        };
-        // SAFETY: a plain rlimit struct owned by this thread.
-        unsafe {
-            libc::setrlimit(resource, std::ptr::addr_of!(bounds));
-        }
+    // The rlimit resource-id type differs per unix flavor: Linux's libc
+    // crate types the constants c_uint, the BSD family (macOS included)
+    // c_int, and each platform's setrlimit parameter agrees with its own
+    // constants. Routing the constant straight into the call through a
+    // macro keeps every flavor compiling with no cross-type cast to
+    // audit.
+    macro_rules! limit {
+        ($resource:expr, $soft:expr, $hard:expr) => {{
+            let bounds = libc::rlimit {
+                rlim_cur: $soft,
+                rlim_max: $hard,
+            };
+            // SAFETY: a plain rlimit struct owned by this thread.
+            unsafe {
+                libc::setrlimit($resource, std::ptr::addr_of!(bounds));
+            }
+        }};
     }
-    limit(libc::RLIMIT_AS, 512 * 1024 * 1024, 512 * 1024 * 1024);
-    limit(libc::RLIMIT_CPU, 10, 10);
-    limit(libc::RLIMIT_FSIZE, 8 * 1024 * 1024, 8 * 1024 * 1024);
-    limit(libc::RLIMIT_NOFILE, 64, 64);
+    limit!(libc::RLIMIT_AS, 512 * 1024 * 1024, 512 * 1024 * 1024);
+    limit!(libc::RLIMIT_CPU, 10, 10);
+    limit!(libc::RLIMIT_FSIZE, 8 * 1024 * 1024, 8 * 1024 * 1024);
+    limit!(libc::RLIMIT_NOFILE, 64, 64);
     Ok(())
 }
 

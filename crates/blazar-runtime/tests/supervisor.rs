@@ -8,6 +8,32 @@
 //! crash respawn+circuit, shutdown teardown, concurrent models.
 
 use std::path::PathBuf;
+
+/// Extend a fixture to `bytes` as a metadata-only file: these tests read
+/// `metadata().len()`, never content. ext4 makes `set_len` sparse for
+/// free; NTFS allocates real clusters for the whole length, so the
+/// windows lane marks the file sparse before extending.
+fn sparse_extend(f: &std::fs::File, bytes: u64) {
+    #[cfg(windows)]
+    unsafe {
+        use std::os::windows::io::AsRawHandle;
+        let mut returned = 0u32;
+        // SAFETY: the handle is this test's own file; FSCTL_SET_SPARSE
+        // converts it so the set_len below costs metadata, not disk.
+        windows_sys::Win32::System::IO::DeviceIoControl(
+            f.as_raw_handle(),
+            windows_sys::Win32::Storage::FileSystem::FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        );
+    }
+    f.set_len(bytes).unwrap();
+}
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -300,7 +326,7 @@ fn spec_pair_setup() -> (tempfile::TempDir, BlazarDirs) {
         .write(true)
         .open(&row.path)
         .unwrap();
-    file.set_len(5596 * MIB).unwrap();
+    sparse_extend(&file, 5596 * MIB);
     pair
 }
 
@@ -1909,7 +1935,7 @@ fn write_sglang_moe_dir(
         .append(true)
         .open(dir.join("model.safetensors"))
         .unwrap();
-    f.set_len(file_mib * 1_048_576).unwrap();
+    sparse_extend(&f, file_mib * 1_048_576);
 }
 
 /// Shared E1 harness: one routed sglang-kind stub lane + a model row whose
@@ -2118,10 +2144,9 @@ async fn integration__sglang_admission__pulled_projector_stays_off_a_flagless_la
     // A pulled projector big enough to matter if it were charged:
     // sparse, so the fixture costs no disk.
     let mmproj = dirs.models_dir().join("m1-dense").join("mmproj.gguf");
-    std::fs::File::create(&mmproj)
-        .unwrap()
-        .set_len(2 * 1_073_741_824)
-        .unwrap();
+    let f = std::fs::File::create(&mmproj).unwrap();
+    sparse_extend(&f, 2 * 1_073_741_824);
+    drop(f);
     let store = Store::open(&dirs).unwrap();
     let mut row = store.get_model("m1").unwrap().unwrap();
     row.mmproj_path = Some(mmproj.display().to_string());

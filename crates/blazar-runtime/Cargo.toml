@@ -76,6 +76,16 @@ rusqlite = { workspace = true }
 # debris-sweep tests age staged dirs past the grace cutoff (mtime control)
 filetime = "0.2"
 
+# Test-only, windows-only: marking multi-GiB fixture files sparse on NTFS
+# (set_len alone allocates real clusters there). Same version and feature
+# set the crate already builds with - no new code enters the build.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_System_IO",
+] }
+
 [lints]
 workspace = true
 

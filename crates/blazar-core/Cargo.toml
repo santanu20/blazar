@@ -31,6 +31,17 @@ tempfile = "3"
 criterion = { workspace = true }
 proptest = "1.11.0"
 
+# Test-only, windows-only: marking multi-GiB fixture files sparse on NTFS
+# (set_len alone allocates real clusters there; ext4 makes them sparse for
+# free). Same version the workspace graph already carries - no new code
+# enters the build beyond the one DeviceIoControl call in the tests.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_System_IO",
+] }
+
 [[bench]]
 name = "micro"
 harness = false

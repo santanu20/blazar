@@ -226,8 +226,14 @@ async fn start_env_inner(config: Config, stub_env: &[(&str, &str)]) -> TestServe
 
 pub fn client() -> reqwest::Client {
     blazar_core::tls::ensure_tls_provider();
+    // 30 s covers the in-band lane heal on unix. Windows cold-starts a
+    // respawned engine child far slower (CreateProcess plus Defender
+    // scanning the fresh stub exe), so the observation budget doubles
+    // there - the self-heal contract under test is unchanged, only the
+    // wait widens.
+    let budget = if cfg!(windows) { 90 } else { 30 };
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(budget))
         .build()
         .unwrap()
 }

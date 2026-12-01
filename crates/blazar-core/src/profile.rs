@@ -10937,6 +10937,33 @@ mod tests {
         .map(|f| (*f).to_string())
         .collect()
     }
+    /// Extend a fixture to `bytes` as a metadata-only file: the profile
+    /// ladder reads `metadata().len()`, never content. ext4 and friends
+    /// make `set_len` sparse for free; NTFS allocates real clusters for
+    /// the whole length (a 20 GiB projector fixture filled a CI runner's
+    /// disk), so the windows lane marks the file sparse before extending.
+    fn sparse_extend(f: &std::fs::File, bytes: u64) {
+        #[cfg(windows)]
+        unsafe {
+            use std::os::windows::io::AsRawHandle;
+            let mut returned = 0u32;
+            // SAFETY: the handle is this test's own freshly created file;
+            // FSCTL_SET_SPARSE converts it to sparse form so the set_len
+            // below costs metadata, not disk.
+            windows_sys::Win32::System::IO::DeviceIoControl(
+                f.as_raw_handle(),
+                windows_sys::Win32::Storage::FileSystem::FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            );
+        }
+        f.set_len(bytes).unwrap();
+    }
+
     fn gpu_hw(vram_mib: u64, ram_mib: u64, cores: u32) -> Hardware {
         Hardware {
             physical_cores: cores,
@@ -11836,7 +11863,7 @@ mod tests {
         // 85% of 24 GiB, but any spawn that CHARGES it overflows the card.
         let mmp = std::env::temp_dir().join("blazar-test-heldback-mmproj.gguf");
         let f = std::fs::File::create(&mmp).unwrap();
-        f.set_len(20 * 1024 * 1024 * 1024).unwrap();
+        sparse_extend(&f, 20 * 1024 * 1024 * 1024);
         drop(f);
         let mmp = mmp.to_str().unwrap();
 
@@ -15191,7 +15218,7 @@ mod tests {
                 .truncate(true)
                 .open(&path)
                 .unwrap();
-            file.set_len(bytes).unwrap();
+            sparse_extend(&file, bytes);
             Self(path.to_string_lossy().into_owned())
         }
 
@@ -19672,10 +19699,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let sparse = |name: &str, mib: u64| {
             let p = dir.join(name);
-            std::fs::File::create(&p)
-                .unwrap()
-                .set_len(mib * 1024 * 1024)
-                .unwrap();
+            let f = std::fs::File::create(&p).unwrap();
+            sparse_extend(&f, mib * 1024 * 1024);
+            drop(f);
             p
         };
         let vae = sparse("vae.safetensors", 650);
@@ -19792,10 +19818,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let sparse = |name: &str, mib: u64| {
             let p = dir.join(name);
-            std::fs::File::create(&p)
-                .unwrap()
-                .set_len(mib * 1024 * 1024)
-                .unwrap();
+            let f = std::fs::File::create(&p).unwrap();
+            sparse_extend(&f, mib * 1024 * 1024);
+            drop(f);
             p
         };
         let vae = sparse("flux-vae.safetensors", 650);
@@ -19885,7 +19910,8 @@ mod tests {
         // the fixtures cost nothing on disk and avoid multi-GB stack buffers.
         let sparse = |p: &std::path::Path, mib: u64| {
             let f = std::fs::File::create(p).unwrap();
-            f.set_len(mib * 1024 * 1024).unwrap();
+            sparse_extend(&f, mib * 1024 * 1024);
+            drop(f);
         };
         sparse(&vae, 300);
         sparse(&t5, 2900);
@@ -20455,10 +20481,9 @@ mod tests {
         let (dir, vae, llm) = sdcpp_tuning_fixture("cfg-backend");
         // Sparse-expand the TE fixture: metadata reports 3 GiB without
         // touching disk.
-        std::fs::File::create(&llm)
-            .unwrap()
-            .set_len(3_000 * 1024 * 1024)
-            .unwrap();
+        let f = std::fs::File::create(&llm).unwrap();
+        sparse_extend(&f, 3_000 * 1024 * 1024);
+        drop(f);
         let g = meta();
         let hw = gpu_hw(4_000, 32_000, 8);
         let set = [
@@ -23460,10 +23485,9 @@ mod tests {
         std::fs::create_dir_all(&draft_dir).unwrap();
         let draft_file = draft_dir.join("draft.safetensors");
         // Sparse file: the charge reads metadata length, not content.
-        std::fs::File::create(&draft_file)
-            .unwrap()
-            .set_len(1024 * 1024 * 1024)
-            .unwrap();
+        let f = std::fs::File::create(&draft_file).unwrap();
+        sparse_extend(&f, 1024 * 1024 * 1024);
+        drop(f);
         // Toggle the knob lane itself: dflash without spec_draft_path
         // spawns dense (warn + no charge); with it, the draft weights
         // land in static_demand and the fraction rises by their share.
