@@ -4929,6 +4929,17 @@ def phase_baseline() -> None:
             "nonstream_output": content[:500],
         }
     )
+    model_artifact = _model_artifact_info(hash_content=STRICT)
+    check(
+        "baseline",
+        "real model artifact exists and is fingerprinted",
+        bool(model_artifact.get("exists"))
+        and int(model_artifact.get("size_bytes") or 0) > 0
+        and (not STRICT or bool(model_artifact.get("sha256"))),
+        json.dumps(model_artifact, sort_keys=True),
+    )
+    LIVE_MODEL_EVIDENCE["model_artifact"] = model_artifact
+
     # Banner attribution (the anti-ollama complaint).
     p = subprocess.run([PAL, "--help"], capture_output=True, text=True, check=False)
     check(
@@ -16498,6 +16509,117 @@ def phase_gates() -> None:
 # ------------------------------------------------------------------ main
 
 
+def _artifact_info(path: str | None, hash_content: bool = False) -> dict:
+    """Describe a real artifact; strict runs additionally hash its contents."""
+    if not path:
+        return {"path": path, "exists": False}
+    p = Path(path)
+    try:
+        if not p.exists():
+            return {"path": str(p), "exists": False}
+        files = [p] if p.is_file() else sorted(x for x in p.rglob("*") if x.is_file())
+        total = sum(x.stat().st_size for x in files)
+        result = {
+            "path": str(p.resolve()),
+            "exists": True,
+            "is_dir": p.is_dir(),
+            "size_bytes": total,
+            "file_count": len(files),
+            "mtime_ns": p.stat().st_mtime_ns,
+        }
+        if hash_content:
+            digest = hashlib.sha256()
+            for item in files:
+                rel = str(item.relative_to(p)) if p.is_dir() else item.name
+                digest.update(rel.encode("utf-8", errors="replace"))
+                digest.update(b"\0")
+                with item.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+                        digest.update(chunk)
+            result["sha256"] = digest.hexdigest()
+        return result
+    except OSError as exc:
+        return {"path": str(p), "exists": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _model_artifact_info(hash_content: bool = False) -> dict:
+    """Resolve MODEL from the isolated store, never from a guessed filename."""
+    try:
+        db = _sandbox_db()
+        try:
+            row = db.execute("SELECT path FROM models WHERE name = ?", (MODEL,)).fetchone()
+        finally:
+            db.close()
+        return _artifact_info(row[0] if row else None, hash_content=hash_content)
+    except Exception as exc:
+        return {"path": None, "exists": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _write_validation_receipt(exit_code: int, strict_boundary_count: int) -> str | None:
+    """Persist machine-readable evidence outside the disposable test sandbox."""
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    engine_path = LIVE_MODEL_EVIDENCE.get("process_exe") or PAL
+    receipt = {
+        "schema_version": 1,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "repository": repo,
+        "git_commit": (
+            subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                cwd=repo,
+                check=False,
+            ).stdout.strip()
+            or None
+        ),
+        "binary": _artifact_info(PAL, hash_content=STRICT),
+        "engine_process": {
+            "pid": LIVE_MODEL_EVIDENCE.get("pid"),
+            "executable": _artifact_info(engine_path, hash_content=STRICT),
+            "argv": LIVE_MODEL_EVIDENCE.get("process_argv", []),
+        },
+        "model": {
+            "name": MODEL,
+            "artifact": LIVE_MODEL_EVIDENCE.get("model_artifact")
+            or _model_artifact_info(hash_content=STRICT),
+            "ps_row": LIVE_MODEL_EVIDENCE.get("ps_row"),
+        },
+        "inference": {
+            "nonstream_completion_tokens": LIVE_MODEL_EVIDENCE.get("nonstream_completion_tokens"),
+            "nonstream_output": LIVE_MODEL_EVIDENCE.get("nonstream_output"),
+            "stream_events": LIVE_MODEL_EVIDENCE.get("stream_events"),
+            "stream_has_content": LIVE_MODEL_EVIDENCE.get("stream_has_content"),
+        },
+        "run": {
+            "strict": STRICT,
+            "fast": FAST,
+            "phase_filter": sorted(PHASE_FILTER) if PHASE_FILTER else None,
+            "exit_code": exit_code,
+            "strict_boundary_count": strict_boundary_count,
+            "checks": CHECKS,
+            "command_coverage": COMMAND_COVERAGE,
+            "config_coverage": COVERAGE,
+            "harness_errors": HARNESS_ERRORS,
+        },
+    }
+    destination = os.environ.get("BLAZAR_VALIDATE_RECEIPT")
+    if not destination:
+        root = os.path.expanduser("~/.cache/blazar-validation-receipts")
+        os.makedirs(root, exist_ok=True)
+        destination = os.path.join(
+            root, f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.json"
+        )
+    destination = os.path.abspath(os.path.expanduser(destination))
+    os.makedirs(os.path.dirname(destination), exist_ok=True)
+    temporary = destination + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as stream:
+        json.dump(receipt, stream, indent=2, sort_keys=True, default=str)
+        stream.write("\n")
+    os.replace(temporary, destination)
+    return destination
+
+
 def report() -> int:
     print("\n" + "=" * 72)
     print("CONFIG-FLOW COVERAGE MATRIX")
@@ -16550,13 +16672,39 @@ def report() -> int:
         n_fail = sum(1 for i in items if not i["ok"])
         failed += n_fail
         print(f"  {phase:<12} pass={n_pass:<3} boundary={n_bound:<3} fail={n_fail}")
+    check_boundaries = sum(1 for item in CHECKS if item.get("boundary"))
+    command_boundaries = sum(1 for item in COMMAND_COVERAGE if item.get("boundary"))
+    strict_boundary_count = check_boundaries + command_boundaries
+    print(
+        f"\nBOUNDARIES: checks={check_boundaries}, "
+        f"command_lanes={command_boundaries}"
+    )
+    if STRICT and strict_boundary_count:
+        print(
+            f"[STRICT:FAIL] {strict_boundary_count} boundary/skip rows mean "
+            "the requested full validation was not completely executed."
+        )
+    if HARNESS_ERRORS:
+        print(f"[HARNESS:FAIL] {len(HARNESS_ERRORS)} unexpected lane errors")
     print(f"\nTOTAL: {len(CHECKS)} checks, {failed} FAILED")
     # Isolation proof.
     if USER_CONFIG_SHA and os.path.exists(REAL_CONFIG):
         with open(REAL_CONFIG, "rb") as f:
             now = hashlib.sha256(f.read()).hexdigest()
         print(f"user config.toml untouched: {now == USER_CONFIG_SHA} ({now[:16]}...)")
-    return 1 if (failed or cmd_failed) else 0
+    rc = 1 if (
+        failed
+        or cmd_failed
+        or HARNESS_ERRORS
+        or (STRICT and strict_boundary_count)
+    ) else 0
+    try:
+        receipt_path = _write_validation_receipt(rc, strict_boundary_count)
+        print(f"validation receipt: {receipt_path}")
+    except Exception as exc:
+        print(f"[RECEIPT:FAIL] {type(exc).__name__}: {exc}")
+        rc = 1
+    return rc
 
 
 # ---------------------------------------------------------------------------
