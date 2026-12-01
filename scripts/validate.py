@@ -24,6 +24,7 @@ Usage:
   scripts/validate.py --phase config --phase api # only these phases
   scripts/validate.py --smoke         # fast pre-commit subset (~2-4 min)
   scripts/validate.py --self-test     # inject one failure, expect exit 1
+  scripts/validate.py --strict        # full run; any boundary/skip is non-green
   scripts/validate.py --update-perf-baseline  # pin decode t/s reference
                                          # (benchqc phase, clean tree only)
 
@@ -182,6 +183,11 @@ else:
 
 CHECKS: list[dict] = []
 COVERAGE: list[dict] = []
+# Strict mode is an explicit release gate: no partial phase selection, FAST
+# shortcuts, or environmental boundaries may be reported as a clean run.
+STRICT = False
+HARNESS_ERRORS: list[dict] = []
+LIVE_MODEL_EVIDENCE: dict = {}
 ROUTE_COVERAGE: list[str] = []
 DAEMON: Daemon | None = None
 SANDBOX: Sandbox | None = None
@@ -3044,12 +3050,18 @@ def lane(path: str, fn, *sub: str) -> None:
         fn()
     except subprocess.TimeoutExpired as exc:
         cmd = exc.cmd if isinstance(exc.cmd, str) else " ".join(exc.cmd or [])
+        detail = f"lane timed out after {exc.timeout}s: {cmd[:120]}"
+        HARNESS_ERRORS.append({"lane": path, "kind": "timeout", "detail": detail})
+        check("harness", f"lane {path} did not complete", False, detail)
         for p in (path, *sub):
-            regb(p, f"lane timed out after {exc.timeout}s: {cmd[:120]}")
+            regb(p, detail)
     except Exception as exc:
         head = f"{type(exc).__name__}: {exc}"[:200]
+        detail = f"harness lane crashed: {head}"
+        HARNESS_ERRORS.append({"lane": path, "kind": "exception", "detail": detail})
+        check("harness", f"lane {path} raised unexpectedly", False, detail)
         for p in (path, *sub):
-            regb(p, f"harness lane crashed: {head}")
+            regb(p, detail)
 
 
 def disk_free_gb(path: str = REAL_DATA) -> float:
@@ -4783,11 +4795,19 @@ def phase_baseline() -> None:
     except Exception:
         pass
     trace = hdr.get("x-blazar-trace-id", "")
+    usage = v.get("usage") if isinstance(v, dict) else None
+    completion_tokens = (
+        usage.get("completion_tokens") if isinstance(usage, dict) else None
+    )
     check(
         "baseline",
         "chat non-stream real inference",
-        st == 200 and "ok" in content.lower(),
-        f"status={st} content={content[:60]!r}",
+        st == 200
+        and "ok" in content.lower()
+        and isinstance(completion_tokens, int)
+        and completion_tokens > 0,
+        f"status={st} content={content[:60]!r} "
+        f"completion_tokens={completion_tokens!r}",
     )
     check("baseline", "trace id header echoed", trace.startswith("plm-"), trace)
     # /api/fit: capacity pre-flight math (weights + KV ladder vs the
@@ -4859,12 +4879,19 @@ def phase_baseline() -> None:
             "messages": [{"role": "user", "content": "Say ok"}],
         },
     )
+    stream_events = collected.count("data: ")
+    stream_has_content = bool(
+        re.search(r'"content"\s*:\s*"[^"\\]*(?:\\.[^"\\]*)*[^"\\]+"', collected)
+    )
     check(
         "baseline",
-        "chat stream real inference (SSE to [DONE])",
-        ok,
-        f"{collected.count('data: ')} events, {len(collected)} bytes",
+        "chat stream real inference (SSE tokens + [DONE])",
+        ok and stream_events >= 2 and stream_has_content,
+        f"{stream_events} events, content={stream_has_content}, "
+        f"{len(collected)} bytes",
     )
+    LIVE_MODEL_EVIDENCE["stream_events"] = stream_events
+    LIVE_MODEL_EVIDENCE["stream_has_content"] = stream_has_content
     row = wait_loaded()
     if row is not None:
         print(f"    ps row (shape evidence): {json.dumps(row)[:300]}")
@@ -4873,6 +4900,34 @@ def phase_baseline() -> None:
         "model loaded and visible in ps",
         row is not None,
         "" if row else "no ps row after load",
+    )
+    # A /api/ps row alone is not sufficient proof of a spawned engine. Pin
+    # the supervisor pidfile to a live OS process and capture its argv/exe.
+    pid = child_pid()
+    argv = child_argv(pid) if pid else []
+    proc_exe = ""
+    if pid:
+        try:
+            proc_exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            pass
+    process_ok = bool(pid and os.path.exists(f"/proc/{pid}") and argv and proc_exe)
+    check(
+        "baseline",
+        "live engine child PID and executable verified",
+        process_ok,
+        f"pid={pid} exe={proc_exe!r} argv0={(argv[0] if argv else '')!r}",
+    )
+    LIVE_MODEL_EVIDENCE.update(
+        {
+            "model": MODEL,
+            "pid": pid,
+            "process_exe": proc_exe,
+            "process_argv": argv,
+            "ps_row": row,
+            "nonstream_completion_tokens": completion_tokens,
+            "nonstream_output": content[:500],
+        }
     )
     # Banner attribution (the anti-ollama complaint).
     p = subprocess.run([PAL, "--help"], capture_output=True, text=True, check=False)
@@ -19101,6 +19156,8 @@ def main() -> int:
     args = sys.argv[1:]
     _pyspy_reexec_if_requested(args)
     self_test = "--self-test" in args
+    global STRICT
+    STRICT = "--strict" in args
     if "--update-goldens" in args:
         UPDATE_GOLDENS = True
     if "--update-perf-baseline" in args:
@@ -19111,6 +19168,12 @@ def main() -> int:
         wanted = set(SMOKE_PHASES)
         print(f"smoke preset: {', '.join(SMOKE_PHASES)}")
     PHASE_FILTER = wanted
+    if STRICT and (FAST or wanted is not None or self_test):
+        print(
+            "STRICT mode refuses FAST, --smoke, --phase filters, and --self-test; "
+            "run the unfiltered full suite with BLAZAR_VALIDATE_FAST unset."
+        )
+        return 2
     print(
         f"blazar validation harness - engine+model REAL, isolation via temp XDG, port {PORT}"
     )
