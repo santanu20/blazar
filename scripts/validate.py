@@ -4911,12 +4911,22 @@ def phase_baseline() -> None:
             proc_exe = os.readlink(f"/proc/{pid}/exe")
         except OSError:
             pass
-    process_ok = bool(pid and os.path.exists(f"/proc/{pid}") and argv and proc_exe)
+    engine_artifact = _artifact_info(proc_exe, hash_content=STRICT)
+    process_ok = bool(
+        pid
+        and os.path.exists(f"/proc/{pid}")
+        and argv
+        and proc_exe
+        and engine_artifact.get("exists")
+        and int(engine_artifact.get("size_bytes") or 0) > 0
+        and (not STRICT or engine_artifact.get("sha256"))
+    )
     check(
         "baseline",
         "live engine child PID and executable verified",
         process_ok,
-        f"pid={pid} exe={proc_exe!r} argv0={(argv[0] if argv else '')!r}",
+        f"pid={pid} exe={proc_exe!r} argv0={(argv[0] if argv else '')!r} "
+        f"sha256={engine_artifact.get('sha256', 'not-hashed')}",
     )
     LIVE_MODEL_EVIDENCE.update(
         {
@@ -4924,6 +4934,7 @@ def phase_baseline() -> None:
             "pid": pid,
             "process_exe": proc_exe,
             "process_argv": argv,
+            "engine_artifact": engine_artifact,
             "ps_row": row,
             "nonstream_completion_tokens": completion_tokens,
             "nonstream_output": content[:500],
@@ -16576,7 +16587,8 @@ def _write_validation_receipt(exit_code: int, strict_boundary_count: int) -> str
         "binary": _artifact_info(PAL, hash_content=STRICT),
         "engine_process": {
             "pid": LIVE_MODEL_EVIDENCE.get("pid"),
-            "executable": _artifact_info(engine_path, hash_content=STRICT),
+            "executable": LIVE_MODEL_EVIDENCE.get("engine_artifact")
+            or _artifact_info(engine_path, hash_content=STRICT),
             "argv": LIVE_MODEL_EVIDENCE.get("process_argv", []),
         },
         "model": {
