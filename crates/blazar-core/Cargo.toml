@@ -37,7 +37,7 @@ proptest = "1.11.0"
 # enters the build beyond the one DeviceIoControl call in the tests.
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = [
-    "Win32_Storage_FileSystem",
+    "Win32_System_Ioctl",
     "Win32_Foundation",
     "Win32_System_IO",
 ] }

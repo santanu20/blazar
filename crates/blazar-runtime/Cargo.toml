@@ -61,7 +61,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 # symbols serve the GPU census (NVML and the Vulkan loader are optional
 # at run time and are loaded on demand).
 windows-sys = { version = "0.61", features = [
-    "Win32_Storage_FileSystem",
+    "Win32_System_Ioctl",
     "Win32_Foundation",
     "Win32_System_LibraryLoader",
 ] }

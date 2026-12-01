@@ -378,7 +378,11 @@ mod tests {
 
     #[tokio::test]
     async fn unit__code_runner__a_block_that_outruns_the_budget_fails() {
-        let runner = runner(300);
+        // 1.5 s, not 300 ms: the probe must survive a cold interpreter
+        // start on a loaded CI runner (the first spawn after the runner
+        // image swaps in a fresh python can out-run 300 ms by itself),
+        // while a `while True` block still outruns any budget.
+        let runner = runner(1500);
         if !interpreter_answers(&runner).await {
             let verdict = runner.check("```python\nwhile True: pass\n```").await;
             assert_eq!(verdict.passed, None);

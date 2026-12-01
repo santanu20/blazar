@@ -10942,6 +10942,7 @@ mod tests {
     /// make `set_len` sparse for free; NTFS allocates real clusters for
     /// the whole length (a 20 GiB projector fixture filled a CI runner's
     /// disk), so the windows lane marks the file sparse before extending.
+    #[cfg_attr(windows, expect(unsafe_code))]
     fn sparse_extend(f: &std::fs::File, bytes: u64) {
         #[cfg(windows)]
         unsafe {
@@ -10952,10 +10953,10 @@ mod tests {
             // below costs metadata, not disk.
             windows_sys::Win32::System::IO::DeviceIoControl(
                 f.as_raw_handle(),
-                windows_sys::Win32::Storage::FileSystem::FSCTL_SET_SPARSE,
+                windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE,
                 std::ptr::null(),
                 0,
-                std::ptr::null(),
+                std::ptr::null_mut(),
                 0,
                 &mut returned,
                 std::ptr::null_mut(),
