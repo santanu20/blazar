@@ -219,8 +219,16 @@ async fn integration__crash__listener_gone_but_child_alive_is_settled_not_retrus
         statuses.iter().all(|st| *st == 200),
         "every requester must be served, got {statuses:?}"
     );
+    // The settle+respawn contract is pinned tight on unix; windows CI
+    // measures ~33 s for the same path (CreateProcess plus Defender
+    // rescanning the fresh stub exe), matching the client timeout budget
+    // in tests/support/mod.rs.
+    #[cfg(windows)]
+    let settle_budget = Duration::from_secs(90);
+    #[cfg(not(windows))]
+    let settle_budget = Duration::from_secs(8);
     assert!(
-        began.elapsed() < Duration::from_secs(8),
+        began.elapsed() < settle_budget,
         "settle + respawn too slow: {:?}",
         began.elapsed()
     );
