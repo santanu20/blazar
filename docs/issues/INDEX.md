@@ -24,6 +24,7 @@ Wave map (dependency order):
 | 010-workload-descriptors.md | Normalized workload descriptors across API dialects | P1 | 4 | B06 | - |
 | 011-kv-interop-certification-matrix.md | Cross-engine KV interoperability certification matrix | P1 | 5 | B07 | - |
 | 012-silent-log-freeze.md | Daemon log sinks go silently dark under load (heartbeat + poison-recovery hardening) | P1 | hotfix | - | - |
+| 013-speech-wave-defects.md | Speech-wave defect register (D1-D6): proof gaps found and closed | - | closed 2026-12-02 | - | - |
 
 _Closure evidence for 004-007 (2026-11-23): the stage-timing, ExecutionPlan, feature-policy and canonical-planner code landed in commit `b8c2a4d` ("feat: engine capability truth, execution planner, observability, KV interop certs"); the CHANGELOG entries for these four issues were never written._
 
