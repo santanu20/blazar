@@ -133,6 +133,13 @@ DEFAULT_NGL = 99
 DEFAULT_TIMEOUT = 1800
 DEFAULT_CONC_SWEEP = (4,)
 
+# Workload disclosure (receipt honesty): the speed lanes send NO sampling
+# fields (engine-default sampling) and reuse one fixed decode prompt.
+# Both facts are stamped on every speed receipt so a published number can
+# never masquerade as sampled or representative-workload work.
+SPEED_SAMPLING_NOTE = "engine-default (no sampling fields in request body)"
+DECODE_PROMPT = "List fun facts about the ocean, one per line."
+
 # Ports (F2: direct lanes probe a free port themselves; these are the
 # preferred starting points only).
 OLLAMA_PORT = 11434
@@ -2597,6 +2604,87 @@ def sized_prompt(port: int, target_tokens: int, ollama: bool, model: str) -> str
     return text
 
 
+# llama-server /metrics counter names (live-verified on b12864; the
+# endpoint itself requires --metrics on the child argv). If a future
+# build renames them, parse_spec_metrics returns None fields and the
+# receipt degrades to an honest n/a instead of a fabricated rate.
+_SPEC_METRIC_DRAFT = "llamacpp:spec_decode_num_draft_tokens_total"
+_SPEC_METRIC_ACCEPTED = "llamacpp:spec_decode_num_accepted_tokens_total"
+_SPEC_METRIC_DRAFTS = "llamacpp:spec_decode_num_drafts_total"
+_SPEC_METRIC_OUTPUT = "llamacpp:tokens_predicted_total"
+
+
+def parse_spec_metrics(text: str) -> dict:
+    """Flatten the speculative-decoding counters out of a Prometheus
+    exposition. The labeled per-position accepted series aggregates into
+    the bare total when an engine exports only the labeled form. Absent
+    metrics stay None - never zero - so an engine without spec counters
+    renders an honest n/a, and a workload that fired no drafts leaves
+    acceptance undefined rather than a fake 0%."""
+    vals: dict[str, float] = {}
+    per_pos: dict[str, float] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.rsplit(None, 1)
+        if len(parts) != 2:
+            continue
+        try:
+            v = float(parts[1])
+        except ValueError:
+            continue
+        series = parts[0]
+        if "{" in series:
+            stem = series.split("{", 1)[0]
+            # labeled series carry a _per_pos infix (e.g. accepted tokens
+            # per draft position); normalize to the bare-total name so the
+            # aggregation can stand in when an engine exports only the
+            # labeled form
+            if stem.endswith("_per_pos_total"):
+                stem = stem[: -len("_per_pos_total")] + "_total"
+            per_pos[stem] = per_pos.get(stem, 0.0) + v
+        else:
+            vals[series] = v
+
+    def total(name: str) -> float | None:
+        if name in vals:
+            return vals[name]
+        return per_pos.get(name)
+
+    draft = total(_SPEC_METRIC_DRAFT)
+    accepted = total(_SPEC_METRIC_ACCEPTED)
+    # one counter without its pair (partial export) leaves acceptance
+    # undefined rather than dividing by/into None
+    acceptance = accepted / draft if draft and accepted is not None else None
+    return {
+        "spec_draft_tokens": draft,
+        "spec_accepted_tokens": accepted,
+        "spec_verifications": total(_SPEC_METRIC_DRAFTS),
+        # acceptance = accepted / DRAFTED tokens (never accepted/generated:
+        # every generated token rides exactly one verification, so that
+        # ratio would silently read ~1.0 and hide a guessing draft)
+        "spec_acceptance": acceptance,
+        "spec_output_tokens": vals.get(_SPEC_METRIC_OUTPUT),
+    }
+
+
+def scrape_spec_metrics(port: int) -> dict:
+    """Fetch /metrics off a live child and fold the spec counters into
+    receipt fields. Never raises: a scrape failure (endpoint absent,
+    build without --metrics, older engine) returns an explanatory note
+    so the cell keeps its speed receipt - disclosure degrades honestly,
+    the measurement never dies."""
+    url = f"http://127.0.0.1:{port}/metrics"
+    try:
+        with urllib.request.urlopen(url, timeout=10.0) as r:
+            out = parse_spec_metrics(r.read().decode("utf-8", "replace"))
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return {"spec_metrics_note": f"not scraped: {exc}"}
+    out["spec_metrics_note"] = "cumulative since child start (warmup + all runs)"
+    return out
+
+
 def median_run_suite(
     port: int, model: str, runs: int, pp: int, tg: int, ollama: bool = False
 ) -> dict:
@@ -2631,9 +2719,7 @@ def median_run_suite(
 
     decode = []
     for _ in range(runs):
-        decode.append(
-            fn(port, body(tg, "List fun facts about the ocean, one per line."))
-        )
+        decode.append(fn(port, body(tg, DECODE_PROMPT)))
 
     pre_prompt = sized_prompt(port, pp, ollama, model)
     prefill = []
@@ -2699,6 +2785,23 @@ def median_run_suite(
         "warmup_s": round(warmup_s, 2),
         "runs": runs,
         "tokens_source": src,
+        "sampling": SPEED_SAMPLING_NOTE,
+        # workload disclosure: what the cell actually sent. Rendered by
+        # the publication captions; receipts from earlier harness
+        # versions simply lack it (renderers fall back honestly).
+        "workload": {
+            "decode_prompt": DECODE_PROMPT,
+            # None when the engine reports no usage (chunks-counted
+            # receipts) - never a guessed prompt size
+            "decode_prompt_tokens": (
+                decode[0].get("prompt_tokens") if decode else None
+            ),
+            "prefill_target_tokens": pp,
+            "generated_tokens": tg,
+            "runs": runs,
+            "cache_state": "decode runs 2+ are prompt-cache hits; prefill run 1 cold",
+            "sampling": SPEED_SAMPLING_NOTE,
+        },
     }
 
 
@@ -2799,6 +2902,16 @@ def conc_suite(
         "ttfb_p99_ms": round(percentile(ttfbs, 99), 1) if ttfbs else None,
         "itl_p99_ms": round(percentile(itls, 99), 2) if itls else None,
         "total_tokens": total_tokens,
+        "sampling": SPEED_SAMPLING_NOTE,
+        # workload disclosure: streams x rounds x generated tokens and
+        # the prompt pattern (unique per stream - no shared cached prefix)
+        "workload": {
+            "streams": level,
+            "rounds": len(burst_recs),
+            "generated_tokens": tg,
+            "prompt": "unique per stream, no shared prefix (every stream pays real prefill)",
+            "sampling": SPEED_SAMPLING_NOTE,
+        },
     }
     if len(burst_recs) > 1:
         out.update(
@@ -3099,6 +3212,12 @@ def direct_argv(
         argv += ["--flash-attn", "on"]
     if extras.get("spec"):
         argv += ["--spec-type", extras["spec"]]
+        if "--metrics" in eng.flags:
+            # expose /metrics so this cell's receipt can carry the
+            # child's own draft/acceptance counters; gated on the
+            # probed flag because a build without --metrics dies at
+            # argv parse
+            argv += ["--metrics"]
     if extras.get("mmproj") and mmproj is not None and mmproj.exists():
         argv += ["--mmproj", str(mmproj)]
     return argv
@@ -3182,6 +3301,12 @@ def run_direct_cell(
         rec.update(
             median_run_suite(port, body_model, cfg["runs"], cfg["pp"], cfg["tg"])
         )
+        if params.get("spec"):
+            # spec-axis receipt honesty: a speed delta alone cannot say
+            # whether the win rides a guessable workload - the child's
+            # own draft/acceptance counters can. Scraped before teardown
+            # while the child still serves /metrics.
+            rec.update(scrape_spec_metrics(port))
         rec["rss_peak_mib"] = round(sampler.rss_peak_mib, 1)
         rec["gpu_peak_mib"] = round(sampler.gpu_peak_mib, 1)
         rec["gpu_base_mib"] = round(sampler.gpu_base_mib, 1)
@@ -6896,6 +7021,20 @@ def _findings(records: list[dict]) -> list[str]:
             )
             if pd < -50:
                 line += f", prefill {pd:+.0f}% (REGRESSION)"
+        if axis == "spec":
+            # a spec delta without its acceptance rate is unfalsifiable -
+            # append the counters (or the honest reason they are absent)
+            acc = r.get("spec_acceptance")
+            if acc is not None:
+                line += (
+                    f", draft acceptance {acc * 100:.0f}%"
+                    f" ({int(r.get('spec_accepted_tokens') or 0)}/"
+                    f"{int(r.get('spec_draft_tokens') or 0)} accepted/drafted)"
+                )
+            elif r.get("spec_draft_tokens") == 0:
+                line += ", draft acceptance n/a (0 draft tokens fired)"
+            else:
+                line += ", draft acceptance n/a (no counters on receipt)"
         out.append(line)
     # greedy gateway transparency (gateway lane vs its own replayed child)
     for r in records:
@@ -7341,12 +7480,39 @@ def write_markdown_report(
     path.write_text("\n".join(md) + "\n")
 
 
+def workload_cell(r: dict) -> str:
+    """Compact workload disclosure for the receipt table: what the cell
+    actually sent (prompt sizes, generated tokens, runs, cache posture).
+    Legacy receipts without the workload stamp render '-' - never a
+    synthesized default."""
+    w = r.get("workload")
+    if not isinstance(w, dict):
+        return "-"
+    parts = []
+    if w.get("streams") is not None:
+        parts.append(f"{w['streams']} streams")
+    if w.get("decode_prompt_tokens") is not None:
+        parts.append(f"{w['decode_prompt_tokens']}-tok decode prompt")
+    elif w.get("decode_prompt"):
+        parts.append("short fixed decode prompt")
+    if w.get("prefill_target_tokens") is not None:
+        parts.append(f"{w['prefill_target_tokens']}-tok prefill")
+    if w.get("generated_tokens") is not None:
+        parts.append(f"{w['generated_tokens']} gen")
+    if w.get("runs") is not None:
+        parts.append(f"{w['runs']} runs")
+    if w.get("cache_state"):
+        parts.append(w["cache_state"])
+    return "; ".join(parts) or "-"
+
+
 def write_speed_table(records: list[dict], path: Path) -> None:
     cols = [
         "engine",
         "kind",
         "provider",
         "params",
+        "workload",
         "ttft_ms_p50",
         "ttft_ms_p99",
         "itl_p50_ms",
@@ -7376,6 +7542,7 @@ def write_speed_table(records: list[dict], path: Path) -> None:
                     r.get("kind", "-"),
                     r.get("provider", "-"),
                     str(params),
+                    workload_cell(r),
                     fmt(r.get("ttft_ms_p50") and round(r["ttft_ms_p50"])),
                     fmt(r.get("ttft_ms_p99") and round(r["ttft_ms_p99"])),
                     fmt(r.get("itl_p50_ms") and round(r["itl_p50_ms"], 2)),
@@ -10171,6 +10338,8 @@ METHODOLOGY = [
     "Time-to-first-byte (TTFB) is stamped when the first response byte arrives on every stream; under burst arrival its per-level median upper-bounds queue wait (dashed curves on the concurrency tail-latency chart). Receipts from harness versions before TTFB capture omit the field and those curves.",
     "Concurrency cells sample GPU memory, GPU board power, and host CPU busy (delta /proc/stat, busy = total - idle - iowait) every 1.2 s alongside the load; the resource-vs-concurrency charts read those per-cell peaks. Legacy receipts without sampler folds omit the power chart.",
     "Quality suites: seven deterministic-checker suites (arithmetic reasoning, verifiable instruction following, code with executed tests, JSON schema, needle-in-haystack, multilingual, refusal/benign) on a seeded task generator (default seed 1337, --quality-seed) - the identical task set runs through blazar, the direct engine, and ollama, so pass-rate deltas isolate the gateway. Hybrid reasoning models are pinned to direct answers (enable_thinking=false on the OpenAI-compatible path, think=false on ollama's native /api/chat) so a lane measures task ability, not how much of the token budget the <think> block consumed. A parallel fast-subset probe (default C=4) rides the same daemon session; per-task prompts, raw excerpts, and checker verdicts land in cells.jsonl. Embed triples compare only within one engine (vector spaces are not cross-engine comparable). A config knob whose pass rate drops more than 2.0 pp vs default is flagged by the QC gate regardless of its speed win.",
+    "Speed-lane sampling is disclosed per receipt: the decode/prefill speed cells send no sampling fields (engine default - stamped `sampling`/`workload`); greedy-parity lanes pin greedy sampling explicitly, and the quality suites pin their seeds.",
+    "Speculative axis cells scrape the child's /metrics draft counters after the suite (cumulative since child start, warmup included): acceptance = accepted/drafted tokens - never accepted/generated. Engines that expose no counters, or workloads that fired 0 drafts, render n/a instead of a rate.",
 ]
 
 
@@ -10205,6 +10374,35 @@ def child_shape(rec: dict) -> str:
     if np_ is None:
         return ""  # engine-scheduled (mistral.rs)
     return f"{np_}x{ctx}" if ctx else np_
+
+
+def speed_workload_note(recs: list[dict]) -> str:
+    """Single-stream section caption rendered from the receipts' workload
+    stamps (prompt sizes, generated tokens, run count, cache posture) -
+    never a hardcoded shape. Receipts from harness versions before
+    workload stamps render an explicit not-recorded caption; the lane
+    defaults live in Methodology, not in a baked-in number."""
+    for r in recs:
+        w = r.get("workload")
+        if not isinstance(w, dict) or "generated_tokens" not in w:
+            continue
+        parts = []
+        if w.get("decode_prompt_tokens") is not None:
+            parts.append(f"{w['decode_prompt_tokens']}-token decode prompt")
+        else:
+            parts.append("short fixed decode prompt")
+        if w.get("prefill_target_tokens") is not None:
+            parts.append(f"{w['prefill_target_tokens']}-token prefill prompt")
+        parts.append(f"{w['generated_tokens']} generated")
+        if w.get("runs") is not None:
+            parts.append(f"median of {w['runs']} runs")
+        if w.get("cache_state"):
+            parts.append(w["cache_state"])
+        return f"### Single-stream decode ({'; '.join(parts)})"
+    return (
+        "### Single-stream decode (workload shape not stamped on these "
+        "receipts - lane defaults in Methodology)"
+    )
 
 
 def speed_table(recs: list[dict]) -> str:
@@ -10579,6 +10777,15 @@ def variant_table(recs: list[dict]) -> str:
         ):
             base[(r["tag"], "decode")] = r.get("decode_tps_p50") or 0.0
             base[(r["tag"], "prefill")] = r.get("prefill_tps_cold") or 0.0
+    # the acceptance column appears only when a spec receipt actually
+    # carries counters (or their honest absence note) - legacy campaigns
+    # keep the original 7-column shape
+    has_spec_receipt = any(
+        r.get("provider") == "direct"
+        and "spec" in (r.get("params") or {})
+        and (r.get("spec_acceptance") is not None or "spec_metrics_note" in r)
+        for r in recs
+    )
     rows = []
     for r in recs:
         p = r.get("params", {})
@@ -10594,6 +10801,16 @@ def variant_table(recs: list[dict]) -> str:
             continue
         d = r.get("decode_tps_p50") or 0.0
         pc = r.get("prefill_tps_cold") or 0.0
+        acc = ""
+        if axis == "spec":
+            a = r.get("spec_acceptance")
+            acc = (
+                f"{a * 100:.0f}%"
+                f" ({int(r.get('spec_accepted_tokens') or 0)}/"
+                f"{int(r.get('spec_draft_tokens') or 0)})"
+                if a is not None
+                else "n/a"
+            )
         rows.append(
             (
                 engine_label(r["tag"], r.get("kind")),
@@ -10603,16 +10820,21 @@ def variant_table(recs: list[dict]) -> str:
                 d - base.get((r["tag"], "decode"), float("nan")),
                 pc,
                 pc - base.get((r["tag"], "prefill"), float("nan")),
+                acc,
             )
         )
     if not rows:
         return "_Not measured._"
     head = "| Engine | axis | setting | decode t/s | delta vs dense | prefill cold t/s | delta |"
-    sep = "|---|---|---|---:|---:|---:|---:|"
-    body = [
-        f"| {e} | {ax} | {v} | {pfmt(d)} | {pfmt(dd)} | {pfmt(pc)} | {pfmt(pd)} |"
-        for e, ax, v, d, dd, pc, pd in rows
-    ]
+    if has_spec_receipt:
+        head += " draft accept |"
+    sep = "|---|---|---|---:|---:|---:|---:|" + ("---:|" if has_spec_receipt else "")
+    body = []
+    for e, ax, v, d, dd, pc, pd, acc in rows:
+        row = f"| {e} | {ax} | {v} | {pfmt(d)} | {pfmt(dd)} | {pfmt(pc)} | {pfmt(pd)} |"
+        if has_spec_receipt:
+            row += f" {acc} |"
+        body.append(row)
     return "\n".join([head, sep, *body])
 
 
@@ -11614,8 +11836,7 @@ def executive_summary(recs: list[dict]) -> list[str]:
         else:
             verdict = "equal"
         parts.append(
-            f"ITL p99 {pfmt(itl, 2)} ms vs ollama {pfmt(oitl, 2)} ms "
-            f"({verdict})"
+            f"ITL p99 {pfmt(itl, 2)} ms vs ollama {pfmt(oitl, 2)} ms ({verdict})"
         )
     # tool-call latency parity at equal quality
     tb = next(
@@ -12194,9 +12415,21 @@ def text_findings(recs: list[dict]) -> list[tuple[str | None, str]]:
                 else "a net gain"
             )
         )
+        acc = spec.get("spec_acceptance")
+        if acc is not None:
+            acc_note = (
+                f", draft acceptance {acc * 100:.0f}% "
+                f"({int(spec.get('spec_accepted_tokens') or 0)}/"
+                f"{int(spec.get('spec_draft_tokens') or 0)} accepted/drafted)"
+            )
+        elif spec.get("spec_draft_tokens") == 0:
+            acc_note = ", 0 draft tokens fired on this workload"
+        else:
+            acc_note = ""
         backed = (
             f"**Speculative n-gram decoding is {verdict} for this model** "
-            f"(decode {pfmt(d)} t/s, {dd:+.1f} vs dense baseline) - measured, not assumed."
+            f"(decode {pfmt(d)} t/s, {dd:+.1f} vs dense baseline{acc_note}) - "
+            "measured, not assumed."
         )
     out.append(
         (
@@ -12818,7 +13051,7 @@ def write_publication_report(
         L.append("")
     L.append("## Results")
     L.append("")
-    L.append("### Single-stream decode (512-token prompt, 128 generated, median of 5)")
+    L.append(speed_workload_note(recs))
     L.append("")
     L += details(
         "Receipt table - single-stream decode",
@@ -12843,7 +13076,20 @@ def write_publication_report(
         }
     )
     conc_hdr = "x".join(str(c) for c in conc_levels) if conc_levels else "N"
-    L.append(f"### Concurrency ({conc_hdr} parallel streams x 128 tokens)")
+    conc_tg = next(
+        (
+            r["workload"]["generated_tokens"]
+            for r in recs
+            if isinstance(r.get("workload"), dict)
+            and r["workload"].get("generated_tokens") is not None
+            and r.get("provider", "").startswith("conc-")
+        ),
+        None,
+    )
+    L.append(
+        f"### Concurrency ({conc_hdr} parallel streams x "
+        f"{conc_tg if conc_tg is not None else 'unrecorded'} tokens)"
+    )
     L.append("")
     L += details(
         "Receipt table - concurrency lanes",
