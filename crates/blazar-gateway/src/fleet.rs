@@ -235,12 +235,25 @@ fn session_gate(
     body_token: Option<&str>,
     worker_id: &str,
 ) -> Option<Response> {
-    gate(state, peer, headers, body_token)?;
+    let cfg = state.cfg();
     let presented = presented_token(headers, body_token);
-    if state.sup.fleet_worker_token_matches(worker_id, &presented) {
-        return None;
+    // A worker session token is an alternative credential, not an
+    // additional credential layered on top of the master token. The
+    // previous gate() call rejected it first whenever fleet_token was
+    // configured, making invite-joined workers unable to heartbeat or
+    // leave even though join had minted a valid session token.
+    let master_ok = !cfg.fleet_token.is_empty() && token_matches(&cfg.fleet_token, &presented);
+    let worker_ok = state.sup.fleet_worker_token_matches(worker_id, &presented);
+    // With no master token configured, loopback peers (or any peer on
+    // an explicitly fleet_open gateway) are in the trusted local domain.
+    // This preserves the documented open-gateway semantics while still
+    // allowing remote invite-joined workers to authenticate by session.
+    let trusted_peer = cfg.fleet_token.is_empty() && (is_loopback(peer) || cfg.fleet_open);
+    if master_ok || worker_ok || trusted_peer {
+        None
+    } else {
+        Some(token_required())
     }
-    Some(token_required())
 }
 
 /// POST /api/fleet/join

@@ -207,9 +207,12 @@ pub async fn classify(State(state): State<Arc<AppState>>, body: Bytes) -> Respon
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let sglang_lane = !requested_model.is_empty()
-        && crate::proxy::routed_kind_for(&state, &requested_model)
-            == Some(blazar_core::engine_kind::EngineKind::Sglang);
+    let routed_kind = if requested_model.is_empty() {
+        None
+    } else {
+        crate::proxy::routed_kind_for(&state, &requested_model)
+    };
+    let sglang_lane = routed_kind == Some(blazar_core::engine_kind::EngineKind::Sglang);
     let (child_path, translated) = if sglang_lane {
         ("/v1/decisions", classify_request_to_decisions(&parsed))
     } else {
@@ -223,6 +226,29 @@ pub async fn classify(State(state): State<Arc<AppState>>, body: Bytes) -> Respon
             ),
         );
     };
+
+    // The llama-server systemone dialect is only for decision-class
+    // checkpoints. Reject ordinary chat models at the gateway instead
+    // of forwarding to a child fork that may not implement /v1/systemone
+    // (which otherwise leaks an upstream 404 and makes identical models
+    // behave differently across llama.cpp builds).
+    if routed_kind == Some(blazar_core::engine_kind::EngineKind::LlamaCpp) {
+        match state.read_store("classify.model", |store| store.get_model(&requested_model)) {
+            Ok(Some(row)) if row.arch.as_deref() != Some("modern-bert") => {
+                return crate::error_response(501, "This model is not a decision model");
+            }
+            Ok(Some(_) | None) => {}
+            Err(message) => {
+                return crate::error_response(
+                    503,
+                    &format!(
+                        "store could not resolve classify model {requested_model:?}: {message}"
+                    ),
+                );
+            }
+        }
+    }
+
     let bytes = serde_json::to_vec(&child_body).unwrap_or_default();
     let mut headers = HeaderMap::new();
     headers.insert(
