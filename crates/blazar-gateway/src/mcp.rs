@@ -274,7 +274,7 @@ impl Registry {
     /// scoping - authorization must precede spawning, so the mediated
     /// chat loop pre-filters the names it passes here (an unauthorized
     /// server is never started just to have its tools filtered away).
-    async fn catalog_scoped(&self, names: Vec<String>) -> Result<Vec<McpTool>, String> {
+    pub(crate) async fn catalog_scoped(&self, names: Vec<String>) -> Result<Vec<McpTool>, String> {
         let mut tools = Vec::new();
         for name in names {
             let entry = self
@@ -308,7 +308,12 @@ impl Registry {
 
     /// Execute `mcp__<server>__<tool>`; returns the text content (or
     /// the tool's `isError` text, prefixed) for the model to read.
-    async fn execute(&self, server: &str, tool: &str, args: &Value) -> Result<String, String> {
+    pub(crate) async fn execute(
+        &self,
+        server: &str,
+        tool: &str,
+        args: &Value,
+    ) -> Result<String, String> {
         let entry = self
             .entries
             .get(server)

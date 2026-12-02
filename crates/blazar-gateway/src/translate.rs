@@ -1058,9 +1058,22 @@ impl ThinkSplitter {
     /// A partial marker at the tail is held back until the next feed
     /// or [`ThinkSplitter::finish`] resolves it.
     pub fn feed(&mut self, delta: &str) -> String {
+        self.feed_split(delta).0
+    }
+
+    /// Feed one content delta; returns `(content, reasoning)`. Text
+    /// inside a think block lands in `reasoning` instead of vanishing:
+    /// the OpenAI-plane stream filter re-labels it as
+    /// `delta.reasoning_content`, so an engine that cannot turn
+    /// thinking off still delivers the tokens it spent. Callers that
+    /// genuinely want suppression (ollama-plane parity, buffered
+    /// one-shot helpers) use [`ThinkSplitter::feed`], which keeps
+    /// returning only the content half.
+    pub fn feed_split(&mut self, delta: &str) -> (String, String) {
         let mut pending = std::mem::take(&mut self.held);
         pending.push_str(delta);
         let mut out = String::new();
+        let mut think = String::new();
         loop {
             if self.in_think {
                 let Some(pos) = pending.find(THINK_CLOSE) else {
@@ -1068,10 +1081,12 @@ impl ThinkSplitter {
                     // possible marker prefix at the tail.
                     let keep = tail_marker_prefix_len(&pending, THINK_CLOSE);
                     let suppress = pending.len() - keep;
+                    think.push_str(&pending[..suppress]);
                     pending.drain(..suppress);
                     self.held = pending;
-                    return out;
+                    return (out, think);
                 };
+                think.push_str(&pending[..pos]);
                 pending.drain(..pos + THINK_CLOSE.len());
                 self.in_think = false;
             } else {
@@ -1081,7 +1096,7 @@ impl ThinkSplitter {
                     out.push_str(&pending[..emit]);
                     pending.drain(..emit);
                     self.held = pending;
-                    return out;
+                    return (out, think);
                 };
                 out.push_str(&pending[..pos]);
                 pending.drain(..pos + THINK_OPEN.len());
@@ -1239,8 +1254,11 @@ pub fn request_asks_thinking(body: &[u8]) -> bool {
     kwargs_on || top_level_on || effort_on
 }
 
-/// Streaming `text/event-stream` filter that drops raw `<think>` blocks
-/// from `choices[].delta.content` frames. Frame-preserving: `data:` lines
+/// Streaming `text/event-stream` filter that separates raw think-marker
+/// blocks out of `choices[].delta.content` frames: think text is
+/// re-labeled as `delta.reasoning_content` (content hygiene without
+/// information loss - a truncated-thinking stream is never an empty
+/// one). Frame-preserving: `data:` lines
 /// whose content survives untouched (the common case once thinking is
 /// off) re-emit byte-identical, so exotic clients see the child's own
 /// serialization. Only mutated frames re-serialize (compact JSON - the
@@ -1337,10 +1355,28 @@ impl SseThinkFilter {
                 continue;
             };
             let splitter = self.splitters.entry(index).or_default();
-            let filtered = splitter.feed(content);
+            let (filtered, reasoning) = splitter.feed_split(content);
             if filtered != *content {
                 touched = true;
                 *content = filtered;
+            }
+            if !reasoning.is_empty() {
+                // Re-label, do not swallow: the engine spent these
+                // tokens on thinking even though the request asked it
+                // off (a template that ignores the off-kwargs). Content
+                // hygiene is the filter's job - raw markers must not
+                // leak - but deleting the text would turn a
+                // truncated-thinking stream into an empty one. Lanes
+                // that split thinking natively already deliver it here.
+                touched = true;
+                match delta.get_mut("reasoning_content") {
+                    Some(Value::String(existing)) => existing.push_str(&reasoning),
+                    _ => {
+                        if let Some(obj) = delta.as_object_mut() {
+                            obj.insert("reasoning_content".to_string(), Value::String(reasoning));
+                        }
+                    }
+                }
             }
         }
         if touched {
@@ -2696,33 +2732,45 @@ mod tests {
     }
 
     #[test]
-    fn unit__sse_think_filter__skip_then_marker_chunk_still_suppresses() {
+    fn unit__sse_think_filter__skip_then_marker_chunk_still_relabels() {
         // Fast-path chunks must not poison later marker handling: the
         // splitter map stays empty on skips, and the first real marker
-        // chunk still opens (and here never closes) a think block.
+        // chunk still opens (and here never closes) a think block. The
+        // think text must leave the content field - and survive, in the
+        // reasoning_content field, instead of being swallowed.
         let mut f = SseThinkFilter::new();
         let plain = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n";
         assert_eq!(f.feed(plain.as_bytes()), plain.as_bytes());
-        let open =
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<think>secret\"}}]}\n\n";
+        let open = format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{THINK_OPEN}secret\"}}}}]}}\n\n"
+        );
         let out = f.feed(open.as_bytes());
+        let text = String::from_utf8_lossy(&out);
         assert!(
-            !String::from_utf8_lossy(&out).contains("secret"),
-            "think content suppressed after skip-prefixed stream: {out:?}"
+            text.contains("\"content\":\"\""),
+            "think text leaves the content field empty: {text}"
+        );
+        assert!(
+            text.contains("\"reasoning_content\":\"secret\""),
+            "think text re-labeled as reasoning after skip-prefixed stream: {text}"
         );
         // Inside the block: marker-free chunks must NOT take the skip
-        // path (in_think splitters are unsettled) - suppression holds.
+        // path (in_think splitters are unsettled) - the re-label holds.
         let mid =
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"still hidden\"}}]}\n\n";
         let out = f.feed(mid.as_bytes());
         let text = String::from_utf8_lossy(&out);
         assert!(
-            !text.contains("still hidden"),
-            "in-think content suppressed: {text}"
+            !text.contains("\"content\":\"still"),
+            "in-think text stays out of content: {text}"
         );
         assert!(
             text.contains("\"content\":\"\""),
             "frame shape kept: {text}"
+        );
+        assert!(
+            text.contains("\"reasoning_content\":\"still hidden\""),
+            "in-think text re-labeled as reasoning: {text}"
         );
         assert_eq!(f.finish(), b"");
     }
@@ -2840,15 +2888,23 @@ mod tests {
         let out2 = String::from_utf8(f.feed(c2.as_bytes())).unwrap();
         assert!(
             out2.contains("\"content\":\"\""),
-            "suppressed frame: {out2}"
+            "think-frame content emptied: {out2}"
         );
-        assert!(!out2.contains("secret"), "think text never ships: {out2}");
+        assert!(
+            out2.contains("\"reasoning_content\":\"secret \""),
+            "think text re-labeled as reasoning, not dropped: {out2}"
+        );
         let out3 = String::from_utf8(f.feed(c3.as_bytes())).unwrap();
-        // The suppressed chunk still re-emits an (empty-content) frame so
-        // framing and finish_reason flow stay line-faithful.
+        // The re-labeled chunk still re-emits the frame so framing and
+        // finish_reason flow stay line-faithful; the close marker ends
+        // the block and the answer tail ships as content.
         assert!(
             out3.contains("\"content\":\"ans\""),
             "answer tail must ship: {out3}"
+        );
+        assert!(
+            !out3.contains("secret"),
+            "think text stays out of content after close: {out3}"
         );
         let done = String::from_utf8(f.feed(b"data: [DONE]\n\n")).unwrap();
         assert_eq!(done, "data: [DONE]\n\n");
@@ -2893,6 +2949,59 @@ mod tests {
         let fin = String::from_utf8(f.finish()).unwrap();
         // Unterminated think on choice 0 drops at finish; nothing held.
         assert_eq!(fin, "");
+    }
+
+    #[test]
+    fn unit__sse_think_filter__truncated_thinking_stream_is_not_empty() {
+        // The vllm/qwen3 shape: thinking is on inside content (the lane
+        // ignores the off-kwargs) and the token budget runs out before
+        // the think block closes. Swallowing the think text produced a
+        // stream of empty content deltas - to a client (and the
+        // contract checker) the model answered nothing. The filter must
+        // re-label every think delta as reasoning_content instead.
+        let mut f = SseThinkFilter::new();
+        let think = |t: &str| {
+            format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{t}\"}}}}]}}\n\n")
+        };
+        let open = format!("{THINK_OPEN}musing about");
+        let out1 = String::from_utf8(f.feed(think(&open).as_bytes())).unwrap();
+        assert!(
+            out1.contains("\"content\":\"\""),
+            "marker frame empties content: {out1}"
+        );
+        assert!(
+            out1.contains("\"reasoning_content\":\"musing about\""),
+            "think text re-labeled: {out1}"
+        );
+        let out2 = String::from_utf8(f.feed(think("the answer").as_bytes())).unwrap();
+        assert!(
+            out2.contains("\"reasoning_content\":\"the answer\""),
+            "still inside the block: {out2}"
+        );
+        // Legal close with no content ever delivered: the client saw a
+        // full reasoning stream, not 63 empty frames.
+        let done = String::from_utf8(f.feed(b"data: [DONE]\n\n")).unwrap();
+        assert_eq!(done, "data: [DONE]\n\n");
+    }
+
+    #[test]
+    fn unit__sse_think_filter__relabel_merges_with_native_reasoning() {
+        // An engine that already splits thinking into reasoning_content
+        // AND leaks think-marker text into content (a half-broken
+        // template): the re-label must append, never clobber.
+        let mut f = SseThinkFilter::new();
+        let frame = format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":\"native\",\"content\":\"{THINK_OPEN}leaked\"}}}}]}}\n\n"
+        );
+        let out = String::from_utf8(f.feed(frame.as_bytes())).unwrap();
+        assert!(
+            out.contains("\"reasoning_content\":\"nativeleaked\""),
+            "native reasoning preserved and leak appended: {out}"
+        );
+        assert!(
+            out.contains("\"content\":\"\""),
+            "leaked think text out of content: {out}"
+        );
     }
 
     /// Recursive arbitrary-JSON strategy for the message-transform

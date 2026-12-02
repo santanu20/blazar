@@ -366,6 +366,9 @@ fn build_app(alias: &str, api_key: Option<&str>) -> axum::routing::Router {
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/v1/audio/transcriptions", post(transcriptions))
+        // Engine-TTS lane: the gateway's llamacpp_tts_lane relays synthesis
+        // here (Qwen3-TTS-style voice models with an audio-codec sidecar).
+        .route("/tts", post(engine_tts))
         .route("/infill", post(infill))
         .route("/v1/chat/completions/control", post(control_vectors))
         .route("/tokenize", post(tokenize))
@@ -1032,13 +1035,17 @@ async fn chat_completions(
     };
 
     if !req.stream {
-        // The wedge markers park non-streaming chat exactly like the
-        // streaming branch below: a wedged child hangs before any
-        // byte, stream or not (the header-stall pin's documented
-        // contract). Body-stall keeps its streaming-only shape: a
-        // buffered request has no headers to deliver early.
-        if should_hang_busy(&req_text) || should_hang(&req_text) {
+        // A wedged child hangs before any byte, stream or not (the
+        // header-stall pin's documented contract). A BUSY child is
+        // healthy and mid-generation: the buffered reply completes
+        // after STUB_HANG_BUSY_MS - a buffered request has no bytes
+        // to deliver early, but it does finish, exactly like the
+        // streaming branch below.
+        if should_hang(&req_text) {
             std::future::pending::<()>().await;
+        }
+        if should_hang_busy(&req_text) {
+            park_busy().await;
         }
         // `STUB_STARVE_ON`: a buffered chat request whose text carries
         // the marker and does NOT ask the child to think answers the
@@ -1880,6 +1887,54 @@ async fn transcriptions(
     axum::Json(serde_json::json!({
         "text": format!("stub transcription for {state}"),
     }))
+}
+
+/// Engine-TTS reply: a minimal but structurally valid PCM16LE
+/// RIFF/WAVE (mono, 16 kHz, ~20 ms of low-amplitude square wave). The
+/// header is the canonical 44-byte layout so the gateway's WAV parse,
+/// peak limiter, and pcm-format trimming all exercise their happy
+/// paths. The input text lands in the diag file so a test can certify
+/// the gateway forwarded it to the child.
+async fn engine_tts(body: axum::body::Bytes) -> axum::response::Response {
+    let input = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v["input"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    if let Ok(diag) = std::env::var("STUB_DIAG_FILE")
+        && let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&diag)
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "[pid {}] tts {input}", std::process::id());
+    }
+    // 320 samples of ±1500 square wave: audible-energy shape, well
+    // under the peak limiter's ceiling.
+    let samples: Vec<u8> = (0..320)
+        .flat_map(|i| (if i % 2 == 0 { 1500_i16 } else { -1500_i16 }).to_le_bytes())
+        .collect();
+    let data_len = u32::try_from(samples.len()).expect("fixture wav is pinned small");
+    let mut wav = Vec::with_capacity(44 + samples.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&16000u32.to_le_bytes());
+    wav.extend_from_slice(&32000u32.to_le_bytes()); // byte rate
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(&samples);
+    axum::response::Response::builder()
+        .status(200)
+        .header("content-type", "audio/wav")
+        .body(axum::body::Bytes::from(wav).into())
+        .unwrap()
 }
 
 async fn infill(

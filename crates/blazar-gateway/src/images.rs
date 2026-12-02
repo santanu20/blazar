@@ -25,9 +25,11 @@
 //! `input_fidelity`) answer teaching 400s instead of being swallowed.
 //! `"async":
 //! true` returns the job handle immediately; `"stream": true` relays
-//! progress as `SSE`; both set -> stream wins. Job poll/cancel routes
-//! resolve the LIVE child only - a job dies with its child, and these
-//! routes must never boot a new one.
+//! progress as `SSE` - including the child's preview frame on every
+//! progress event while the request armed previews (native knobs
+//! `preview`/`preview_interval`, relayed verbatim); both set -> stream
+//! wins. Job poll/cancel routes resolve the LIVE child only - a job
+//! dies with its child, and these routes must never boot a new one.
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
@@ -37,12 +39,26 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::error_codes::BlazarCode;
+use crate::media_route::{
+    FEATURE_IMAGE_EDITS, FEATURE_IMAGE_GENERATION, FEATURE_VIDEO_GENERATION, SingleRoute,
+    predicted_features, route_single,
+};
 use crate::proxy::{
-    ModelResolution, child_auth, child_base, ensure_with_admission, openai_error,
-    resolve_model_checked, resolve_model_or_503,
+    ModelResolution, child_auth, child_base, ensure_with_admission, lane_fault_with_hint,
+    openai_error, resolve_model_checked, resolve_model_or_503,
 };
 use crate::queue::Priority;
 use crate::state::AppState;
+
+/// Recovery hints for the two ways a render reaches the gateway broken:
+/// the child failed while talking to the gateway (transport, unreadable
+/// body, missing job id), or the engine ran the job and reported it
+/// failed.
+const CHILD_TRANSPORT_HINT: &str = "the diffusion child failed while talking to the gateway; retry, and check the gateway log for the child's status";
+const RENDER_FAILED_HINT: &str = "the render failed on the engine; read the message - lower \"seconds\", \"size\" or \"steps\" for memory failures - and check the gateway log for the child's status";
+const NO_STEPS_DEFAULT_HINT: &str =
+    "the loaded family publishes no step default: set \"steps\" explicitly, or drop \"quality\"";
 
 /// How a generations request rides the child.
 #[derive(Debug, PartialEq, Eq)]
@@ -501,8 +517,10 @@ fn openai_surface_teaching(
     }
     if let Some(val) = get("partial_images") {
         return Some(format!(
-            "partial_images ({val}) is not implemented - \"stream\": true relays job \
-             progress as SSE events instead"
+            "partial_images ({val}) is not implemented - previews ride \"stream\": true instead: \
+             the native knobs \"preview\" (a mode) and \"preview_interval\" (steps between \
+             frames) relay verbatim and every SSE progress event carries the child's frame as \
+             \"preview\""
         ));
     }
     if let Some(val) = get("background") {
@@ -806,7 +824,9 @@ async fn apply_generation_semantics(
         Some(
             child_mode_defaults(state, engine, mode)
                 .await
-                .map_err(|msg| openai_error(502, &msg))?,
+                .map_err(|msg| {
+                    lane_fault_with_hint(BlazarCode::BadGateway, &msg, CHILD_TRANSPORT_HINT)
+                })?,
         )
     } else {
         None
@@ -828,8 +848,10 @@ async fn apply_generation_semantics(
                 .as_deref()
                 .and_then(|d| d.pointer("/sample_params/sample_steps"))
                 .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| openai_error(502,
+                .ok_or_else(|| lane_fault_with_hint(
+                    BlazarCode::BadGateway,
                     "engine capabilities carry no sample_steps default - set \"steps\" explicitly",
+                    NO_STEPS_DEFAULT_HINT,
                 ))?;
             let steps = ((base as f64) * mult).round().max(1.0) as u64;
             if let Some(obj) = parsed.as_object_mut() {
@@ -1003,52 +1025,51 @@ pub(crate) fn images_gate(
     let Some(row) = row else {
         return ImagesGate::Serve;
     };
-    if !row.has_component_set() {
-        return ImagesGate::Reject(format!(
+    // The typed decision lives in `media_route` so this gate and the
+    // general router can never disagree about a row; the teaching
+    // messages stay here, where the surfaces are named.
+    let requested = match surface {
+        Surface::VidGen => FEATURE_VIDEO_GENERATION,
+        Surface::ImgGen => FEATURE_IMAGE_GENERATION,
+        Surface::ImgEdits => FEATURE_IMAGE_EDITS,
+    };
+    match route_single(requested, Some(row)) {
+        SingleRoute::Serve => ImagesGate::Serve,
+        SingleRoute::NotDiffusionSet => ImagesGate::Reject(format!(
             "\"{}\" is not a diffusion model - /v1/images and /v1/videos serve diffusion \
              component sets (DiT + VAE + text encoder, sdcpp lane); chat models serve \
              /v1/chat/completions",
             row.name
-        ));
-    }
-    match surface {
-        Surface::VidGen => {
-            if !row_is_video(row) {
+        )),
+        SingleRoute::EditsNeedVisionEncoder => {
+            // Family-aware refusal: a vision-less family (FLUX) would loop
+            // forever on re-pull teaching - its set is already complete.
+            if blazar_runtime::diffusion::family_supports_edits(&row.repo) == Some(false) {
                 return ImagesGate::Reject(format!(
-                    "\"{}\" is an image diffusion family - video generation serves \
-                     /v1/videos/generations on video families (Wan)",
+                    "\"{}\" belongs to a diffusion family without a vision encoder - \
+                     instruction edits are not supported; use /v1/images/generations",
                     row.name
                 ));
             }
+            ImagesGate::Reject(format!(
+                "image edits need the vision-encoder companion - \"{}\" was pulled without one; \
+                 re-pull it to fetch the set: blazar pull {}",
+                row.name, row.name
+            ))
         }
-        Surface::ImgGen => {
-            if row_is_video(row) {
-                return ImagesGate::Reject(format!(
-                    "\"{}\" is a video diffusion family - image generation serves \
-                     /v1/images/generations; video serves POST /v1/videos/generations",
-                    row.name
-                ));
-            }
-        }
-        Surface::ImgEdits => {}
-    }
-    if surface == Surface::ImgEdits && !row.serves_image_edits() {
-        // Family-aware refusal: a vision-less family (FLUX) would loop
-        // forever on re-pull teaching - its set is already complete.
-        if blazar_runtime::diffusion::family_supports_edits(&row.repo) == Some(false) {
-            return ImagesGate::Reject(format!(
-                "\"{}\" belongs to a diffusion family without a vision encoder - \
-                 instruction edits are not supported; use /v1/images/generations",
+        SingleRoute::FamilyWrongSurface => match surface {
+            Surface::VidGen => ImagesGate::Reject(format!(
+                "\"{}\" is an image diffusion family - video generation serves \
+                 /v1/videos/generations on video families (Wan)",
                 row.name
-            ));
-        }
-        return ImagesGate::Reject(format!(
-            "image edits need the vision-encoder companion - \"{}\" was pulled without one; \
-             re-pull it to fetch the set: blazar pull {}",
-            row.name, row.name
-        ));
+            )),
+            _ => ImagesGate::Reject(format!(
+                "\"{}\" is a video diffusion family - image generation serves \
+                 /v1/images/generations; video serves POST /v1/videos/generations",
+                row.name
+            )),
+        },
     }
-    ImagesGate::Serve
 }
 
 /// Forward the (already gated) request bytes to the child's same-named
@@ -1090,7 +1111,13 @@ async fn forward_images(
     }
     let bytes = match resp.bytes().await {
         Ok(b) => b,
-        Err(e) => return openai_error(502, &format!("bad engine response: {e}")),
+        Err(e) => {
+            return lane_fault_with_hint(
+                BlazarCode::BadGateway,
+                &format!("bad engine response: {e}"),
+                CHILD_TRANSPORT_HINT,
+            );
+        }
     };
     let mut builder = Response::builder()
         .status(status)
@@ -1269,7 +1296,11 @@ async fn deliver_native(
         Err(resp) => return *resp,
     };
     let Some(job_id) = submitted.get("id").and_then(serde_json::Value::as_str) else {
-        return openai_error(502, "engine accepted the job but returned no id");
+        return lane_fault_with_hint(
+            BlazarCode::BadGateway,
+            "engine accepted the job but returned no id",
+            CHILD_TRANSPORT_HINT,
+        );
     };
     // Durable ledger: every native submission gets a row (async handles,
     // sync awaits and SSE relays alike) so `/v1/jobs` shows the full
@@ -1307,7 +1338,7 @@ async fn deliver_native(
                     .pointer("/error/message")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("generation did not complete");
-                return openai_error(502, msg);
+                return lane_fault_with_hint(BlazarCode::BadGateway, msg, RENDER_FAILED_HINT);
             }
             let mut builder = Response::builder()
                 .status(200)
@@ -1839,8 +1870,13 @@ async fn submit_native_job(
             &format!("engine error: {body_text}"),
         )));
     }
-    serde_json::from_str(&body_text)
-        .map_err(|e| Box::new(openai_error(502, &format!("bad engine response: {e}"))))
+    serde_json::from_str(&body_text).map_err(|e| {
+        Box::new(lane_fault_with_hint(
+            BlazarCode::BadGateway,
+            &format!("bad engine response: {e}"),
+            CHILD_TRANSPORT_HINT,
+        ))
+    })
 }
 
 /// Holds supervision activity for a native job's poll lifetime. Sync
@@ -2059,6 +2095,22 @@ async fn await_native_job(
     }
 }
 
+/// The `SSE` progress payload for one non-terminal child job:
+/// `status`, `progress` and `queue_position` as before, plus the
+/// child's preview frame (`pass`/`step`/`total_steps`/`b64_json`)
+/// verbatim while it holds one. The child only carries `preview`
+/// while generating AND the request armed previews (native knobs
+/// `preview`/`preview_interval`, relayed verbatim) - until then the
+/// key is an explicit null so every progress event has one shape.
+fn progress_event_payload(job: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "status": job.get("status").cloned().unwrap_or(serde_json::json!(null)),
+        "progress": job.get("progress").cloned().unwrap_or(serde_json::json!(null)),
+        "queue_position": job.get("queue_position").cloned().unwrap_or(serde_json::json!(null)),
+        "preview": job.get("preview").cloned().unwrap_or(serde_json::json!(null)),
+    })
+}
+
 /// `SSE` relay: progress events every poll, one terminal event, then
 /// close. The spawned task stops on client disconnect (send fails -
 /// and cancels the child job so nobody pays GPU for an uncollected
@@ -2148,14 +2200,7 @@ fn stream_native_job(
                     _ => ("error", job.clone()),
                 }
             } else {
-                (
-                    "progress",
-                    serde_json::json!({
-                        "status": status,
-                        "progress": job.get("progress").cloned().unwrap_or(serde_json::json!(null)),
-                        "queue_position": job.get("queue_position").cloned().unwrap_or(serde_json::json!(null)),
-                    }),
-                )
+                ("progress", progress_event_payload(&job))
             };
             let frame = format!("event: {event}\ndata: {payload}\n\n");
             if tx.send(Ok(Bytes::from(frame))).await.is_err() {
@@ -2728,12 +2773,194 @@ pub async fn video_get(
     axum::Json(sora_video_object(current, fresh.as_ref())).into_response()
 }
 
+/// Query knobs for GET /v1/videos/{id}/content. `format` picks the
+/// delivery lane for the completed bytes.
+#[derive(serde::Deserialize)]
+pub struct VideoContentQuery {
+    pub format: Option<String>,
+}
+
+/// Which delivery lane `?format=` selected.
+#[derive(Debug, PartialEq, Eq)]
+enum VideoDelivery {
+    /// The container the engine produced, byte-identical.
+    Source,
+    /// mp4 without re-encoding (AVI/MJPEG sources only).
+    RemuxMp4,
+    /// H.264/AAC mp4 through the system ffmpeg.
+    TranscodeH264,
+}
+
+fn parse_video_format(format: Option<&str>) -> Result<VideoDelivery, String> {
+    match format {
+        None | Some("source") => Ok(VideoDelivery::Source),
+        Some("mp4") => Ok(VideoDelivery::RemuxMp4),
+        Some("mp4_h264") => Ok(VideoDelivery::TranscodeH264),
+        Some(other) => Err(format!(
+            "format accepts source, mp4 or mp4_h264 - got {other:?} \
+             (mp4 remuxes the engine's AVI/MJPEG output without re-encoding; \
+             mp4_h264 transcodes any container through ffmpeg)"
+        )),
+    }
+}
+
+/// A pure-Rust remux decision for `format=mp4`.
+enum Mp4Remux {
+    Remux {
+        bytes: Vec<u8>,
+        warning: Option<&'static str>,
+    },
+    Refuse(String),
+}
+
+/// Remux completed render bytes to mp4 without re-encoding: the MJPEG
+/// frames ride byte-identical and the PCM track lands as `sowt`.
+/// AVI/MJPEG sources only - anything else gets a teaching refusal that
+/// names the lane that fits it.
+fn remux_video_mp4(bytes: &[u8], mime: &str) -> Mp4Remux {
+    match blazar_core::avi::parse_avi(bytes) {
+        Ok(avi) if &avi.video_fourcc == b"MJPG" => {
+            // remux_avi_mp4 drops non-16-bit audio rather than guessing
+            // at a sample layout; the warning says so.
+            let warning = matches!(&avi.audio, Some(pcm) if pcm.bits_per_sample != 16).then_some(
+                "the source audio is not 16-bit PCM - the mp4 ships without an audio track",
+            );
+            match blazar_core::mp4::remux_avi_mp4(&avi) {
+                Ok(mp4) => Mp4Remux::Remux {
+                    bytes: mp4,
+                    warning,
+                },
+                Err(e) => Mp4Remux::Refuse(format!(
+                    "mp4 remux of this render failed: {e} - use format=mp4_h264 to \
+                     transcode it instead"
+                )),
+            }
+        }
+        Ok(avi) => Mp4Remux::Refuse(format!(
+            "format=mp4 remuxes the engine's AVI/MJPEG output without re-encoding - this \
+             render's video codec is {}; use format=mp4_h264 to transcode it through ffmpeg",
+            String::from_utf8_lossy(&avi.video_fourcc)
+        )),
+        Err(_) => Mp4Remux::Refuse(format!(
+            "format=mp4 remuxes the engine's AVI/MJPEG output without re-encoding - this \
+             render's container is {mime}; use format=mp4_h264 to transcode it through ffmpeg"
+        )),
+    }
+}
+
+/// The transcode lane's ceiling: renders are bounded, a re-encode of
+/// one is minutes at the very most.
+const VIDEO_FFMPEG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(240);
+
+/// Transcode completed render bytes to H.264/AAC mp4 through the
+/// system ffmpeg - the optional binary, absent maps to the teaching
+/// 400 (never cached: installing ffmpeg later just works). The mp4 is
+/// written fragmented so a pipe suffices. A non-zero exit is 502 with
+/// the stderr tail, a hang is 504 with the child killed under the
+/// timeout.
+#[allow(clippy::result_large_err)] // axum Response is the lane's error currency
+async fn transcode_video_h264(bytes: Vec<u8>) -> Result<Vec<u8>, Response> {
+    use tokio::io::AsyncWriteExt;
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        "pipe:0",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-f",
+        "mp4",
+        "-movflags",
+        "frag_keyframe+empty_moov",
+        "pipe:1",
+    ])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(openai_error(
+                400,
+                "format=mp4_h264 needs the system ffmpeg - install one and retry \
+                 (format=mp4 remuxes the engine's AVI/MJPEG output with no binary at all)",
+            ));
+        }
+        Err(e) => {
+            return Err(openai_error(502, &format!("ffmpeg spawn failed: {e}")));
+        }
+    };
+    // Feed stdin from its own task: a transcode writes output while it
+    // reads, so a full stdout pipe would deadlock a direct write.
+    let stdin = child.stdin.take();
+    let feeder = tokio::spawn(async move {
+        if let Some(mut stdin) = stdin {
+            let _ = stdin.write_all(&bytes).await;
+            let _ = stdin.shutdown().await;
+        }
+    });
+    match tokio::time::timeout(VIDEO_FFMPEG_TIMEOUT, child.wait_with_output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            let _ = feeder.await;
+            if out.stdout.is_empty() {
+                return Err(openai_error(
+                    502,
+                    "ffmpeg exited 0 but produced no mp4 bytes - report the render that \
+                     triggered this",
+                ));
+            }
+            Ok(out.stdout)
+        }
+        Ok(Ok(out)) => {
+            let _ = feeder.await;
+            let tail = String::from_utf8_lossy(&out.stderr);
+            let tail = tail.lines().last().unwrap_or("").trim();
+            Err(openai_error(
+                502,
+                &format!(
+                    "ffmpeg exited {}{}",
+                    out.status,
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {tail}")
+                    }
+                ),
+            ))
+        }
+        Ok(Err(e)) => {
+            let _ = feeder.await;
+            Err(openai_error(502, &format!("ffmpeg wait failed: {e}")))
+        }
+        Err(_) => Err(openai_error(
+            504,
+            &format!(
+                "ffmpeg transcode timed out after {} s - the render is too large for \
+                 the transcode lane",
+                VIDEO_FFMPEG_TIMEOUT.as_secs()
+            ),
+        )),
+    }
+}
+
 /// GET /v1/videos/{id}/content - the rendered bytes. Sora semantics:
 /// 404 until the render is completed, then the container the engine
 /// produced (webm today; webp/avi when asked via `output_format`).
+/// `?format=` picks the delivery: `source` (default) serves the
+/// engine's container byte-identical, `mp4` remuxes AVI/MJPEG output
+/// in-gateway (frames untouched, PCM rides as `sowt`), `mp4_h264`
+/// transcodes any container through the system ffmpeg.
 pub async fn video_content(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(q): Query<VideoContentQuery>,
     key_ext: Option<axum::Extension<crate::keys::KeyCtx>>,
 ) -> Response {
     if !id
@@ -2742,6 +2969,12 @@ pub async fn video_content(
     {
         return openai_error(400, "invalid video id");
     }
+    // Request-shape check before any ledger or byte work: a bad
+    // `?format=` value never reaches the content.
+    let delivery = match parse_video_format(q.format.as_deref()) {
+        Ok(delivery) => delivery,
+        Err(msg) => return openai_error(400, &msg),
+    };
     let row = match video_row(&state, &id) {
         Ok(Some(row)) => row,
         Ok(None) => return openai_error(404, &format!("video {id} not found")),
@@ -2757,11 +2990,39 @@ pub async fn video_content(
         return openai_error(404, &format!("video {id} not found"));
     }
     match completed_video_bytes(&row) {
-        Ok((bytes, mime)) => Response::builder()
-            .status(200)
-            .header(header::CONTENT_TYPE, mime)
-            .body(Body::from(bytes))
-            .unwrap_or_else(|e| openai_error(500, &format!("content build: {e}")).into_response()),
+        Ok((bytes, mime)) => match delivery {
+            VideoDelivery::Source => Response::builder()
+                .status(200)
+                .header(header::CONTENT_TYPE, mime)
+                .body(Body::from(bytes))
+                .unwrap_or_else(|e| {
+                    openai_error(500, &format!("content build: {e}")).into_response()
+                }),
+            VideoDelivery::RemuxMp4 => match remux_video_mp4(&bytes, &mime) {
+                Mp4Remux::Remux { bytes, warning } => {
+                    let mut builder = Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "video/mp4");
+                    if let Some(warning) = warning {
+                        builder = builder.header("x-blazar-warnings", warning);
+                    }
+                    builder.body(Body::from(bytes)).unwrap_or_else(|e| {
+                        openai_error(500, &format!("content build: {e}")).into_response()
+                    })
+                }
+                Mp4Remux::Refuse(msg) => openai_error(400, &msg),
+            },
+            VideoDelivery::TranscodeH264 => match transcode_video_h264(bytes).await {
+                Ok(mp4) => Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "video/mp4")
+                    .body(Body::from(mp4))
+                    .unwrap_or_else(|e| {
+                        openai_error(500, &format!("content build: {e}")).into_response()
+                    }),
+                Err(response) => response,
+            },
+        },
         Err(VideoContentError::NotCompleted) => {
             if row.state == "cancelled" {
                 openai_error(
@@ -2947,24 +3208,83 @@ pub async fn upscale(
     .await
 }
 
+/// The store-only tier of `/v1/images/capabilities`: what the curated
+/// family table predicts for a resolvable row before any child exists.
+/// Reads no files - a capabilities question must not fail on disk
+/// state - and answers honestly empty for a chat row (truth, not an
+/// error).
+#[must_use]
+fn predicted_fragment(row: &blazar_core::store::ModelRow) -> serde_json::Value {
+    let features = predicted_features(row);
+    serde_json::json!({
+        "family": blazar_runtime::diffusion::diffusion_family(&row.repo).map(|f| f.display),
+        "mode": if !row.has_component_set() {
+            serde_json::Value::Null
+        } else if row_is_video(row) {
+            serde_json::json!("video")
+        } else {
+            serde_json::json!("image")
+        },
+        "features": features.iter().copied().collect::<Vec<&'static str>>(),
+        "component_flags": row.components.iter().map(|c| c.flag.as_str()).collect::<Vec<&str>>(),
+        "source": "store row + curated family table (no child booted)",
+    })
+}
+
 /// GET /v1/images/capabilities?model=NAME - the live child's sampler/
-/// cache/LoRA menu. Read-only: boots nothing; no live child teaches
-/// instead. `?model=` narrows to that family's child - on a multi-family
-/// box the first live child is otherwise an arbitrary pick (audit MM3).
+/// cache/LoRA menu. Read-only: boots nothing. With a live child the
+/// child's object is relayed with every key intact plus one namespaced
+/// `gateway` fragment (deviations, and the predicted tier resolved
+/// from the child's canonical name). Without a child, a `?model=` the
+/// store can resolve serves the predicted tier alone (200, honest
+/// empty for a chat row); an unresolvable or absent model keeps the
+/// teaching 400 (the error's `details` still carry the deviations).
+/// `?model=` narrows to that family's child - on a multi-family box the
+/// first live child is otherwise an arbitrary pick (audit MM3).
 pub async fn capabilities(
     State(state): State<Arc<AppState>>,
     Query(params): Query<JobQuery>,
 ) -> Response {
+    // The predicted tier resolves the caller's spelling through the
+    // same ladder the child narrowing uses, so the answer is about the
+    // model asked for, not an arbitrary one.
+    let predicted_row = |name: &str| -> Option<blazar_core::store::ModelRow> {
+        state.read_store_or_absent("models.resolve", |s| {
+            resolve_model_checked(s, name).map(ModelResolution::found)
+        })
+    };
     let children = live_sdcpp_children(&state, params.model.as_deref());
     let Some(engine) = children.first() else {
-        return openai_error(
-            400,
-            "no live diffusion child - POST /v1/images/generations boots one, \
-             then capabilities serve (pass ?model=NAME - store name or \
-             canonical engine name - to pick a family's child)",
-        );
+        let Some(row) = params.model.as_deref().and_then(predicted_row) else {
+            return crate::error_codes::error_response_details(
+                crate::error_codes::BlazarCode::BadRequest,
+                "no live diffusion child - POST /v1/images/generations boots one, \
+                 then capabilities serve (pass ?model=NAME - store name or \
+                 canonical engine name - to pick a family's child)",
+                &deviations_summary(),
+            );
+        };
+        let body = serde_json::json!({
+            "object": "sdcpp.capabilities",
+            "gateway": {
+                "child": serde_json::Value::Null,
+                "predicted": predicted_fragment(&row),
+                "deviations": media_deviations(),
+                "note": "no live diffusion child - predicted from the store row; POST \
+                         /v1/images/generations boots one for the engine's own confirmed \
+                         capabilities",
+            },
+        });
+        return Response::builder()
+            .status(200)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_string(&body).unwrap_or_default()))
+            .unwrap_or_else(|e| {
+                openai_error(500, &format!("response build: {e}")).into_response()
+            });
     };
     let url = format!("{}/sdcpp/v1/capabilities", child_base(&engine.endpoint));
+    let predicted = predicted_row(&engine.name);
     match child_auth(
         crate::state::child_client(&state, &engine.endpoint).get(&url),
         engine,
@@ -2976,24 +3296,537 @@ pub async fn capabilities(
             Ok(bytes) => Response::builder()
                 .status(200)
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(bytes))
+                .body(Body::from(merge_gateway_fragment(
+                    &bytes,
+                    &engine.name,
+                    predicted.as_ref(),
+                )))
                 .unwrap_or_else(|e| {
                     openai_error(500, &format!("response build: {e}")).into_response()
                 }),
-            Err(e) => openai_error(502, &format!("bad engine response: {e}")),
+            Err(e) => lane_fault_with_hint(
+                BlazarCode::BadGateway,
+                &format!("bad engine response: {e}"),
+                CHILD_TRANSPORT_HINT,
+            ),
         },
         Ok(resp) => openai_error(
             resp.status().as_u16(),
             &format!("engine error: {}", resp.text().await.unwrap_or_default()),
         ),
-        Err(e) => openai_error(502, &format!("engine request failed: {e:#}")),
+        Err(e) => lane_fault_with_hint(
+            BlazarCode::BadGateway,
+            &format!("engine request failed: {e:#}"),
+            CHILD_TRANSPORT_HINT,
+        ),
     }
+}
+
+/// Relay contract note for stub-child authors and future lanes: job
+/// CREATION posts to the child's DGL tree
+/// (`{base}/sdcpp/v1/dgl/jobs`), but job POLL and CANCEL relay to the
+/// child's SHARED job dialect (`{base}/sdcpp/v1/jobs/{id}[/cancel]`) -
+/// the same tree every other job-holding route uses. A stub or
+/// emulating child must therefore answer both trees, and its 202 reply
+/// must spell `poll_url` in the shared dialect for the rewrite below
+/// to fire; anything else relays verbatim.
+///
+/// Rewrite a child DGL job reply so the client holds gateway
+/// addresses: the child's `poll_url` names its own dialect
+/// (`/sdcpp/v1/jobs/<id>`), clients cannot reach the child directly.
+/// A non-object or foreign-shaped body relays verbatim - the child
+/// stays the authority and a silent mutation would lie about it.
+fn rewrite_dgl_poll_url(body: &[u8]) -> Vec<u8> {
+    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return body.to_vec();
+    };
+    let Some(obj) = v.as_object_mut() else {
+        return body.to_vec();
+    };
+    // Only the child-relative job URLs this gateway can actually serve
+    // are rewritten; anything else relays untouched.
+    let child_poll = obj
+        .get("poll_url")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|p| p.strip_prefix("/sdcpp/v1/jobs/"))
+        .map(str::to_string);
+    let Some(id) = child_poll else {
+        return body.to_vec();
+    };
+    obj.insert(
+        "poll_url".into(),
+        serde_json::json!(format!("/v1/images/dgl/jobs/{id}")),
+    );
+    obj.insert(
+        "cancel_url".into(),
+        serde_json::json!(format!("/v1/images/dgl/jobs/{id}/cancel")),
+    );
+    serde_json::to_vec(&v).unwrap_or_else(|_| body.to_vec())
+}
+
+/// Resolve the diffusion child a DGL call serves, or teach. DGL routes
+/// never boot anything: scripts and jobs ride the booted child's
+/// component cache, so the surface answers only while one is live.
+fn dgl_child_or_teach(
+    state: &AppState,
+    model: Option<&str>,
+) -> Result<blazar_runtime::EngineRef, Box<Response>> {
+    live_sdcpp_children(state, model)
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            Box::new(crate::error_codes::error_response_details(
+                BlazarCode::BadRequest,
+                "no live diffusion child - the DGL script surface serves from a booted child \
+                 (POST /v1/images/generations boots one; pass ?model=NAME to pick a family's \
+                 child)",
+                "DGL scripts run on the child's loaded models - boot one with a generation \
+                 first, then list, save and run scripts here",
+            ))
+        })
+}
+
+/// Relay a child DGL reply: status and content type ride verbatim (a
+/// 404 on a script name is a meaningful result, not a gateway error),
+/// transport and body-read failures are typed lane faults.
+async fn dgl_relay_response(resp: reqwest::Response) -> Response {
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(std::string::ToString::to_string);
+    match resp.bytes().await {
+        Ok(bytes) => {
+            let builder = Response::builder().status(status).header(
+                header::CONTENT_TYPE,
+                content_type.as_deref().unwrap_or("application/json"),
+            );
+            builder
+                .body(Body::from(bytes.to_vec()))
+                .unwrap_or_else(|e| openai_error(500, &format!("response build: {e}")))
+        }
+        Err(e) => lane_fault_with_hint(
+            BlazarCode::BadGateway,
+            &format!("bad engine response: {e}"),
+            CHILD_TRANSPORT_HINT,
+        ),
+    }
+}
+
+/// POST a DGL body to the child, preserving its status (200/201/202/409)
+/// and relaying its bytes. Crash-window retry matches
+/// [`submit_native_job`]; a 202 reply carries the child's job id and
+/// gets its `poll_url` pointed at this gateway's DGL job relay.
+async fn dgl_post(
+    state: &AppState,
+    engine: &blazar_runtime::EngineRef,
+    path: &str,
+    body: &[u8],
+) -> Response {
+    let resp = match crate::proxy::send_with_child_retry(state, engine, |eng| {
+        let url = format!("{}{path}", child_base(&eng.endpoint));
+        child_auth(
+            crate::state::child_client(state, &eng.endpoint)
+                .post(&url)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body.to_vec()),
+            eng,
+        )
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(fault) => return fault.openai_response(),
+    };
+    let status = resp.status();
+    match resp.bytes().await {
+        Ok(bytes) => {
+            let out = if status.as_u16() == 202 {
+                rewrite_dgl_poll_url(&bytes)
+            } else {
+                bytes.to_vec()
+            };
+            Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(out))
+                .unwrap_or_else(|e| openai_error(500, &format!("response build: {e}")))
+        }
+        Err(e) => lane_fault_with_hint(
+            BlazarCode::BadGateway,
+            &format!("bad engine response: {e}"),
+            CHILD_TRANSPORT_HINT,
+        ),
+    }
+}
+
+/// GET /v1/images/dgl/scripts?model=NAME - the child's DGL script
+/// directory and script list. Read-only, boots nothing.
+pub async fn dgl_scripts(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<JobQuery>,
+) -> Response {
+    let engine = match dgl_child_or_teach(&state, params.model.as_deref()) {
+        Ok(e) => e,
+        Err(r) => return *r,
+    };
+    let url = format!("{}/sdcpp/v1/dgl/scripts", child_base(&engine.endpoint));
+    match child_auth(
+        crate::state::child_client(&state, &engine.endpoint).get(&url),
+        &engine,
+    )
+    .send()
+    .await
+    {
+        Ok(resp) => dgl_relay_response(resp).await,
+        Err(e) => lane_fault_with_hint(
+            BlazarCode::BadGateway,
+            &format!("engine request failed: {e:#}"),
+            CHILD_TRANSPORT_HINT,
+        ),
+    }
+}
+
+/// Query shape of `GET /v1/images/dgl/script`: the script name is its
+/// own parameter (the other DGL routes narrow by model instead).
+#[derive(serde::Deserialize)]
+pub struct DglScriptQuery {
+    pub name: Option<String>,
+}
+
+/// Percent-encode one query component (RFC 3986 unreserved set kept
+/// literal). Used for the DGL script name relay so a name with spaces
+/// or `&` cannot reshape the child URL; the child stays the authority
+/// on whether the name exists.
+fn percent_encode_query_component(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(char::from(b));
+            }
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// GET /v1/images/dgl/script?name=NAME - one script's source.
+pub async fn dgl_script_get(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<DglScriptQuery>,
+) -> Response {
+    let Some(name) = params.name.as_deref() else {
+        return openai_error(400, "dgl script name is required (?name=example.dgl)");
+    };
+    let engine = match dgl_child_or_teach(&state, None) {
+        Ok(e) => e,
+        Err(r) => return *r,
+    };
+    let url = format!(
+        "{}/sdcpp/v1/dgl/script?name={}",
+        child_base(&engine.endpoint),
+        percent_encode_query_component(name)
+    );
+    match child_auth(
+        crate::state::child_client(&state, &engine.endpoint).get(&url),
+        &engine,
+    )
+    .send()
+    .await
+    {
+        Ok(resp) => dgl_relay_response(resp).await,
+        Err(e) => lane_fault_with_hint(
+            BlazarCode::BadGateway,
+            &format!("engine request failed: {e:#}"),
+            CHILD_TRANSPORT_HINT,
+        ),
+    }
+}
+
+/// POST /v1/images/dgl/scripts - save a script. Body: `{name, source,
+/// previous_source?}`; the child's 409 conflict rides back with its
+/// status and text.
+pub async fn dgl_scripts_create(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let parsed: Result<serde_json::Value, _> = serde_json::from_slice(&body);
+    let name_ok = parsed
+        .as_ref()
+        .ok()
+        .and_then(|v| v.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|n| !n.trim().is_empty());
+    let source_ok = parsed
+        .as_ref()
+        .ok()
+        .and_then(|v| v.get("source"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if !name_ok || !source_ok {
+        return openai_error(
+            400,
+            "dgl script save needs {\"name\": string, \"source\": string} (add \
+             \"previous_source\": string to update an existing script)",
+        );
+    }
+    let engine = match dgl_child_or_teach(&state, None) {
+        Ok(e) => e,
+        Err(r) => return *r,
+    };
+    dgl_post(&state, &engine, "/sdcpp/v1/dgl/script", &body).await
+}
+
+/// POST /v1/images/dgl/jobs?model=NAME - queue a script source. Body:
+/// `{source: string}`. The child answers 202 with its job id and a
+/// child-relative `poll_url`; the reply is rewritten to this gateway's
+/// DGL job routes so clients never need the child address.
+pub async fn dgl_jobs_create(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<JobQuery>,
+    body: Bytes,
+) -> Response {
+    let source_ok: bool = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("source").cloned())
+        .and_then(|s| s.as_str().map(std::string::ToString::to_string))
+        .is_some_and(|s| !s.is_empty());
+    if !source_ok {
+        return openai_error(
+            400,
+            "dgl job needs {\"source\": string} - the script text to run",
+        );
+    }
+    let engine = match dgl_child_or_teach(&state, params.model.as_deref()) {
+        Ok(e) => e,
+        Err(r) => return *r,
+    };
+    dgl_post(&state, &engine, "/sdcpp/v1/dgl/jobs", &body).await
+}
+
+/// GET /v1/images/dgl/jobs/{id} - poll a DGL job on the LIVE child.
+/// The child is the DGL job store; the durable image/video ledger does
+/// not record script jobs.
+pub async fn dgl_job_get(
+    State(state): State<Arc<AppState>>,
+    Path(job_id): Path<String>,
+    Query(params): Query<JobQuery>,
+) -> Response {
+    if !job_id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return openai_error(400, "invalid job id");
+    }
+    let engine = match dgl_child_or_teach(&state, params.model.as_deref()) {
+        Ok(e) => e,
+        Err(r) => return *r,
+    };
+    let url = format!("{}/sdcpp/v1/jobs/{job_id}", child_base(&engine.endpoint));
+    match child_auth(
+        crate::state::child_client(&state, &engine.endpoint).get(&url),
+        &engine,
+    )
+    .send()
+    .await
+    {
+        Ok(resp) => dgl_relay_response(resp).await,
+        Err(e) => lane_fault_with_hint(
+            BlazarCode::BadGateway,
+            &format!("engine request failed: {e:#}"),
+            CHILD_TRANSPORT_HINT,
+        ),
+    }
+}
+
+/// POST /v1/images/dgl/jobs/{id}/cancel - cancel a DGL job on the LIVE
+/// child (queued jobs cancel immediately; running ones report
+/// `cancel_requested`).
+pub async fn dgl_job_cancel(
+    State(state): State<Arc<AppState>>,
+    Path(job_id): Path<String>,
+    Query(params): Query<JobQuery>,
+) -> Response {
+    if !job_id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return openai_error(400, "invalid job id");
+    }
+    let engine = match dgl_child_or_teach(&state, params.model.as_deref()) {
+        Ok(e) => e,
+        Err(r) => return *r,
+    };
+    let url = format!(
+        "{}/sdcpp/v1/jobs/{job_id}/cancel",
+        child_base(&engine.endpoint)
+    );
+    match child_auth(
+        crate::state::child_client(&state, &engine.endpoint).post(&url),
+        &engine,
+    )
+    .send()
+    .await
+    {
+        Ok(resp) => dgl_relay_response(resp).await,
+        Err(e) => lane_fault_with_hint(
+            BlazarCode::BadGateway,
+            &format!("engine request failed: {e:#}"),
+            CHILD_TRANSPORT_HINT,
+        ),
+    }
+}
+
+/// Gateway-owned fragment of `/v1/images/capabilities` and
+/// `/v1/videos/capabilities`: what the image and video surfaces do that
+/// the child's sampler menu cannot say. Static by construction (no
+/// state); every entry names the surface, the field, what `OpenAI` does
+/// there, what this gateway does instead, and why.
+#[must_use]
+pub fn media_deviations() -> serde_json::Value {
+    serde_json::json!([
+        {
+            "surface": "/v1/images/generations",
+            "field": "response_format",
+            "openai": "url | b64_json",
+            "blazar": "b64_json only - \"url\" is a 400",
+            "reason": "no object storage sits behind the gateway",
+        },
+        {
+            "surface": "/v1/images/generations",
+            "field": "moderation, background, input_fidelity, partial_images",
+            "openai": "accepted knobs",
+            "blazar": "400 each - not implemented (previews are the native \"preview\" / \
+                       \"preview_interval\" knobs: frames ride the \"stream\": true progress \
+                       events as \"preview\")",
+            "reason": "the local diffusion child has no equivalent; refusing beats swallowing a field",
+        },
+        {
+            "surface": "/v1/images/generations",
+            "field": "async | stream",
+            "openai": "synchronous by default",
+            "blazar": "gateway extensions - \"async\": true returns a job handle \
+                       (/v1/images/jobs/{id}); \"stream\": true relays job progress as SSE \
+                       events and the child's preview frame whenever the request armed \
+                       previews (\"preview\"/\"preview_interval\" ride verbatim)",
+            "reason": "generation runs as a child-side job; both set -> stream wins",
+        },
+        {
+            "surface": "/v1/images/upscale | /v1/videos",
+            "field": "video upscale",
+            "openai": "no video-upscale endpoint",
+            "blazar": "image upscale serves POST /v1/images/upscale (ESRGAN lane, \
+                       --hires-upscalers-dir); video upscale is reachable through the DGL \
+                       script surface (POST /v1/images/dgl/jobs) - SeedVR2 or RelayVSR \
+                       weights, referenced by path in the script",
+            "reason": "stable-diffusion.cpp ships video upscale as experimental DGL scripts, \
+                       not a native route the gateway could relay",
+        },
+        {
+            "surface": "/v1/videos",
+            "field": "model",
+            "openai": "sora-2 | sora-2-pro",
+            "blazar": "a pulled diffusion family row (wan, ltx, minimax-h3, ...)",
+            "reason": "video comes from a local stable-diffusion.cpp child",
+        },
+        {
+            "surface": "/v1/videos/{id}/content",
+            "field": "container",
+            "openai": "mp4",
+            "blazar": "webm | webp | avi, per family; ?format=mp4 remuxes the engine's \
+                       AVI/MJPEG output in-gateway (frames untouched, PCM rides as sowt) \
+                       and ?format=mp4_h264 transcodes through the system ffmpeg",
+            "reason": "the child encodes those containers; mp4 delivery is a gateway \
+                       remux or transcode of the completed bytes",
+        },
+        {
+            "surface": "/v1/videos",
+            "field": "seconds | size",
+            "openai": "up to 20 s; 480p - 1080p",
+            "blazar": "per family, and the submit is refused while free VRAM cannot cover \
+                       the render (vram_overcommit relaxes it)",
+            "reason": "a local render has to fit memory before it fits a plan tier",
+        },
+    ])
+}
+
+/// One `details` line for the no-child teaching error: every deviation
+/// as `<surface> <field>: <blazar behavior>`, so a caller with no live
+/// child still reads the contract they will get.
+#[must_use]
+fn deviations_summary() -> String {
+    media_deviations()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            format!(
+                "{} {}: {}",
+                entry["surface"].as_str().unwrap_or_default(),
+                entry["field"].as_str().unwrap_or_default(),
+                entry["blazar"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Merge the gateway's fragment under a namespaced `gateway` key of the
+/// child's capabilities object. Every child key is preserved; the
+/// fragment carries the deviations and the predicted tier resolved
+/// from the child's canonical engine name (omitted - null - when the
+/// store cannot resolve it). A body that is not a JSON object relays
+/// byte-identical - the child's contract wins over our annotation -
+/// with a warning naming the child.
+fn merge_gateway_fragment(
+    child: &[u8],
+    engine: &str,
+    predicted: Option<&blazar_core::store::ModelRow>,
+) -> Bytes {
+    let Ok(serde_json::Value::Object(mut map)) = serde_json::from_slice::<serde_json::Value>(child)
+    else {
+        tracing::warn!(
+            engine,
+            "diffusion child capabilities are not a JSON object - relayed without the gateway fragment"
+        );
+        return Bytes::copy_from_slice(child);
+    };
+    map.insert(
+        "gateway".to_string(),
+        serde_json::json!({
+            "predicted": predicted.map(predicted_fragment),
+            "deviations": media_deviations(),
+        }),
+    );
+    Bytes::from(serde_json::Value::Object(map).to_string())
 }
 
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit__rewrite_dgl_poll_url__points_the_child_job_at_the_gateway_relay() {
+        let body = br#"{"id":"job_7","poll_url":"/sdcpp/v1/jobs/job_7"}"#;
+        let out = rewrite_dgl_poll_url(body);
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["id"], "job_7");
+        assert_eq!(v["poll_url"], "/v1/images/dgl/jobs/job_7");
+        assert_eq!(v["cancel_url"], "/v1/images/dgl/jobs/job_7/cancel");
+    }
+
+    #[test]
+    fn unit__rewrite_dgl_poll_url__foreign_shapes_relay_verbatim() {
+        // An absolute or foreign poll_url the gateway did not install:
+        // relay untouched rather than guessing.
+        let foreign = br#"{"id":"x","poll_url":"http://engine.local:1/jobs/x"}"#;
+        assert_eq!(rewrite_dgl_poll_url(foreign), foreign.to_vec());
+        // Non-JSON bodies ride along byte-identical.
+        assert_eq!(rewrite_dgl_poll_url(b"not json"), b"not json".to_vec());
+    }
 
     #[test]
     fn unit__child_matches_model__accepts_store_alias_via_canonical_row() {
@@ -3069,6 +3902,71 @@ mod tests {
         };
         assert!(msg.contains("not a diffusion model"));
         assert!(msg.contains("/v1/chat/completions"), "{msg}");
+    }
+
+    #[test]
+    fn unit__merge_gateway_fragment__preserves_child_keys_and_adds_the_gateway_namespace() {
+        let child = br#"{"generation_features":["ref_images"],"model":"wan"}"#;
+        let merged = merge_gateway_fragment(child, "sd-wan", None);
+        let v: serde_json::Value = serde_json::from_slice(&merged).expect("merged body is JSON");
+        assert_eq!(v["generation_features"], serde_json::json!(["ref_images"]));
+        assert_eq!(v["model"], "wan");
+        assert_eq!(
+            v.as_object().map(serde_json::Map::len),
+            Some(3),
+            "the two child keys plus one gateway namespace: {v}"
+        );
+        // No resolvable row for the child's engine name: the predicted
+        // tier is absent (null), the deviations still travel.
+        assert!(v["gateway"]["predicted"].is_null(), "{v}");
+        let deviations = v["gateway"]["deviations"]
+            .as_array()
+            .expect("gateway.deviations is an array");
+        assert_eq!(
+            deviations.len(),
+            7,
+            "one entry per deviation: {deviations:?}"
+        );
+        for entry in deviations {
+            for key in ["surface", "field", "openai", "blazar", "reason"] {
+                assert!(
+                    entry[key].as_str().is_some_and(|s| !s.is_empty()),
+                    "deviation entry missing {key}: {entry}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unit__merge_gateway_fragment__non_object_body_relays_byte_identical() {
+        for body in [&b"not json"[..], b"[1,2]", b"\"text\"", b""] {
+            assert_eq!(
+                merge_gateway_fragment(body, "sd-x", None),
+                Bytes::copy_from_slice(body),
+                "a non-object body must relay untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn unit__deviations_summary__names_surface_field_and_blazar_behavior_per_entry() {
+        let summary = deviations_summary();
+        let entries = media_deviations().as_array().cloned().unwrap_or_default();
+        assert!(!entries.is_empty(), "{summary}");
+        for entry in &entries {
+            let surface = entry["surface"].as_str().unwrap_or_default();
+            let field = entry["field"].as_str().unwrap_or_default();
+            let blazar = entry["blazar"].as_str().unwrap_or_default();
+            assert!(
+                summary.contains(&format!("{surface} {field}: ")),
+                "summary must label the `{field}` deviation of {surface}: {summary}"
+            );
+            assert!(
+                summary.contains(blazar),
+                "summary must state the `{field}` behavior verbatim: {summary}"
+            );
+        }
+        assert!(summary.contains("?format=mp4"), "{summary}");
     }
 
     #[test]
@@ -3910,6 +4808,140 @@ mod tests {
                 .as_array()
                 .is_some_and(std::vec::Vec::is_empty)
         );
+    }
+
+    /// A compact AVI: one video stream + one `00dc` frame, the same
+    /// layout the engine writes (accurate chunk sizes, `strl` lists).
+    #[allow(clippy::cast_possible_truncation)] // fixture sizes are pinned small
+    fn tiny_avi(codec: [u8; 4], frame: &[u8]) -> Vec<u8> {
+        let mut strl: Vec<u8> = Vec::new();
+        strl.extend_from_slice(b"strl");
+        strl.extend_from_slice(b"strh");
+        strl.extend_from_slice(&56_u32.to_le_bytes());
+        strl.extend_from_slice(b"vids");
+        strl.extend_from_slice(&codec);
+        strl.extend_from_slice(&[0; 12]);
+        strl.extend_from_slice(&1_u32.to_le_bytes()); // dwScale
+        strl.extend_from_slice(&25_u32.to_le_bytes()); // dwRate (rate/scale = 25 fps)
+        strl.extend_from_slice(&[0; 28]);
+        strl.extend_from_slice(b"strf");
+        strl.extend_from_slice(&40_u32.to_le_bytes());
+        strl.extend_from_slice(&40_u32.to_le_bytes()); // biSize
+        strl.extend_from_slice(&2_i32.to_le_bytes()); // biWidth
+        strl.extend_from_slice(&2_i32.to_le_bytes()); // biHeight
+        strl.extend_from_slice(&1_u16.to_le_bytes()); // biPlanes
+        strl.extend_from_slice(&24_u16.to_le_bytes()); // biBitCount
+        strl.extend_from_slice(&codec); // biCompression
+        strl.extend_from_slice(&[0; 20]);
+        let mut hdrl: Vec<u8> = b"hdrl".to_vec();
+        hdrl.extend_from_slice(b"avih");
+        hdrl.extend_from_slice(&56_u32.to_le_bytes());
+        hdrl.extend_from_slice(&40_000_u32.to_le_bytes()); // 25 fps in us
+        hdrl.extend_from_slice(&[0; 52]);
+        hdrl.extend_from_slice(b"LIST");
+        hdrl.extend_from_slice(&(strl.len() as u32).to_le_bytes());
+        hdrl.extend_from_slice(&strl);
+        let mut movi: Vec<u8> = b"movi".to_vec();
+        movi.extend_from_slice(b"00dc");
+        movi.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        movi.extend_from_slice(frame);
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(b"AVI ");
+        out.extend_from_slice(b"LIST");
+        out.extend_from_slice(&(hdrl.len() as u32).to_le_bytes());
+        out.extend_from_slice(&hdrl);
+        out.extend_from_slice(b"LIST");
+        out.extend_from_slice(&(movi.len() as u32).to_le_bytes());
+        out.extend_from_slice(&movi);
+        let total = out.len() - 8;
+        out[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        out
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__parse_video_format__source_mp4_and_h264_with_a_taught_refusal() {
+        assert_eq!(parse_video_format(None).unwrap(), VideoDelivery::Source);
+        assert_eq!(
+            parse_video_format(Some("source")).unwrap(),
+            VideoDelivery::Source
+        );
+        assert_eq!(
+            parse_video_format(Some("mp4")).unwrap(),
+            VideoDelivery::RemuxMp4
+        );
+        assert_eq!(
+            parse_video_format(Some("mp4_h264")).unwrap(),
+            VideoDelivery::TranscodeH264
+        );
+        let err = parse_video_format(Some("webm")).unwrap_err();
+        assert!(err.contains("source, mp4 or mp4_h264"), "{err}");
+        assert!(err.contains("\"webm\""), "{err}");
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__progress_event_payload__carries_the_child_preview_frame_verbatim() {
+        // The child emits `preview` only while generating and the
+        // request armed previews; the frame must ride the progress
+        // event untouched - the child owns the encoding (mode-dependent).
+        let job = serde_json::json!({
+            "status": "generating",
+            "progress": 42,
+            "queue_position": 0,
+            "preview": {
+                "pass": 1,
+                "step": 7,
+                "total_steps": 28,
+                "b64_json": "cHJldmlldw=="
+            }
+        });
+        let payload = progress_event_payload(&job);
+        assert_eq!(payload["status"], "generating");
+        assert_eq!(payload["progress"], 42);
+        assert_eq!(payload["queue_position"], 0);
+        assert_eq!(payload["preview"]["b64_json"], "cHJldmlldw==");
+        assert_eq!(payload["preview"]["step"], 7);
+        assert_eq!(payload["preview"]["total_steps"], 28);
+        // No frame yet (queued, or previews never armed): the key stays
+        // present and null so every progress event has one shape.
+        let bare = progress_event_payload(&serde_json::json!({"status": "queued"}));
+        assert!(bare.get("preview").is_some_and(serde_json::Value::is_null));
+        assert_eq!(bare["status"], "queued");
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__remux_video_mp4__avi_mjpg_remuxes_and_other_sources_refuse() {
+        // MJPG source: remuxes to an ftyp-led mp4, no warning.
+        let avi = tiny_avi(*b"MJPG", &[7_u8; 120]);
+        match remux_video_mp4(&avi, "video/x-msvideo") {
+            Mp4Remux::Remux { bytes, warning } => {
+                assert_eq!(&bytes[4..8], b"ftyp");
+                assert!(warning.is_none());
+            }
+            Mp4Remux::Refuse(msg) => panic!("an MJPG avi must remux, got: {msg}"),
+        }
+        // Non-MJPG codec: refuse naming the fourcc + the ffmpeg lane.
+        let xvid = tiny_avi(*b"XVID", &[7_u8; 120]);
+        match remux_video_mp4(&xvid, "video/x-msvideo") {
+            Mp4Remux::Refuse(msg) => {
+                assert!(msg.contains("XVID") && msg.contains("mp4_h264"), "{msg}");
+            }
+            Mp4Remux::Remux { .. } => panic!("an XVID avi must not remux"),
+        }
+        // Non-AVI container: refuse naming the mime + the ffmpeg lane.
+        match remux_video_mp4(b"\x1a\x45\xdf\xa3webm", "video/webm") {
+            Mp4Remux::Refuse(msg) => {
+                assert!(
+                    msg.contains("video/webm") && msg.contains("mp4_h264"),
+                    "{msg}"
+                );
+            }
+            Mp4Remux::Remux { .. } => panic!("webm must not remux"),
+        }
     }
 
     #[test]

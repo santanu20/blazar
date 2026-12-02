@@ -340,6 +340,33 @@ pub fn error_response(code: BlazarCode, message: &str) -> axum::response::Respon
         .into_response()
 }
 
+/// Typed envelope plus a `details` line for callers that can name the
+/// specifics (the field, the knob, the upstream issue). `details` is a
+/// string everywhere it appears in the error envelope (see
+/// `adaptive::error`), so a client reads one type.
+#[must_use]
+pub fn error_response_details(
+    code: BlazarCode,
+    message: &str,
+    details: &str,
+) -> axum::response::Response {
+    let body = json!({
+        "error": {
+            "message": message,
+            "type": "blazar_error",
+            "code": code.http(),
+            "blazar_code": code.as_str(),
+            "details": details,
+        }
+    });
+    (
+        axum::http::StatusCode::from_u16(code.http())
+            .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+        axum::Json(body),
+    )
+        .into_response()
+}
+
 /// Exact-status variant for raw `u16` call sites (lib.rs router paths):
 /// the body carries the generic typed code for the status, but the HTTP
 /// status is EXACTLY the one the caller asked for - unmapped statuses
@@ -473,6 +500,34 @@ mod tests {
         assert_eq!(
             v.pointer("/error/message"),
             Some(&serde_json::json!("no such model: foo"))
+        );
+    }
+
+    #[tokio::test]
+    #[allow(non_snake_case)]
+    async fn unit__error_response_details__typed_code_plus_a_string_details_line() {
+        let details = "response_format=url -> 400; containers: webm|webp|avi";
+        let resp =
+            error_response_details(BlazarCode::BadRequest, "no live diffusion child", details);
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+        let v = body_json(resp).await;
+        assert_eq!(
+            v.pointer("/error/blazar_code"),
+            Some(&serde_json::json!("BAD_REQUEST"))
+        );
+        assert_eq!(v.pointer("/error/code"), Some(&serde_json::json!(400)));
+        assert_eq!(
+            v.pointer("/error/message"),
+            Some(&serde_json::json!("no live diffusion child"))
+        );
+        assert_eq!(
+            v.pointer("/error/details"),
+            Some(&serde_json::json!(details))
+        );
+        assert_eq!(
+            v["error"].as_object().map(serde_json::Map::len),
+            Some(5),
+            "message, type, code, blazar_code, details - nothing else: {v}"
         );
     }
 

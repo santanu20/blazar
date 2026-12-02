@@ -553,21 +553,22 @@ pub(crate) async fn fit(
     // hold VRAM (the census free numbers include them), queued ones
     // will contend when they spawn - the fit math never subtracts a
     // reservation it cannot verify, so the pressure rides as a block
-    // plus notes instead.
+    // plus notes instead. The rows stay in scope: the lane block below
+    // counts the same ledger.
+    let (running, queued) = state
+        .read_store(
+            "capacity.media_jobs",
+            |s| -> blazar_core::CoreResult<Option<_>> {
+                Ok(Some((
+                    s.list_jobs(Some("running"), None, 1000, None)?,
+                    s.list_jobs(Some("queued"), None, 1000, None)?,
+                )))
+            },
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     let (media_jobs, media_notes) = {
-        let (running, queued) = state
-            .read_store(
-                "capacity.media_jobs",
-                |s| -> blazar_core::CoreResult<Option<_>> {
-                    Ok(Some((
-                        s.list_jobs(Some("running"), None, 1000, None)?,
-                        s.list_jobs(Some("queued"), None, 1000, None)?,
-                    )))
-                },
-            )
-            .ok()
-            .flatten()
-            .unwrap_or_default();
         let mut media_notes = Vec::new();
         let block = media_jobs_block(&running, &queued);
         if block["running"].as_u64().is_some_and(|n| n > 0) {
@@ -580,6 +581,7 @@ pub(crate) async fn fit(
         (block, media_notes)
     };
     notes.extend(media_notes);
+    let media_lanes = media_lanes_block(&state, &running, &queued).await;
 
     // Parallelism advisory keyed off the lane that would actually
     // serve this model (same shape resolution as /api/explain): its
@@ -673,12 +675,85 @@ pub(crate) async fn fit(
             "calibration": calibration,
             "confidence": confidence,
             "media_jobs": media_jobs,
+            "media_lanes": media_lanes,
             "parallelism": parallelism,
             "pd_advisory": pd,
             "notes": notes,
         })),
     )
         .into_response()
+}
+
+/// The media lanes the scheduler can see right now: child presence,
+/// queued/running pressure per lane, and the typed fault codes each
+/// lane renders (the codes `lane_fault_codes` pins per lane), so a
+/// capacity reader learns not just whether media fits, but how each
+/// lane reports trouble. Presence facts only - no probe, no spawn.
+async fn media_lanes_block(
+    state: &AppState,
+    running: &[blazar_core::store::JobRow],
+    queued: &[blazar_core::store::JobRow],
+) -> serde_json::Value {
+    fn count(rows: &[blazar_core::store::JobRow], kinds: &[&str]) -> u64 {
+        rows.iter()
+            .filter(|job| kinds.contains(&job.kind.as_str()))
+            .count() as u64
+    }
+    fn codes(lane: &str) -> Vec<&'static str> {
+        crate::media_route::lane_fault_codes(lane)
+            .iter()
+            .map(|code| code.as_str())
+            .collect()
+    }
+    // The whisper child is a lazy lane: presence only, never booted
+    // for a fit read. Speech workers are per-request (piper CLI
+    // spawns, the kokoro shim child is idle-reaped) - no child fact to
+    // report, so the lane lists its fault codes and pressure only.
+    let whisper_child = state
+        .whisper
+        .status()
+        .await
+        .map(|(port, tag)| serde_json::json!({ "port": port, "tag": tag }));
+    let diffusion_children = state
+        .sup
+        .live_http_endpoints()
+        .into_iter()
+        .filter(|endpoint| endpoint.kind == blazar_core::engine_kind::EngineKind::SdCpp)
+        .count();
+    serde_json::json!([
+        {
+            "lane": "whisper",
+            "child": whisper_child,
+            "running": count(running, &["audio"]),
+            "queued": count(queued, &["audio"]),
+            "fault_codes": codes("whisper"),
+        },
+        {
+            "lane": "speech",
+            "child": serde_json::Value::Null,
+            "running": 0,
+            "queued": 0,
+            "fault_codes": codes("speech"),
+        },
+        {
+            "lane": "images",
+            "children": diffusion_children,
+            "running": count(running, &["image", "video"]),
+            "queued": count(queued, &["image", "video"]),
+            "fault_codes": codes("images"),
+        },
+        {
+            "lane": "speechcpp",
+            "child": state
+                .speech
+                .status()
+                .await
+                .map(|(port, loaded)| serde_json::json!({ "port": port, "loaded": loaded })),
+            "running": 0,
+            "queued": 0,
+            "fault_codes": codes("speechcpp"),
+        },
+    ])
 }
 
 /// How much to trust this fit card: `measured` when this exact model

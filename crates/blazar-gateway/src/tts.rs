@@ -25,7 +25,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::proxy::openai_error;
+use crate::error_codes::BlazarCode;
+use crate::proxy::{lane_fault_with_hint, openai_error};
 use crate::remotes::split_remote;
 use crate::state::AppState;
 
@@ -125,30 +126,47 @@ fn stream_lane(format: SpeechFormat, stream: bool) -> Result<StreamLane, String>
     }
 }
 
+/// A body field the caller actually sent: absent and null both mean
+/// "not sent"; every other value is honoured or refused, never dropped.
+fn sent_field<'a>(req: &'a Value, field: &str) -> Option<&'a Value> {
+    req.get(field).filter(|raw| !raw.is_null())
+}
+
+/// One float knob. A sent value must be a number inside `range` - a
+/// `speed: "1.5"` or `speed: true` is refused naming the field rather
+/// than synthesizing at the default behind the caller's back. `span`
+/// is the range as the teaching prints it (a float never formats a
+/// trailing `.0`, so the text is spelled out rather than derived).
+fn take_float(
+    slot: &mut Option<f64>,
+    raw: &Value,
+    field: &str,
+    range: (f64, f64),
+    span: &str,
+) -> Result<(), String> {
+    let Some(v) = raw.as_f64() else {
+        return Err(format!("{field} must be a number in {span}, got {raw}"));
+    };
+    if !(range.0..=range.1).contains(&v) {
+        return Err(format!("{field} {v} out of range ({span})"));
+    }
+    *slot = Some(v);
+    Ok(())
+}
+
 /// Parse the tuning knobs off the speech body: `OpenAI` `speed` plus the
 /// native piper extensions (`speaker`, `noise_scale`, `noise_w`,
 /// `sentence_silence`). Ranges mirror the runtime's checks so bad values
-/// die as a 400 before any spawn; `instructions` teaches because piper
-/// voices are fixed personalities, not steerable ones.
+/// die as a 400 before any spawn. `instructions` is deliberately absent
+/// here: it is not a piper knob, and refusing it globally would also
+/// refuse it for remote hosts that honor it - each lane answers it
+/// where the lane is chosen.
 fn parse_native_options(req: &Value) -> Result<blazar_runtime::piper::SpeakOptions, String> {
     let mut opts = blazar_runtime::piper::SpeakOptions::default();
-    if let Some(raw) = req.get("instructions")
-        && !raw.is_null()
-    {
-        return Err(
-            "instructions is not supported - piper voices are fixed personalities with no \
-             style steering; pick a different voice (model) instead"
-                .to_string(),
-        );
+    if let Some(raw) = sent_field(req, "speed") {
+        take_float(&mut opts.speed, raw, "speed", (0.25, 4.0), "0.25..=4.0")?;
     }
-    match req.get("speed").and_then(Value::as_f64) {
-        None => {}
-        Some(s) if (0.25..=4.0).contains(&s) => opts.speed = Some(s),
-        Some(s) => return Err(format!("speed {s} out of range (0.25..=4.0)")),
-    }
-    if let Some(raw) = req.get("speaker")
-        && !raw.is_null()
-    {
+    if let Some(raw) = sent_field(req, "speaker") {
         match raw.as_u64() {
             Some(s) => opts.speaker = Some(s),
             None => return Err("speaker must be a non-negative integer".to_string()),
@@ -158,20 +176,18 @@ fn parse_native_options(req: &Value) -> Result<blazar_runtime::piper::SpeakOptio
         ("noise_scale", &mut opts.noise_scale),
         ("noise_w", &mut opts.noise_w),
     ] {
-        match req.get(field).and_then(Value::as_f64) {
-            None => {}
-            Some(v) if (0.0..=2.0).contains(&v) => *slot = Some(v),
-            Some(v) => return Err(format!("{field} {v} out of range (0.0..=2.0)")),
+        if let Some(raw) = sent_field(req, field) {
+            take_float(slot, raw, field, (0.0, 2.0), "0.0..=2.0")?;
         }
     }
-    match req.get("sentence_silence").and_then(Value::as_f64) {
-        None => {}
-        Some(v) if (0.0..=10.0).contains(&v) => opts.sentence_silence = Some(v),
-        Some(v) => {
-            return Err(format!(
-                "sentence_silence {v} out of range (0.0..=10.0 seconds)"
-            ));
-        }
+    if let Some(raw) = sent_field(req, "sentence_silence") {
+        take_float(
+            &mut opts.sentence_silence,
+            raw,
+            "sentence_silence",
+            (0.0, 10.0),
+            "0.0..=10.0 seconds",
+        )?;
     }
     Ok(opts)
 }
@@ -265,6 +281,18 @@ const FFMPEG_ABSENT_TEACH: &str = "ffmpeg is not on PATH - mp3/opus/aac/flac tra
 /// by the piper timeout; this only guards a wedged ffmpeg.
 const FFMPEG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Recovery hints for the ffmpeg transcode faults - what a client can
+/// do without the gateway log. Every lossy container has a no-transcode
+/// alternative, so each hint names it.
+const FFMPEG_ABSENT_HINT: &str =
+    "install ffmpeg on the host, or request response_format wav or pcm (no transcode)";
+const FFMPEG_RUN_HINT: &str =
+    "check that the ffmpeg binary on PATH is runnable by the blazar process";
+const FFMPEG_REFUSAL_HINT: &str =
+    "the WAV from the TTS lane was refused by ffmpeg; retry, or request response_format wav or pcm";
+const FFMPEG_TIMEOUT_HINT: &str =
+    "the transcode exceeded its time budget; request response_format wav or pcm (no transcode)";
+
 /// Transcode WAV bytes to a lossy container through the system ffmpeg.
 /// A missing binary maps to the teaching 400 (deliberately NOT cached:
 /// installing ffmpeg later just works on the next request), a non-zero
@@ -282,9 +310,19 @@ async fn transcode(wav: Vec<u8>, format: LossyFormat) -> Result<Vec<u8>, Respons
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(openai_error(400, FFMPEG_ABSENT_TEACH));
+            return Err(lane_fault_with_hint(
+                BlazarCode::BadRequest,
+                FFMPEG_ABSENT_TEACH,
+                FFMPEG_ABSENT_HINT,
+            ));
         }
-        Err(e) => return Err(openai_error(502, &format!("ffmpeg spawn failed: {e}"))),
+        Err(e) => {
+            return Err(lane_fault_with_hint(
+                BlazarCode::BadGateway,
+                &format!("ffmpeg spawn failed: {e}"),
+                FFMPEG_RUN_HINT,
+            ));
+        }
     };
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(&wav).await;
@@ -295,8 +333,8 @@ async fn transcode(wav: Vec<u8>, format: LossyFormat) -> Result<Vec<u8>, Respons
         Ok(Ok(out)) => {
             let tail = String::from_utf8_lossy(&out.stderr);
             let tail = tail.lines().last().unwrap_or("").trim();
-            Err(openai_error(
-                502,
+            Err(lane_fault_with_hint(
+                BlazarCode::BadGateway,
                 &format!(
                     "ffmpeg exited {}{}",
                     out.status,
@@ -306,15 +344,21 @@ async fn transcode(wav: Vec<u8>, format: LossyFormat) -> Result<Vec<u8>, Respons
                         format!(": {tail}")
                     }
                 ),
+                FFMPEG_REFUSAL_HINT,
             ))
         }
-        Ok(Err(e)) => Err(openai_error(502, &format!("ffmpeg wait failed: {e}"))),
-        Err(_) => Err(openai_error(
-            504,
+        Ok(Err(e)) => Err(lane_fault_with_hint(
+            BlazarCode::BadGateway,
+            &format!("ffmpeg wait failed: {e}"),
+            FFMPEG_REFUSAL_HINT,
+        )),
+        Err(_) => Err(lane_fault_with_hint(
+            BlazarCode::GatewayTimeout,
             &format!(
                 "ffmpeg transcode timed out after {} s",
                 FFMPEG_TIMEOUT.as_secs()
             ),
+            FFMPEG_TIMEOUT_HINT,
         )),
     }
 }
@@ -431,7 +475,24 @@ pub async fn audio_speech(
         .with_store(blazar_runtime::kokoro::lane_row_at)
         .is_some_and(|row| row.is_some());
     if voice == "kokoro" || (kokoro_installed && blazar_runtime::kokoro::looks_like_voice(voice)) {
-        return kokoro_speech(&state, key_ext.as_ref(), voice, text, format, stream, &opts).await;
+        if sent_field(&req, "instructions").is_some() {
+            return openai_error(
+                400,
+                "instructions is not supported on the kokoro lane - kokoro voices are \
+                 fixed personalities; pick a different voice (model) instead",
+            );
+        }
+        return kokoro_speech(
+            &state,
+            key_ext.as_ref(),
+            voice,
+            req.get("voice").and_then(Value::as_str),
+            text,
+            format,
+            stream,
+            &opts,
+        )
+        .await;
     }
 
     // Piper-only lane resolution: the wav+stream refusal below teaches
@@ -441,6 +502,17 @@ pub async fn audio_speech(
         Ok(l) => l,
         Err(msg) => return openai_error(400, &msg),
     };
+
+    // `instructions` is a local-lane fact, not a native-knob error (the
+    // remote branch above already forwarded it verbatim when a host was
+    // named): piper voices are fixed personalities with no steering.
+    if sent_field(&req, "instructions").is_some() {
+        return openai_error(
+            400,
+            "instructions is not supported - piper voices are fixed personalities \
+             with no style steering; pick a different voice (model) instead",
+        );
+    }
 
     // Local lane - same admission the remote branch just paid (audit
     // MM1): scope on the voice id (this lane's "model") + rpm/tpm/daily
@@ -456,14 +528,16 @@ pub async fn audio_speech(
     // not the whole document.
     if matches!(lane, StreamLane::PcmStream) {
         let chunks = split_streaming_chunks(text);
-        let first = blazar_runtime::piper::synthesize(
-            &state.dirs,
-            voice,
-            &chunks[0],
-            opts,
-            std::time::Duration::from_secs(120),
-        )
-        .await;
+        let first = state
+            .piper
+            .synthesize(
+                &state.dirs,
+                voice,
+                &chunks[0],
+                opts,
+                std::time::Duration::from_secs(120),
+            )
+            .await;
         let first_wav = match first {
             Ok(w) => w,
             Err(e) => return tts_error(&e),
@@ -473,7 +547,12 @@ pub async fn audio_speech(
             Ok(l) => l,
             Err(reason) => {
                 tracing::warn!("speech PCM stream: first chunk unusable: {reason}");
-                return openai_error(500, "piper produced a malformed WAV container");
+                return lane_fault_with_hint(
+                    BlazarCode::Internal,
+                    "piper produced a malformed WAV container",
+                    "the piper voice returned audio the gateway cannot frame as PCM16; pull the \
+                     voice again with blazar tts --pull <voice>, or pick another voice",
+                );
             }
         };
         let first_pcm = first_wav[layout.data.clone()].to_vec();
@@ -481,18 +560,20 @@ pub async fn audio_speech(
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(4);
         let _ = tx.send(Ok(Bytes::from(first_pcm))).await;
         let dirs = state.dirs.clone();
+        let piper = std::sync::Arc::clone(&state.piper);
         let voice = voice.to_string();
         let rest = chunks[1..].to_vec();
         tokio::spawn(async move {
             for chunk in &rest {
-                match blazar_runtime::piper::synthesize(
-                    &dirs,
-                    &voice,
-                    chunk,
-                    opts,
-                    std::time::Duration::from_secs(120),
-                )
-                .await
+                match piper
+                    .synthesize(
+                        &dirs,
+                        &voice,
+                        chunk,
+                        opts,
+                        std::time::Duration::from_secs(120),
+                    )
+                    .await
                 {
                     Ok(raw) => {
                         // Peak limiting is per chunk: streaming cannot
@@ -557,14 +638,16 @@ pub async fn audio_speech(
         let chunks = split_streaming_chunks(text);
         // Eager first chunk: admission, install and pull teachings all map
         // to their honest status BEFORE any bytes flow.
-        let mut first_pcm = match blazar_runtime::piper::synthesize_raw(
-            &state.dirs,
-            voice,
-            &chunks[0],
-            opts,
-            std::time::Duration::from_secs(120),
-        )
-        .await
+        let mut first_pcm = match state
+            .piper
+            .synthesize_raw(
+                &state.dirs,
+                voice,
+                &chunks[0],
+                opts,
+                std::time::Duration::from_secs(120),
+            )
+            .await
         {
             Ok(p) => p,
             Err(e) => return tts_error(&e),
@@ -580,9 +663,19 @@ pub async fn audio_speech(
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return openai_error(400, FFMPEG_ABSENT_TEACH);
+                return lane_fault_with_hint(
+                    BlazarCode::BadRequest,
+                    FFMPEG_ABSENT_TEACH,
+                    FFMPEG_ABSENT_HINT,
+                );
             }
-            Err(e) => return openai_error(502, &format!("ffmpeg spawn failed: {e}")),
+            Err(e) => {
+                return lane_fault_with_hint(
+                    BlazarCode::BadGateway,
+                    &format!("ffmpeg spawn failed: {e}"),
+                    FFMPEG_RUN_HINT,
+                );
+            }
         };
         // Stdio::piped() guarantees both handles exist at spawn.
         let mut stdin = child.stdin.take().expect("piped stdin");
@@ -622,6 +715,7 @@ pub async fn audio_speech(
             }
         });
         let dirs = state.dirs.clone();
+        let piper = std::sync::Arc::clone(&state.piper);
         let voice_owned = voice.to_string();
         let rest = chunks[1..].to_vec();
         tokio::spawn(async move {
@@ -632,14 +726,15 @@ pub async fn audio_speech(
             let mut pieces: Vec<Vec<u8>> = Vec::with_capacity(rest.len() + 1);
             pieces.push(first_pcm);
             for chunk in &rest {
-                match blazar_runtime::piper::synthesize_raw(
-                    &dirs,
-                    &voice_owned,
-                    chunk,
-                    opts,
-                    std::time::Duration::from_secs(120),
-                )
-                .await
+                match piper
+                    .synthesize_raw(
+                        &dirs,
+                        &voice_owned,
+                        chunk,
+                        opts,
+                        std::time::Duration::from_secs(120),
+                    )
+                    .await
                 {
                     Ok(mut pcm) => {
                         limit_pcm16_peak(&mut pcm);
@@ -699,14 +794,16 @@ pub async fn audio_speech(
 
     // Local lane: the runtime error carries the exact teaching (install
     // vs pull vs voice list) - pass it through with the right status.
-    let wav = match blazar_runtime::piper::synthesize(
-        &state.dirs,
-        voice,
-        text,
-        opts,
-        std::time::Duration::from_secs(120),
-    )
-    .await
+    let wav = match state
+        .piper
+        .synthesize(
+            &state.dirs,
+            voice,
+            text,
+            opts,
+            std::time::Duration::from_secs(120),
+        )
+        .await
     {
         Ok(w) => limit_wav_peak(w),
         Err(e) => return tts_error(&e),
@@ -747,8 +844,17 @@ const TTS_ENGINE_STREAM_TEACH: &str = "\"stream\": true is a piper-lane feature 
 /// Piper-native knob teaching for the engine lane: refusing beats
 /// silently dropping a knob the caller asked for by name.
 const TTS_ENGINE_PIPER_OPTS_TEACH: &str = "speed/speaker/noise_scale/noise_w/\
-     sentence_silence/instructions are piper-voice knobs - engine speech models \
-     take voice/lang/speaker_ref_b64";
+     sentence_silence are piper-voice knobs - engine speech models take \
+     voice/lang/speaker_ref_b64, and the llama.cpp speech knobs \
+     speaker_ref_text/n_predict/raw_prompt";
+
+/// The `OpenAI` steering field, refused engine-side: the llama.cpp `/tts`
+/// surface has no steering parameter, so a request that carries it must
+/// hear that fact rather than lose the field silently. Remote hosts
+/// (name:model) receive `instructions` verbatim - their business.
+const TTS_ENGINE_INSTRUCTIONS_TEACH: &str = "instructions is not supported on the \
+     engine speech lane - the llama.cpp /tts surface has no steering parameter; \
+     delivery is carried by voice / speaker_ref_b64 / speaker_ref_text";
 
 /// Cached-modality fast teach: a live child has advertised this row's
 /// output modalities and `audio` is not among them - the row is not a
@@ -769,6 +875,8 @@ fn engine_tts_gate(name: &str, modalities: Option<&Vec<String>>) -> Option<Strin
 
 /// True when the request carries any piper-native knob - the engine
 /// lane cannot honor them and must say so instead of ignoring them.
+/// `instructions` is deliberately absent: it has its own engine-side
+/// teaching (`TTS_ENGINE_INSTRUCTIONS_TEACH`), not a piper-knob error.
 #[must_use]
 fn engine_tts_has_piper_opts(req: &Value) -> bool {
     [
@@ -777,23 +885,79 @@ fn engine_tts_has_piper_opts(req: &Value) -> bool {
         "noise_scale",
         "noise_w",
         "sentence_silence",
-        "instructions",
     ]
     .iter()
     .any(|k| req.get(*k).is_some_and(|v| !v.is_null()))
 }
 
+/// The llama.cpp `/tts` knobs beyond the verbatim pass-through trio:
+/// `speaker_ref_text` (the reference-audio transcript, used by
+/// Qwen3-TTS and Fish Audio S2 Pro), `n_predict` (a cap on generated
+/// audio frames, llama.cpp default 512), and `raw_prompt` (hand the
+/// input to the model without the TTS chat-template preprocessing).
+/// Validated here so a bad shape refuses BEFORE any spawn; absent and
+/// null both mean unset, matching every other knob in this module.
+fn parse_engine_tts_knobs(req: &Value) -> Result<Value, String> {
+    let mut knobs = serde_json::Map::new();
+    if let Some(raw) = sent_field(req, "speaker_ref_text") {
+        let text = raw
+            .as_str()
+            .ok_or_else(|| format!("speaker_ref_text must be a string, got {raw}"))?;
+        if text.is_empty() {
+            return Err(
+                "speaker_ref_text must be non-empty (drop it to let the reference \
+                 audio speak for itself)"
+                    .to_string(),
+            );
+        }
+        if text.chars().count() > MAX_INPUT_CHARS {
+            return Err(format!(
+                "speaker_ref_text is {} chars (max {MAX_INPUT_CHARS}) - the reference \
+                 transcript is a short prompt, not a document",
+                text.chars().count()
+            ));
+        }
+        knobs.insert(
+            "speaker_ref_text".to_string(),
+            Value::String(text.to_string()),
+        );
+    }
+    if let Some(raw) = sent_field(req, "n_predict") {
+        let frames = raw
+            .as_u64()
+            .ok_or_else(|| format!("n_predict must be a positive integer, got {raw}"))?;
+        if !(1..=100_000).contains(&frames) {
+            return Err("n_predict must be in 1..=100000 audio frames".to_string());
+        }
+        knobs.insert("n_predict".to_string(), serde_json::json!(frames));
+    }
+    if let Some(raw) = sent_field(req, "raw_prompt") {
+        let flag = raw
+            .as_bool()
+            .ok_or_else(|| format!("raw_prompt must be a boolean, got {raw}"))?;
+        knobs.insert("raw_prompt".to_string(), serde_json::json!(flag));
+    }
+    Ok(Value::Object(knobs))
+}
+
 /// Request -> child `/tts` body. `input` is the gateway-validated text;
 /// `voice`, `lang`, and `speaker_ref_b64` are engine-native knobs passed
-/// through verbatim. Everything else (model, `response_format`, stream)
-/// is a gateway concept the child would reject or ignore.
+/// through verbatim, followed by the validated `knobs`
+/// (`speaker_ref_text` / `n_predict` / `raw_prompt`). Everything else (model,
+/// `response_format`, stream) is a gateway concept the child would
+/// reject or ignore.
 #[must_use]
-fn engine_tts_child_body(req: &Value, text: &str) -> Value {
+fn engine_tts_child_body(req: &Value, text: &str, knobs: Value) -> Value {
     let mut body = serde_json::Map::new();
     body.insert("input".to_string(), Value::String(text.to_string()));
     for knob in ["voice", "lang", "speaker_ref_b64"] {
         if let Some(v) = req.get(knob) {
             body.insert(knob.to_string(), v.clone());
+        }
+    }
+    if let Value::Object(entries) = knobs {
+        for (knob, v) in entries {
+            body.insert(knob, v);
         }
     }
     Value::Object(body)
@@ -821,6 +985,13 @@ async fn llamacpp_tts_lane(
     if engine_tts_has_piper_opts(req) {
         return openai_error(400, TTS_ENGINE_PIPER_OPTS_TEACH);
     }
+    if sent_field(req, "instructions").is_some() {
+        return openai_error(400, TTS_ENGINE_INSTRUCTIONS_TEACH);
+    }
+    let knobs = match parse_engine_tts_knobs(req) {
+        Ok(k) => k,
+        Err(msg) => return openai_error(400, &msg),
+    };
     let cached_modalities =
         state.read_store_or_absent("models.modalities", |s| s.model_modalities(&row.name));
     if let Some(teach) = engine_tts_gate(&row.name, cached_modalities.as_ref()) {
@@ -875,7 +1046,7 @@ async fn llamacpp_tts_lane(
         Err(resp) => return *resp,
     };
     let started = std::time::Instant::now();
-    let child_body = engine_tts_child_body(req, text);
+    let child_body = engine_tts_child_body(req, text, knobs);
     // Media-class client: one buffered synthesis can legitimately run
     // for minutes - the loopback socket, not a client deadline, is the
     // liveness bound (same posture as the image renders).
@@ -907,13 +1078,23 @@ async fn llamacpp_tts_lane(
     }
     let raw = match resp.bytes().await {
         Ok(b) => b,
-        Err(e) => return openai_error(502, &format!("engine /tts body read failed: {e}")),
+        Err(e) => {
+            return lane_fault_with_hint(
+                BlazarCode::EngineCrashed,
+                &format!("engine /tts body read failed: {e}"),
+                "the engine closed the connection mid-response; retry the request, and check the engine child's log if it repeats",
+            );
+        }
     };
     // Validate the container, never trust the content type: a child
     // error page masquerading as audio/wav must not egress as audio.
     if raw.len() < 12 || &raw[0..4] != b"RIFF" || &raw[8..12] != b"WAVE" {
         let head: String = String::from_utf8_lossy(&raw[..raw.len().min(120)]).to_string();
-        return openai_error(502, &format!("engine /tts returned a non-WAV body: {head}"));
+        return lane_fault_with_hint(
+            BlazarCode::BadGateway,
+            &format!("engine /tts returned a non-WAV body: {head}"),
+            "the engine's /tts route did not return audio; confirm the model is a speech-generation GGUF served by this llama-server build",
+        );
     }
     let wav = limit_wav_peak(raw.to_vec());
     tracing::info!(
@@ -944,9 +1125,11 @@ async fn llamacpp_tts_lane(
                     .body(axum::body::Body::from(wav[l.data.clone()].to_vec()))
                     .unwrap_or_else(|_| openai_error(500, "response build").into_response())
             }
-            Err(reason) => {
-                openai_error(502, &format!("engine /tts WAV is not 16-bit PCM: {reason}"))
-            }
+            Err(reason) => lane_fault_with_hint(
+                BlazarCode::BadGateway,
+                &format!("engine /tts WAV is not 16-bit PCM: {reason}"),
+                "the engine returned a WAV container this lane cannot relay as pcm16; request response_format wav instead",
+            ),
         },
         SpeechFormat::Lossy(lossy) => {
             let (_, _, _, content_type) = lossy.parts();
@@ -998,7 +1181,8 @@ const VOICES_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// Speech section of `/v1/audio/capabilities`: both lanes the speech
 /// endpoint serves, their install state, and their lane-specific knobs.
 /// Read-only, boots nothing (same contract as the rest of that
-/// endpoint).
+/// endpoint). `deviations` states where speech departs from `OpenAI`'s
+/// surface.
 #[must_use]
 pub fn speech_capabilities(state: &AppState) -> Value {
     let piper_installed = blazar_runtime::piper::server_bin(&state.dirs).is_some();
@@ -1018,6 +1202,7 @@ pub fn speech_capabilities(state: &AppState) -> Value {
                 "model": "piper voice id (e.g. en_US-amy-medium)",
                 "installed": piper_installed,
                 "stream": "pcm and lossy formats stream per sentence",
+                "worker": "resident process per voice+knob set; the first sentence loads the voice",
                 "knobs": ["speed", "speaker", "noise_scale", "noise_w", "sentence_silence"],
             },
             "engine": {
@@ -1027,7 +1212,14 @@ pub fn speech_capabilities(state: &AppState) -> Value {
                 "requires": "speech-capable model row + its audio-codec mmproj sidecar \
                              (blazar mmproj <model> <file>)",
                 "stream": false,
-                "knobs": ["voice", "lang", "speaker_ref_b64"],
+                "knobs": [
+                    "voice",
+                    "lang",
+                    "speaker_ref_b64",
+                    "speaker_ref_text",
+                    "n_predict",
+                    "raw_prompt",
+                ],
                 "voices": "predefined packs (e.g. pocket-tts) list theirs at /v1/audio/voices once resident",
             },
             "kokoro": {
@@ -1040,22 +1232,117 @@ pub fn speech_capabilities(state: &AppState) -> Value {
                 "voices": "listed at /v1/audio/voices (kokoro section) once the lane is resident",
             },
         },
+        "deviations": speech_deviations(),
     })
+}
+
+/// Where speech synthesis departs from `OpenAI`'s - served under
+/// `deviations` in the speech section of `/v1/audio/capabilities`.
+/// Static by construction (no state); every entry names the surface,
+/// the field, what `OpenAI` does there, what this gateway does instead,
+/// and why.
+#[must_use]
+pub fn speech_deviations() -> Value {
+    serde_json::json!([
+        {
+            "surface": "/v1/audio/speech",
+            "field": "response_format",
+            "openai": "defaults to mp3",
+            "blazar": "defaults to wav - the engines' native container; mp3, opus, aac and \
+                       flac on request",
+            "reason": "the default path hands back the engines' own bytes - no transcode step",
+        },
+        {
+            "surface": "/v1/audio/speech",
+            "field": "stream_format",
+            "openai": "sse | audio",
+            "blazar": "no effect; stream with \"stream\": true - pcm, pcm16 and the lossy \
+                       formats arrive sentence by sentence on the piper lane; wav, the kokoro \
+                       lane and the llama.cpp engine lane cannot stream",
+            "reason": "the gateway's streaming shape is a per-sentence pipeline, not token deltas",
+        },
+        {
+            "surface": "/v1/audio/speech",
+            "field": "instructions",
+            "openai": "steers the voice (maxLength 4096; not on tts-1 models)",
+            "blazar": "refused on every local lane (piper and kokoro voices are fixed \
+                        personalities; the llama.cpp /tts surface has no steering parameter) - \
+                        forwarded verbatim to remote hosts (name:model)",
+            "reason": "refusing beats silently dropping a knob the caller asked for by name",
+        },
+        {
+            "surface": "/v1/audio/speech",
+            "field": "voice",
+            "openai": "required; selects the voice",
+            "blazar": "piper lane: no effect - the model field IS the voice id (en_US-amy-medium); \
+                       kokoro lane: a kokoro voice id in voice is spoken and must agree with a \
+                       voice-naming model, any other name is dropped with an x-blazar-warnings \
+                       header; the llama.cpp engine lane passes it through",
+            "reason": "SDKs send the field on every request, so a lane that cannot use it \
+                       documents that here instead of refusing",
+        },
+    ])
+}
+
+/// Resolve the voice a kokoro request speaks in. This lane selects the
+/// voice with `model` (a kokoro voice id, or `"kokoro"` for the shim's
+/// default); an `OpenAI`-shaped request names it in `voice` instead.
+/// A kokoro voice in `voice` wins over the bare `"kokoro"` default and
+/// must agree with a voice-naming `model`. Any other `voice` is an
+/// `OpenAI` catalog name this lane does not carry: it is dropped WITH a
+/// warning header, never silently - `OpenAI` SDKs send the field on
+/// every request, so refusing it would break them all.
+fn kokoro_spoken_voice<'a>(
+    model: &'a str,
+    voice_field: Option<&'a str>,
+) -> Result<(&'a str, Option<String>), String> {
+    let Some(candidate) = voice_field else {
+        return Ok((model, None));
+    };
+    if candidate == model {
+        return Ok((model, None));
+    }
+    if blazar_runtime::kokoro::looks_like_voice(candidate) {
+        if model == "kokoro" {
+            return Ok((candidate, None));
+        }
+        return Err(format!(
+            "model names kokoro voice {model:?} but voice names {candidate:?} - pass one of the two"
+        ));
+    }
+    let spoken = if model == "kokoro" {
+        "the lane default voice"
+    } else {
+        model
+    };
+    let warning = format!(
+        "voice {candidate:?} is not a kokoro voice - spoke {spoken} instead; \
+         kokoro voices look like af_sarah, pass one as voice or model"
+    );
+    Ok((model, Some(warning)))
 }
 
 /// Kokoro lane of `/v1/audio/speech`: buffered WAV (the lane child's
 /// native egress). Streaming and lossy containers teach toward the
 /// piper lane until this lane grows its own transcode path; the
 /// piper-native knobs teach the same way. `speed` rides through.
+/// `voice_field` is the request's top-level `voice` (see
+/// [`kokoro_spoken_voice`]).
+#[allow(clippy::too_many_arguments)] // the spoken voice is chosen by two request fields that must agree
 async fn kokoro_speech(
     state: &Arc<AppState>,
     key_ext: Option<&Extension<crate::keys::KeyCtx>>,
     voice: &str,
+    voice_field: Option<&str>,
     text: &str,
     format: SpeechFormat,
     stream: bool,
     opts: &blazar_runtime::piper::SpeakOptions,
 ) -> Response {
+    let (voice, voice_warning) = match kokoro_spoken_voice(voice, voice_field) {
+        Ok(resolved) => resolved,
+        Err(msg) => return openai_error(400, &msg),
+    };
     if !matches!(format, SpeechFormat::Wav) || stream {
         return openai_error(
             400,
@@ -1129,29 +1416,19 @@ async fn kokoro_speech(
             // No -1 dBFS limiter here, unlike the piper egress paths:
             // kokoro's ONNX head already emits peak-bounded float
             // samples (<= 1.0), so the int16 cast cannot clip.
-            Response::builder()
+            let mut builder = Response::builder()
                 .status(StatusCode::OK)
-                .header(axum::http::header::CONTENT_TYPE, "audio/wav")
+                .header(axum::http::header::CONTENT_TYPE, "audio/wav");
+            // A `voice` this lane had to drop rides home on the reply:
+            // the audio is right, the caller's selector was not.
+            if let Some(warning) = voice_warning {
+                builder = builder.header("x-blazar-warnings", warning);
+            }
+            builder
                 .body(axum::body::Body::from(wav))
                 .unwrap_or_else(|_| openai_error(500, "response build").into_response())
         }
-        Err(e) => {
-            let msg = format!("{e:#}");
-            // The lane's own voice contract violations surface as its
-            // 400 body ("Voice ... not found in available voices") -
-            // teach with the voices pointer instead of a faceless 500.
-            if msg.contains("not found in available voices") {
-                openai_error(
-                    400,
-                    &format!(
-                        "{msg} - list the lane's voices: GET /v1/audio/voices (kokoro section) \
-                         or synthesize with \"model\": \"kokoro\" for the default voice"
-                    ),
-                )
-            } else {
-                openai_error(503, &msg)
-            }
-        }
+        Err(fault) => kokoro_error(&fault),
     }
 }
 
@@ -1365,17 +1642,118 @@ async fn engine_voices(state: &AppState) -> Vec<Value> {
     out
 }
 
-/// Map a piper synthesis error to its teaching response (404 for a
-/// missing lane/voice, 400 otherwise). Shared by the buffered WAV path
-/// and the PCM stream's eager first chunk.
-fn tts_error(e: &anyhow::Error) -> Response {
-    let msg = format!("{e:#}");
-    let status = if msg.contains("not installed") || msg.contains("is not pulled") {
-        StatusCode::NOT_FOUND
+/// API fault for a piper lane failure, by the lane's own fault class:
+/// an install gap is 404, a caller refusal stays 400, and a piper
+/// PROCESS failure is the server's (502 `ENGINE_CRASHED`) - a crashed
+/// voice binary is never the caller's error. Shared by the buffered WAV
+/// path and the PCM stream's eager first chunk.
+fn tts_error(fault: &blazar_runtime::piper::PiperFault) -> Response {
+    let (code, hint) = piper_fault_class(fault);
+    lane_fault_with_hint(code, &fault.to_string(), &hint)
+}
+
+/// Code + recovery hint for each piper fault class. Pure, so the
+/// class-to-code map is pinnable without a piper binary.
+#[must_use]
+fn piper_fault_class(fault: &blazar_runtime::piper::PiperFault) -> (BlazarCode, String) {
+    use blazar_runtime::piper::PiperFault;
+    match fault {
+        PiperFault::NotInstalled(_) => (
+            BlazarCode::NotFound,
+            "install the lane with: blazar tts --install".to_string(),
+        ),
+        PiperFault::VoiceNotPulled(_) => (
+            BlazarCode::NotFound,
+            "pull the voice with: blazar tts --pull <voice>".to_string(),
+        ),
+        PiperFault::BadRequest(_) => (
+            BlazarCode::BadRequest,
+            "fix the input or knob named in the message".to_string(),
+        ),
+        PiperFault::Spawn(_) => (
+            BlazarCode::EngineCrashed,
+            "check that the piper binary in the engine dir runs as the blazar user; \
+             reinstall with blazar tts --install"
+                .to_string(),
+        ),
+        PiperFault::Exited(_) => (
+            BlazarCode::EngineCrashed,
+            "piper failed on this input; retry, or pick a pulled voice \
+             (GET /v1/audio/voices)"
+                .to_string(),
+        ),
+        PiperFault::Timeout(_) => (
+            BlazarCode::EngineCrashed,
+            "synthesis exceeded its time budget; split long documents, or retry when \
+             the host is less loaded"
+                .to_string(),
+        ),
+    }
+}
+
+/// API fault for a kokoro lane failure, by the lane's own fault class.
+/// A refusal the lane server phrased for the caller keeps its 400 and
+/// gains the voices pointer; a lane-server failure is a 502.
+fn kokoro_error(fault: &blazar_runtime::kokoro::KokoroFault) -> Response {
+    let (code, hint) = kokoro_fault_class(fault);
+    let message = if matches!(fault, blazar_runtime::kokoro::KokoroFault::Rejected(_)) {
+        format!(
+            "{fault} - list the lane's voices: GET /v1/audio/voices (kokoro section) \
+             or synthesize with \"model\": \"kokoro\" for the default voice"
+        )
     } else {
-        StatusCode::BAD_REQUEST
+        fault.to_string()
     };
-    openai_error(status.as_u16(), &msg)
+    lane_fault_with_hint(code, &message, &hint)
+}
+
+/// Code + recovery hint for each kokoro fault class. Pure, so the
+/// class-to-code map is pinnable without a lane server.
+#[must_use]
+fn kokoro_fault_class(fault: &blazar_runtime::kokoro::KokoroFault) -> (BlazarCode, String) {
+    use blazar_runtime::engine::kokoro_install::KOKORO_DEFAULT_MODEL;
+    use blazar_runtime::kokoro::KokoroFault;
+    let reinstall = format!("blazar engine install {KOKORO_DEFAULT_MODEL} --kind kokoro");
+    match fault {
+        KokoroFault::BadRequest(_) => (
+            BlazarCode::BadRequest,
+            "fix the input named in the message".to_string(),
+        ),
+        KokoroFault::Rejected(_) => (
+            BlazarCode::BadRequest,
+            "list the lane's voices: GET /v1/audio/voices (kokoro section), or synthesize \
+             with \"model\": \"kokoro\" for the default voice"
+                .to_string(),
+        ),
+        KokoroFault::Spawn(_) => (
+            BlazarCode::EngineCrashed,
+            format!(
+                "check that the kokoro shim runs by hand (it needs python with \
+                 kokoro_onnx); reinstall with {reinstall}"
+            ),
+        ),
+        KokoroFault::Exited(_) => (
+            BlazarCode::EngineCrashed,
+            format!(
+                "the kokoro lane server exited at boot; the next request respawns it - \
+                 if it keeps failing, reinstall with {reinstall}"
+            ),
+        ),
+        KokoroFault::Timeout(_) => (
+            BlazarCode::EngineCrashed,
+            "the kokoro lane server came up too slowly (model load); retry the request".to_string(),
+        ),
+        KokoroFault::Synthesis(_) => (
+            BlazarCode::BadGateway,
+            "the kokoro lane server failed the request; retry, and read the gateway log \
+             for the lane server's status"
+                .to_string(),
+        ),
+        KokoroFault::BadOutput(_) => (
+            BlazarCode::BadGateway,
+            format!("the kokoro lane server returned a non-WAV body; reinstall with {reinstall}"),
+        ),
+    }
 }
 
 /// Piper normalises synthesis to full scale: every WAV peaks at exactly
@@ -1407,62 +1785,27 @@ struct WavLayout {
     data: std::ops::Range<usize>,
 }
 
-/// Chunk-walk a RIFF/WAVE container to its PCM16LE data payload.
-/// Chunks between fmt and data (LIST and friends) are stepped over by
-/// declared size without being interpreted. Shared by the peak limiter
-/// and the PCM stream extractor so both agree on one parser.
+/// Chunk-walk a RIFF/WAVE container to its PCM16LE data payload. The
+/// walk itself is the shared one in `blazar_core::wav` - the same parser
+/// guards ASR uploads and slices the stream lane, so every lane agrees
+/// on what a container says. This adds the PCM16LE requirement the peak
+/// limiter and the PCM stream extractor share.
 fn locate_pcm16(wav: &[u8]) -> Result<WavLayout, String> {
-    let read_u16 = |b: &[u8], off: usize| u16::from_le_bytes([b[off], b[off + 1]]);
-    if wav.len() < 12 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
-        return Err("not a RIFF/WAVE container".to_string());
+    let header = blazar_core::wav::parse(wav).map_err(|e| e.to_string())?;
+    if (header.audio_format, header.bits_per_sample) != (1, 16) {
+        return Err(format!(
+            "not PCM16LE (format {}, {} bits)",
+            header.audio_format, header.bits_per_sample
+        ));
     }
-    let mut fmt: Option<(u16, u16, u32, u16)> = None; // (format, channels, rate, bits)
-    let mut data: Option<std::ops::Range<usize>> = None;
-    let mut pos = 12;
-    while pos + 8 <= wav.len() {
-        let id = &wav[pos..pos + 4];
-        let size =
-            u32::from_le_bytes([wav[pos + 4], wav[pos + 5], wav[pos + 6], wav[pos + 7]]) as usize;
-        let body = pos + 8;
-        if body + size > wav.len() {
-            return Err(format!(
-                "chunk {} overruns the container",
-                String::from_utf8_lossy(id)
-            ));
-        }
-        match id {
-            b"fmt " if size >= 16 => {
-                fmt = Some((
-                    read_u16(wav, body),
-                    read_u16(wav, body + 2),
-                    u32::from_le_bytes([
-                        wav[body + 4],
-                        wav[body + 5],
-                        wav[body + 6],
-                        wav[body + 7],
-                    ]),
-                    read_u16(wav, body + 14),
-                ));
-            }
-            b"data" => data = Some(body..body + size),
-            _ => {}
-        }
-        pos = body + size + (size & 1); // chunks are word-aligned
-    }
-    let (Some((audio_format, channels, sample_rate, bits)), Some(data)) = (fmt, data) else {
-        return Err("missing fmt or data chunk".to_string());
-    };
-    if (audio_format, bits) != (1, 16) {
-        return Err(format!("not PCM16LE (format {audio_format}, {bits} bits)"));
-    }
-    if data.len() % 2 != 0 {
+    if header.data.len() % 2 != 0 {
         return Err("odd-length PCM16 data chunk".to_string());
     }
     Ok(WavLayout {
-        channels,
-        sample_rate,
-        bits,
-        data,
+        channels: header.channels,
+        sample_rate: header.sample_rate,
+        bits: header.bits_per_sample,
+        data: header.data,
     })
 }
 
@@ -1573,6 +1916,188 @@ fn limit_wav_peak_in_place(wav: &mut [u8]) -> Result<(), String> {
 #[allow(non_snake_case)]
 mod tests {
     use super::*;
+
+    /// A knob the caller sent with the wrong type is a refusal, never a
+    /// silent fall-back to the engine default: `speed: "1.5"` used to
+    /// synthesize at 1.0 with a 200. Null still means "not sent".
+    #[test]
+    fn unit__parse_native_options__mistyped_knobs_are_refused_not_dropped() {
+        for field in ["speed", "noise_scale", "noise_w", "sentence_silence"] {
+            let body = serde_json::json!({ field: "fast" });
+            let err = parse_native_options(&body).expect_err("a string knob must be refused");
+            assert!(
+                err.contains(field) && err.contains("must be a number"),
+                "{field}: {err}"
+            );
+            let body = serde_json::json!({ field: serde_json::Value::Null });
+            assert!(
+                parse_native_options(&body).is_ok(),
+                "{field}: null means the knob was not sent"
+            );
+        }
+        let body = serde_json::json!({ "speed": 1.5, "sentence_silence": 0.4 });
+        let opts = parse_native_options(&body).expect("numeric knobs stay accepted");
+        assert_eq!(opts.speed, Some(1.5));
+        assert_eq!(opts.sentence_silence, Some(0.4));
+
+        // The range teaching keeps its exact wording (a float bound
+        // prints as `4`, never as `4.0`, so the span is spelled out).
+        for (body, expected) in [
+            (
+                serde_json::json!({ "speed": 9.0 }),
+                "speed 9 out of range (0.25..=4.0)",
+            ),
+            (
+                serde_json::json!({ "noise_scale": 3 }),
+                "noise_scale 3 out of range (0.0..=2.0)",
+            ),
+            (
+                serde_json::json!({ "sentence_silence": 12 }),
+                "sentence_silence 12 out of range (0.0..=10.0 seconds)",
+            ),
+        ] {
+            let err = parse_native_options(&body).expect_err("out-of-range knob");
+            assert!(err.contains(expected), "expected {expected:?} in {err:?}");
+        }
+    }
+
+    /// An `OpenAI`-shaped request names the voice in `voice`; this lane
+    /// names it in `model`. A kokoro voice in `voice` must be the voice
+    /// spoken - previously it was dropped and the default spoke instead.
+    #[test]
+    fn unit__kokoro_spoken_voice__voice_field_selects_and_catalog_names_warn() {
+        let (voice, warning) = kokoro_spoken_voice("kokoro", Some("af_sarah"))
+            .expect("a kokoro voice in voice wins over the default model");
+        assert_eq!(voice, "af_sarah");
+        assert_eq!(warning, None);
+
+        let (voice, warning) =
+            kokoro_spoken_voice("af_bella", Some("af_bella")).expect("model and voice agree");
+        assert_eq!(voice, "af_bella");
+        assert_eq!(warning, None);
+
+        let (voice, warning) = kokoro_spoken_voice("kokoro", Some("alloy"))
+            .expect("an OpenAI catalog name is not a refusal");
+        assert_eq!(voice, "kokoro");
+        let warning = warning.expect("the dropped name is reported, not silent");
+        assert!(warning.contains("\"alloy\""), "{warning}");
+
+        let (voice, warning) = kokoro_spoken_voice("af_bella", None).expect("no voice field");
+        assert_eq!(voice, "af_bella");
+        assert_eq!(warning, None);
+
+        let err = kokoro_spoken_voice("af_bella", Some("af_sarah"))
+            .expect_err("two different kokoro voices is ambiguous");
+        assert!(
+            err.contains("af_bella") && err.contains("af_sarah"),
+            "{err}"
+        );
+    }
+
+    /// A piper PROCESS failure is the server's fault (502
+    /// `ENGINE_CRASHED`) - never the caller's 400 the lane used to render
+    /// for every non-install error. Install gaps stay 404, caller
+    /// refusals 400.
+    #[test]
+    fn unit__piper_fault_class__process_failures_are_engine_crashes_not_caller_errors() {
+        use blazar_runtime::piper::PiperFault;
+        let (code, hint) = piper_fault_class(&PiperFault::Exited("piper exited 1".into()));
+        assert_eq!(code, BlazarCode::EngineCrashed);
+        assert_eq!(code.http(), 502);
+        assert_ne!(hint, "", "a died child carries an actionable hint");
+        for process_fault in [
+            PiperFault::Spawn("spawn x".into()),
+            PiperFault::Timeout("slow".into()),
+        ] {
+            assert_eq!(
+                piper_fault_class(&process_fault).0,
+                BlazarCode::EngineCrashed,
+                "{process_fault:?}"
+            );
+        }
+        for install_gap in [
+            PiperFault::NotInstalled("gone".into()),
+            PiperFault::VoiceNotPulled("nope".into()),
+        ] {
+            assert_eq!(
+                piper_fault_class(&install_gap).0,
+                BlazarCode::NotFound,
+                "{install_gap:?}"
+            );
+        }
+        assert_eq!(
+            piper_fault_class(&PiperFault::BadRequest("speed 9".into())).0,
+            BlazarCode::BadRequest
+        );
+    }
+
+    /// Every speech fault class carries a non-empty hint and lands on a
+    /// code whose status fits the class: refusals addressed to the caller
+    /// are 4xx, everything the lane itself broke is 5xx. The rendered
+    /// responses carry exactly that status.
+    #[test]
+    fn unit__speech_fault_classes__every_class_has_a_hint_and_a_fitting_status() {
+        use blazar_runtime::kokoro::KokoroFault;
+        use blazar_runtime::piper::PiperFault;
+        let piper = [
+            PiperFault::NotInstalled(String::new()),
+            PiperFault::VoiceNotPulled(String::new()),
+            PiperFault::BadRequest(String::new()),
+            PiperFault::Spawn(String::new()),
+            PiperFault::Exited(String::new()),
+            PiperFault::Timeout(String::new()),
+        ];
+        let kokoro = [
+            KokoroFault::BadRequest(String::new()),
+            KokoroFault::Rejected(String::new()),
+            KokoroFault::Spawn(String::new()),
+            KokoroFault::Exited(String::new()),
+            KokoroFault::Timeout(String::new()),
+            KokoroFault::Synthesis(String::new()),
+            KokoroFault::BadOutput(String::new()),
+        ];
+        for fault in &piper {
+            let (code, hint) = piper_fault_class(fault);
+            assert!(!hint.is_empty(), "{fault:?}");
+            assert_eq!(
+                code.http() >= 500,
+                matches!(
+                    fault,
+                    PiperFault::Spawn(_) | PiperFault::Exited(_) | PiperFault::Timeout(_)
+                ),
+                "{fault:?} -> {} {}",
+                code.as_str(),
+                code.http()
+            );
+        }
+        for fault in &kokoro {
+            let (code, hint) = kokoro_fault_class(fault);
+            assert!(!hint.is_empty(), "{fault:?}");
+            assert_eq!(
+                code.http() >= 500,
+                !matches!(fault, KokoroFault::BadRequest(_) | KokoroFault::Rejected(_)),
+                "{fault:?} -> {} {}",
+                code.as_str(),
+                code.http()
+            );
+        }
+        assert_eq!(
+            tts_error(&PiperFault::Exited("piper exited 1".into())).status(),
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            tts_error(&PiperFault::VoiceNotPulled("nope".into())).status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            kokoro_error(&KokoroFault::Exited("x".into())).status(),
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            kokoro_error(&KokoroFault::Rejected("Voice nope not found".into())).status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
 
     #[test]
     fn unit__prune_expired__reclaims_lapsed_entries_keeps_fresh() {
@@ -1702,7 +2227,7 @@ mod tests {
             "stream": false, "voice": "female", "lang": "en",
             "speaker_ref_b64": "QUJD", "speed": 1.5,
         });
-        let body = engine_tts_child_body(&req, "spoken text");
+        let body = engine_tts_child_body(&req, "spoken text", serde_json::json!({}));
         assert_eq!(body["input"], "spoken text");
         assert_eq!(body["voice"], "female");
         assert_eq!(body["lang"], "en");
@@ -1710,6 +2235,28 @@ mod tests {
         assert!(body.get("model").is_none(), "model is a gateway concept");
         assert!(body.get("speed").is_none(), "piper knobs never ride");
         assert!(body.get("response_format").is_none());
+    }
+
+    #[test]
+    fn unit__engine_tts_child_body__engine_knobs_ride_the_verbatim_pass_through() {
+        let req = serde_json::json!({
+            "model": "qwen3-tts", "input": "ignored",
+            "voice": "female", "speaker_ref_b64": "QUJD",
+        });
+        let knobs = parse_engine_tts_knobs(&serde_json::json!({
+            "speaker_ref_text": "the reference words",
+            "n_predict": 1024,
+            "raw_prompt": true,
+        }))
+        .expect("valid knobs");
+        let body = engine_tts_child_body(&req, "spoken text", knobs);
+        assert_eq!(body["input"], "spoken text");
+        assert_eq!(body["voice"], "female");
+        assert_eq!(body["speaker_ref_b64"], "QUJD");
+        assert_eq!(body["speaker_ref_text"], "the reference words");
+        assert_eq!(body["n_predict"], 1024);
+        assert_eq!(body["raw_prompt"], true);
+        assert!(body.get("model").is_none(), "model is a gateway concept");
     }
 
     #[test]
@@ -1740,11 +2287,15 @@ mod tests {
             "noise_scale",
             "noise_w",
             "sentence_silence",
-            "instructions",
         ] {
             let req = serde_json::json!({ k: 1 });
             assert!(engine_tts_has_piper_opts(&req), "{k} flagged");
         }
+        // instructions is NOT a piper knob: it has its own engine-side
+        // teaching (TTS_ENGINE_INSTRUCTIONS_TEACH).
+        assert!(!engine_tts_has_piper_opts(
+            &serde_json::json!({"instructions": "whisper"})
+        ));
         assert!(!engine_tts_has_piper_opts(
             &serde_json::json!({"voice": "female"})
         ));
@@ -1752,6 +2303,65 @@ mod tests {
         assert!(!engine_tts_has_piper_opts(
             &serde_json::json!({"speed": null})
         ));
+    }
+
+    #[test]
+    fn unit__parse_engine_tts_knobs__validated_before_any_spawn() {
+        // Happy path: all three knobs ride.
+        let knobs = parse_engine_tts_knobs(&serde_json::json!({
+            "speaker_ref_text": "the reference words",
+            "n_predict": 1024,
+            "raw_prompt": true,
+        }))
+        .expect("valid knobs");
+        assert_eq!(knobs["speaker_ref_text"], "the reference words");
+        assert_eq!(knobs["n_predict"], 1024);
+        assert_eq!(knobs["raw_prompt"], true);
+
+        // Absent AND null both mean unset.
+        assert_eq!(
+            parse_engine_tts_knobs(&serde_json::json!({})).expect("empty"),
+            serde_json::json!({})
+        );
+        assert_eq!(
+            parse_engine_tts_knobs(&serde_json::json!({
+                "speaker_ref_text": null, "n_predict": null, "raw_prompt": null,
+            }))
+            .expect("nulls unset"),
+            serde_json::json!({})
+        );
+
+        // speaker_ref_text shape and bounds.
+        let err = parse_engine_tts_knobs(&serde_json::json!({"speaker_ref_text": 7}))
+            .expect_err("non-string refused");
+        assert!(err.contains("speaker_ref_text must be a string"), "{err}");
+        let err = parse_engine_tts_knobs(&serde_json::json!({"speaker_ref_text": ""}))
+            .expect_err("empty refused");
+        assert!(err.contains("non-empty"), "{err}");
+        let err = parse_engine_tts_knobs(&serde_json::json!({
+            "speaker_ref_text": "x".repeat(10_001),
+        }))
+        .expect_err("over the cap refused");
+        assert!(err.contains("max 10000"), "{err}");
+
+        // n_predict range.
+        let err = parse_engine_tts_knobs(&serde_json::json!({"n_predict": "many"}))
+            .expect_err("non-integer refused");
+        assert!(
+            err.contains("n_predict must be a positive integer"),
+            "{err}"
+        );
+        let err =
+            parse_engine_tts_knobs(&serde_json::json!({"n_predict": 0})).expect_err("zero refused");
+        assert!(err.contains("1..=100000"), "{err}");
+        let err = parse_engine_tts_knobs(&serde_json::json!({"n_predict": 100_001}))
+            .expect_err("over the cap refused");
+        assert!(err.contains("1..=100000"), "{err}");
+
+        // raw_prompt shape.
+        let err = parse_engine_tts_knobs(&serde_json::json!({"raw_prompt": "yes"}))
+            .expect_err("non-boolean refused");
+        assert!(err.contains("raw_prompt must be a boolean"), "{err}");
     }
 
     #[test]
@@ -1799,11 +2409,12 @@ mod tests {
         assert_eq!(opts.speaker, Some(2));
         assert_eq!(opts.sentence_silence, Some(0.5));
 
-        // OpenAI's instructions field teaches honestly: piper voices are
-        // fixed, style is not steerable.
-        let err =
-            parse_native_options(&serde_json::json!({"instructions": "whisper"})).unwrap_err();
-        assert!(err.contains("piper"), "teaching names the engine: {err}");
+        // OpenAI's instructions field is lane-routed, not a native-knob
+        // error: it parses to defaults here and each lane decides (the
+        // remote branch forwards it verbatim; local lanes refuse).
+        let opts = parse_native_options(&serde_json::json!({"instructions": "whisper"}))
+            .expect("instructions is not a native-knob error");
+        assert_eq!(opts, blazar_runtime::piper::SpeakOptions::default());
 
         assert!(
             parse_native_options(&serde_json::json!({"speaker": 1.5})).is_err(),

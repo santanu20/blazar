@@ -893,6 +893,7 @@ async fn e2e__ollama_evict_unresolvable_name_finds_the_whisper_lane() {
         child,
         port: 1,
         loaded: "base".into(),
+        vad_model: false,
         last_used: tokio::time::Instant::now(),
     });
     // While the lane is live but the name does NOT match: the 404 must
@@ -2275,6 +2276,195 @@ async fn e2e__local_tts_charges_key_admission() {
     ts.state.sup.shutdown_all().await.unwrap();
 }
 
+/// D1: engine-TTS happy path. A speech-capable llama.cpp row (audio-codec
+/// sidecar attached, `audio` advertised) relays POST /v1/audio/speech to
+/// the child's /tts route and streams back the validated WAV: RIFF/WAVE
+/// magic intact, audio/wav content type, and the child's diag log proving
+/// the utterance reached the engine. The relay also proves the
+/// sidecar-attached @vision spawn: the stub accepts the -mm argv the
+/// supervisor attaches for codec rows.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__engine_tts__stub_speech_synthesis_relayed_as_wav() {
+    use blazar_core::ApiKey;
+    let cfg = Config {
+        keys: vec![ApiKey {
+            name: "ci".into(),
+            key: "plm_tts".into(),
+            ..ApiKey::default()
+        }],
+        ..Config::default()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let diag = tmp.path().join("engine_tts_diag.txt");
+    let ts = start_with(
+        cfg,
+        vec![("STUB_DIAG_FILE".into(), diag.display().to_string())],
+    )
+    .await;
+    // Attach an audio-codec sidecar to m1 and advertise audio output -
+    // both preconditions the lane checks before spawning.
+    let sidecar = ts.dirs.models_dir().join("m1-mmproj.gguf");
+    std::fs::write(&sidecar, b"GGUF\x03\x00\x00\x00\x00\x00\x00\x00").unwrap();
+    let store = Store::open(&ts.dirs).unwrap();
+    let mut row = store.get_model("m1").unwrap().expect("m1 row planted");
+    row.mmproj_path = Some(sidecar.display().to_string());
+    store.upsert_model(&row).unwrap();
+    store
+        .set_model_modalities("m1", &["audio".into(), "text".into()])
+        .unwrap();
+    drop(store);
+    let c = client();
+    let speech = serde_json::json!({
+        "model": "m1",
+        "input": "hello from the engine lane",
+        "response_format": "wav",
+    });
+    let reply = c
+        .post(format!("{}/v1/audio/speech", ts.base))
+        .bearer_auth("plm_tts")
+        .json(&speech)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 200, "engine lane relays synthesis");
+    assert_eq!(
+        reply
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+        "audio/wav"
+    );
+    let wav = reply.bytes().await.unwrap();
+    assert!(wav.len() >= 44, "canonical 44-byte header present");
+    assert_eq!(&wav[0..4], b"RIFF", "RIFF magic survives the relay");
+    assert_eq!(&wav[8..12], b"WAVE", "WAVE magic survives the relay");
+    let diag_text = std::fs::read_to_string(&diag).unwrap_or_default();
+    assert!(
+        diag_text.contains("tts hello from the engine lane"),
+        "child saw the utterance: {diag_text}"
+    );
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// D1: engine-TTS teaching gates. Every unsupported request shape is
+/// refused with a teaching error naming the reason - stream, piper
+/// knobs, `instructions`, a row without audio in its cached
+/// modalities, and a speech row missing its codec sidecar.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__engine_tts__teaches_stream_instructions_piper_opts_and_missing_sidecar() {
+    use blazar_core::ApiKey;
+    let cfg = Config {
+        keys: vec![ApiKey {
+            name: "ci".into(),
+            key: "plm_tts".into(),
+            ..ApiKey::default()
+        }],
+        ..Config::default()
+    };
+    let ts = start(cfg).await;
+    let c = client();
+    let post = |body: serde_json::Value| {
+        let c = c.clone();
+        let base = ts.base.clone();
+        async move {
+            c.post(format!("{base}/v1/audio/speech"))
+                .bearer_auth("plm_tts")
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    // Sidecar first: audio advertised, no codec attached.
+    let store = Store::open(&ts.dirs).unwrap();
+    store.set_model_modalities("m1", &["audio".into()]).unwrap();
+    drop(store);
+    let no_sidecar = post(serde_json::json!({
+        "model": "m1", "input": "teach me", "response_format": "wav",
+    }))
+    .await;
+    assert_eq!(no_sidecar.status(), 400);
+    let body: serde_json::Value = no_sidecar.json().await.unwrap();
+    let msg = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("audio-codec sidecar"),
+        "sidecar teaching: {msg}"
+    );
+
+    // Attach the sidecar, then refuse each unsupported request shape.
+    let sidecar = ts.dirs.models_dir().join("m1-mmproj.gguf");
+    std::fs::write(&sidecar, b"GGUF\x03\x00\x00\x00\x00\x00\x00\x00").unwrap();
+    let store = Store::open(&ts.dirs).unwrap();
+    let mut row = store.get_model("m1").unwrap().expect("m1 row planted");
+    row.mmproj_path = Some(sidecar.display().to_string());
+    store.upsert_model(&row).unwrap();
+    drop(store);
+
+    let streamed = post(serde_json::json!({
+        "model": "m1", "input": "teach me", "stream": true,
+    }))
+    .await;
+    assert_eq!(streamed.status(), 400);
+    let body: serde_json::Value = streamed.json().await.unwrap();
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("stream"),
+        "stream teaching: {body}"
+    );
+
+    let piper_opts = post(serde_json::json!({
+        "model": "m1", "input": "teach me", "speed": 1.2,
+    }))
+    .await;
+    assert_eq!(piper_opts.status(), 400);
+    let body: serde_json::Value = piper_opts.json().await.unwrap();
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("speed"),
+        "piper-opts teaching: {body}"
+    );
+
+    let instructed = post(serde_json::json!({
+        "model": "m1", "input": "teach me", "instructions": "be calm",
+    }))
+    .await;
+    assert_eq!(instructed.status(), 400);
+    let body: serde_json::Value = instructed.json().await.unwrap();
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("instructions"),
+        "instructions teaching: {body}"
+    );
+
+    // Cached modalities without audio: refuse before any spawn.
+    let store = Store::open(&ts.dirs).unwrap();
+    store.set_model_modalities("m1", &["text".into()]).unwrap();
+    drop(store);
+    let text_only = post(serde_json::json!({
+        "model": "m1", "input": "teach me", "response_format": "wav",
+    }))
+    .await;
+    assert_eq!(text_only.status(), 400);
+    let body: serde_json::Value = text_only.json().await.unwrap();
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("does not advertise audio output"),
+        "modality teaching: {body}"
+    );
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
 #[tokio::test]
 #[allow(non_snake_case)]
 async fn e2e__local_whisper_charges_key_admission() {
@@ -3548,6 +3738,1230 @@ async fn e2e__audio_transcriptions_no_backend_teaching_501() {
     ts.state.sup.shutdown_all().await.unwrap();
 }
 
+const DYING_WHISPER_BOUNDARY: &str = "blazar-p02-boundary";
+
+/// A multipart transcription body: the `file` part plus one field per
+/// `(name, value)` pair.
+fn transcription_multipart(fields: &[(&str, &str)]) -> String {
+    String::from_utf8(transcription_multipart_of(
+        b"RIFF-binary-bytes-here",
+        fields,
+    ))
+    .expect("ASCII multipart")
+}
+
+/// [`transcription_multipart`] with the `file` part carrying `file`.
+/// The field values are ASCII in every test, so the body stays valid
+/// multipart either way.
+fn transcription_multipart_of(file: &[u8], fields: &[(&str, &str)]) -> Vec<u8> {
+    let mut mp = format!(
+        "--{DYING_WHISPER_BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+    )
+    .into_bytes();
+    mp.extend_from_slice(file);
+    mp.extend_from_slice(b"\r\n");
+    for (name, value) in fields {
+        mp.extend_from_slice(
+            format!(
+                "--{DYING_WHISPER_BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    mp.extend_from_slice(format!("--{DYING_WHISPER_BOUNDARY}--\r\n").as_bytes());
+    mp
+}
+
+/// A PCM16LE mono 16 kHz WAVE container whose `data` chunk declares
+/// 1 GiB over the 64 bytes it carries.
+fn overrunning_wav() -> Vec<u8> {
+    let mut wav = b"RIFF\xff\xff\xff\xffWAVEfmt ".to_vec();
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&[1, 0, 1, 0, 0x80, 0x3e, 0, 0, 0, 0x7d, 0, 0, 2, 0, 16, 0]);
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(1u32 << 30).to_le_bytes());
+    wav.extend_from_slice(&[0u8; 64]);
+    wav
+}
+
+/// A readable 44-byte WAVE header with no audio: the upload guard lets
+/// it through, so whatever answers is the lane's own verdict.
+fn header_only_wav() -> Vec<u8> {
+    let mut wav = b"RIFF\x24\x00\x00\x00WAVEfmt ".to_vec();
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&[1, 0, 1, 0, 0x80, 0x3e, 0, 0, 0, 0x7d, 0, 0, 2, 0, 16, 0]);
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&0u32.to_le_bytes());
+    wav
+}
+
+/// A whisper lane whose server dies on first boot: an executable
+/// stand-in under the legacy tag tree (answers `--help` with a flag
+/// surface wide enough that config gating runs, then exits 3) plus a
+/// `base` model file, so the transcription route takes the real local
+/// lane up to the spawn.
+#[cfg(unix)]
+fn plant_dying_whisper(ts: &TestServer) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tag = ts
+        .dirs
+        .data_dir
+        .join("whisper")
+        .join("bin")
+        .join("e2e-dying");
+    std::fs::create_dir_all(&tag).expect("tag dir");
+    let bin = tag.join("whisper-server");
+    std::fs::write(
+        &bin,
+        "#!/bin/sh\ncase \"${1:-}\" in --help) echo ' --model --port --host --threads --language --translate --vad --vad-model --dtw --convert --max-len'; exit 0;; esac\nexit 3\n",
+    )
+    .expect("stub server");
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let models = ts.dirs.data_dir.join("whisper").join("models");
+    std::fs::create_dir_all(&models).expect("models dir");
+    std::fs::write(models.join("ggml-base.bin"), b"ggml").expect("model file");
+}
+
+/// Fault injection through the real route: a whisper-server that dies
+/// at boot comes back as a typed `ENGINE_CRASHED` carrying the engine's
+/// own account and a recovery hint - not an opaque 502 string.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__audio_transcriptions__dying_whisper_child_is_a_typed_engine_crash() {
+    let ts = start(Config::default()).await;
+    plant_dying_whisper(&ts);
+    let resp = client()
+        .post(format!("{}/v1/audio/transcriptions", ts.base))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={DYING_WHISPER_BOUNDARY}"),
+        )
+        .body(transcription_multipart(&[("model", "base")]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    let r: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(r["error"]["blazar_code"], "ENGINE_CRASHED", "{r}");
+    assert_eq!(r["error"]["code"], 502);
+    let msg = r["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.starts_with("whisper-server: ") && msg.contains("exited before serving"),
+        "the engine's own account rides along: {msg}"
+    );
+    let details = r["error"]["details"].as_str().unwrap_or_default();
+    assert!(
+        details.contains("blazar whisper --install"),
+        "the hint names the fix: {details}"
+    );
+    // The dead child is reaped: nothing is left serving or loading.
+    assert!(ts.state.whisper.status().await.is_none());
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// 2 s of silent 16 kHz mono PCM16 inside a well-formed RIFF/WAVE
+/// container: long enough to trip the collapsed-segment duration gate.
+fn two_second_wav() -> Vec<u8> {
+    let audio = vec![0u8; 64_000];
+    let data_len = u32::try_from(audio.len()).expect("test fixture fits a u32");
+    let mut wav = Vec::with_capacity(44 + audio.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    // PCM, mono, 16 kHz, byte rate 32_000, block align 2, 16-bit.
+    wav.extend_from_slice(&[1, 0, 1, 0, 0x80, 0x3e, 0, 0, 0, 0x7d, 0, 0, 2, 0, 16, 0]);
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(&audio);
+    wav
+}
+
+/// A whisper-server stand-in that really serves HTTP on the port the
+/// runtime hands it: `/inference` answers a `verbose_json` whose segments
+/// all collapsed to about 0.1 s, so the relay must attach the
+/// whisper.cpp #4211 warning header (VAD pre-pass + `max_len`).
+#[cfg(unix)]
+fn plant_http_whisper(ts: &TestServer) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tag = ts
+        .dirs
+        .data_dir
+        .join("whisper")
+        .join("bin")
+        .join("e2e-http");
+    std::fs::create_dir_all(&tag).expect("tag dir");
+    std::fs::write(
+        tag.join("whisper_stub.py"),
+        r#"
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+def main():
+    port = 0
+    args = sys.argv[1:]
+    for i, arg in enumerate(args):
+        if arg == "--port" and i + 1 < len(args):
+            port = int(args[i + 1])
+    body = (
+        b'{"task":"transcribe","language":"english","duration":2.0,'
+        b'"text":"stub","segments":['
+        b'{"id":0,"start":0.0,"end":0.1,"text":"The"},'
+        b'{"id":1,"start":0.1,"end":0.2,"text":"quick"},'
+        b'{"id":2,"start":0.2,"end":0.3,"text":"fox"}]}'
+    )
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+
+main()
+"#,
+    )
+    .expect("stub script");
+    let bin = tag.join("whisper-server");
+    std::fs::write(
+        &bin,
+        "#!/bin/sh\ncase \"${1:-}\" in --help) echo ' --model --port --host --threads --language --translate --vad --vad-model --dtw --convert --max-len'; exit 0;; esac\nexec python3 \"$(dirname \"$0\")/whisper_stub.py\" \"$@\"\n",
+    )
+    .expect("stub server");
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let models = ts.dirs.data_dir.join("whisper").join("models");
+    std::fs::create_dir_all(&models).expect("models dir");
+    std::fs::write(models.join("ggml-base.bin"), b"ggml").expect("model file");
+    // vad_simple needs a VAD model on the child (the lane teaches 400
+    // without one) - any ggml-magic file satisfies the managed lookup.
+    std::fs::write(models.join("ggml-silero-v5.1.2.bin"), b"ggml-vad-stub").expect("vad model");
+}
+
+/// The full whisper chain through a real HTTP child: a reply whose
+/// segments collapsed to ~0.1 s under `vad_simple` + `max_len` rides
+/// back with the `x-blazar-warnings` header naming whisper.cpp #4211.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__audio_transcriptions__collapsed_segments_under_vad_and_max_len_warn() {
+    let ts = start(Config::default()).await;
+    plant_http_whisper(&ts);
+    let body = transcription_multipart_of(
+        &two_second_wav(),
+        &[
+            ("model", "base"),
+            ("response_format", "verbose_json"),
+            ("vad_simple", "true"),
+            ("max_len", "10"),
+        ],
+    );
+    let resp = client()
+        .post(format!("{}/v1/audio/transcriptions", ts.base))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={DYING_WHISPER_BOUNDARY}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let warn = resp
+        .headers()
+        .get("x-blazar-warnings")
+        .map(|v| v.to_str().unwrap_or_default().to_string())
+        .unwrap_or_default();
+    assert!(
+        warn.contains("4211") && warn.contains("max_len"),
+        "the known-defect warning rides the 200: {warn}"
+    );
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["segments"].as_array().map(Vec::len), Some(3), "{v}");
+    // The stub child really booted (the reply came from its HTTP port).
+    assert!(ts.state.whisper.status().await.is_some());
+    ts.state.whisper.shutdown().await;
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// A WAVE upload whose chunk headers lie about their size never reaches
+/// an engine: with the planted dying child a forwarded request comes
+/// back as an engine crash, so the 422 proves the guard answered first.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__audio_transcriptions__overrunning_wav_upload_is_refused_before_any_child_boots() {
+    let ts = start(Config::default()).await;
+    plant_dying_whisper(&ts);
+    let resp = client()
+        .post(format!("{}/v1/audio/transcriptions", ts.base))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={DYING_WHISPER_BOUNDARY}"),
+        )
+        .body(transcription_multipart_of(
+            &overrunning_wav(),
+            &[("model", "base")],
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 422);
+    let r: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(r["error"]["blazar_code"], "UNPROCESSABLE", "{r}");
+    let msg = r["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("chunk data overruns the container"),
+        "the parser's own verdict rides along: {msg}"
+    );
+    assert!(
+        r["error"]["details"]
+            .as_str()
+            .is_some_and(|d| d.contains("WAV")),
+        "the hint names the fix: {r}"
+    );
+    assert!(ts.state.whisper.status().await.is_none());
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// `vad_simple` with no VAD model anywhere (no managed pull, no knob):
+/// the engine would decode without the pre-pass and answer 200, so the
+/// gateway refuses first - and boots no child for it.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__audio_transcriptions__vad_simple_without_a_vad_model_teaches_before_any_child_boots()
+{
+    let ts = start(Config::default()).await;
+    plant_dying_whisper(&ts);
+    assert!(
+        blazar_runtime::whisper::vad_model_file(&ts.dirs).is_none(),
+        "the test dirs hold no managed VAD model"
+    );
+    let resp = client()
+        .post(format!("{}/v1/audio/transcriptions", ts.base))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={DYING_WHISPER_BOUNDARY}"),
+        )
+        .body(transcription_multipart_of(
+            &header_only_wav(),
+            &[("model", "base"), ("vad_simple", "true")],
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let r: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(r["error"]["blazar_code"], "BAD_REQUEST", "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("VAD model")),
+        "{r}"
+    );
+    assert!(
+        r["error"]["details"]
+            .as_str()
+            .is_some_and(|d| d.contains("blazar whisper --pull-vad")),
+        "the hint names the install command: {r}"
+    );
+    assert!(
+        ts.state.whisper.status().await.is_none(),
+        "refused before any child boots"
+    );
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// A parakeet-class name with no speech engine and no model teaches
+/// the exact two commands that stand the lane up - and never touches
+/// the whisper lane.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__audio_transcriptions__speech_lane_teaches_install_and_pull_without_a_child() {
+    let ts = start(Config::default()).await;
+    // No speech engine row, no pulled model: the parakeet name teaches
+    // the exact way out, and nothing boots (not even whisper).
+    let resp = client()
+        .post(format!("{}/v1/audio/transcriptions", ts.base))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={DYING_WHISPER_BOUNDARY}"),
+        )
+        .body(transcription_multipart_of(
+            &header_only_wav(),
+            &[("model", "parakeet-tdt-0.6b-v3-q4_k")],
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 501);
+    let r: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("speech engine not installed")
+                && m.contains("blazar speech --install")),
+        "the teaching names the install command: {r}"
+    );
+    assert!(
+        ts.state.whisper.status().await.is_none(),
+        "the whisper lane never sees a parakeet request"
+    );
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// Plant a speech.cpp engine row whose `speech` binary dies at boot -
+/// the same shape `plant_dying_whisper` uses for the whisper lane.
+fn plant_dying_speech(ts: &TestServer) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = ts.dirs.data_dir.join("engines").join("e2e-speech");
+    std::fs::create_dir_all(&dir).expect("engine dir");
+    let bin = dir.join("speech");
+    std::fs::write(&bin, "#!/bin/sh\nexit 3\n").expect("stub speech");
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    ts.state
+        .with_store(|s| {
+            s.upsert_engine(&blazar_core::EngineRow {
+                tag: "e2e-speech".into(),
+                asset: "stub".into(),
+                sha256: "stub".into(),
+                installed_at: 2,
+                active: true,
+                manifest: "{}".into(),
+                kind: blazar_core::engine_kind::EngineKind::SpeechCpp,
+            })
+            .unwrap();
+        })
+        .expect("store open");
+}
+
+/// Pull-side half of the pair: a stub model file the resolver finds.
+fn plant_speech_model(ts: &TestServer) {
+    let models = ts.dirs.data_dir.join("speech").join("models");
+    std::fs::create_dir_all(&models).expect("speech models dir");
+    std::fs::write(models.join("parakeet-tdt-0.6B-v3-Q4_K.gguf"), b"gguf-stub")
+        .expect("speech model file");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__audio_transcriptions__dying_speech_child_is_a_typed_engine_crash() {
+    let ts = start(Config::default()).await;
+    // Engine present, model missing: the pull teaching fires first.
+    plant_dying_speech(&ts);
+    let resp = client()
+        .post(format!("{}/v1/audio/transcriptions", ts.base))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={DYING_WHISPER_BOUNDARY}"),
+        )
+        .body(transcription_multipart_of(
+            &header_only_wav(),
+            &[("model", "parakeet-tdt-0.6b-v3-q4_k")],
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 501);
+    let r: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        r["error"]["message"].as_str().is_some_and(
+            |m| m.contains("no speech model pulled") && m.contains("blazar speech --pull")
+        ),
+        "engine-without-model names the pull command: {r}"
+    );
+    // Full pair: the child spawns and dies - a typed crash, not a
+    // generic 502 string.
+    plant_speech_model(&ts);
+    let resp = client()
+        .post(format!("{}/v1/audio/transcriptions", ts.base))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={DYING_WHISPER_BOUNDARY}"),
+        )
+        .body(transcription_multipart_of(
+            &header_only_wav(),
+            &[("model", "parakeet-tdt-0.6b-v3-q4_k")],
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    let r: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(r["error"]["blazar_code"], "ENGINE_CRASHED", "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("speech serve")),
+        "{r}"
+    );
+    assert!(
+        r["error"]["details"]
+            .as_str()
+            .is_some_and(|d| d.contains("speech serve")),
+        "the hint names the by-hand rerun: {r}"
+    );
+    ts.state.speech.shutdown().await;
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// `diarization_mode: speaker` asks for a model no local runtime can
+/// honestly serve today - the refusal happens in request-shape
+/// validation, before any engine boots, and names the licenses.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__audio_transcriptions__diarization_mode_speaker_is_refused_before_any_child_boots() {
+    let ts = start(Config::default()).await;
+    plant_dying_whisper(&ts);
+    let resp = client()
+        .post(format!("{}/v1/audio/transcriptions", ts.base))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={DYING_WHISPER_BOUNDARY}"),
+        )
+        .body(transcription_multipart_of(
+            &header_only_wav(),
+            &[("model", "base"), ("diarization_mode", "speaker")],
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let r: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(r["error"]["blazar_code"], "BAD_REQUEST", "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("not offered") && m.contains("CC-BY-NC-4.0")),
+        "the refusal names the license reason: {r}"
+    );
+    assert!(
+        ts.state.whisper.status().await.is_none(),
+        "refused before any child boots"
+    );
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// The DGL script surface teaches while no diffusion child is live
+/// (it never boots one), a malformed job id is refused before any
+/// child resolution, and a script save without a body contract is a
+/// 400 naming the required shape.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__images_dgl__teaches_without_a_child_and_validates_ids() {
+    let ts = start(Config::default()).await;
+    let c = client();
+    // No child: every read teaches the boot path.
+    let r = c
+        .get(format!("{}/v1/images/dgl/scripts", ts.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no live diffusion child")
+    );
+    // Bad job id is refused before child resolution.
+    let r = c
+        .get(format!("{}/v1/images/dgl/jobs/a%2Fb", ts.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["error"]["message"], "invalid job id");
+    // Script save without the name+source contract is a 400 naming it.
+    let r = c
+        .post(format!("{}/v1/images/dgl/scripts", ts.base))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("dgl script save needs")
+    );
+    // Job queue without a source string is a 400 naming it.
+    let r = c
+        .post(format!("{}/v1/images/dgl/jobs", ts.base))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("dgl job needs")
+    );
+    // Nothing booted for any of these.
+    assert!(ts.state.sup.live_http_endpoints().is_empty());
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// Plant a live `SdCpp` lane: an `sd-server` wrapper that execs a
+/// `python` HTTP stub speaking the child half of the DGL contract (scripts, a
+/// named script, job queue with a child-relative `poll_url`, job status
+/// and cancel) plus the `/v1/models` ready signal the health check
+/// polls. Every request lands in the `SD_STUB_DIAG` file so the relay
+/// proof can see what the child actually received.
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)] // the embedded python stub is the fixture
+fn plant_sd_stub(ts: &TestServer) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = ts.dirs.data_dir.join("engines").join("e2e-sd");
+    std::fs::create_dir_all(&dir).expect("engine dir");
+    let stub = r#"
+import json, os, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HOST, PORT = "127.0.0.1", 0
+for i, arg in enumerate(sys.argv):
+    if arg == "--listen-ip" and i + 1 < len(sys.argv):
+        HOST = sys.argv[i + 1]
+    if arg == "--listen-port" and i + 1 < len(sys.argv):
+        PORT = int(sys.argv[i + 1])
+DIAG = os.environ.get("SD_STUB_DIAG")
+
+def log(line):
+    if DIAG:
+        with open(DIAG, "a") as f:
+            f.write(line + "\n")
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        log("GET " + self.path)
+        if self.path == "/v1/models":
+            self._send(200, {"object": "list", "data": [{"id": "sd1"}]})
+        elif self.path == "/sdcpp/v1/dgl/scripts":
+            self._send(200, {"scripts": ["outline-fix"]})
+        elif self.path.startswith("/sdcpp/v1/dgl/script?name=outline-fix"):
+            self._send(200, {"name": "outline-fix", "source": "merge 1.0"})
+        elif self.path.startswith("/sdcpp/v1/dgl/script"):
+            self._send(404, {"error": "script not found"})
+        elif self.path == "/sdcpp/v1/jobs/dglj-7":
+            self._send(200, {"job_id": "dglj-7", "status": "completed", "result": "merged"})
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        payload = self.rfile.read(n).decode() if n else "{}"
+        try:
+            obj = json.loads(payload)
+        except ValueError:
+            obj = {}
+        log("POST " + self.path + " " + payload)
+        if self.path == "/v1/images/generations":
+            self._send(200, {"created": 0, "data": [{"url": "https://example.invalid/stub.png"}]})
+        elif self.path == "/sdcpp/v1/dgl/script":
+            self._send(201, {"name": obj.get("name", ""), "saved": True})
+        elif self.path == "/sdcpp/v1/dgl/jobs":
+            self._send(202, {"job_id": "dglj-7", "poll_url": "/sdcpp/v1/jobs/dglj-7"})
+        elif self.path == "/sdcpp/v1/jobs/dglj-7/cancel":
+            self._send(200, {"job_id": "dglj-7", "cancelled": True})
+        else:
+            self._send(404, {"error": "not found"})
+
+    def log_message(self, *args):
+        pass
+
+ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+"#;
+    std::fs::write(dir.join("stub_sd.py"), stub).expect("write stub_sd.py");
+    let bin = dir.join("sd-server");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\nexec python3 \"{}\" \"$@\"\n",
+            dir.join("stub_sd.py").display()
+        ),
+    )
+    .expect("stub sd-server");
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    // The manifest is the supervisor's spawn contract: a data-dir
+    // relative server path (anchored on load) and the flag set the
+    // component argv is gated against.
+    let mut manifest = blazar_runtime::Manifest {
+        tag: "e2e-sd".into(),
+        ..Default::default()
+    };
+    manifest.server_path = "engines/e2e-sd/sd-server".into();
+    for flag in [
+        "--model",
+        "--diffusion-model",
+        "--listen-ip",
+        "--listen-port",
+        "--threads",
+        "--offload-to-cpu",
+    ] {
+        manifest.flags.insert(flag.into());
+    }
+    ts.state
+        .with_store(|s| {
+            s.upsert_engine(&blazar_core::EngineRow {
+                tag: "e2e-sd".into(),
+                asset: "stub".into(),
+                sha256: "stub".into(),
+                installed_at: 2,
+                active: true,
+                manifest: serde_json::to_string(&manifest).unwrap(),
+                kind: blazar_core::engine_kind::EngineKind::SdCpp,
+            })
+            .unwrap();
+        })
+        .expect("store open");
+}
+
+/// The SdCpp-side half of the pair: an SDXL-shaped row whose component
+/// file exists, so `images_gate` lets a generation boot the child.
+#[cfg(unix)]
+fn plant_sd_model(ts: &TestServer) {
+    let dit = ts.dirs.models_dir().join("sd_xl_base_1.0.safetensors");
+    std::fs::write(&dit, b"sd-stub-dit").expect("stub diffusion file");
+    let path = dit.display().to_string();
+    ts.state
+        .with_store(|s| {
+            s.upsert_model(&blazar_core::ModelRow {
+                name: "sd1".into(),
+                repo: "stabilityai/stable-diffusion-xl-base-1.0".into(),
+                quant: "Q4_K_M".into(),
+                path: path.clone(),
+                bytes: 500_000_000,
+                sha256: None,
+                mmproj_path: None,
+                components: vec![blazar_core::store::ComponentFile::new("--model", &path)],
+                shards: 1,
+                arch: None,
+                params: Some(3.5),
+                ctx_train: None,
+                pulled_at: 3,
+                last_used_at: 3,
+                license: None,
+            })
+            .unwrap();
+        })
+        .expect("store open");
+}
+
+/// A live `SdCpp` child behind the DGL relay: scripts list, a named
+/// script (200 and a verbatim 404), a script save (201), a job queue
+/// whose 202 gets the child-relative `poll_url` rewritten to the gateway
+/// address, job status and cancel - each status and body preserved
+/// from the child, with the diag file proving the child really served
+/// them.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(non_snake_case)]
+#[allow(clippy::too_many_lines)] // one relay matrix; the ladder is the contract
+async fn e2e__images_dgl__stub_child_relays_scripts_jobs_and_rewrites_poll_url() {
+    let diag_path =
+        std::env::temp_dir().join(format!("blazar-e2e-sd-diag-{}.log", std::process::id()));
+    let _ = std::fs::remove_file(&diag_path);
+    let mut engine_env = std::collections::BTreeMap::new();
+    engine_env.insert("SD_STUB_DIAG".to_string(), diag_path.display().to_string());
+    let ts = start(Config {
+        engine_env,
+        ..Default::default()
+    })
+    .await;
+    plant_sd_stub(&ts);
+    plant_sd_model(&ts);
+    let c = client();
+
+    // Boot the child through the real generation lane (ensure ->
+    // spawn -> health poll), proving the spawn contract end to end.
+    let r = c
+        .post(format!("{}/v1/images/generations", ts.base))
+        .json(&serde_json::json!({
+            "model": "sd1",
+            "prompt": "a cat",
+            "n": 1,
+            "size": "64x64",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "generation boots the child");
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(
+        body["data"][0]["url"], "https://example.invalid/stub.png",
+        "child reply relayed: {body}"
+    );
+
+    // Scripts list relays the child's array.
+    let r = c
+        .get(format!("{}/v1/images/dgl/scripts", ts.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["scripts"][0], "outline-fix", "{body}");
+
+    // A known script name serves its source; an unknown one keeps the
+    // child's 404 verbatim (the meaningful missing-script signal).
+    let r = c
+        .get(format!("{}/v1/images/dgl/script?name=outline-fix", ts.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["source"], "merge 1.0", "{body}");
+    let r = c
+        .get(format!("{}/v1/images/dgl/script?name=missing", ts.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["error"], "script not found", "{body}");
+
+    // Script save round-trips through the child (201 preserved).
+    let r = c
+        .post(format!("{}/v1/images/dgl/scripts", ts.base))
+        .json(&serde_json::json!({"name": "new-fix", "source": "merge 1.0"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["name"], "new-fix", "{body}");
+    assert_eq!(body["saved"], true, "{body}");
+
+    // Job queue: 202 preserved and the child-relative poll_url (the
+    // shared /sdcpp/v1/jobs dialect) is rewritten to the gateway's
+    // job routes, with a cancel_url added alongside.
+    let r = c
+        .post(format!("{}/v1/images/dgl/jobs", ts.base))
+        .json(&serde_json::json!({"source": "merge 1.0"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 202);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["job_id"], "dglj-7", "{body}");
+    assert_eq!(
+        body["poll_url"], "/v1/images/dgl/jobs/dglj-7",
+        "poll_url points at the gateway job route: {body}"
+    );
+    assert_eq!(
+        body["cancel_url"], "/v1/images/dgl/jobs/dglj-7/cancel",
+        "{body}"
+    );
+
+    // Job status and cancel relay the child's answers.
+    let r = c
+        .get(format!("{}/v1/images/dgl/jobs/dglj-7", ts.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["status"], "completed", "{body}");
+    let r = c
+        .post(format!("{}/v1/images/dgl/jobs/dglj-7/cancel", ts.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["cancelled"], true, "{body}");
+
+    // The child saw the boot request and every relayed DGL call
+    // (queue on the dgl route, cancel on the shared jobs route).
+    let diag = std::fs::read_to_string(&diag_path).expect("diag file");
+    assert!(diag.contains("POST /v1/images/generations"), "{diag}");
+    assert!(diag.contains("GET /sdcpp/v1/dgl/scripts"), "{diag}");
+    assert!(diag.contains("POST /sdcpp/v1/dgl/jobs "), "{diag}");
+    assert!(diag.contains("POST /sdcpp/v1/jobs/dglj-7/cancel"), "{diag}");
+    let _ = std::fs::remove_file(&diag_path);
+
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// A minimal AVI render (one MJPG frame, no audio) planted as a
+/// completed ledger row: `?format=` picks the delivery lane - source
+/// stays byte-identical, mp4 remuxes in-gateway, unknown values teach.
+#[tokio::test]
+#[allow(non_snake_case)]
+#[allow(clippy::too_many_lines)] // one delivery matrix; the b64 + AVI builders are the fixture
+async fn e2e__video_content__format_picks_the_delivery_lane() {
+    fn b64_of(data: &[u8]) -> String {
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let at = |n: u32, shift: u32| A[usize::try_from(n >> shift).unwrap_or(0) & 63] as char;
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let n = (u32::from(chunk[0]) << 16)
+                | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*chunk.get(2).unwrap_or(&0));
+            out.push(at(n, 18));
+            out.push(at(n, 12));
+            out.push(if chunk.len() > 1 { at(n, 6) } else { '=' });
+            out.push(if chunk.len() > 2 { at(n, 0) } else { '=' });
+        }
+        out
+    }
+    #[allow(clippy::cast_possible_truncation)] // fixture sizes are pinned small
+    fn e2e_tiny_avi() -> Vec<u8> {
+        let mut strl: Vec<u8> = Vec::new();
+        strl.extend_from_slice(b"strl");
+        strl.extend_from_slice(b"strh");
+        strl.extend_from_slice(&56_u32.to_le_bytes());
+        strl.extend_from_slice(b"vids");
+        strl.extend_from_slice(b"MJPG");
+        strl.extend_from_slice(&[0; 12]);
+        strl.extend_from_slice(&1_u32.to_le_bytes());
+        strl.extend_from_slice(&25_u32.to_le_bytes());
+        strl.extend_from_slice(&[0; 28]);
+        strl.extend_from_slice(b"strf");
+        strl.extend_from_slice(&40_u32.to_le_bytes());
+        strl.extend_from_slice(&40_u32.to_le_bytes());
+        strl.extend_from_slice(&2_i32.to_le_bytes());
+        strl.extend_from_slice(&2_i32.to_le_bytes());
+        strl.extend_from_slice(&1_u16.to_le_bytes());
+        strl.extend_from_slice(&24_u16.to_le_bytes());
+        strl.extend_from_slice(b"MJPG");
+        strl.extend_from_slice(&[0; 20]);
+        let mut hdrl: Vec<u8> = b"hdrl".to_vec();
+        hdrl.extend_from_slice(b"avih");
+        hdrl.extend_from_slice(&56_u32.to_le_bytes());
+        hdrl.extend_from_slice(&40_000_u32.to_le_bytes());
+        hdrl.extend_from_slice(&[0; 52]);
+        hdrl.extend_from_slice(b"LIST");
+        hdrl.extend_from_slice(&(strl.len() as u32).to_le_bytes());
+        hdrl.extend_from_slice(&strl);
+        let mut movi: Vec<u8> = b"movi".to_vec();
+        movi.extend_from_slice(b"00dc");
+        movi.extend_from_slice(&120_u32.to_le_bytes());
+        movi.extend_from_slice(&[7_u8; 120]);
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(b"AVI ");
+        out.extend_from_slice(b"LIST");
+        out.extend_from_slice(&(hdrl.len() as u32).to_le_bytes());
+        out.extend_from_slice(&hdrl);
+        out.extend_from_slice(b"LIST");
+        out.extend_from_slice(&(movi.len() as u32).to_le_bytes());
+        out.extend_from_slice(&movi);
+        let total = out.len() - 8;
+        out[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        out
+    }
+
+    let ts = start(Config::default()).await;
+    let c = client();
+    let avi = e2e_tiny_avi();
+    let result_json = format!(
+        r#"{{"status":"completed","result":{{"b64_json":"{}","mime_type":"video/x-msvideo"}}}}"#,
+        b64_of(&avi)
+    );
+    let row = blazar_core::store::JobRow {
+        id: "vid_fmt1".into(),
+        kind: "video".into(),
+        model: Some("wan".into()),
+        state: "completed".into(),
+        request_json: r#"{"engine":"sdcpp","request":{"seconds":1}}"#.into(),
+        result_json: Some(result_json),
+        error: None,
+        artifact_path: None,
+        created_at: 1000,
+        updated_at: 1005,
+        owner: None,
+    };
+    ts.state
+        .with_store(|s| s.insert_job(&row))
+        .expect("store open")
+        .expect("plant completed video row");
+
+    // Source (default and explicit): the engine's container, byte-identical.
+    for query in ["", "?format=source"] {
+        let r = c
+            .get(format!("{}/v1/videos/vid_fmt1/content{query}", ts.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers().get("content-type").unwrap(), "video/x-msvideo");
+        let bytes = r.bytes().await.unwrap();
+        assert_eq!(&bytes[..], &avi[..], "source delivery stays byte-identical");
+    }
+
+    // mp4: the gateway remuxes the AVI to an ftyp-led mp4.
+    let r = c
+        .get(format!("{}/v1/videos/vid_fmt1/content?format=mp4", ts.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers().get("content-type").unwrap(), "video/mp4");
+    let bytes = r.bytes().await.unwrap();
+    assert_eq!(&bytes[4..8], b"ftyp");
+
+    // Unknown format value teaches the three lanes.
+    let r = c
+        .get(format!(
+            "{}/v1/videos/vid_fmt1/content?format=webm",
+            ts.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("source, mp4 or mp4_h264")
+    );
+
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// The predicted tier answers from the store row alone: no child is
+/// booted, the curated family table speaks for the row, and a text row
+/// gets the honest empty answer instead of an error.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__images_capabilities__predicted_tier_serves_before_any_child_boots() {
+    let ts = start(Config::default()).await;
+
+    let store = blazar_core::Store::open(&ts.dirs).unwrap();
+    store
+        .upsert_model(&blazar_core::ModelRow {
+            name: "wan22".into(),
+            repo: "QuantStack/Wan2.2-TI2V-5B-GGUF".into(),
+            quant: "Q4_K_M".into(),
+            path: ts
+                .dirs
+                .models_dir()
+                .join("m1-q4_k_m.gguf")
+                .display()
+                .to_string(),
+            bytes: 500,
+            sha256: None,
+            mmproj_path: None,
+            components: vec![blazar_core::store::ComponentFile::new(
+                "--vae",
+                "wan22-vae.bin",
+            )],
+            shards: 1,
+            arch: Some("wan2".into()),
+            params: Some(5.0),
+            ctx_train: None,
+            pulled_at: 3,
+            last_used_at: 3,
+            license: None,
+        })
+        .unwrap();
+    drop(store);
+    let c = client();
+    // A resolvable diffusion row: predicted features from the family
+    // table, no child booted for the read.
+    let video: serde_json::Value = c
+        .get(format!("{}/v1/images/capabilities?model=wan22", ts.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        video["gateway"]["child"].is_null(),
+        "no child was booted for a capabilities read: {video}"
+    );
+    let features: Vec<serde_json::Value> = video["gateway"]["predicted"]["features"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        features.iter().any(|f| f == "video_generation"),
+        "the curated family table speaks for the row: {video}"
+    );
+    assert!(
+        !video["gateway"]["deviations"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .is_empty(),
+        "the deviations travel with the predicted tier: {video}"
+    );
+    // A resolvable text row: the honest empty answer, not an error.
+    let text: serde_json::Value = c
+        .get(format!("{}/v1/images/capabilities?model=m1", ts.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        text["gateway"]["predicted"]["features"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .is_empty()
+            && text["gateway"]["predicted"]["family"].is_null(),
+        "a chat row answers with the honest empty prediction: {text}"
+    );
+    // No model at all: the teaching 400 keeps its contract.
+    let absent = c
+        .get(format!("{}/v1/images/capabilities", ts.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(absent.status(), 400);
+    let r: serde_json::Value = absent.json().await.unwrap();
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no live diffusion child"),
+        "the absent-model contract is unchanged: {r}"
+    );
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// `/api/fit` reports the media lanes the scheduler can see: child
+/// presence, queued/running media jobs, and the typed fault codes each
+/// lane can render - next to the `media_jobs` block it already served.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__api_fit__media_lanes_report_child_presence_and_fault_codes() {
+    let ts = start(Config::default()).await;
+    let c = client();
+    let fit: serde_json::Value = c
+        .post(format!("{}/api/fit", ts.base))
+        .json(&serde_json::json!({"model": "m1"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let lanes: Vec<serde_json::Value> = fit["media_lanes"].as_array().cloned().unwrap_or_default();
+    assert_eq!(
+        lanes.len(),
+        4,
+        "whisper, speech, images and speechcpp lanes: {fit}"
+    );
+    for lane in &lanes {
+        let name = lane["lane"].as_str().unwrap_or_default();
+        let codes: Vec<serde_json::Value> =
+            lane["fault_codes"].as_array().cloned().unwrap_or_default();
+        assert!(
+            !codes.is_empty(),
+            "{name} lists the codes it renders: {fit}"
+        );
+        assert!(
+            codes.iter().all(serde_json::Value::is_string),
+            "{name} codes are strings: {fit}"
+        );
+    }
+    let whisper = lanes
+        .iter()
+        .find(|lane| lane["lane"] == "whisper")
+        .expect("the whisper lane is listed");
+    assert!(
+        whisper["child"].is_null(),
+        "no whisper child is live: {fit}"
+    );
+    let images = lanes
+        .iter()
+        .find(|lane| lane["lane"] == "images")
+        .expect("the images lane is listed");
+    assert_eq!(images["children"], 0, "no diffusion child is live: {fit}");
+    assert!(
+        fit["media_jobs"].is_object(),
+        "the media_jobs block keeps its shape: {fit}"
+    );
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// The async lane must not drop the class on the way to the job
+/// ledger: a failed job's poll payload names the typed code and the
+/// hint next to the message.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__audio_jobs__failed_whisper_job_carries_the_typed_code() {
+    let ts = start(Config::default()).await;
+    plant_dying_whisper(&ts);
+    let c = client();
+    let resp = c
+        .post(format!("{}/v1/audio/transcriptions", ts.base))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={DYING_WHISPER_BOUNDARY}"),
+        )
+        .body(transcription_multipart(&[
+            ("model", "base"),
+            ("async", "true"),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let submitted: serde_json::Value = resp.json().await.unwrap();
+    let id = submitted["id"].as_str().expect("job id").to_string();
+    let mut payload = serde_json::Value::Null;
+    for _ in 0..100 {
+        let r = c
+            .get(format!("{}/v1/audio/jobs/{id}", ts.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        payload = r.json().await.unwrap();
+        if payload["status"] == "failed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        payload["status"], "failed",
+        "the job settles failed: {payload}"
+    );
+    assert_eq!(payload["blazar_code"], "ENGINE_CRASHED", "{payload}");
+    let msg = payload["error"].as_str().unwrap_or_default();
+    assert!(msg.contains("exited before serving"), "{msg}");
+    assert_ne!(payload["details"].as_str().unwrap_or_default(), "");
+    assert!(ts.state.whisper.status().await.is_none());
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
 /// The model field names a pulled llama.cpp row (the fixture's m1), so
 /// the engine ASR lane owns the request: without an audio-tower
 /// sidecar the answer is the mmproj teaching, NOT the lane-less 501
@@ -3644,6 +5058,139 @@ async fn e2e__audio_capabilities__empty_install_reports_gaps_without_booting() {
     assert_eq!(r["idle_timeout_secs"], 900, "config default shows up");
     // Boots nothing: the lane stays absent after the read.
     assert!(ts.state.whisper.status().await.is_none());
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// The menu tells the truth about the surface: every deviation entry is
+/// complete, diarization names its single mode, the realtime section
+/// advertises no server VAD, and that section is served byte-for-byte on
+/// its own route.
+#[tokio::test]
+#[allow(non_snake_case)]
+#[allow(clippy::too_many_lines)] // one capabilities truth test: every lane states its half
+async fn e2e__audio_capabilities__deviations_and_diarization_mode_are_advertised() {
+    let ts = start(Config::default()).await;
+    let c = client();
+    let resp = c
+        .get(format!("{}/v1/audio/capabilities", ts.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let r: serde_json::Value = resp.json().await.unwrap();
+    for (section, deviations) in [
+        ("deviations", &r["deviations"]),
+        ("speech.deviations", &r["speech"]["deviations"]),
+        ("realtime.deviations", &r["realtime"]["deviations"]),
+    ] {
+        let entries = deviations
+            .as_array()
+            .unwrap_or_else(|| panic!("{section} is an array: {r}"));
+        assert!(
+            !entries.is_empty(),
+            "{section} lists at least one deviation"
+        );
+        for entry in entries {
+            for key in ["surface", "field", "openai", "blazar", "reason"] {
+                assert!(
+                    entry[key].as_str().is_some_and(|s| !s.is_empty()),
+                    "{section} entry missing {key}: {entry}"
+                );
+            }
+        }
+    }
+    // The lanes treat `voice` three different ways - that must be
+    // advertised, not discovered by hearing the wrong voice.
+    let speech_fields: Vec<&str> = r["speech"]["deviations"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry["field"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        speech_fields.contains(&"voice"),
+        "speech deviations name the voice semantics: {r}"
+    );
+    // The speech.cpp lane states its own half: engine presence, its
+    // model list, and the buffered-only surface.
+    assert_eq!(
+        r["speechcpp"]["engine"]["installed"],
+        serde_json::json!(false)
+    );
+    assert!(
+        r["speechcpp"]["engine"]["install"]
+            .as_str()
+            .is_some_and(|s| s.contains("blazar speech --install")),
+        "the install command teaches when the engine is missing: {r}"
+    );
+    assert_eq!(r["speechcpp"]["models"], serde_json::json!([]));
+    assert!(r["speechcpp"]["child"].is_null(), "no child booted: {r}");
+    assert!(
+        r["speechcpp"]["serves"]
+            .as_str()
+            .is_some_and(|s| s.contains("parakeet")),
+        "the lane names what it serves: {r}"
+    );
+    assert!(
+        r["deviations"]
+            .as_array()
+            .is_some_and(
+                |entries| entries.iter().any(|entry| entry["field"] == "model"
+                    && entry["blazar"]
+                        .as_str()
+                        .is_some_and(|b| b.contains("speech.cpp lane")))
+            ),
+        "the model deviation routes parakeet names: {r}"
+    );
+    assert_eq!(r["diarization"]["modes"], serde_json::json!(["channel"]));
+    assert_eq!(r["diarization"]["default"], "channel");
+    assert!(
+        r["diarized_json"]["shape"]
+            .as_str()
+            .is_some_and(|s| s.contains("diarization_mode")),
+        "the documented reply shape names the mode: {r}"
+    );
+    assert_eq!(
+        r["realtime"]["input_audio_format"]["accepted"],
+        serde_json::json!(["pcm16", "g711_ulaw", "g711_alaw"])
+    );
+    assert_eq!(
+        r["realtime"]["input_audio_format"]["sample_rate_hz"],
+        24_000
+    );
+    assert!(
+        r["realtime"]["turn_detection"]["default"].is_null(),
+        "no server VAD is advertised as the default: {r}"
+    );
+    // No managed VAD model in the test dirs: the install command is
+    // advertised in its place, and the speech-VAD refusal is a deviation.
+    assert!(r["vad"]["model"].is_null(), "{r}");
+    assert_eq!(r["vad"]["configured"], false);
+    assert_eq!(r["vad"]["install"], "blazar whisper --pull-vad");
+    assert!(
+        r["deviations"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|e| e["field"] == "vad_simple")),
+        "the vad_simple refusal is advertised: {r}"
+    );
+    // Boots nothing: the read leaves the lane absent.
+    assert!(ts.state.whisper.status().await.is_none());
+
+    let solo: serde_json::Value = c
+        .get(format!("{}/v1/realtime/capabilities", ts.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        solo, r["realtime"],
+        "the dedicated route serves the same section"
+    );
     ts.state.sup.shutdown_all().await.unwrap();
 }
 
@@ -5414,6 +6961,118 @@ async fn e2e__remote_forward__request_body_fixed_length_not_chunked() {
     // decoded names the remote model and is valid JSON.
     let fwd: serde_json::Value = serde_json::from_str(&got.1).expect("peer body is valid JSON");
     assert_eq!(fwd["model"], "any", "model prefix stripped in flight");
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// D2: remote speech synthesis forwards `instructions` verbatim. The
+/// engine lane refuses the steering field locally (no /tts surface for
+/// it), but a remote host (name:model) owns that decision - the
+/// gateway must deliver the body unchanged apart from the model
+/// prefix strip, and relay the synthesized audio back byte-for-byte.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__remote_tts__forwards_instructions_and_body_verbatim() {
+    // One-shot raw peer: capture the request head + body, reply with
+    // synthesized-looking audio bytes.
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, String)>));
+    let seen_tx = std::sync::Arc::clone(&seen);
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            let n = sock.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "peer closed before sending a head");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let clen = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or_else(|| panic!("no content-length in forwarded head: {head}"));
+        while buf.len() < head_end + clen {
+            let n = sock.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "peer closed mid-body");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body = String::from_utf8_lossy(&buf[head_end..head_end + clen]).into_owned();
+        *seen_tx.lock().unwrap() = Some((head, body));
+        let audio = b"RIFFstub-bytes-from-the-remote";
+        let http = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: audio/wav\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            audio.len(),
+        );
+        sock.write_all(http.as_bytes()).await.unwrap();
+        sock.write_all(audio).await.unwrap();
+        sock.shutdown().await.ok();
+    });
+
+    let cfg = Config {
+        remotes: vec![blazar_core::config::Remote {
+            name: "raw".into(),
+            url: format!("http://127.0.0.1:{port}"),
+            key: String::new(),
+            allow_insecure_http: false,
+        }],
+        ..Config::default()
+    };
+    let ts = start(cfg).await;
+    let speech = serde_json::json!({
+        "model": "raw:x",
+        "input": "say it calm",
+        "instructions": "speak like a librarian",
+        "response_format": "wav",
+    });
+    let resp = client()
+        .post(format!("{}/v1/audio/speech", ts.base))
+        .json(&speech)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "raw peer answered");
+    assert_eq!(
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+        "audio/wav",
+        "remote content type survives the relay"
+    );
+    let audio = resp.bytes().await.unwrap();
+    assert_eq!(
+        &audio[..],
+        b"RIFFstub-bytes-from-the-remote",
+        "synthesized bytes relayed verbatim"
+    );
+
+    let got = seen.lock().unwrap().take().expect("peer saw a request");
+    let fwd: serde_json::Value =
+        serde_json::from_str(&got.1).expect("forwarded body is valid JSON");
+    assert_eq!(fwd["model"], "x", "model prefix stripped in flight");
+    assert_eq!(fwd["input"], "say it calm", "input forwarded verbatim");
+    assert_eq!(
+        fwd["instructions"], "speak like a librarian",
+        "remote hosts own the steering field - delivered verbatim"
+    );
+    let head_lc = got.0.to_ascii_lowercase();
+    assert!(
+        !head_lc.contains("transfer-encoding"),
+        "speech forward must not frame the body as chunked: {}",
+        got.0
+    );
     ts.state.sup.shutdown_all().await.unwrap();
 }
 

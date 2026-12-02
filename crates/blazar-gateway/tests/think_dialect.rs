@@ -331,13 +331,50 @@ async fn e2e__think_suppression__openai_lane_strips_unasked_and_keeps_asked() {
 
     // Streamed, no think controls: the SSE split rides the think block
     // across frame halves - the filter must hold and re-emit safely.
+    // The OpenAI stream plane re-labels think as
+    // `delta.reasoning_content` instead of vanishing it (content
+    // hygiene without information loss), so the contract is: markers
+    // gone, think text ONLY in reasoning_content, the answer and the
+    // controls reflection intact in the content deltas.
     let (status, body) = chat(&c, &ts.base, "m1", true, serde_json::json!({})).await;
     assert_eq!(status, 200, "streamed chat: {body}");
     assert!(
-        !body.contains("<think") && !body.contains("stub-plan"),
-        "streamed: think must be suppressed, got SSE: {body}"
+        !body.contains("<think"),
+        "streamed: markers must not survive: {body}"
     );
-    assert!(body.contains("stub:"), "streamed answer kept: {body}");
+    let mut streamed_content = String::new();
+    for frame in body.split("\n\n") {
+        let Some(data) = frame.strip_prefix("data: ") else {
+            continue;
+        };
+        if data.trim() == "[DONE]" {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        for choice in v["choices"].as_array().into_iter().flatten() {
+            if let Some(text) = choice["delta"]["content"].as_str() {
+                streamed_content.push_str(text);
+            }
+        }
+    }
+    assert!(
+        !streamed_content.contains("stub-plan"),
+        "streamed: think must stay out of the content deltas, got: {streamed_content:?}"
+    );
+    assert!(
+        body.contains("\"reasoning_content\":\"stub-plan\""),
+        "streamed: think must be re-labeled as reasoning_content, got SSE: {body}"
+    );
+    assert!(
+        streamed_content.contains("stub:"),
+        "streamed answer kept: {streamed_content:?}"
+    );
+    assert!(
+        streamed_content.contains("[think-reflect et=unset kwargs=unset effort=unset]"),
+        "streamed: reflection must survive in the content deltas, got: {streamed_content:?}"
+    );
     assert!(body.contains("[DONE]"), "stream must terminate: {body}");
 
     // Asked for thinking (the kwargs dialect the OpenAI lane speaks):

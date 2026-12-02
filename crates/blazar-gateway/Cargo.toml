@@ -39,6 +39,23 @@ tokio-stream = { workspace = true }
 libc = { workspace = true }
 jsonschema = { version = "0.60", default-features = false }
 parking_lot = "0.13"
+# Realtime input noise reduction: RNNoise-lineage denoiser (pure Rust, the
+# trained model ships inside the crate) plus the FFT resampler that carries
+# the 24 kHz session stream up to the denoiser's native 48 kHz and back.
+# DeepFilterNet was the first-choice engine but libDF is not published on
+# crates.io (git-only 0.5.7-pre, C-ABI surface), so the dependency gate kept
+# these two crates.io-published, pure-Rust libraries instead.
+nnnoiseless = "0.5"
+rubato = "5"
+# Audio container decode for ASR uploads: pure-Rust probe/decode so the
+# whisper stream windows and the stereo diarize path can read samples from
+# mp3/flac/ogg/m4a uploads, not only WAVE PCM (webm/opus stays with the
+# engine's own decoder - Symphonia has no Opus codec). MPL-2.0, unmodified
+# dependency use. Pinned to the 0.5 line: 0.6 redesigned the buffer
+# ownership model (borrowed GenericAudioBufferRef, SampleBuffer removed)
+# and the ecosystem has not settled on it; the 0.5 API is the stable,
+# documented surface.
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "flac", "ogg", "isomp4", "aac", "vorbis", "aiff", "pcm"] }
 
 [dev-dependencies]
 blazar-runtime = { workspace = true, features = ["test-util"] }

@@ -231,6 +231,16 @@ pub struct AppState {
     /// Kokoro TTS lane: same lazy-child lifecycle as whisper, driven by
     /// `/v1/audio/speech` and the shared idle reaper.
     pub kokoro: std::sync::Arc<blazar_runtime::kokoro::KokoroRuntime>,
+    /// Piper TTS lane: resident synthesis workers (one per voice+knob
+    /// set) speaking the CLI's line protocol - the voice loads once per
+    /// worker instead of per sentence. Same lifecycle as the other lazy
+    /// audio lanes: the shared idle reaper, shutdown at teardown.
+    pub piper: std::sync::Arc<blazar_runtime::piper::PiperRuntime>,
+    /// speech.cpp ASR lane: lazy `speech serve` child serving
+    /// parakeet-class models the whisper.cpp binary cannot load.
+    /// Same lifecycle as the other lazy audio lanes: the shared idle
+    /// reaper, shutdown at teardown.
+    pub speech: std::sync::Arc<blazar_runtime::speech::SpeechRuntime>,
     /// Gateway-owned async audio jobs (`"async": true` on the audio
     /// routes): upstream /inference is sync-only, so long files run as
     /// spawned tasks polled at /v1/audio/jobs/{id}. Bounded registry;
@@ -621,18 +631,24 @@ impl AppState {
         // teardown - the pre-reaper behavior).
         let whisper = std::sync::Arc::new(blazar_runtime::whisper::WhisperRuntime::new());
         let kokoro = std::sync::Arc::new(blazar_runtime::kokoro::KokoroRuntime::new());
+        let piper = std::sync::Arc::new(blazar_runtime::piper::PiperRuntime::new());
+        let speech = std::sync::Arc::new(blazar_runtime::speech::SpeechRuntime::new());
         if config.whisper_idle_secs > 0 {
-            // One reaper, both audio lanes: TTS and STT children are
-            // equally idle-fodable, and the shared budget keeps the
+            // One reaper, all four audio lanes: TTS and STT children
+            // are equally idle-fodable, and the shared budget keeps the
             // config surface at one knob (whisper_idle_secs).
             let reaper = std::sync::Arc::clone(&whisper);
             let kokoro_reaper = std::sync::Arc::clone(&kokoro);
+            let piper_reaper = std::sync::Arc::clone(&piper);
+            let speech_reaper = std::sync::Arc::clone(&speech);
             let max_idle = std::time::Duration::from_secs(config.whisper_idle_secs);
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                     reaper.reap_idle(max_idle).await;
                     kokoro_reaper.reap_idle(max_idle).await;
+                    piper_reaper.reap_idle(max_idle).await;
+                    speech_reaper.reap_idle(max_idle).await;
                 }
             });
         }
@@ -709,6 +725,8 @@ impl AppState {
             responses: std::sync::Mutex::new(crate::responses::ResponsesRegistry::new()),
             whisper,
             kokoro,
+            piper,
+            speech,
             audio_jobs: crate::whisper::AudioJobs::new(),
             jobs,
             requests,

@@ -778,6 +778,36 @@ pub fn openai_error(status: u16, message: &str) -> Response {
         .into_response()
 }
 
+/// A media-lane fault (ASR, speech, diffusion): typed code, the lane's
+/// own account of what happened, and the recovery hint a client can act
+/// on without reading the log. The hint rides `details`; a lane that
+/// passes no hint gets the code's own remediation (its catalog
+/// description only if the code has none) so the field is never blank
+/// and always says what to do. Logged here once, so every lane reports
+/// a fault the same way.
+#[must_use]
+pub fn lane_fault_with_hint(
+    code: crate::error_codes::BlazarCode,
+    message: &str,
+    hint: &str,
+) -> Response {
+    let hint = if !hint.is_empty() {
+        hint
+    } else if !code.remediation().is_empty() {
+        code.remediation()
+    } else {
+        code.description()
+    };
+    tracing::warn!(
+        blazar_code = code.as_str(),
+        http = code.http(),
+        %message,
+        hint,
+        "media lane fault"
+    );
+    crate::error_codes::error_response_details(code, message, hint)
+}
+
 /// Stamp the per-child bearer secret (child `--api-key` hardening) on
 /// a child-bound request. SINGLE CHOKE POINT: every gateway lane that
 /// talks HTTP to a spawned engine child must route its
@@ -2534,10 +2564,13 @@ pub async fn proxy_request(
     });
     let model_owned = model.to_string();
     let path_owned = path_query.to_string();
-    // SSE counterpart of the buffered suppressor above: strip <think> blocks
-    // from delta frames while leaving accounting (sentinel/taps/sniffer)
-    // fed with the raw upstream bytes. Shared cell so the flush unfold
-    // below can drain any tail the child left un-terminated.
+    // SSE counterpart of the buffered suppressor above: take think
+    // blocks out of delta frames - the OpenAI plane re-lands them as
+    // `delta.reasoning_content` (the splitter's reasoning half) instead
+    // of vanishing them - while leaving accounting (sentinel/taps/
+    // sniffer) fed with the raw upstream bytes. Shared cell so the
+    // flush unfold below can drain any tail the child left
+    // un-terminated.
     let think_filter_cell = std::sync::Arc::new(std::sync::Mutex::new(if suppress_think && sse {
         Some(crate::translate::SseThinkFilter::new())
     } else {
@@ -6183,6 +6216,45 @@ mod child_retry_failure_tests {
             fault.message(),
             "engine request failed: boom; the lane could not be revived"
         );
+    }
+
+    /// A media-lane fault body names its class and its fix: the typed
+    /// code decides the status, the hint rides in `details`, and a lane
+    /// that passes no hint still shows the code's own remediation
+    /// instead of an empty field.
+    #[tokio::test]
+    async fn unit__lane_fault_with_hint__typed_code_status_and_hint_in_details() {
+        let resp = lane_fault_with_hint(
+            crate::error_codes::BlazarCode::EngineCrashed,
+            "whisper-server: exited before serving",
+            "run it by hand from the engine dir",
+        );
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let v: serde_json::Value =
+            serde_json::from_str(&body_string(resp).await).expect("json body");
+        assert_eq!(v["error"]["blazar_code"], "ENGINE_CRASHED");
+        assert_eq!(v["error"]["code"], 502);
+        assert_eq!(v["error"]["type"], "blazar_error");
+        assert_eq!(
+            v["error"]["message"],
+            "whisper-server: exited before serving"
+        );
+        assert_eq!(v["error"]["details"], "run it by hand from the engine dir");
+
+        let resp = lane_fault_with_hint(
+            crate::error_codes::BlazarCode::NotFound,
+            "voice not pulled",
+            "",
+        );
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let v: serde_json::Value =
+            serde_json::from_str(&body_string(resp).await).expect("json body");
+        assert_eq!(v["error"]["blazar_code"], "NOT_FOUND");
+        assert_eq!(
+            v["error"]["details"],
+            crate::error_codes::BlazarCode::NotFound.remediation()
+        );
+        assert_ne!(v["error"]["details"].as_str().unwrap_or_default(), "");
     }
 
     #[tokio::test]

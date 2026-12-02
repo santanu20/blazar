@@ -28,6 +28,7 @@ pub mod http_pool;
 pub mod images;
 pub mod jobs;
 pub mod log_health;
+pub mod media_route;
 pub mod model_doctor;
 pub mod pd;
 pub mod quantiles;
@@ -587,6 +588,11 @@ async fn request_log(
     resp
 }
 
+/// Request-body ceiling for the whole API. Audio uploads fit; nothing
+/// legit is larger locally. Advertised by the audio capabilities so a
+/// client learns the limit without a 413.
+pub const MAX_BODY_BYTES: usize = 50 * 1024 * 1024;
+
 // Flat route table; length is the surface itself, not complexity.
 #[allow(clippy::too_many_lines)]
 pub fn router(state: Arc<AppState>) -> Router {
@@ -673,6 +679,17 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/images/jobs/{id}", get(images::jobs_get))
         .route("/v1/images/jobs/{id}/cancel", post(images::jobs_cancel))
         .route("/v1/images/capabilities", get(images::capabilities))
+        .route(
+            "/v1/images/dgl/scripts",
+            get(images::dgl_scripts).post(images::dgl_scripts_create),
+        )
+        .route("/v1/images/dgl/script", get(images::dgl_script_get))
+        .route("/v1/images/dgl/jobs", post(images::dgl_jobs_create))
+        .route("/v1/images/dgl/jobs/{id}", get(images::dgl_job_get))
+        .route(
+            "/v1/images/dgl/jobs/{id}/cancel",
+            post(images::dgl_job_cancel),
+        )
         .route("/v1/videos/generations", post(images::video_generations))
         // Sora verbs: POST /v1/videos is the Sora-native create (same
         // handler), GET lists the durable video rows, {id}/content
@@ -714,6 +731,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         // Realtime voice lane: WS upgrade, one utterance pipeline per
         // commit (STT -> chat -> TTS through the gateway's own lanes).
         .route("/v1/realtime", get(realtime::realtime_session))
+        // The socket's gateway-derived menu: no child, no socket needed.
+        .route(
+            "/v1/realtime/capabilities",
+            get(realtime::realtime_capabilities_handler),
+        )
         .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
         // Token ids and text from the live engine's own tokenizer.
         .route("/v1/tokenize", post(tokenize::v1_tokenize))
@@ -892,9 +914,9 @@ pub fn router(state: Arc<AppState>) -> Router {
             state.clone(),
             requests::lifecycle,
         ))
-        // Hardening: 50 MiB request ceiling (audio uploads fit; nothing
-        // legit is larger locally).
-        .layer(axum::extract::DefaultBodyLimit::max(50 * 1024 * 1024))
+        // Hardening: request ceiling, one constant for the limit layer
+        // and the capabilities that advertise it.
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Auth inside request_log (F64): rejected secrets are still
         // access-logged and traced - brute-force probing no longer
         // flies blind. Sits INSIDE CORS: browser preflights carry no
@@ -1481,6 +1503,9 @@ async fn well_known(State(state): State<Arc<AppState>>) -> Response {
                         "/v1/images/variations", "/v1/images/upscale",
                         "/v1/images/jobs/{id}", "/v1/images/jobs/{id}/cancel",
                         "/v1/images/capabilities",
+                        "/v1/images/dgl/scripts", "/v1/images/dgl/script",
+                        "/v1/images/dgl/jobs", "/v1/images/dgl/jobs/{id}",
+                        "/v1/images/dgl/jobs/{id}/cancel",
                         "/v1/videos/generations", "/v1/videos",
                         "/v1/videos/{id}", "/v1/videos/{id}/content",
                         "/v1/videos/jobs/{id}",
@@ -1489,6 +1514,7 @@ async fn well_known(State(state): State<Arc<AppState>>) -> Response {
                          "/v1/audio/speech", "/v1/audio/voices",
                          "/v1/audio/jobs/{id}",
                          "/v1/audio/jobs/{id}/cancel", "/v1/audio/capabilities",
+                         "/v1/realtime", "/v1/realtime/capabilities",
                         "/v1/jobs", "/v1/jobs/{id}", "/v1/jobs/{id}/cancel",
                         "/v1/jobs/{id}/events", "/v1/jobs/{id}/artifact",
                         "/v1/requests", "/v1/requests/{id}",
@@ -2224,6 +2250,8 @@ pub async fn serve(
     // H8: the lazy audio-lane children (if any request spawned them).
     state.whisper.shutdown().await;
     state.kokoro.shutdown().await;
+    state.piper.shutdown().await;
+    state.speech.shutdown().await;
     // MCP stdio children die before the engines (fast, independent).
     state.mcp.shutdown_all().await;
     state.sup.shutdown_all().await?;
