@@ -15,7 +15,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/sse.test.ts",
+    "test": "tsx --test tests/sse.test.ts tests/ws.test.ts",
     "test:live": "tsx --test tests/live.test.ts"
   },
   "keywords": [
