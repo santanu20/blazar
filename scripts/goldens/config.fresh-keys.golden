@@ -1,3 +1,4 @@
+adaptive
 adaptive_decay
 adaptive_decode_gate
 adaptive_slots
@@ -56,6 +57,7 @@ fleet_open
 fleet_token
 fleet_ttl_secs
 fork_retire_days
+gemini_translate
 host
 idle_ram_warm
 idle_sleep_secs
@@ -108,6 +110,8 @@ poll
 pools_ops_persist
 port
 predictive_preload
+preempt_after_ms
+preemption
 preload
 prio
 prio_batch
@@ -145,6 +149,7 @@ sglang
 singleflight
 slot_prompt_similarity
 slots
+slots_policy
 spawn_mem_guard
 spec
 spec_auto_manage
@@ -190,6 +195,7 @@ warm_on_pull
 warm_peg
 warmup
 whisper_diarize
+whisper_dtw
 whisper_idle_secs
 whisper_stream_chunk_ms
 whisper_tinydiarize

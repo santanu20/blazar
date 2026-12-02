@@ -2,6 +2,7 @@
 //! network - exhaustively unit-testable. Async lifetimes (process
 //! supervision, downloads, HTTP) live in `blazar-runtime`.
 
+pub mod avi;
 pub mod capability_matrix;
 pub mod catalog;
 pub mod config;
@@ -20,6 +21,7 @@ pub mod hfmeta;
 pub mod knob_registry;
 pub mod kv;
 pub mod kv_quality;
+pub mod mp4;
 pub mod optimize;
 pub mod predict;
 pub mod profile;
@@ -28,6 +30,7 @@ pub mod session_identity;
 pub mod store;
 pub mod telemetry;
 pub mod tls;
+pub mod wav;
 
 pub use catalog::{catalog, pair_for_spec_mode, resolve, spec_pair_for, spec_pair_for_typed};
 pub use config::{

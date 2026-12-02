@@ -638,6 +638,15 @@ pub struct Config {
     /// default.
     #[serde(default)]
     pub whisper_word_thold: Option<f64>,
+    /// Token-level word timing head (`--dtw <model-size>`): arms the
+    /// engine's DTW alignment so word timestamps come from forced
+    /// alignment instead of the attention heuristic. The value is
+    /// derived from the loaded model file (`ggml-base.bin` -> `base`),
+    /// so the head always matches the model. A build without the flag
+    /// is refused at boot with a teaching error. Off by default: word
+    /// timings are still derived from token timestamps without it.
+    #[serde(default)]
+    pub whisper_dtw: bool,
     /// Stereo speaker diarization (`--diarize`): whisper.cpp separates
     /// speakers only for stereo input recorded with each speaker on
     /// its own channel. Off by default.
@@ -4365,7 +4374,8 @@ impl WarmPeg {
             | EngineKind::OpenAiHost
             | EngineKind::Whisper
             | EngineKind::Piper
-            | EngineKind::Kokoro => false,
+            | EngineKind::Kokoro
+            | EngineKind::SpeechCpp => false,
         }
     }
 }
@@ -4584,6 +4594,7 @@ impl Default for Config {
             whisper_entropy_thold: None,
             whisper_logprob_thold: None,
             whisper_word_thold: None,
+            whisper_dtw: false,
             whisper_diarize: false,
             whisper_tinydiarize: false,
             whisper_vad_threshold: None,
@@ -5156,6 +5167,7 @@ const SECTION_FIELDS: &[(&str, &[&str])] = &[
             "whisper_entropy_thold",
             "whisper_logprob_thold",
             "whisper_word_thold",
+            "whisper_dtw",
             "whisper_diarize",
             "whisper_tinydiarize",
             "whisper_vad_threshold",
