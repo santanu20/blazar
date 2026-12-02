@@ -2099,10 +2099,57 @@ fn shard_set(model_path: &str, shards: i64) -> Option<Vec<PathBuf>> {
 /// exact recorded length AND a parseable GGUF header; sharded rows can
 /// only afford a header check on the launch shard (`bytes` is the SUM
 /// across files, not any single file's length).
+/// Enumerate a safetensors index row's files: the index itself plus
+/// every shard its `weight_map` references, resolved relative to the
+/// index (exactly how sd.cpp loads it). Absolute references are
+/// rejected: the value comes from an untrusted listing, and the
+/// gateway only installs repo-relative shards. `None` = unreadable
+/// or unsafe to act on.
+pub(crate) fn safetensors_index_files(index_path: &Path) -> Option<Vec<PathBuf>> {
+    let text = std::fs::read_to_string(index_path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let refs = value.get("weight_map")?.as_object()?;
+    let mut shards = std::collections::BTreeSet::new();
+    for shard in refs.values() {
+        let shard = shard.as_str()?;
+        if Path::new(shard).is_absolute() {
+            return None;
+        }
+        shards.insert(shard.to_string());
+    }
+    let dir = index_path.parent()?;
+    let mut files = vec![index_path.to_path_buf()];
+    files.extend(shards.into_iter().map(|shard| dir.join(shard)));
+    Some(files)
+}
+
 pub(crate) fn model_file_intact(row: &ModelRow) -> bool {
     let path = Path::new(&row.path);
     if !path.is_file() {
         return false;
+    }
+    // Safetensors index rows: intact = the index parses and every
+    // referenced shard exists, together matching the recorded size.
+    if row
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&row.path)
+        .to_lowercase()
+        .ends_with(".index.json")
+    {
+        let Some(files) = safetensors_index_files(path) else {
+            return false;
+        };
+        let mut total = 0u64;
+        let all_present = files.iter().all(|file| match std::fs::metadata(file) {
+            Ok(meta) => {
+                total = total.saturating_add(meta.len());
+                true
+            }
+            Err(_) => false,
+        });
+        return all_present && total == u64::try_from(row.bytes).unwrap_or(u64::MAX);
     }
     if row.shards <= 1 {
         let Ok(meta) = std::fs::metadata(path) else {
@@ -3112,10 +3159,21 @@ impl Puller {
         family.standalone_files?;
         match crate::diffusion::standalone_housing(info, family) {
             // Repo hosts the pinned checkpoint: this lane owns the pull.
-            crate::diffusion::StandaloneHousing::CheckpointHosted => Some(
-                self.pull_standalone_checkpoint(target, name, info, family, revision)
-                    .await,
-            ),
+            // Single-file form first (a repo hosting both keeps the
+            // historical path), else the index+shards set.
+            crate::diffusion::StandaloneHousing::CheckpointHosted => {
+                if crate::diffusion::standalone_file_plan(info, family).is_some() {
+                    Some(
+                        self.pull_standalone_checkpoint(target, name, info, family, revision)
+                            .await,
+                    )
+                } else {
+                    Some(
+                        self.pull_standalone_shard_set(target, name, info, family, revision)
+                            .await,
+                    )
+                }
+            }
             // DiT GGUF mirror of the same family (MOSS-Image, SD 3.5):
             // the gguf lane serves it and `attach_diffusion_set`
             // completes the identical component set.
@@ -3241,6 +3299,220 @@ impl Puller {
             last_used_at: i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
                 .unwrap_or(i64::MAX),
 
+            license: license_from_info(info),
+        };
+        store.upsert_model(&row)?;
+        self.bus.publish(BlazarEvent::ModelPulled {
+            name: name.to_string(),
+            warning: None,
+        });
+        Ok(PullOutcome {
+            row,
+            already_present: false,
+        })
+    }
+
+    // A standalone checkpoint that ships as a diffusers-style
+    // index + N shards (the Wan 2.2 S2V DiT convention): installs as
+    // one set under models/<name>/ - the index and every shard in
+    // their repo-relative positions, so sd.cpp (which takes the
+    // index path and resolves shards relative to it) boots it whole.
+    #[allow(clippy::too_many_lines)]
+    async fn pull_standalone_shard_set(
+        &self,
+        target: &PullTarget,
+        name: &str,
+        info: &HfModelInfo,
+        family: &crate::diffusion::DiffusionFamily,
+        revision: Option<&str>,
+    ) -> Result<PullOutcome> {
+        let set = crate::diffusion::standalone_shard_set(info, family).ok_or_else(|| {
+            anyhow!(
+                "repo {} hosts no complete {} index+shards set - a \
+                 missing shard is unbootable",
+                target.repo,
+                family.display
+            )
+        })?;
+        if name.contains('/') {
+            return Err(anyhow!(
+                "shard-set installs need a plain model name (got {name:?}) - \
+                 the set lands in one directory named after it"
+            ));
+        }
+        let store = Store::open(&self.dirs)?;
+        let existing = store.get_model(name)?;
+        flip_guard(name, existing.as_ref(), false, self.force)?;
+        // Present = same repo with the whole set alive on disk.
+        if let Some(row) = existing.as_ref() {
+            let intact = row.repo == target.repo
+                && Path::new(&row.path).is_file()
+                && model_file_intact(row)
+                && if family.components.is_empty() {
+                    row.component("--model").is_some()
+                } else {
+                    !crate::diffusion::required_component_missing(row, family)
+                };
+            if intact {
+                return Ok(PullOutcome {
+                    row: row.clone(),
+                    already_present: true,
+                });
+            }
+        }
+        crate::storage::gate_disk(&self.dirs, set.total_bytes, "standalone shard set")?;
+        let models_dir = self.dirs.models_dir();
+        let set_root = models_dir.join(name);
+        std::fs::create_dir_all(&set_root)?;
+        let bar = indicatif::ProgressBar::new(set.total_bytes);
+        bar.set_style(
+            indicatif::ProgressStyle::default_bar()
+                .template("{msg} {bar:30} {bytes}/{total_bytes} ({eta})")
+                .expect("valid template"),
+        );
+        bar.set_message(format!("pull {name}{}", self.client.cap_suffix()));
+        let mut done = 0u64;
+        // Index first: its weight_map is the authoritative shard list,
+        // cross-checked against the planned set before any shard moves.
+        let index_dest = set_root.join(&set.index.filename);
+        if let Some(parent) = index_dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let index_bytes = self
+            .fetch_file(
+                &target.repo,
+                &set.index,
+                &index_dest,
+                &mut |_, _| {},
+                revision,
+            )
+            .await
+            .inspect_err(|e| {
+                self.bus.publish(BlazarEvent::PullFailed {
+                    name: name.to_string(),
+                    error: format!("index {}: {e}", set.index.filename),
+                });
+            })?;
+        done += index_bytes.max(set.index.bytes);
+        bar.set_position(done);
+        let planned: std::collections::BTreeSet<String> =
+            set.shards.iter().map(|s| s.filename.clone()).collect();
+        let referenced = safetensors_index_files(&index_dest)
+            .map(|files| {
+                files
+                    .iter()
+                    .filter(|file| *file != &index_dest)
+                    .filter_map(|f| f.strip_prefix(&set_root).ok())
+                    .map(|p| p.display().to_string())
+                    .collect::<std::collections::BTreeSet<String>>()
+            })
+            .unwrap_or_default();
+        if referenced != planned {
+            return Err(anyhow!(
+                "index {} references shards the set plan does not match \
+                 (index: {:?}; planned: {:?}) - upstream reshaped the set, \
+                 re-run the pull on a newer release",
+                set.index.filename,
+                referenced.iter().take(4).collect::<Vec<_>>(),
+                planned.iter().take(4).collect::<Vec<_>>()
+            ));
+        }
+        for shard in &set.shards {
+            let dest = set_root.join(&shard.filename);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let before = done;
+            let mut progress = |d: u64, t: u64| {
+                bar.set_position(before + d.min(t));
+            };
+            let bytes = self
+                .fetch_file(&target.repo, shard, &dest, &mut progress, revision)
+                .await
+                .inspect_err(|e| {
+                    self.bus.publish(BlazarEvent::PullFailed {
+                        name: name.to_string(),
+                        error: format!("shard {}: {e}", shard.filename),
+                    });
+                })?;
+            done += bytes.max(shard.bytes);
+        }
+        // Fail fast: a set row must never record a half-set.
+        if !model_file_intact(&blazar_core::ModelRow {
+            name: name.to_string(),
+            repo: target.repo.clone(),
+            quant: "-".to_string(),
+            path: index_dest.display().to_string(),
+            bytes: i64::try_from(set.total_bytes).unwrap_or(i64::MAX),
+            sha256: None,
+            mmproj_path: None,
+            components: vec![],
+            shards: 1,
+            arch: None,
+            params: None,
+            ctx_train: None,
+            pulled_at: 0,
+            last_used_at: 0,
+            license: None,
+        }) {
+            return Err(anyhow!(
+                "shard set incomplete on disk after the pull - re-run to resume"
+            ));
+        }
+        bar.finish_and_clear();
+        // Same component story as the single-file checkpoint: bare
+        // families self-reference through `--model` (the index path),
+        // component families attach their set.
+        let mut components = if family.components.is_empty() {
+            vec![blazar_core::store::ComponentFile::new(
+                "--model",
+                &index_dest.display().to_string(),
+            )]
+        } else {
+            let mut pull_warning = None;
+            let mut row = blazar_core::ModelRow {
+                name: name.to_string(),
+                repo: String::new(),
+                quant: String::new(),
+                path: String::new(),
+                bytes: 0,
+                sha256: None,
+                mmproj_path: None,
+                components: vec![],
+                shards: 1,
+                arch: None,
+                params: None,
+                ctx_train: None,
+                pulled_at: 0,
+                last_used_at: 0,
+                license: license_from_info(info),
+            };
+            let family_quant = target.quant.as_deref().unwrap_or(DEFAULT_QUANT);
+            self.attach_diffusion_set(target, name, family_quant, &mut row, &mut pull_warning)
+                .await?;
+            if let Some(w) = pull_warning {
+                tracing::warn!(model = %name, "{w}");
+            }
+            row.components
+        };
+        components.sort_by(|a, b| a.flag.cmp(&b.flag));
+        let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+            .unwrap_or(i64::MAX);
+        let row = blazar_core::ModelRow {
+            name: name.to_string(),
+            repo: target.repo.clone(),
+            quant: "-".to_string(),
+            path: index_dest.display().to_string(),
+            bytes: i64::try_from(set.total_bytes).unwrap_or(i64::MAX),
+            sha256: set.index.sha256.clone(),
+            mmproj_path: None,
+            components,
+            shards: i64::try_from(set.shards.len()).unwrap_or(i64::MAX),
+            arch: None,
+            params: None,
+            ctx_train: None,
+            pulled_at: now,
+            last_used_at: now,
             license: license_from_info(info),
         };
         store.upsert_model(&row)?;
@@ -3637,7 +3909,25 @@ impl Puller {
 /// cannot be derived from the recorded leaf is left untouched (the
 /// replacement then lands slug-disambiguated instead).
 pub(crate) fn prune_replaced(name: &str, old: &ModelRow, keep: &[&Path], reason: &str) {
-    let leaves = if old.shards <= 1 {
+    let is_index_row = old
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&old.path)
+        .to_lowercase()
+        .ends_with(".index.json");
+    let leaves = if is_index_row {
+        // Safetensors set rows: the index enumerates the whole set.
+        let Some(files) = safetensors_index_files(Path::new(&old.path)) else {
+            tracing::warn!(
+                model = %name,
+                "cannot read the index of the previous {}-shard download ({reason}); leaving files in place",
+                old.shards
+            );
+            return;
+        };
+        files
+    } else if old.shards <= 1 {
         vec![PathBuf::from(&old.path)]
     } else {
         let Some(set) = shard_set(&old.path, old.shards) else {
@@ -5351,6 +5641,85 @@ mod tests {
         b.extend_from_slice(&(v.len() as u64).to_le_bytes());
         b.extend_from_slice(v.as_bytes());
         b
+    }
+
+    #[test]
+    fn unit__safetensors_index_files__resolves_refs_relative_to_the_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let index = root.join("diffusion_pytorch_model.safetensors.index.json");
+        let body = r#"{"metadata": {"total_size": 1}, "weight_map": {
+            "dit.0": "diffusion_pytorch_model-00001-of-00002.safetensors",
+            "dit.1": "nested/diffusion_pytorch_model-00002-of-00002.safetensors"}}"#;
+        std::fs::write(&index, body).unwrap();
+        let files = safetensors_index_files(&index).expect("index parses");
+        assert_eq!(files.len(), 3);
+        assert!(files.contains(&index));
+        assert!(
+            files.contains(&root.join("nested/diffusion_pytorch_model-00002-of-00002.safetensors"))
+        );
+        assert!(files.contains(&root.join("diffusion_pytorch_model-00001-of-00002.safetensors")));
+        // An absolute reference is untrusted input: refuse to act on
+        // the set at all (sd.cpp would honor it; the gateway only
+        // installs repo-relative shards).
+        std::fs::write(&index, r#"{"weight_map": {"dit.0": "/etc/passwd"}}"#).unwrap();
+        assert!(safetensors_index_files(&index).is_none());
+        // Garbage stays None.
+        std::fs::write(&index, b"not json").unwrap();
+        assert!(safetensors_index_files(&index).is_none());
+    }
+
+    #[test]
+    fn unit__model_file_intact__index_rows_verify_the_whole_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let index = root.join("set.index.json");
+        let body = r#"{"weight_map": {"a": "shard-1.safetensors", "b": "shard-2.safetensors"}}"#;
+        std::fs::write(&index, body).unwrap();
+        std::fs::write(root.join("shard-1.safetensors"), vec![0u8; 1000]).unwrap();
+        std::fs::write(root.join("shard-2.safetensors"), vec![0u8; 2000]).unwrap();
+        let total = body.len() as u64 + 1000 + 2000;
+        let row = |bytes: u64| {
+            seed_row(
+                "s2v",
+                "Wan-AI/Wan2.2-S2V-14B",
+                "-",
+                index.to_str().unwrap(),
+                bytes,
+                2,
+            )
+        };
+        assert!(model_file_intact(&row(total)));
+        // Recorded total disagrees (truncated shard / stale row).
+        assert!(!model_file_intact(&row(total - 1)));
+        // A missing referenced shard breaks the set.
+        std::fs::remove_file(root.join("shard-2.safetensors")).unwrap();
+        assert!(!model_file_intact(&row(total)));
+    }
+
+    #[test]
+    fn unit__prune_replaced__index_rows_remove_the_whole_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let index = root.join("set.index.json");
+        let body = r#"{"weight_map": {"a": "shard-1.safetensors", "b": "shard-2.safetensors"}}"#;
+        std::fs::write(&index, body).unwrap();
+        let shard1 = root.join("shard-1.safetensors");
+        let shard2 = root.join("shard-2.safetensors");
+        std::fs::write(&shard1, vec![0u8; 10]).unwrap();
+        std::fs::write(&shard2, vec![0u8; 20]).unwrap();
+        let row = seed_row(
+            "s2v",
+            "Wan-AI/Wan2.2-S2V-14B",
+            "-",
+            index.to_str().unwrap(),
+            (body.len() + 30) as u64,
+            2,
+        );
+        prune_replaced("s2v", &row, &[], "replaced by a newer release");
+        assert!(!index.exists());
+        assert!(!shard1.exists());
+        assert!(!shard2.exists());
     }
 
     fn seed_row(

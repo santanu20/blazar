@@ -73,6 +73,19 @@ pub fn remove_model(dirs: &BlazarDirs, name: &str) -> Result<()> {
     }
 
     let mut files: Vec<PathBuf> = vec![PathBuf::from(&row.path)];
+    // Safetensors index rows: the index itself enumerates the set
+    // (shards resolved relative to it, as installed).
+    if row
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&row.path)
+        .to_lowercase()
+        .ends_with(".index.json")
+        && let Some(set) = crate::hf::safetensors_index_files(Path::new(&row.path))
+    {
+        files.extend(set);
+    }
     // Shards share the stored first-shard filename convention
     // (`base-NNNNN-of-MMMMM.gguf`); collect every part of the set.
     if let (Some(dir), Some(leaf)) = (

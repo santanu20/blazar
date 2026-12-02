@@ -489,12 +489,22 @@ pub fn ggml_size_from_path(filename: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Pulled model sizes (stems of `ggml-*.bin`), sorted.
+/// Whether a `ggml-*.bin` in the models dir is a VAD model rather than a
+/// speech model: whisper.cpp names its Silero conversions
+/// `ggml-silero-<version>.bin` (ggml-org/whisper-vad), and those load
+/// with `--vad-model`, never as the transcript model.
+fn is_vad_model_name(filename: &str) -> bool {
+    ggml_size_from_path(filename).is_some_and(|stem| stem.starts_with("silero-"))
+}
+
+/// Pulled speech-model sizes (stems of `ggml-*.bin`), sorted. VAD
+/// models share the directory but are not transcript models.
 pub fn list_models(dirs: &BlazarDirs) -> Vec<String> {
     let mut out: Vec<String> = std::fs::read_dir(models_dir(dirs))
         .into_iter()
         .flatten()
         .filter_map(std::result::Result::ok)
+        .filter(|e| !is_vad_model_name(&e.file_name().to_string_lossy()))
         .filter_map(|e| ggml_size_from_path(&e.file_name().to_string_lossy()))
         .collect();
     out.sort();
@@ -551,6 +561,35 @@ pub struct WavChunk {
 /// of the slice count, keeping the gateway's per-request memory flat.
 const MAX_STREAM_CHUNKS: usize = 512;
 
+/// Rebuild one standalone WAV slice: the original header chunks (up to
+/// `data`) copied verbatim, the `RIFF`/`data` size fields repatched to
+/// the slice, the slice's audio appended. Shared by both splitters so
+/// the container surgery stays byte-identical between them.
+fn rebuild_wav_chunk(
+    prefix: &[u8],
+    data_start: usize,
+    audio: &[u8],
+    off: usize,
+    end: usize,
+    byte_rate: u32,
+) -> WavChunk {
+    let mut bytes = prefix.to_vec();
+    let piece = end - off;
+    // Patch the two size fields so each rebuild is self-consistent.
+    // RIFF size fields are u32; chunk bytes are bounded by the
+    // 120 s window cap, so the narrowing is structurally safe.
+    #[allow(clippy::cast_possible_truncation)]
+    let riff_size = (prefix.len() + piece - 8) as u32;
+    bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    #[allow(clippy::cast_possible_truncation)]
+    bytes[data_start - 4..data_start].copy_from_slice(&(piece as u32).to_le_bytes());
+    bytes.extend_from_slice(&audio[off..end]);
+    WavChunk {
+        bytes,
+        offset_ms: off as u64 * 1000 / u64::from(byte_rate),
+    }
+}
+
 /// Split a RIFF/WAVE stream into `chunk_ms`-sized rebuilds for
 /// progressive transcription (F6). Lossless for the audio payload:
 /// every subchunk before `data` (the `fmt ` block included) is copied
@@ -564,33 +603,15 @@ const MAX_STREAM_CHUNKS: usize = 512;
 /// audio bytes are identical.
 #[must_use]
 pub fn split_wav(data: &[u8], chunk_ms: u64) -> Option<Vec<WavChunk>> {
-    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
-        return None;
-    }
-    // Walk subchunks: id(4) + LE size(4) + payload, word-aligned.
-    let mut pos = 12usize;
-    let mut data_start = None;
-    let mut byte_rate = 0u32;
-    let mut block_align = 0u16;
-    while pos + 8 <= data.len() {
-        let id = &data[pos..pos + 4];
-        // Streamed writers occasionally leave a stale `data` size; trust
-        // the bytes actually present, never the header beyond them.
-        let size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
-        let payload = pos + 8;
-        let size = size.min(data.len().saturating_sub(payload));
-        if id == b"fmt " && size >= 16 {
-            // fmt payload: format(0..2) channels(2..4) sample_rate(4..8)
-            // byte_rate(8..12) block_align(12..14) bits(14..16).
-            byte_rate = u32::from_le_bytes(data[payload + 8..payload + 12].try_into().ok()?);
-            block_align = u16::from_le_bytes(data[payload + 12..payload + 14].try_into().ok()?);
-        } else if id == b"data" {
-            data_start = Some((payload, size));
-            break;
-        }
-        pos = payload + size + (size & 1);
-    }
-    let (data_start, data_len) = data_start?;
+    // Lenient on purpose: streamed writers leave a stale `data` size, so
+    // the bytes actually present are trusted, never the header beyond
+    // them. The walk is the shared one in `blazar_core::wav` - the ASR
+    // upload guard runs its strict twin.
+    let header = blazar_core::wav::parse_lenient(data).ok()?;
+    let byte_rate = header.byte_rate;
+    let block_align = header.block_align;
+    let data_start = header.data.start;
+    let data_len = header.data.len();
     if byte_rate == 0 || block_align == 0 || data_len == 0 {
         return None;
     }
@@ -614,24 +635,136 @@ pub fn split_wav(data: &[u8], chunk_ms: u64) -> Option<Vec<WavChunk>> {
     let mut off = 0usize;
     while off < audio.len() {
         let end = (off + step).min(audio.len());
-        let mut bytes = prefix.to_vec();
-        let piece = end - off;
-        // Patch the two size fields so each rebuild is self-consistent.
-        // RIFF size fields are u32; chunk bytes are bounded by the
-        // 120 s window cap, so the narrowing is structurally safe.
-        #[allow(clippy::cast_possible_truncation)]
-        let riff_size = (prefix.len() + piece - 8) as u32;
-        bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
-        #[allow(clippy::cast_possible_truncation)]
-        bytes[data_start - 4..data_start].copy_from_slice(&(piece as u32).to_le_bytes());
-        bytes.extend_from_slice(&audio[off..end]);
-        out.push(WavChunk {
-            bytes,
-            offset_ms: off as u64 * 1000 / u64::from(byte_rate),
-        });
+        out.push(rebuild_wav_chunk(
+            prefix, data_start, audio, off, end, byte_rate,
+        ));
         off = end;
     }
     Some(out)
+}
+
+/// RMS gate for the silence-aware splitter: frames below this level are
+/// silence candidates. Matches the realtime energy-VAD gate at
+/// threshold 0.5 (roughly -30 dBFS) so both cutters agree on what
+/// silence is.
+const SILENCE_RMS_GATE: f64 = 0.032;
+/// Frames of consecutive silence before a cut point is offered
+/// (5 x 20 ms = 100 ms): shorter gaps sit inside words, not between
+/// them.
+const SILENCE_RUN_FRAMES: u32 = 5;
+
+/// Silence-aware twin of [`split_wav`]: same container surgery, but a
+/// window may land anywhere in `[chunk_ms/2, chunk_ms]` as long as the
+/// boundary falls inside a silence run of at least
+/// [`SILENCE_RUN_FRAMES`] frames. Cutting inside silence keeps whole
+/// words on one side of a boundary - the fixed splitter can slice a
+/// word in half, and the sequential per-window decode then never sees
+/// the full word (the accuracy failure mode of time-blind chunking).
+/// Continuous audio with no qualifying silence falls back to the
+/// fixed `chunk_ms` cuts, and the single-window / unusable-input
+/// conditions are the same `None`s as [`split_wav`].
+#[must_use]
+pub fn split_wav_vad(data: &[u8], chunk_ms: u64) -> Option<Vec<WavChunk>> {
+    let header = blazar_core::wav::parse_lenient(data).ok()?;
+    let byte_rate = header.byte_rate;
+    let block_align = header.block_align;
+    let data_start = header.data.start;
+    let data_len = header.data.len();
+    if byte_rate == 0 || block_align == 0 || data_len == 0 {
+        return None;
+    }
+    let align = block_align as usize;
+    let target = (u64::from(byte_rate) * chunk_ms / 1000)
+        .next_multiple_of(align as u64)
+        .max(align as u64) as usize;
+    let audio = &data[data_start..data_start + data_len];
+    if audio.len() <= target {
+        return None;
+    }
+    let mut step = target;
+    // Windows may shrink to half the target, so the count guard uses
+    // the half-window estimate; the growth keeps the same ceiling.
+    if audio.len().div_ceil(step / 2) > MAX_STREAM_CHUNKS {
+        step = audio
+            .len()
+            .div_ceil(MAX_STREAM_CHUNKS)
+            .next_multiple_of(align);
+    }
+    // One 20 ms frame of interleaved PCM, aligned up to whole frames.
+    let frame = (u64::from(byte_rate) * 20 / 1000)
+        .next_multiple_of(align as u64)
+        .max(align as u64) as usize;
+    // Cut candidates: audio-relative byte offsets where a silence run
+    // of the qualifying length just ended.
+    let mut cuts: Vec<usize> = Vec::new();
+    let mut run = 0u32;
+    let mut pos = 0usize;
+    while pos + frame <= audio.len() {
+        let rms = frame_rms(&audio[pos..pos + frame]);
+        pos += frame;
+        if rms < SILENCE_RMS_GATE {
+            run += 1;
+        } else {
+            if run >= SILENCE_RUN_FRAMES {
+                cuts.push(pos);
+            }
+            run = 0;
+        }
+    }
+    if run >= SILENCE_RUN_FRAMES {
+        // Trailing silence: a cut there would only shave an empty tail
+        // off the last window - still a legal boundary.
+        cuts.push(audio.len());
+    }
+    let prefix = &data[..data_start];
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off < audio.len() {
+        let hard_end = (off + step).min(audio.len());
+        if hard_end >= audio.len() {
+            out.push(rebuild_wav_chunk(
+                prefix,
+                data_start,
+                audio,
+                off,
+                audio.len(),
+                byte_rate,
+            ));
+            break;
+        }
+        // Prefer the LATEST qualifying silence cut inside the allowed
+        // window band - the largest legal window whose boundary sits in
+        // silence. No candidate: the fixed cut (split_wav behavior).
+        let earliest = off + step / 2;
+        let end = cuts
+            .iter()
+            .rev()
+            .find(|&&c| c >= earliest && c <= hard_end)
+            .copied()
+            .unwrap_or(hard_end);
+        out.push(rebuild_wav_chunk(
+            prefix, data_start, audio, off, end, byte_rate,
+        ));
+        off = end;
+    }
+    Some(out)
+}
+
+/// RMS of one interleaved PCM16 frame on the [-1, 1] scale (the same
+/// scale the realtime VAD uses, so one gate constant serves both).
+#[allow(clippy::cast_precision_loss)] // an i16 sum of squares is far below 2^52
+fn frame_rms(frame: &[u8]) -> f64 {
+    let samples: Vec<i16> = frame
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| i16::from_le_bytes(*c))
+        .collect();
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    (sum / samples.len() as f64).sqrt() / 32768.0
 }
 
 /// The `-m` argv value for whisper-server. On Windows, upstream aborts
@@ -744,18 +877,90 @@ pub async fn pull(
     hf.download_file(WHISPER_MODEL_REPO, &plan, &dest, on_progress)
         .await
         .with_context(|| format!("download {WHISPER_MODEL_REPO}/{display_name}"))?;
-    // F93: read EXACTLY 4 bytes - `fs::read` buffered the whole multi-GB
-    // ggml into RAM just to inspect the magic (2.9 GB spike for large-v3).
-    let mut head = [0u8; 4];
-    let magic_ok = std::fs::File::open(&dest)
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
-        .is_ok();
-    if !magic_ok || !matches!(&head, b"ggml" | b"lmgg") {
-        // whisper writes its magic 0x67676d6c little-endian: on disk
-        // the first four bytes read "lmgg", not "ggml".
+    if !ggml_magic_ok(&dest) {
         let _ = std::fs::remove_file(&dest);
         return Err(anyhow!(
             "{WHISPER_MODEL_REPO}/{size}: payload is not a ggml whisper model (bad magic) - removed"
+        ));
+    }
+    Ok(dest)
+}
+
+/// Whether a file starts with the ggml magic. Reads exactly 4 bytes:
+/// `fs::read` buffered the whole multi-GB ggml into RAM just to inspect
+/// the magic (2.9 GB spike for large-v3). whisper writes its magic
+/// 0x67676d6c little-endian, so on disk the first four bytes read
+/// "lmgg", not "ggml".
+fn ggml_magic_ok(path: &Path) -> bool {
+    let mut head = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+        .is_ok()
+        && matches!(&head, b"ggml" | b"lmgg")
+}
+
+/// Upstream home of the Silero VAD conversion whisper-server loads with
+/// `--vad-model`. Silero VAD is MIT-licensed (snakers4/silero-vad) and
+/// the ggml conversion is published by the whisper.cpp org, so the
+/// gateway may install it the way it installs speech models.
+pub const VAD_REPO: &str = "ggml-org/whisper-vad";
+
+/// The conversion every whisper.cpp build with VAD support loads. Newer
+/// revisions stay reachable through the `whisper_vad_model` knob.
+pub const VAD_MODEL_FILE: &str = "ggml-silero-v5.1.2.bin";
+
+/// Command that installs the managed VAD model - the one teaching the CLI
+/// and the gateway both point at when no model is available.
+pub const VAD_PULL_COMMAND: &str = "blazar whisper --pull-vad";
+
+/// The managed VAD model once it has been pulled: presence plus the ggml
+/// magic, nothing more - the download verified the sha256 the hub lists
+/// for the file, and a model placed by hand is trusted the same way.
+#[must_use]
+pub fn vad_model_file(dirs: &BlazarDirs) -> Option<PathBuf> {
+    let path = models_dir(dirs).join(VAD_MODEL_FILE);
+    ggml_magic_ok(&path).then_some(path)
+}
+
+/// Download the managed Silero VAD model into `data/whisper/models/`.
+/// Explicit only - nothing on the boot path may reach the network. The
+/// payload is verified against the sha256 the hub publishes for the
+/// file (its LFS pointer), not against a constant that would go stale
+/// on the next conversion; a file the hub publishes without a hash is
+/// refused rather than installed unverified.
+pub async fn pull_vad_model(
+    hf: &HfClient,
+    dirs: &BlazarDirs,
+    on_progress: impl FnMut(u64, u64) + Send,
+) -> Result<PathBuf> {
+    let dir = models_dir(dirs);
+    std::fs::create_dir_all(&dir)?;
+    let dest = dir.join(VAD_MODEL_FILE);
+    let entries = hf
+        .list_tree(VAD_REPO, "", false)
+        .await
+        .with_context(|| format!("list {VAD_REPO}"))?;
+    let entry = entries.iter().find(|e| e.path == VAD_MODEL_FILE).ok_or_else(|| {
+        anyhow!("{VAD_REPO} no longer lists {VAD_MODEL_FILE} - point whisper_vad_model at a Silero VAD ggml instead")
+    })?;
+    let lfs = entry.lfs.as_ref().ok_or_else(|| {
+        anyhow!(
+            "{VAD_REPO}/{VAD_MODEL_FILE} is published without an LFS sha256 - refusing to install \
+             an unverified model; point whisper_vad_model at a Silero VAD ggml instead"
+        )
+    })?;
+    let plan = FilePlan {
+        filename: VAD_MODEL_FILE.to_string(),
+        bytes: entry.size.or(lfs.size).unwrap_or(0),
+        sha256: Some(lfs.oid.clone()),
+    };
+    hf.download_file(VAD_REPO, &plan, &dest, on_progress)
+        .await
+        .with_context(|| format!("download {VAD_REPO}/{VAD_MODEL_FILE}"))?;
+    if !ggml_magic_ok(&dest) {
+        let _ = std::fs::remove_file(&dest);
+        return Err(anyhow!(
+            "{VAD_REPO}/{VAD_MODEL_FILE}: payload is not a ggml model (bad magic) - removed"
         ));
     }
     Ok(dest)
@@ -783,10 +988,65 @@ pub struct WhisperChild {
     pub child: tokio::process::Child,
     pub port: u16,
     pub loaded: String,
+    /// Whether this child was started with a VAD model. Fixed for the
+    /// child's lifetime: a hot model swap reloads the transcript model,
+    /// never the VAD context, so the gateway asks here (not the config)
+    /// whether a `vad_simple` request can be served.
+    pub vad_model: bool,
     /// Last instant the lane served (or swapped) a request - the idle
     /// reaper's clock. Refreshed on every `ensure` hit, never elsewhere.
     pub last_used: tokio::time::Instant,
 }
+
+/// What a live whisper-server child serves, as [`WhisperRuntime::ensure`]
+/// hands it back: the port to post to, and whether the child holds a
+/// VAD model (the gateway refuses `vad_simple` on one that does not -
+/// the engine would silently decode without VAD).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WhisperServe {
+    pub port: u16,
+    pub vad_model: bool,
+}
+
+/// Why the whisper lane could not hand back a serving child. The class
+/// is what the gateway maps to an API fault; the text is the engine's
+/// own account of it.
+#[derive(Debug)]
+pub enum WhisperBootFault {
+    /// The gateway's own config would be refused before any spawn (a
+    /// flag missing from this binary's `--help` surface, a knob pinned
+    /// twice): an operator fix - the engine was never started.
+    Config(String),
+    /// No child could be started (port allocation, spawn failure).
+    Spawn(String),
+    /// A live child refused a hot model swap and keeps the model it
+    /// already holds.
+    Load(String),
+    /// The child died before it served its first request.
+    Exited(String),
+    /// The child never came up within the ready timeout.
+    Timeout(String),
+}
+
+impl WhisperBootFault {
+    fn text(&self) -> &str {
+        match self {
+            Self::Config(text)
+            | Self::Spawn(text)
+            | Self::Load(text)
+            | Self::Exited(text)
+            | Self::Timeout(text) => text,
+        }
+    }
+}
+
+impl std::fmt::Display for WhisperBootFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text())
+    }
+}
+
+impl std::error::Error for WhisperBootFault {}
 
 impl WhisperRuntime {
     #[must_use]
@@ -796,12 +1056,17 @@ impl WhisperRuntime {
         }
     }
 
-    /// Port of a live server loaded with `size`; spawns on first use and
+    /// A live server loaded with `size`; spawns on first use and
     /// hot-swaps models via POST /load (no restart) when the request
     /// names a different pulled size. `extra` (config
     /// `whisper_extra_args`) rides the spawn argv after the gateway pins -
     /// unknown flags are gated against this binary's own `--help`
-    /// surface so a typo teaches instead of crashing the boot.
+    /// surface so a typo teaches instead of crashing the boot. A VAD
+    /// model is handed only to a binary whose `--help` lists the VAD
+    /// flags: an older build would exit at boot on the unknown flag and
+    /// take the whole lane down, so it starts without one instead and
+    /// says so through [`WhisperServe::vad_model`]. The Err class tells
+    /// the gateway whether the engine was ever started.
     // Spawning needs the full child context (paths, timeouts, VAD, extra
     // flags) - nothing here is bundleable without hiding a boot decision.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -815,7 +1080,7 @@ impl WhisperRuntime {
         vad_model: Option<&Path>,
         knobs: &[String],
         extra: &[String],
-    ) -> Result<u16> {
+    ) -> Result<WhisperServe, WhisperBootFault> {
         let mut slot = self.child.lock().await;
         if let Some(live) = slot.as_mut() {
             if tcp_alive(live.port).await {
@@ -825,7 +1090,7 @@ impl WhisperRuntime {
                     let url = format!("http://127.0.0.1:{}/load", live.port);
                     let part = reqwest::multipart::Part::text(model_path.display().to_string())
                         .mime_str("text/plain")
-                        .context("mime")?;
+                        .map_err(|e| WhisperBootFault::Load(format!("mime: {e:#}")))?;
                     let form = reqwest::multipart::Form::new().part("model", part);
                     // F94: bounded client - this POST runs under the
                     // instance mutex; a hung whisper-server would pin
@@ -833,15 +1098,19 @@ impl WhisperRuntime {
                     blazar_core::tls::ensure_tls_provider();
                     let http = reqwest::Client::builder()
                         .timeout(std::time::Duration::from_mins(2))
-                        .build()?;
+                        .build()
+                        .map_err(|e| WhisperBootFault::Load(format!("client build: {e:#}")))?;
                     let resp = http
                         .post(&url)
                         .multipart(form)
                         .send()
                         .await
-                        .with_context(|| format!("POST {url}"))?;
+                        .map_err(|e| WhisperBootFault::Load(format!("POST {url}: {e:#}")))?;
                     if !resp.status().is_success() {
-                        return Err(anyhow!("whisper /load {size}: HTTP {}", resp.status()));
+                        return Err(WhisperBootFault::Load(format!(
+                            "whisper /load {size}: HTTP {}",
+                            resp.status()
+                        )));
                     }
                     tracing::info!(
                         port = live.port,
@@ -851,7 +1120,10 @@ impl WhisperRuntime {
                     );
                     live.loaded = size.to_string();
                 }
-                return Ok(live.port);
+                return Ok(WhisperServe {
+                    port: live.port,
+                    vad_model: live.vad_model,
+                });
             }
             // Dead child: reap before respawning.
             let _ = slot.take();
@@ -873,10 +1145,10 @@ impl WhisperRuntime {
             if tok.starts_with('-') {
                 let flag = tok.split('=').next().unwrap_or(tok);
                 if pinned.contains(flag) {
-                    return Err(anyhow!(
+                    return Err(WhisperBootFault::Config(format!(
                         "whisper_extra_args carries '{flag}', which a first-class whisper \
                          config knob already pins - unset the knob or drop the extra_args entry"
-                    ));
+                    )));
                 }
             }
         }
@@ -891,22 +1163,30 @@ impl WhisperRuntime {
                 gated.push(tok.split('=').next().unwrap_or(tok));
             }
         }
-        if !gated.is_empty()
-            && let Some(surface) = help_flag_surface(bin).await
-        {
+        // The binary's own --help decides what it accepts: config flags
+        // are refused when absent, and a VAD model is dropped when the
+        // binary lists no VAD flags (see the method doc).
+        let surface = if gated.is_empty() && vad_model.is_none() {
+            None
+        } else {
+            help_flag_surface(bin).await
+        };
+        if let Some(surface) = &surface {
             for flag in gated {
                 if !surface.contains(flag) {
-                    return Err(anyhow!(
+                    return Err(WhisperBootFault::Config(format!(
                         "whisper flag '{flag}' is not in this whisper-server's \
                          --help surface - the engine would refuse to boot; fix the spelling \
                          or unset the knob"
-                    ));
+                    )));
                 }
             }
         }
-        let port = ephemeral_port()?;
+        let vad_model = vad_model_for_surface(vad_model, surface.as_ref());
+        let port = ephemeral_port()
+            .map_err(|e| WhisperBootFault::Spawn(format!("ephemeral port: {e:#}")))?;
         let argv = server_args(port, model_path, vad_model, knobs, extra)
-            .map_err(|e| anyhow!("whisper_extra_args: {e}"))?;
+            .map_err(|e| WhisperBootFault::Config(format!("whisper_extra_args: {e}")))?;
         let mut std_cmd = std::process::Command::new(bin);
         std_cmd
             .args(argv)
@@ -930,7 +1210,7 @@ impl WhisperRuntime {
         }
         let mut child = cmd
             .spawn()
-            .with_context(|| format!("spawn {}", bin.display()))?;
+            .map_err(|e| WhisperBootFault::Spawn(format!("spawn {}: {e}", bin.display())))?;
         let deadline = tokio::time::Instant::now() + ready_timeout;
         loop {
             if tcp_alive(port).await {
@@ -939,15 +1219,15 @@ impl WhisperRuntime {
             // F95: a server that died mid-boot fails fast instead of
             // burning the whole ready timeout against a dead port.
             if let Ok(Some(status)) = child.try_wait() {
-                return Err(anyhow!(
+                return Err(WhisperBootFault::Exited(format!(
                     "whisper-server exited before serving on :{port}: {status}"
-                ));
+                )));
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(anyhow!(
+                return Err(WhisperBootFault::Timeout(format!(
                     "whisper-server did not come up on :{port} within {} s",
                     ready_timeout.as_secs()
-                ));
+                )));
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
@@ -955,9 +1235,13 @@ impl WhisperRuntime {
             child,
             port,
             loaded: size.to_string(),
+            vad_model: vad_model.is_some(),
             last_used: tokio::time::Instant::now(),
         });
-        Ok(port)
+        Ok(WhisperServe {
+            port,
+            vad_model: vad_model.is_some(),
+        })
     }
 
     /// Teardown: kill + reap. Never panics; a failed kill logs only.
@@ -1016,7 +1300,7 @@ impl Default for WhisperRuntime {
     }
 }
 
-async fn tcp_alive(port: u16) -> bool {
+pub(crate) async fn tcp_alive(port: u16) -> bool {
     tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .is_ok()
@@ -1032,6 +1316,30 @@ fn ephemeral_port() -> Result<u16> {
 /// port bookkeeping, model loading, VAD), so they are refused, not overridden.
 const RESERVED_WHISPER_FLAGS: [&str; 5] = ["--host", "--port", "--model", "--vad", "--vad-model"];
 
+/// The spawn flags a VAD model rides on. A binary whose `--help` lists
+/// neither cannot load one, whatever the config asks for.
+const VAD_FLAGS: [&str; 2] = ["--vad", "--vad-model"];
+
+/// The VAD model a child may start with, given its binary's flag
+/// surface: kept when the binary lists both VAD flags, or when the
+/// surface could not be read (gating fails open, as it does for config
+/// flags); dropped when the binary has no VAD flags.
+fn vad_model_for_surface<'a>(
+    vad_model: Option<&'a Path>,
+    surface: Option<&std::collections::BTreeSet<String>>,
+) -> Option<&'a Path> {
+    match (vad_model, surface) {
+        (Some(model), Some(surface)) if !VAD_FLAGS.iter().all(|flag| surface.contains(*flag)) => {
+            tracing::warn!(
+                model = %model.display(),
+                "whisper-server build lists no VAD flags - starting without the VAD model"
+            );
+            None
+        }
+        (model, _) => model,
+    }
+}
+
 /// First-class whisper decode/VAD knob flags the gateway may pin from
 /// config ((`whisper_beam_size` and friends)). Kept as a const so the
 /// `extra_args` conflict check and the unit tests share one source.
@@ -1041,6 +1349,7 @@ pub const WHISPER_KNOB_FLAGS: &[&str] = &[
     "--entropy-thold",
     "--logprob-thold",
     "--word-thold",
+    "--dtw",
     "--diarize",
     "--tinydiarize",
     "--vad-threshold",
@@ -1083,6 +1392,41 @@ pub fn knob_args(cfg: &blazar_core::Config) -> Vec<String> {
     }
     if let Some(ms) = cfg.whisper_vad_min_silence_duration_ms {
         out.extend(["--vad-min-silence-duration-ms".into(), ms.to_string()]);
+    }
+    out
+}
+
+/// `--dtw <model-size>` tokens for the loaded model: the DTW head must
+/// match the model, and the model file already names its size
+/// (`ggml-base.bin` -> `base`). None when the file is custom-named (the
+/// size cannot be derived, so the knob is dropped with a warn rather
+/// than arming a mismatched head).
+#[must_use]
+pub fn dtw_tokens(model_path: &Path) -> Option<Vec<String>> {
+    let stem = model_path.file_stem().and_then(std::ffi::OsStr::to_str)?;
+    let size = stem.strip_prefix("ggml-")?;
+    (!size.is_empty()).then(|| vec!["--dtw".into(), size.to_string()])
+}
+
+/// The full first-class knob argv for one boot: `knob_args` plus the
+/// DTW head when `whisper_dtw` is set. Both tokens ride the same vec,
+/// so the `ensure()` machinery gives them the double-pin refusal (an
+/// `extra_args` `--dtw` while the knob is set) and the `--help` surface
+/// gate (a build without DTW is a teaching error, not a health
+/// timeout) without any special case here.
+#[must_use]
+pub fn lane_knob_args(cfg: &blazar_core::Config, model_path: &Path) -> Vec<String> {
+    let mut out = knob_args(cfg);
+    if cfg.whisper_dtw {
+        if let Some(tokens) = dtw_tokens(model_path) {
+            out.extend(tokens);
+        } else {
+            tracing::warn!(
+                bin = %model_path.display(),
+                "whisper_dtw is set but the model file name does not follow ggml-<size>.bin - \
+                 the DTW head size cannot be derived, the knob is dropped"
+            );
+        }
     }
     out
 }
@@ -1144,6 +1488,7 @@ pub fn knob_surface() -> Vec<String> {
         whisper_entropy_thold: Some(2.8),
         whisper_logprob_thold: Some(-1.0),
         whisper_word_thold: Some(0.02),
+        whisper_dtw: true,
         whisper_diarize: true,
         whisper_tinydiarize: true,
         whisper_vad_threshold: Some(0.5),
@@ -1151,11 +1496,12 @@ pub fn knob_surface() -> Vec<String> {
         whisper_vad_min_silence_duration_ms: Some(100),
         ..blazar_core::Config::default()
     };
+    let model = Path::new("/models/whisper/ggml-base.bin");
     let argv = server_args(
         49_199,
-        Path::new("/models/whisper/ggml-base.bin"),
+        model,
         Some(Path::new("/models/whisper/silero-vad-v5.ggml")),
-        &knob_args(&cfg),
+        &lane_knob_args(&cfg, model),
         &[],
     )
     .expect("all-knob fixture never trips the reserved-flag guard");
@@ -1263,6 +1609,195 @@ mod tests {
             published_at: None,
             body: None,
         }
+    }
+
+    /// A whisper-server stand-in: answers `--help` with a flag surface
+    /// wide enough that config gating runs like it does on a real
+    /// binary (a thin surface fails open), then does whatever `body`
+    /// says.
+    #[cfg(unix)]
+    fn stub_server(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = dir.join("whisper-server");
+        std::fs::write(
+            &bin,
+            format!(
+                concat!(
+                    "#!/bin/sh\n",
+                    "case \"${{1:-}}\" in --help)\n",
+                    "  echo ' --model --port --host --threads --language --translate'\n",
+                    "  echo ' --vad --vad-model --vad-threshold --diarize --tinydiarize'\n",
+                    "  echo ' --dtw --convert --max-len --split-on-word'\n",
+                    "  exit 0;;\n",
+                    "esac\n",
+                    "{}\n"
+                ),
+                body
+            ),
+        )
+        .expect("write stub server");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .expect("make stub server executable");
+        bin
+    }
+
+    fn stub_model(dir: &Path) -> PathBuf {
+        let model = dir.join("ggml-base.bin");
+        std::fs::write(&model, [0u8; 16]).expect("write stub model");
+        model
+    }
+
+    /// Every way a boot can fail lands in its own class - the gateway
+    /// maps classes to API faults, so a class mix-up is a wrong fault on
+    /// the wire. Unix-only: the stand-in is a shell script.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unit__ensure__every_boot_failure_lands_in_its_own_class() {
+        use std::time::Duration;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        let model = stub_model(dir);
+        let rt = WhisperRuntime::new();
+        let no_flags: Vec<String> = Vec::new();
+
+        // Config: a flag this binary's --help does not list is refused
+        // before any spawn.
+        let err = rt
+            .ensure(
+                "base",
+                &model,
+                &stub_server(dir, "exit 0"),
+                dir,
+                Duration::from_secs(5),
+                None,
+                &[],
+                &["--nope".to_string()],
+            )
+            .await
+            .expect_err("unknown flag must not boot");
+        assert!(matches!(err, WhisperBootFault::Config(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("is not in this whisper-server's --help surface"),
+            "text keeps the teaching: {err}"
+        );
+
+        // Spawn: no executable at the path.
+        let err = rt
+            .ensure(
+                "base",
+                &model,
+                &dir.join("absent"),
+                dir,
+                Duration::from_secs(5),
+                None,
+                &[],
+                &no_flags,
+            )
+            .await
+            .expect_err("missing binary must not boot");
+        assert!(matches!(err, WhisperBootFault::Spawn(_)), "{err:?}");
+
+        // Exited: the child dies before it serves.
+        let err = rt
+            .ensure(
+                "base",
+                &model,
+                &stub_server(dir, "exit 3"),
+                dir,
+                Duration::from_secs(5),
+                None,
+                &[],
+                &no_flags,
+            )
+            .await
+            .expect_err("a dying child must not boot");
+        assert!(matches!(err, WhisperBootFault::Exited(_)), "{err:?}");
+        assert!(err.to_string().contains("exited before serving"), "{err}");
+
+        // Timeout: alive but never listening - the ready timeout bounds
+        // the wait (the sleeper is killed on drop, so nothing leaks).
+        let started = std::time::Instant::now();
+        let err = rt
+            .ensure(
+                "base",
+                &model,
+                &stub_server(dir, "exec sleep 30"),
+                dir,
+                Duration::from_millis(200),
+                None,
+                &[],
+                &no_flags,
+            )
+            .await
+            .expect_err("a silent child must not boot");
+        assert!(matches!(err, WhisperBootFault::Timeout(_)), "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "ready timeout must bound the wait, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The VAD conversion shares the models dir with speech models and
+    /// must never be offered as a transcript size.
+    #[test]
+    fn unit__list_models__vad_models_in_the_models_dir_are_not_speech_models() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = BlazarDirs {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().to_path_buf(),
+        };
+        let models = models_dir(&dirs);
+        std::fs::create_dir_all(&models).expect("models dir");
+        for name in ["ggml-base.bin", VAD_MODEL_FILE, "ggml-large-v3-turbo.bin"] {
+            std::fs::write(models.join(name), b"ggml\0\0\0\0").expect("write model");
+        }
+        assert_eq!(list_models(&dirs), ["base", "large-v3-turbo"]);
+    }
+
+    /// The managed VAD model counts as present only with the ggml magic.
+    #[test]
+    fn unit__vad_model_file__present_only_with_the_ggml_magic() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = BlazarDirs {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().to_path_buf(),
+        };
+        assert!(vad_model_file(&dirs).is_none(), "nothing pulled yet");
+        let models = models_dir(&dirs);
+        std::fs::create_dir_all(&models).expect("models dir");
+        let path = models.join(VAD_MODEL_FILE);
+        std::fs::write(&path, b"not a model").expect("write junk");
+        assert!(vad_model_file(&dirs).is_none(), "bad magic is not a model");
+        std::fs::write(&path, b"lmgg\0\0\0\0").expect("write magic");
+        assert_eq!(vad_model_file(&dirs), Some(path));
+    }
+
+    /// A VAD model rides only a binary that lists both VAD flags.
+    #[test]
+    fn unit__vad_model_for_surface__drops_the_model_on_a_binary_without_the_flags() {
+        let model = Path::new("/engines/b5907/ggml-silero-v5.1.2.bin");
+        let flags = |names: &[&str]| -> std::collections::BTreeSet<String> {
+            names.iter().map(std::string::ToString::to_string).collect()
+        };
+        // Surface unreadable: gating fails open, the model rides.
+        assert_eq!(vad_model_for_surface(Some(model), None), Some(model));
+        let with_vad = flags(&["--model", "--vad", "--vad-model"]);
+        assert_eq!(
+            vad_model_for_surface(Some(model), Some(&with_vad)),
+            Some(model)
+        );
+        let without_vad = flags(&["--model", "--port"]);
+        assert_eq!(
+            vad_model_for_surface(Some(model), Some(&without_vad)),
+            None,
+            "a build without VAD flags must not receive the model"
+        );
+        // Half a pair cannot load a model either.
+        let half = flags(&["--vad"]);
+        assert_eq!(vad_model_for_surface(Some(model), Some(&half)), None);
+        assert_eq!(vad_model_for_surface(None, Some(&with_vad)), None);
     }
 
     /// The 2026-09-11 upstream shape, pinned: v1.9.4 published as a full
@@ -1592,6 +2127,110 @@ mod tests {
     }
 
     #[test]
+    fn unit__dtw_tokens__derives_the_model_size_from_the_file_name() {
+        assert_eq!(
+            dtw_tokens(Path::new("/models/whisper/ggml-base.bin")),
+            Some(vec!["--dtw".to_string(), "base".to_string()])
+        );
+        assert_eq!(
+            dtw_tokens(Path::new("ggml-large-v3.bin")),
+            Some(vec!["--dtw".to_string(), "large-v3".to_string()])
+        );
+        // Custom-named models carry no derivable size: arming a guessed
+        // head would mismatch the model, so the knob drops instead.
+        assert_eq!(dtw_tokens(Path::new("/models/whisper/my-voice.bin")), None);
+        assert_eq!(dtw_tokens(Path::new("ggml-.bin")), None);
+    }
+
+    #[test]
+    fn unit__lane_knob_args__dtw_rides_only_when_the_knob_is_armed() {
+        let model = Path::new("/models/whisper/ggml-base.bin");
+        let mut cfg = blazar_core::Config::default();
+        let plain = lane_knob_args(&cfg, model);
+        assert!(!plain.contains(&"--dtw".to_string()));
+        cfg.whisper_dtw = true;
+        let armed = lane_knob_args(&cfg, model);
+        let dtw = armed.windows(2).find(|w| w[0] == "--dtw");
+        assert_eq!(dtw, Some(&["--dtw".to_string(), "base".to_string()][..]));
+        // Custom-named model: knob set, size underivable, knob dropped.
+        let dropped = lane_knob_args(&cfg, Path::new("/models/whisper/custom.bin"));
+        assert!(!dropped.contains(&"--dtw".to_string()));
+    }
+
+    /// The silence-aware fixture: 5 s mono with two interior silences
+    /// whose ends do NOT sit on the fixed 1 s grid. Every endpoint is
+    /// aligned to the splitter's 20 ms VAD frame (640 bytes at 32 kB/s).
+    fn vad_wav() -> Vec<u8> {
+        let mut src = wav(160_000, 32_000, 2);
+        // Loud 0..40_960, silence 40_960..60_160, loud 60_160..100_480,
+        // silence 100_480..120_320, loud 120_320..160_000 (audio-relative
+        // byte offsets; the 44-byte header precedes them).
+        src[44 + 40_960..44 + 60_160].fill(0);
+        src[44 + 100_480..44 + 120_320].fill(0);
+        src
+    }
+
+    #[test]
+    fn unit__split_wav_vad__boundaries_land_on_silence_ends() {
+        let src = vad_wav();
+        let vad = split_wav_vad(&src, 1_000).expect("splits");
+        let fixed = split_wav(&src, 1_000).expect("splits");
+        let offsets: Vec<u64> = vad.iter().map(|c| c.offset_ms).collect();
+        // The two silence runs (audio bytes 40_960..60_160 and
+        // 100_480..120_320 at 32 B/ms) are frame-aligned, so the cut
+        // lands at the end of the first loud frame after each run:
+        // 60_800 / 120_960 B -> 1900 / 3780 ms. Only the silence-aware
+        // splitter hits those; the fixed grid cannot.
+        assert!(offsets.contains(&1_900), "offsets {offsets:?}");
+        assert!(offsets.contains(&3_780), "offsets {offsets:?}");
+        let fixed_offsets: Vec<u64> = fixed.iter().map(|c| c.offset_ms).collect();
+        assert!(!fixed_offsets.contains(&1_900));
+        assert!(!fixed_offsets.contains(&3_780));
+        // Window bounds hold: every window except the final tail fits
+        // [chunk_ms/2, chunk_ms] = [500, 1000] ms.
+        let mut lens: Vec<u64> = Vec::new();
+        for pair in vad.windows(2) {
+            lens.push(pair[1].offset_ms - pair[0].offset_ms);
+        }
+        for l in &lens {
+            assert!(*l >= 500 && *l <= 1_000, "interior window {l} ms");
+        }
+        // Boundaries stay frame-aligned (2-byte frames).
+        for pair in vad.windows(2) {
+            let consumed = u128::from(pair[1].offset_ms) * 32_000 / 1000;
+            assert_eq!(consumed % 2, 0);
+        }
+        // Lossless payload across the concatenation.
+        let joined: Vec<u8> = vad
+            .iter()
+            .flat_map(|c| c.bytes[44..].iter().copied())
+            .collect();
+        assert_eq!(joined, src[44..]);
+    }
+
+    #[test]
+    fn unit__split_wav_vad__continuous_audio_falls_back_to_the_fixed_grid() {
+        // No silence anywhere: the two splitters must agree exactly.
+        let src = wav(96_000, 32_000, 2);
+        let vad = split_wav_vad(&src, 1_000).expect("splits");
+        let fixed = split_wav(&src, 1_000).expect("splits");
+        assert_eq!(
+            vad.iter().map(|c| c.offset_ms).collect::<Vec<_>>(),
+            fixed.iter().map(|c| c.offset_ms).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn unit__split_wav_vad__non_wav_short_or_single_window_none() {
+        assert!(split_wav_vad(b"ID3\x04\x00taggery", 1_000).is_none());
+        assert!(split_wav_vad(b"RIFF small", 1_000).is_none());
+        // Fits one window: streaming keeps the original bytes instead.
+        let src = wav(4_000, 32_000, 2);
+        assert!(split_wav_vad(&src, 1_000).is_none());
+        assert!(split_wav_vad(&wav(0, 32_000, 2), 1_000).is_none());
+    }
+
+    #[test]
     fn unit__split_wav__chunk_count_capped_by_growing_the_window() {
         // ~5 MB at 32 B/ms would need thousands of 1 s windows; the cap
         // grows the step so the count stays bounded.
@@ -1744,6 +2383,7 @@ mod tests {
             child,
             port: 1,
             loaded: "base".into(),
+            vad_model: false,
             last_used: tokio::time::Instant::now(),
         });
         rt.shutdown().await;
@@ -1778,6 +2418,7 @@ mod tests {
             child,
             port: 1,
             loaded: "base".into(),
+            vad_model: false,
             last_used: tokio::time::Instant::now(),
         });
         rt.reap_idle(std::time::Duration::from_hours(1)).await;
@@ -1804,6 +2445,7 @@ mod tests {
             child,
             port,
             loaded: "base".into(),
+            vad_model: false,
             last_used: tokio::time::Instant::now() - std::time::Duration::from_mins(10),
         });
         rt.reap_idle(std::time::Duration::from_mins(5)).await;
@@ -1825,6 +2467,7 @@ mod tests {
             child,
             port,
             loaded: "base".into(),
+            vad_model: false,
             last_used: tokio::time::Instant::now(),
         });
         rt.reap_idle(std::time::Duration::from_mins(5)).await;

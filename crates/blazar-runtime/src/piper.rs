@@ -1,19 +1,24 @@
 //! Piper TTS lane: offline text-to-speech through the piper CLI
 //! (rhasspy/piper releases), voices from `rhasspy/piper-voices` on HF.
 //!
-//! Unlike whisper-server, piper is a one-shot binary (stdin text, WAV on
-//! stdout via `--output_file -`), so this lane spawns per synthesis
-//! instead of holding a child: no runtime state, nothing to tear down.
-//! Installs ride the engines lane (`blazar engine install --kind piper`
-//! / `blazar tts --install`) with rows, manifests, prune, and rollback
-//! like every other kind; a legacy `data/piper` tree predating that
-//! lane stays a read-only serving source until adopted.
+//! The CLI doubles as a line protocol: one process with stdin held open
+//! reads a line and answers one complete WAV on stdout, so
+//! [`PiperRuntime`] keeps workers resident - the voice is loaded once
+//! per worker instead of per sentence (measured on the reference
+//! install: ~0.28 s cold, ~0.06 s warm). Workers are evicted on
+//! failure, idle, or past the worker cap, and killed on gateway
+//! shutdown. Installs ride the engines lane (`blazar engine install
+//! --kind piper` / `blazar tts --install`) with rows, manifests, prune,
+//! and rollback like every other kind; a legacy `data/piper` tree
+//! predating that lane stays a read-only serving source until adopted.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::time::Instant;
 
 use blazar_core::BlazarDirs;
 
@@ -669,74 +674,492 @@ fn option_argv(opts: &SpeakOptions) -> Vec<String> {
     argv
 }
 
+/// Why a piper synthesis yielded no audio. The gateway maps each class
+/// to an API fault, so a class mix-up is a wrong fault on the wire; the
+/// text is what a caller reads.
+#[derive(Debug)]
+pub enum PiperFault {
+    /// The piper binary is not installed.
+    NotInstalled(String),
+    /// The requested voice is not pulled.
+    VoiceNotPulled(String),
+    /// Caller input or knob the lane refuses (empty text, out of range).
+    BadRequest(String),
+    /// The piper process could not be started.
+    Spawn(String),
+    /// The piper process exited non-zero or produced unusable output.
+    Exited(String),
+    /// The piper process did not finish within the synthesis budget.
+    Timeout(String),
+}
+
+impl std::fmt::Display for PiperFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::NotInstalled(text)
+            | Self::VoiceNotPulled(text)
+            | Self::BadRequest(text)
+            | Self::Spawn(text)
+            | Self::Exited(text)
+            | Self::Timeout(text) => text,
+        };
+        f.write_str(text)
+    }
+}
+
+impl std::error::Error for PiperFault {}
+
 /// Range-check the synthesis input and knobs so both the WAV and raw
 /// lanes share one authoritative validation site.
-fn validate_speech_input(text: &str, opts: &SpeakOptions) -> Result<(), anyhow::Error> {
+fn validate_speech_input(text: &str, opts: &SpeakOptions) -> Result<(), PiperFault> {
     if text.trim().is_empty() {
-        return Err(anyhow!("input text is empty"));
+        return Err(PiperFault::BadRequest("input text is empty".to_string()));
     }
     if text.chars().count() > MAX_INPUT_CHARS {
-        return Err(anyhow!(
+        return Err(PiperFault::BadRequest(format!(
             "input is {} chars (max {MAX_INPUT_CHARS}) - split long documents",
             text.chars().count()
-        ));
+        )));
     }
     if let Some(speed) = opts.speed
         && !(0.25..=4.0).contains(&speed)
     {
-        return Err(anyhow!(
+        return Err(PiperFault::BadRequest(format!(
             "speed {speed} out of range (0.25..=4.0, OpenAI contract)"
-        ));
+        )));
     }
     if let Some(v) = opts.noise_scale
         && !NOISE_RANGE.contains(&v)
     {
-        return Err(anyhow!("noise_scale {v} out of range (0.0..=2.0)"));
+        return Err(PiperFault::BadRequest(format!(
+            "noise_scale {v} out of range (0.0..=2.0)"
+        )));
     }
     if let Some(v) = opts.noise_w
         && !NOISE_RANGE.contains(&v)
     {
-        return Err(anyhow!("noise_w {v} out of range (0.0..=2.0)"));
+        return Err(PiperFault::BadRequest(format!(
+            "noise_w {v} out of range (0.0..=2.0)"
+        )));
     }
     if let Some(v) = opts.sentence_silence
         && !SILENCE_RANGE.contains(&v)
     {
-        return Err(anyhow!(
+        return Err(PiperFault::BadRequest(format!(
             "sentence_silence {v} out of range (0.0..=10.0 seconds)"
-        ));
+        )));
     }
     Ok(())
 }
 
-/// Synthesize `text` to a full `WAV` file (`RIFF` bytes) with the installed
-/// binary and voice. [`SpeakOptions`] carries the `OpenAI` `speed` plus
-/// the native piper knobs; every value is range-checked here so callers
-/// get one authoritative error site. Spawn-per-call: piper is a one-shot
-/// binary (no server, nothing to pool), cold start ~1 s.
-pub async fn synthesize(
-    dirs: &BlazarDirs,
-    voice: &str,
-    text: &str,
-    opts: SpeakOptions,
-    timeout: std::time::Duration,
-) -> Result<Vec<u8>> {
-    validate_speech_input(text, &opts)?;
-    synthesize_inner(dirs, voice, text, &opts, timeout, false).await
+/// One resident piper worker = the CLI holding stdin open. Piper reads
+/// one line, writes one complete WAV (`--output_file -`), then waits for
+/// the next line, so the voice is loaded once per worker instead of per
+/// sentence (measured: ~0.28 s first sentence including the load, ~0.06 s
+/// warm). Owned by the gateway's `AppState`, reaped by the shared idle
+/// reaper and killed on shutdown.
+pub struct PiperRuntime {
+    workers: tokio::sync::Mutex<HashMap<WorkerKey, Arc<SharedWorker>>>,
 }
 
-/// Streaming twin of [`synthesize`]: the same validation and engine knobs
-/// but `--output_raw`, so stdout carries bare PCM samples (s16le, mono,
-/// voice sample rate) with no WAV container. The gateway's streaming
-/// transcode lane feeds these bytes straight into ffmpeg's s16le input.
-pub async fn synthesize_raw(
-    dirs: &BlazarDirs,
-    voice: &str,
-    text: &str,
-    opts: SpeakOptions,
-    timeout: std::time::Duration,
-) -> Result<Vec<u8>> {
-    validate_speech_input(text, &opts)?;
-    synthesize_inner(dirs, voice, text, &opts, timeout, true).await
+/// Full identity of a worker: binary plus every argv token (voice path
+/// and knob flags). A voice or knob change therefore starts a fresh
+/// worker instead of speaking with stale settings - the previous one
+/// idles out through the reaper.
+#[derive(Clone, PartialEq, Eq, std::hash::Hash)]
+struct WorkerKey {
+    bin: PathBuf,
+    argv: Vec<String>,
+}
+
+/// A worker shared between concurrent requests. The map lock is only
+/// held to fetch this handle; `inner` serializes sentences (a warm
+/// synthesis is ~60 ms, so queuing beats a process pool). `last_used`
+/// is a sync lock so the reaper can read it without awaiting while the
+/// map lock is held.
+struct SharedWorker {
+    last_used: std::sync::Mutex<Instant>,
+    inner: tokio::sync::Mutex<PiperWorker>,
+}
+
+/// The live child plus its pipes. `stderr` is drained by a pump task
+/// into `tail` so a chatty voice cannot fill the pipe and deadlock the
+/// worker, while the last line stays available for fault messages.
+struct PiperWorker {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+    tail: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+/// How a worker exchange failed at the pipe level; [`PiperRuntime`]
+/// turns these into typed faults while killing and evicting the worker.
+enum WorkerIoFail {
+    /// The child closed its stdout (died) mid-exchange.
+    Closed,
+    /// The synthesis budget ran out.
+    Deadline,
+    /// The reply left WAV framing - the stream position is unknown.
+    Framing(String),
+}
+
+/// Safety bound on resident voices, in the spirit of
+/// `MAX_STREAM_CHUNKS`: each worker holds its voice ONNX in RAM for the
+/// process lifetime, so the map is capped. Over the cap the stalest
+/// worker is evicted; the next request for its key respawns it.
+const MAX_PIPER_WORKERS: usize = 4;
+
+/// Ceiling on the stderr tail kept for fault messages - the last line
+/// is what a caller can act on; anything older is dropped.
+const STDERR_TAIL_BYTES: usize = 4096;
+
+impl Default for PiperRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PiperRuntime {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            workers: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Synthesize `text` to a full WAV (`RIFF` bytes) on a resident
+    /// worker. [`SpeakOptions`] carries the `OpenAI` `speed` plus the
+    /// native piper knobs; every value is range-checked here so callers
+    /// get one authoritative error site. Same faults and byte-identical
+    /// audio as the per-call spawn this replaced - only the process
+    /// lifetime changed.
+    pub async fn synthesize(
+        &self,
+        dirs: &BlazarDirs,
+        voice: &str,
+        text: &str,
+        opts: SpeakOptions,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<u8>, PiperFault> {
+        validate_speech_input(text, &opts)?;
+        let (wav, _data) = self.speak(dirs, voice, text, &opts, timeout).await?;
+        Ok(wav)
+    }
+
+    /// Streaming twin of [`Self::synthesize`]: the same resident worker
+    /// and WAV framing minus the container - the bare s16le samples
+    /// (mono, voice sample rate) a `--output_raw` spawn would have
+    /// emitted, byte for byte. The gateway's streaming transcode lane
+    /// feeds these bytes straight into ffmpeg's s16le input.
+    pub async fn synthesize_raw(
+        &self,
+        dirs: &BlazarDirs,
+        voice: &str,
+        text: &str,
+        opts: SpeakOptions,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<u8>, PiperFault> {
+        validate_speech_input(text, &opts)?;
+        let (wav, data) = self.speak(dirs, voice, text, &opts, timeout).await?;
+        Ok(wav[data].to_vec())
+    }
+
+    /// One sentence exchange: write the line, read one complete WAV
+    /// back (its `data` payload range included for the raw lane). Any
+    /// pipe failure poisons the stream position, so the worker is
+    /// killed and evicted - the next request respawns it, which is how
+    /// the lane satisfies restart-on-crash.
+    async fn speak(
+        &self,
+        dirs: &BlazarDirs,
+        voice: &str,
+        text: &str,
+        opts: &SpeakOptions,
+        timeout: std::time::Duration,
+    ) -> Result<(Vec<u8>, std::ops::Range<usize>), PiperFault> {
+        let Some((bin, lib_dir)) = server_bin(dirs) else {
+            return Err(PiperFault::NotInstalled(
+                "piper is not installed - run: blazar tts --install".to_string(),
+            ));
+        };
+        let Some((onnx, _json)) = voice_file(dirs, voice) else {
+            let installed = list_voices(dirs);
+            return Err(PiperFault::VoiceNotPulled(format!(
+                "voice {voice} is not pulled{} - run: blazar tts --pull {voice}",
+                if installed.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (installed: {})", installed.join(", "))
+                }
+            )));
+        };
+        let espeak_data = lib_dir.join("espeak-ng-data");
+        let key = WorkerKey {
+            bin,
+            argv: synthesis_argv(&onnx, &espeak_data, opts, false),
+        };
+        let deadline = Instant::now() + timeout;
+        let worker = self.worker_for(&key, &lib_dir).await?;
+        let mut guard = worker.inner.lock().await;
+        // One line in, one WAV out: interior newlines fold to spaces so
+        // every exchange has exactly one reply frame (piper segments on
+        // punctuation either way).
+        let line: String = text.replace(['\n', '\r'], " ");
+        let reply = match write_line(&mut guard.stdin, &line).await {
+            Ok(()) => read_worker_wav(&mut guard.stdout, deadline).await,
+            Err(e) => Err(WorkerIoFail::Framing(format!("stdin broke: {e:#}"))),
+        };
+        match reply {
+            Ok((wav, data)) => {
+                if let Ok(mut at) = worker.last_used.lock() {
+                    *at = Instant::now();
+                }
+                Ok((wav, data))
+            }
+            Err(fail) => {
+                let status = match guard.child.try_wait() {
+                    Ok(Some(code)) => format!("piper exited {code}"),
+                    Ok(None) => "piper worker died mid-reply".to_string(),
+                    Err(_) => "piper worker state unknown".to_string(),
+                };
+                let _ = guard.child.kill().await;
+                let tail = guard
+                    .tail
+                    .lock()
+                    .map(|t| stderr_tail(&t))
+                    .unwrap_or_default();
+                drop(guard);
+                let tail = if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!("; stderr: {tail}")
+                };
+                self.workers.lock().await.remove(&key);
+                let fault = match fail {
+                    WorkerIoFail::Deadline => PiperFault::Timeout(format!(
+                        "piper synthesis timed out after {} s (input {} chars)",
+                        timeout.as_secs(),
+                        text.chars().count()
+                    )),
+                    WorkerIoFail::Closed => PiperFault::Exited(format!("{status}{tail}")),
+                    WorkerIoFail::Framing(why) => {
+                        PiperFault::Exited(format!("{status} ({why}){tail}"))
+                    }
+                };
+                tracing::warn!(piper_fault = %fault, "piper worker evicted after a failed exchange");
+                Err(fault)
+            }
+        }
+    }
+
+    /// Fetch the worker for `key`, spawning it when absent and evicting
+    /// the stalest one past the cap. The map lock is never held across
+    /// an inner (async) lock, so lock order stays one-directional.
+    async fn worker_for(
+        &self,
+        key: &WorkerKey,
+        lib_dir: &Path,
+    ) -> Result<Arc<SharedWorker>, PiperFault> {
+        let mut map = self.workers.lock().await;
+        if let Some(worker) = map.get(key) {
+            return Ok(Arc::clone(worker));
+        }
+        // Evict BEFORE inserting so the cap holds even when the new key
+        // equals the stale one. A request still speaking on an evicted
+        // worker keeps it alive through its own Arc handle;
+        // `kill_on_drop` reaps the child when that request ends.
+        let victim = if map.len() >= MAX_PIPER_WORKERS {
+            let (stale_key, victim) = map
+                .iter()
+                .min_by_key(|(_, w)| w.last_used.lock().map_or_else(|_| Instant::now(), |at| *at))
+                .map(|(k, w)| (k.clone(), Arc::clone(w)))
+                .expect("map non-empty past the cap");
+            map.remove(&stale_key);
+            Some(victim)
+        } else {
+            None
+        };
+        let worker = spawn_worker(key, lib_dir)?;
+        map.insert(key.clone(), Arc::clone(&worker));
+        drop(map);
+        if let Some(victim) = victim
+            && let Ok(mut guard) = victim.inner.try_lock()
+        {
+            let _ = guard.child.kill().await;
+        }
+        Ok(worker)
+    }
+
+    /// Drop workers idle past `max_idle` (the shared media reaper calls
+    /// this on the whisper child's schedule). Idempotent.
+    pub async fn reap_idle(&self, max_idle: std::time::Duration) {
+        let now = Instant::now();
+        let victims: Vec<Arc<SharedWorker>> = {
+            let mut map = self.workers.lock().await;
+            let stale: Vec<WorkerKey> = map
+                .iter()
+                .filter(|(_, w)| {
+                    w.last_used
+                        .lock()
+                        .map_or(true, |at| now.duration_since(*at) > max_idle)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            stale.into_iter().filter_map(|k| map.remove(&k)).collect()
+        };
+        for victim in victims {
+            if let Ok(mut guard) = victim.inner.try_lock() {
+                let _ = guard.child.kill().await;
+            }
+        }
+    }
+
+    /// Kill every worker (gateway shutdown). Idempotent. In-flight
+    /// sentences finish their current exchange on their own Arc
+    /// handles; `kill_on_drop` reaps those children when the request
+    /// ends.
+    pub async fn shutdown(&self) {
+        let victims: Vec<Arc<SharedWorker>> = {
+            let mut map = self.workers.lock().await;
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for victim in victims {
+            if let Ok(mut guard) = victim.inner.try_lock() {
+                let _ = guard.child.kill().await;
+            }
+        }
+    }
+}
+
+/// Start one worker child. `kill_on_drop` is the leak safety net: the
+/// last handle to drop takes the child with it.
+fn spawn_worker(key: &WorkerKey, lib_dir: &Path) -> Result<Arc<SharedWorker>, PiperFault> {
+    let mut cmd = tokio::process::Command::new(&key.bin);
+    cmd.args(&key.argv)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if cfg!(unix) {
+        // The tarball binary links sibling .so files in place.
+        cmd.env("LD_LIBRARY_PATH", lib_dir);
+    }
+    cmd.kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| PiperFault::Spawn(format!("spawn {}: {e:#}", key.bin.display())))?;
+    let stdin = child.stdin.take().expect("stdin was piped");
+    let stdout = child.stdout.take().expect("stdout was piped");
+    let stderr = child.stderr.take().expect("stderr was piped");
+    let tail = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pump_tail = Arc::clone(&tail);
+    // stderr pump: keeps the pipe empty (a full pipe would deadlock the
+    // child mid-synthesis) and retains the last bytes for faults.
+    tokio::spawn(async move {
+        let mut stderr = stderr;
+        let mut chunk = [0u8; 1024];
+        loop {
+            match stderr.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut tail) = pump_tail.lock() {
+                        tail.extend_from_slice(&chunk[..n]);
+                        let excess = tail.len().saturating_sub(STDERR_TAIL_BYTES);
+                        if excess > 0 {
+                            tail.drain(..excess);
+                        }
+                    }
+                }
+            }
+        }
+    });
+    Ok(Arc::new(SharedWorker {
+        last_used: std::sync::Mutex::new(Instant::now()),
+        inner: tokio::sync::Mutex::new(PiperWorker {
+            child,
+            stdin,
+            stdout,
+            tail,
+        }),
+    }))
+}
+
+/// Read one complete WAV off a worker's stdout: 12-byte RIFF header,
+/// chunk walk to the `data` payload, exactly `8 + riff_size` bytes
+/// total. A short read is [`WorkerIoFail::Closed`]; a container whose
+/// chunks disagree with its own sizes is [`WorkerIoFail::Framing`] (the
+/// stream position is then unknown).
+async fn read_worker_wav(
+    stdout: &mut tokio::process::ChildStdout,
+    deadline: Instant,
+) -> Result<(Vec<u8>, std::ops::Range<usize>), WorkerIoFail> {
+    let mut wav = Vec::new();
+    read_exact(stdout, &mut wav, 12, deadline).await?;
+    if wav[0..4] != *b"RIFF" || wav[8..12] != *b"WAVE" {
+        return Err(WorkerIoFail::Framing(
+            "reply is not a RIFF/WAVE container".to_string(),
+        ));
+    }
+    let total = 8 + u32_at(&wav, 4) as usize;
+    let mut data: Option<std::ops::Range<usize>> = None;
+    while wav.len() < total {
+        read_exact(stdout, &mut wav, 8, deadline).await?;
+        let body = wav.len();
+        let id = [wav[body - 8], wav[body - 7], wav[body - 6], wav[body - 5]];
+        let size = u32_at(&wav, body - 4) as usize;
+        if id == *b"data" && data.is_none() {
+            data = Some(body..body + size);
+        }
+        read_exact(stdout, &mut wav, size + (size & 1), deadline).await?;
+        if wav.len() > total {
+            return Err(WorkerIoFail::Framing(format!(
+                "chunk {} overruns the container",
+                String::from_utf8_lossy(&id)
+            )));
+        }
+    }
+    let data =
+        data.ok_or_else(|| WorkerIoFail::Framing("reply carries no data chunk".to_string()))?;
+    Ok((wav, data))
+}
+
+/// Write one line plus its newline and flush - a worker only answers
+/// complete lines.
+async fn write_line(stdin: &mut tokio::process::ChildStdin, line: &str) -> std::io::Result<()> {
+    stdin.write_all(line.as_bytes()).await?;
+    stdin.write_all(b"\n").await?;
+    stdin.flush().await
+}
+
+/// Read exactly `want` more bytes into `buf` before `deadline`, never
+/// over-reading (a worker's stream must stay frame-aligned).
+async fn read_exact(
+    stdout: &mut tokio::process::ChildStdout,
+    buf: &mut Vec<u8>,
+    mut want: usize,
+    deadline: Instant,
+) -> Result<(), WorkerIoFail> {
+    while want > 0 {
+        if Instant::now() >= deadline {
+            return Err(WorkerIoFail::Deadline);
+        }
+        let mut chunk = [0u8; 8192];
+        let take = want.min(chunk.len());
+        let got = tokio::time::timeout_at(deadline, stdout.read(&mut chunk[..take]))
+            .await
+            .map_err(|_| WorkerIoFail::Deadline)?
+            .map_err(|_| WorkerIoFail::Closed)?;
+        if got == 0 {
+            return Err(WorkerIoFail::Closed);
+        }
+        buf.extend_from_slice(&chunk[..got]);
+        want -= got;
+    }
+    Ok(())
+}
+
+/// Little-endian `u32` at `at` (a four-byte slice borrow).
+fn u32_at(buf: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
 }
 
 /// `sample_rate` from a voice's `.onnx.json` (`audio.sample_rate`), the
@@ -802,107 +1225,15 @@ pub fn knob_surface() -> Vec<String> {
     tokens.into_iter().collect()
 }
 
-async fn synthesize_inner(
-    dirs: &BlazarDirs,
-    voice: &str,
-    text: &str,
-    opts: &SpeakOptions,
-    timeout: std::time::Duration,
-    raw: bool,
-) -> Result<Vec<u8>> {
-    let Some((bin, lib_dir)) = server_bin(dirs) else {
-        return Err(anyhow!(
-            "piper is not installed - run: blazar tts --install"
-        ));
-    };
-    let Some((onnx, _json)) = voice_file(dirs, voice) else {
-        let installed = list_voices(dirs);
-        return Err(anyhow!(
-            "voice {voice} is not pulled{} - run: blazar tts --pull {voice}",
-            if installed.is_empty() {
-                String::new()
-            } else {
-                format!(" (installed: {})", installed.join(", "))
-            }
-        ));
-    };
-    let espeak_data = lib_dir.join("espeak-ng-data");
-    let mut cmd = tokio::process::Command::new(&bin);
-    cmd.args(synthesis_argv(&onnx, &espeak_data, opts, raw))
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    if cfg!(unix) {
-        // The tarball binary links sibling .so files in place.
-        cmd.env("LD_LIBRARY_PATH", &lib_dir);
-    }
-    // Timeout safety: on expiry the dropped child is killed instead of
-    // orphaning a piper that keeps synthesizing a novel.
-    cmd.kill_on_drop(true);
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawn {}", bin.display()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes()).await;
-        let _ = stdin.shutdown().await;
-    }
-    let out = tokio::time::timeout(timeout, child.wait_with_output()).await;
-    match out {
-        Ok(Ok(output)) if output.status.success() => {
-            if raw {
-                // Bare PCM has no magic bytes; emptiness is the only
-                // structural signal that nothing was synthesized.
-                if output.stdout.is_empty() {
-                    let tail = String::from_utf8_lossy(&output.stderr);
-                    let tail = tail.lines().last().unwrap_or("").trim();
-                    return Err(anyhow!(
-                        "piper produced no raw audio (0 bytes stdout{})",
-                        if tail.is_empty() {
-                            String::new()
-                        } else {
-                            format!("; stderr: {tail}")
-                        }
-                    ));
-                }
-            } else if !output.stdout.starts_with(b"RIFF") {
-                let tail = String::from_utf8_lossy(&output.stderr);
-                let tail = tail.lines().last().unwrap_or("").trim();
-                return Err(anyhow!(
-                    "piper produced no WAV ({} bytes stdout{})",
-                    output.stdout.len(),
-                    if tail.is_empty() {
-                        String::new()
-                    } else {
-                        format!("; stderr: {tail}")
-                    }
-                ));
-            }
-            Ok(output.stdout)
-        }
-        Ok(Ok(output)) => {
-            let tail = String::from_utf8_lossy(&output.stderr);
-            let tail = tail.lines().last().unwrap_or("").trim();
-            Err(anyhow!(
-                "piper exited {}{}",
-                output.status,
-                if tail.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {tail}")
-                }
-            ))
-        }
-        Ok(Err(e)) => Err(anyhow!("piper wait failed: {e:#}")),
-        Err(_) => {
-            // kill_on_drop already reaped the child when the future was
-            // dropped by the timeout.
-            Err(anyhow!(
-                "piper synthesis timed out after {} s (input {} chars)",
-                timeout.as_secs(),
-                text.chars().count()
-            ))
-        }
-    }
+/// Last non-empty line of a child's stderr - the one line worth showing
+/// a caller next to a process failure.
+fn stderr_tail(stderr: &[u8]) -> String {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .last()
+        .unwrap_or("")
+        .trim()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -1171,8 +1502,9 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
+        let piper = PiperRuntime::new();
         let e = rt
-            .block_on(synthesize(
+            .block_on(piper.synthesize(
                 &dirs,
                 "en_US-amy-medium",
                 "  ",
@@ -1182,7 +1514,7 @@ mod tests {
             .unwrap_err();
         assert!(e.to_string().contains("empty"), "{e}");
         let e = rt
-            .block_on(synthesize(
+            .block_on(piper.synthesize(
                 &dirs,
                 "en_US-amy-medium",
                 "hi",
@@ -1196,7 +1528,7 @@ mod tests {
         assert!(e.to_string().contains("0.25..=4.0"), "{e}");
         let long = "x".repeat(MAX_INPUT_CHARS + 1);
         let e = rt
-            .block_on(synthesize(
+            .block_on(piper.synthesize(
                 &dirs,
                 "en_US-amy-medium",
                 &long,
@@ -1208,7 +1540,7 @@ mod tests {
         // Valid shape but nothing installed: the teaching error names
         // the install step, not a bare spawn failure.
         let e = rt
-            .block_on(synthesize(
+            .block_on(piper.synthesize(
                 &dirs,
                 "en_US-amy-medium",
                 "hi",
@@ -1217,5 +1549,322 @@ mod tests {
             ))
             .unwrap_err();
         assert!(e.to_string().contains("blazar tts --install"), "{e}");
+    }
+
+    /// Fake piper worker script: answers every stdin line with one WAV
+    /// whose payload embeds the worker pid (the reuse/respawn proof),
+    /// and honors two magic lines - `...CRASH_NOW` exits 3,
+    /// `...HANG_NOW` sleeps past any synthesis budget.
+    #[cfg(unix)]
+    const FAKE_PIPER_SH: &str = r#"#!/bin/sh
+oct() { printf '%03o' "$1"; }
+emit_u16() { printf "\\$(oct $(( $1 & 255 )))\\$(oct $(( ($1 >> 8) & 255 )))"; }
+emit_u32() { printf "\\$(oct $(( $1 & 255 )))\\$(oct $(( ($1 >> 8) & 255 )))\\$(oct $(( ($1 >> 16 ) & 255 )))\\$(oct $(( ($1 >> 24 ) & 255 )))"; }
+while IFS= read -r line; do
+  case "$line" in
+    *CRASH_NOW*) exit 3 ;;
+    *HANG_NOW*) sleep 5 ;;
+  esac
+  payload="$(printf 'PID=%s %s' "$$" "$line")"
+  dsize=${#payload}
+  case $(( dsize & 1 )) in 1) payload="$payload "; dsize=$(( dsize + 1 ));; esac
+  printf 'RIFF'; emit_u32 $(( 36 + dsize )); printf 'WAVE'
+  printf 'fmt '; emit_u32 16; emit_u16 1; emit_u16 1; emit_u32 22050; emit_u32 44100; emit_u16 2; emit_u16 16
+  printf 'data'; emit_u32 $dsize
+  printf '%s' "$payload"
+done
+"#;
+
+    #[cfg(unix)]
+    const TEST_VOICE: &str = "en_US-amy-medium";
+
+    /// Stage a fake piper install the lookup rules can resolve: a
+    /// legacy-tree tag dir holding the script, plus a stub voice.
+    #[cfg(unix)]
+    fn fake_piper_install(dirs: &BlazarDirs) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = bin_root(dirs).join("2023.11.14-2");
+        std::fs::create_dir_all(dir.join("espeak-ng-data")).expect("mkdir espeak data");
+        let script = dir.join("piper");
+        std::fs::write(&script, FAKE_PIPER_SH).expect("write fake piper");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake piper");
+        let voice = voices_dir(dirs).join(TEST_VOICE);
+        std::fs::create_dir_all(&voice).expect("mkdir voice");
+        std::fs::write(voice.join(format!("{TEST_VOICE}.onnx")), b"stub").expect("onnx");
+        std::fs::write(voice.join(format!("{TEST_VOICE}.onnx.json")), b"{}").expect("json");
+    }
+
+    #[cfg(unix)]
+    fn worker_pid(wav: &[u8]) -> String {
+        let header = blazar_core::wav::parse(wav).expect("fake reply parses as WAV");
+        let payload = String::from_utf8_lossy(&wav[header.data]).into_owned();
+        payload
+            .split_whitespace()
+            .next()
+            .expect("payload starts with the pid")
+            .trim_start_matches("PID=")
+            .to_string()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unit__piper_runtime__sentences_reuse_one_worker_process() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dirs = BlazarDirs {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+        };
+        fake_piper_install(&dirs);
+        let piper = PiperRuntime::new();
+        let first = piper
+            .synthesize(
+                &dirs,
+                TEST_VOICE,
+                "first sentence",
+                SpeakOptions::default(),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("first sentence");
+        let second = piper
+            .synthesize(
+                &dirs,
+                TEST_VOICE,
+                "second sentence",
+                SpeakOptions::default(),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("second sentence");
+        assert_eq!(
+            worker_pid(&first),
+            worker_pid(&second),
+            "warm sentences must answer on the resident process"
+        );
+        assert_eq!(piper.workers.lock().await.len(), 1);
+        piper.shutdown().await;
+        assert_eq!(piper.workers.lock().await.len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unit__piper_runtime__a_dead_worker_is_reported_and_respawned() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dirs = BlazarDirs {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+        };
+        fake_piper_install(&dirs);
+        let piper = PiperRuntime::new();
+        let first = piper
+            .synthesize(
+                &dirs,
+                TEST_VOICE,
+                "hello",
+                SpeakOptions::default(),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("first sentence");
+        let fault = piper
+            .synthesize(
+                &dirs,
+                TEST_VOICE,
+                "please CRASH_NOW",
+                SpeakOptions::default(),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect_err("worker exits on the magic line");
+        // `ExitStatus` renders as "exit status: 3" - the same wording the
+        // one-shot CLI lane used before the workers landed.
+        assert!(
+            fault.to_string().contains("piper exited exit status: 3"),
+            "{fault}"
+        );
+        let third = piper
+            .synthesize(
+                &dirs,
+                TEST_VOICE,
+                "back after the crash",
+                SpeakOptions::default(),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("respawn after the crash");
+        assert_ne!(
+            worker_pid(&first),
+            worker_pid(&third),
+            "the crashed worker must be replaced by a fresh process"
+        );
+        piper.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unit__piper_runtime__a_hung_worker_times_out_and_is_replaced() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dirs = BlazarDirs {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+        };
+        fake_piper_install(&dirs);
+        let piper = PiperRuntime::new();
+        let first = piper
+            .synthesize(
+                &dirs,
+                TEST_VOICE,
+                "hello",
+                SpeakOptions::default(),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("first sentence");
+        let fault = piper
+            .synthesize(
+                &dirs,
+                TEST_VOICE,
+                "please HANG_NOW",
+                SpeakOptions::default(),
+                std::time::Duration::from_millis(300),
+            )
+            .await
+            .expect_err("hung worker hits the budget");
+        assert!(fault.to_string().contains("timed out"), "{fault}");
+        assert_eq!(
+            piper.workers.lock().await.len(),
+            0,
+            "poisoned worker evicted"
+        );
+        let third = piper
+            .synthesize(
+                &dirs,
+                TEST_VOICE,
+                "back after the hang",
+                SpeakOptions::default(),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("respawn after the timeout");
+        assert_ne!(worker_pid(&first), worker_pid(&third));
+        piper.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unit__piper_runtime__knob_changes_speak_on_a_fresh_worker() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dirs = BlazarDirs {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+        };
+        fake_piper_install(&dirs);
+        let piper = PiperRuntime::new();
+        let plain = piper
+            .synthesize(
+                &dirs,
+                TEST_VOICE,
+                "default knobs",
+                SpeakOptions::default(),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("default");
+        let fast = piper
+            .synthesize(
+                &dirs,
+                TEST_VOICE,
+                "sped up",
+                SpeakOptions {
+                    speed: Some(2.0),
+                    ..SpeakOptions::default()
+                },
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("sped up");
+        assert_ne!(
+            worker_pid(&plain),
+            worker_pid(&fast),
+            "a knob change must not speak on stale worker settings"
+        );
+        assert_eq!(piper.workers.lock().await.len(), 2);
+        piper.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unit__synthesize_raw__returns_the_samples_without_the_container() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dirs = BlazarDirs {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+        };
+        fake_piper_install(&dirs);
+        let piper = PiperRuntime::new();
+        let raw = piper
+            .synthesize_raw(
+                &dirs,
+                TEST_VOICE,
+                "raw lane",
+                SpeakOptions::default(),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("raw sentence");
+        let payload = String::from_utf8_lossy(&raw).into_owned();
+        assert!(payload.contains("PID="), "bare samples, no container");
+        assert!(!raw.starts_with(b"RIFF"));
+        assert!(blazar_core::wav::parse(&raw).is_err());
+        piper.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unit__piper_runtime__reap_idle_and_shutdown_are_idempotent() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dirs = BlazarDirs {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+        };
+        fake_piper_install(&dirs);
+        let piper = PiperRuntime::new();
+        for text in ["one", "two"] {
+            piper
+                .synthesize(
+                    &dirs,
+                    TEST_VOICE,
+                    text,
+                    if text == "one" {
+                        SpeakOptions::default()
+                    } else {
+                        SpeakOptions {
+                            speed: Some(1.5),
+                            ..SpeakOptions::default()
+                        }
+                    },
+                    std::time::Duration::from_secs(5),
+                )
+                .await
+                .expect("seed two workers");
+        }
+        assert_eq!(piper.workers.lock().await.len(), 2);
+        piper.reap_idle(std::time::Duration::ZERO).await;
+        assert_eq!(piper.workers.lock().await.len(), 0, "idle workers reaped");
+        piper.reap_idle(std::time::Duration::ZERO).await;
+        piper.shutdown().await;
+        piper.shutdown().await;
+        // The lane still speaks after a full reap (respawn on demand).
+        piper
+            .synthesize(
+                &dirs,
+                TEST_VOICE,
+                "after reap",
+                SpeakOptions::default(),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("respawn after reap");
     }
 }

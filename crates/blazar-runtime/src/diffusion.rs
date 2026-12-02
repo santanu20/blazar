@@ -50,6 +50,7 @@ pub struct ComponentSpec {
 /// there is no boot-time mode flag in current builds - so the gateway
 /// uses this field to teach the right surface (`/v1/videos` vs
 /// `/v1/images`) before any child exists.
+#[derive(Debug, PartialEq, Eq)]
 pub enum FamilyMode {
     Img,
     Vid,
@@ -574,6 +575,49 @@ const FAMILIES: &[DiffusionFamily] = &[
                 source: ComponentSource {
                     repo: "Qwen/Qwen3-VL-4B-Instruct-GGUF",
                     repo_path: "Qwen3VL-4B-Instruct-{quant}.gguf",
+                },
+                required: true,
+                fallback_quant: Some("Q4_K_M"),
+            },
+        ],
+        mode: FamilyMode::Img,
+    },
+    DiffusionFamily {
+        // MiniMax-H3-Image (upstream docs/minimax_h3_image.md): the
+        // image sibling of the H3 video model. Sits BEFORE the
+        // "minimax" video entry so the "-image" repos pick this row
+        // (specific-before-broad, the wan2.2 precedent). The pruned
+        // single-file DiT ships in the Comfy repackaged repo; the text
+        // encoder is the SAME qwen3vl_32b_minimax_h3 GGUF the video
+        // family pulls from leejet, so the two families share encoder
+        // bytes on disk. The video VAE and the P-H3-Image VAE are
+        // incompatible with this one (doc warning), so the VAE comes
+        // from the image repo exactly. P-H3-Image text-encoder
+        // housings (Qwen3-VL-4B + connector) stay uncurated: the 32B
+        // lane is the documented default.
+        token: "minimax-h3-image",
+        display: "MiniMax-H3-Image",
+        excludes: &[],
+        standalone_files: Some(&[
+            "diffusion_models/minimax_h3_image_pruned_bf16.safetensors",
+            "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+            "diffusion_models/minimax_h3_image_pruned_w4a8.safetensors",
+        ]),
+        components: &[
+            ComponentSpec {
+                flag: "--vae",
+                source: ComponentSource {
+                    repo: "Comfy-Org/MiniMax-H3-Image",
+                    repo_path: "vae/minimax_h3_image_vae_fp16.safetensors",
+                },
+                required: true,
+                fallback_quant: None,
+            },
+            ComponentSpec {
+                flag: "--llm",
+                source: ComponentSource {
+                    repo: "leejet/MiniMax-H3-GGUF",
+                    repo_path: "qwen3vl_32b_minimax_h3-{quant}.gguf",
                 },
                 required: true,
                 fallback_quant: Some("Q4_K_M"),
@@ -1464,6 +1508,123 @@ pub fn standalone_file_plan(info: &HfModelInfo, family: &DiffusionFamily) -> Opt
         })
 }
 
+/// The sharded standalone checkpoint a repo hosts: a diffusers-style
+/// index plus every shard it references, as one installable set.
+/// `total_bytes` covers the index and all shards.
+#[derive(Debug, Clone)]
+pub struct StandaloneShardSet {
+    pub index: FilePlan,
+    pub shards: Vec<FilePlan>,
+    pub total_bytes: u64,
+}
+
+/// `base-00001-of-00004.safetensors` -> `(1, 4, "base")`. Same tail
+/// grammar as the gguf-split marker, with the safetensors suffix the
+/// diffusers index convention ships.
+fn parse_safetensors_shard_marker(fname: &str) -> Option<(u32, u32, String)> {
+    let lower = fname.to_lowercase();
+    let stem = lower.strip_suffix(".safetensors")?;
+    let of_pos = stem.rfind("-of-")?;
+    let count: u32 = stem[of_pos + 4..].parse().ok()?;
+    let before = &stem[..of_pos];
+    let idx_start = before.rfind('-')? + 1;
+    let idx: u32 = before[idx_start..].parse().ok()?;
+    if idx < 1 || idx > count || count < 2 {
+        return None;
+    }
+    let base = before[..idx_start - 1].to_string();
+    Some((idx, count, base))
+}
+
+/// The shard-set form of a family's pinned standalone checkpoint:
+/// the pinned file plus a `.index.json` sibling and its
+/// `<stem>-00001-of-000NN.safetensors` shards, all present in the
+/// pinned file's repo directory (the Wan 2.2 S2V `DiT` convention).
+/// The set must be complete - a missing shard is unbootable, so an
+/// incomplete set falls through to the next pinned name (and
+/// eventually the teaching arm).
+#[must_use]
+pub fn standalone_shard_set(
+    info: &HfModelInfo,
+    family: &DiffusionFamily,
+) -> Option<StandaloneShardSet> {
+    let wanted = family.standalone_files?;
+    for w in wanted {
+        let Some(sibling) = info
+            .siblings
+            .iter()
+            .find(|s| s.rfilename.eq_ignore_ascii_case(&format!("{w}.index.json")))
+        else {
+            continue;
+        };
+        let index = FilePlan {
+            filename: sibling.rfilename.clone(),
+            bytes: sibling
+                .lfs
+                .as_ref()
+                .and_then(|l| l.size)
+                .or(sibling.size)
+                .unwrap_or(0),
+            sha256: sibling.lfs.as_ref().map(|l| l.sha256.clone()),
+        };
+        // Shards sit beside the pinned file and share its stem, e.g.
+        // `diffusion_pytorch_model-00001-of-00004.safetensors` for the
+        // pinned `diffusion_pytorch_model.safetensors`.
+        let dir = match w.rfind('/') {
+            Some(at) => &w[..=at],
+            None => "",
+        };
+        let stem = w.strip_suffix(".safetensors").unwrap_or(w).to_lowercase();
+        let mut shards: Vec<FilePlan> = Vec::new();
+        for s in &info.siblings {
+            let leaf = s.rfilename.rsplit('/').next().unwrap_or(&s.rfilename);
+            let Some((idx, count, base)) = parse_safetensors_shard_marker(leaf) else {
+                continue;
+            };
+            // The set belongs to this pinned entry only when the shard
+            // base is the pinned stem and the shard sits in the same
+            // repo directory (diffusers indices reference siblings).
+            let same_dir = s.rfilename.len() == leaf.len()
+                || s.rfilename[..s.rfilename.len() - leaf.len()].eq_ignore_ascii_case(dir);
+            if idx == 0 || count < 2 || !base.eq_ignore_ascii_case(&stem) || !same_dir {
+                continue;
+            }
+            shards.push(FilePlan {
+                filename: s.rfilename.clone(),
+                bytes: s.lfs.as_ref().and_then(|l| l.size).or(s.size).unwrap_or(0),
+                sha256: s.lfs.as_ref().map(|l| l.sha256.clone()),
+            });
+        }
+        // Completeness: one shard per index 1..=count of one count.
+        let count = shards
+            .iter()
+            .filter_map(|s| {
+                parse_safetensors_shard_marker(s.filename.rsplit('/').next().unwrap_or(&s.filename))
+                    .map(|(_, c, _)| c)
+            })
+            .max()
+            .unwrap_or(0);
+        if count < 2 || shards.len() != count as usize {
+            continue;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let complete = shards.iter().all(|s| {
+            parse_safetensors_shard_marker(s.filename.rsplit('/').next().unwrap_or(&s.filename))
+                .is_some_and(|(idx, _, _)| seen.insert(idx))
+        }) && seen.len() == count as usize;
+        if !complete || !seen.contains(&1) {
+            continue;
+        }
+        let total_bytes = index.bytes + shards.iter().map(|s| s.bytes).sum::<u64>();
+        return Some(StandaloneShardSet {
+            index,
+            shards,
+            total_bytes,
+        });
+    }
+    None
+}
+
 /// How a repo houses a standalone-capable family. Families whose
 /// canonical `DiT` is a single safetensors checkpoint (SD 1.5, SDXL,
 /// MOSS-Image, SD 3.5...) also ship `DiT` GGUF mirrors under the same
@@ -1479,8 +1640,9 @@ pub enum StandaloneHousing {
     /// Repo carries `DiT` GGUF files instead: fall through to the gguf
     /// lane (same component set attaches).
     GgufMirror,
-    /// Neither: a diffusers-shard or transformer-shard housing the
-    /// safetensors lane would mis-register - teach instead.
+    /// Neither: a diffusers-style subdir shard housing without a
+    /// root index set the safetensors lane would mis-register -
+    /// teach instead.
     DiffusersShards,
 }
 
@@ -1488,6 +1650,12 @@ pub enum StandaloneHousing {
 #[must_use]
 pub fn standalone_housing(info: &HfModelInfo, family: &DiffusionFamily) -> StandaloneHousing {
     if standalone_file_plan(info, family).is_some() {
+        return StandaloneHousing::CheckpointHosted;
+    }
+    // A complete index+shards set of a pinned checkpoint is the same
+    // model in sharded form - the standalone lane installs it as a
+    // set (single-file form stays preferred when a repo hosts both).
+    if standalone_shard_set(info, family).is_some() {
         return StandaloneHousing::CheckpointHosted;
     }
     if info
@@ -1641,6 +1809,7 @@ mod tests {
                 "Wan 2.1 T2V",
                 "SD 3.5",
                 "FLUX.3 Klein",
+                "MiniMax-H3-Image",
                 "MiniMax-H3",
                 "MOSS-Image",
                 "Krea 2",
@@ -1680,6 +1849,72 @@ mod tests {
                 .display,
             "Wan 2.2 T2V A14B"
         );
+    }
+
+    #[test]
+    fn unit__minimax_h3_image__routes_before_the_video_family_and_plans_the_pruned_dit() {
+        // The image repo carries "-image" in the name; the video token
+        // would swallow it, so the image row must sit earlier in
+        // FAMILIES (specific-before-broad, the wan2.2 precedent).
+        let img = diffusion_family("Comfy-Org/MiniMax-H3-Image").unwrap();
+        assert_eq!(img.display, "MiniMax-H3-Image");
+        assert_eq!(
+            family_mode("Comfy-Org/MiniMax-H3-Image"),
+            Some(&FamilyMode::Img)
+        );
+        // The video repo keeps the video family.
+        let vid = diffusion_family("Comfy-Org/MiniMax-H3").unwrap();
+        assert_eq!(vid.display, "MiniMax-H3");
+        assert_eq!(family_mode("Comfy-Org/MiniMax-H3"), Some(&FamilyMode::Vid));
+        // The pruned DiT (doc + listing-verified names, first listed
+        // wins) plans standalone; the doc GGUF lane shares the video
+        // family's leejet encoder.
+        let info = HfModelInfo {
+            id: "Comfy-Org/MiniMax-H3-Image".into(),
+            siblings: vec![
+                HfSibling {
+                    rfilename: "diffusion_models/minimax_h3_image_pruned_bf16.safetensors".into(),
+                    size: Some(1),
+                    lfs: None,
+                },
+                HfSibling {
+                    rfilename: "vae/minimax_h3_image_vae_fp16.safetensors".into(),
+                    size: Some(2),
+                    lfs: None,
+                },
+                HfSibling {
+                    rfilename: "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+                        .into(),
+                    size: Some(3),
+                    lfs: None,
+                },
+            ],
+            gguf: None,
+            card_data: None,
+            ..Default::default()
+        };
+        let plan = standalone_file_plan(&info, img).unwrap();
+        assert_eq!(
+            plan.filename,
+            "diffusion_models/minimax_h3_image_pruned_bf16.safetensors"
+        );
+        // Component contract: VAE from the image repo, encoder from the
+        // shared leejet GGUF repo with a quant fallback.
+        let flags: Vec<&str> = img.components.iter().map(|c| c.flag).collect();
+        assert_eq!(flags, vec!["--vae", "--llm"]);
+        assert_eq!(img.components[0].source.repo, "Comfy-Org/MiniMax-H3-Image");
+        assert_eq!(
+            img.components[0].source.repo_path,
+            "vae/minimax_h3_image_vae_fp16.safetensors"
+        );
+        assert_eq!(img.components[1].source.repo, "leejet/MiniMax-H3-GGUF");
+        assert!(
+            img.components[1]
+                .source
+                .repo_path
+                .contains("qwen3vl_32b_minimax_h3-{quant}.gguf")
+        );
+        assert_eq!(img.components[1].fallback_quant, Some("Q4_K_M"));
     }
 
     #[test]
@@ -1769,6 +2004,8 @@ mod tests {
             ("leejet/Ovis-Image-7B-GGUF", "Ovis"),
             ("zhen-nan/L2P", "Z-Image L2P"),
             ("Comfy-Org/Hunyuan-Video-1.5", "HunyuanVideo 1.5"),
+            ("Comfy-Org/MiniMax-H3-Image", "MiniMax-H3-Image"),
+            ("Comfy-Org/MiniMax-H3", "MiniMax-H3"),
             ("robbyant/lingbot-video-dense-1.3b", "Lingbot"),
             ("segmind/SSD-1B", "SSD-1B"),
             ("segmind/Segmind-Vega", "Segmind Vega"),
@@ -2215,6 +2452,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // one decision-matrix test covering every housing variant
     fn unit__standalone_housing__gguf_mirrors_fall_through_to_the_gguf_lane() {
         // A DiT GGUF mirror of a standalone-capable family (MOSS-Image,
         // SD 3.5) must ride the gguf lane + attach_diffusion_set, not be
@@ -2274,6 +2512,71 @@ mod tests {
             standalone_housing(&shards_info, sd3),
             StandaloneHousing::DiffusersShards
         );
+        // The Wan 2.2 S2V form: a root-level index + complete shard
+        // set of the pinned checkpoint is the same model, sharded -
+        // the standalone lane installs it as a set.
+        let s2v = DiffusionFamily {
+            token: "wan2.2-s2v",
+            display: "Wan 2.2 S2V",
+            excludes: &[],
+            standalone_files: Some(&["diffusion_pytorch_model.safetensors"]),
+            components: &[],
+            mode: FamilyMode::Vid,
+        };
+        let sibling = |name: &str, bytes: u64| HfSibling {
+            rfilename: name.to_string(),
+            size: Some(bytes),
+            lfs: None,
+        };
+        let mut s2v_siblings = vec![sibling(
+            "diffusion_pytorch_model.safetensors.index.json",
+            227_000,
+        )];
+        for n in 1..=4u64 {
+            s2v_siblings.push(sibling(
+                &format!("diffusion_pytorch_model-{n:05}-of-00004.safetensors"),
+                8_000_000_000 + n,
+            ));
+        }
+        s2v_siblings.push(sibling("tokenizer/token_config.json", 500));
+        let s2v_info = HfModelInfo {
+            id: "Wan-AI/Wan2.2-S2V-14B".into(),
+            siblings: s2v_siblings.clone(),
+            gguf: None,
+            card_data: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            standalone_housing(&s2v_info, &s2v),
+            StandaloneHousing::CheckpointHosted
+        );
+        let set = standalone_shard_set(&s2v_info, &s2v).expect("complete set is planned");
+        assert_eq!(
+            set.index.filename,
+            "diffusion_pytorch_model.safetensors.index.json"
+        );
+        assert_eq!(set.shards.len(), 4);
+        assert_eq!(set.total_bytes, 227_000 + 4 * 8_000_000_000 + 1 + 2 + 3 + 4);
+        // A missing shard is unbootable: no set plan at all.
+        let mut holed = s2v_siblings.clone();
+        holed.retain(|s| !s.rfilename.ends_with("-00003-of-00004.safetensors"));
+        let holed_info = HfModelInfo {
+            siblings: holed,
+            ..s2v_info.clone()
+        };
+        assert!(standalone_shard_set(&holed_info, &s2v).is_none());
+        // A gap in the 1..=count sequence (duplicate index) likewise.
+        let mut dup = s2v_siblings.clone();
+        dup.retain(|s| !s.rfilename.ends_with("-00004-of-00004.safetensors"));
+        dup.push(sibling(
+            "diffusion_pytorch_model-00001-of-00004.safetensors",
+            1,
+        ));
+        let dup_info = HfModelInfo {
+            siblings: dup,
+            ..s2v_info.clone()
+        };
+        assert!(standalone_shard_set(&dup_info, &s2v).is_none());
     }
 
     #[test]

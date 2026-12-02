@@ -45,6 +45,7 @@ pub mod scan;
 pub mod sessionreg;
 pub mod shm_sweep;
 pub mod siglip;
+pub mod speech;
 pub mod storage;
 pub mod supervisor;
 pub mod throttle;

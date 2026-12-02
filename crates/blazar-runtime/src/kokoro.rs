@@ -128,6 +128,45 @@ pub fn validate_input(input: &str) -> Result<&str> {
     Ok(text)
 }
 
+/// Why the kokoro lane yielded no audio. The gateway maps each class to
+/// an API fault, so a class mix-up is a wrong fault on the wire; the
+/// text is what a caller reads.
+#[derive(Debug)]
+pub enum KokoroFault {
+    /// Caller input the lane refuses (empty or over-length text).
+    BadRequest(String),
+    /// The lane server refused the request itself (HTTP 4xx: unknown
+    /// voice, bad speed); the text is its own teaching.
+    Rejected(String),
+    /// The lane server could not be started (port allocation, spawn).
+    Spawn(String),
+    /// The lane server exited before it served.
+    Exited(String),
+    /// The lane server never came up within the ready timeout.
+    Timeout(String),
+    /// The lane server failed the request (transport or HTTP 5xx).
+    Synthesis(String),
+    /// The lane server's reply was not WAV audio.
+    BadOutput(String),
+}
+
+impl std::fmt::Display for KokoroFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::BadRequest(text)
+            | Self::Rejected(text)
+            | Self::Spawn(text)
+            | Self::Exited(text)
+            | Self::Timeout(text)
+            | Self::Synthesis(text)
+            | Self::BadOutput(text) => text,
+        };
+        f.write_str(text)
+    }
+}
+
+impl std::error::Error for KokoroFault {}
+
 /// One lazily-spawned kokoro-server child.
 struct KokoroChild {
     child: tokio::process::Child,
@@ -174,7 +213,7 @@ impl KokoroRuntime {
 
     /// Port of a live lane server; spawns the shim on first use. Held
     /// across the spawn so concurrent requests share one child.
-    async fn ensure(&self, shim: &Path) -> Result<u16> {
+    async fn ensure(&self, shim: &Path) -> Result<u16, KokoroFault> {
         let mut slot = self.child.lock().await;
         if let Some(live) = slot.as_mut() {
             if tcp_alive(live.port).await {
@@ -184,7 +223,8 @@ impl KokoroRuntime {
             // Dead child: reap before respawning.
             let _ = slot.take();
         }
-        let port = ephemeral_port()?;
+        let port =
+            ephemeral_port().map_err(|e| KokoroFault::Spawn(format!("ephemeral port: {e:#}")))?;
         // Lane-carried script retrofit: binary upgrades embed fixes the
         // install-time copy never sees. Refresh on drift; a failed refresh
         // degrades to the stale (still functional) script - loudly.
@@ -213,9 +253,9 @@ impl KokoroRuntime {
         }
         let mut cmd = tokio::process::Command::from(std_cmd);
         cmd.kill_on_drop(true);
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("spawn {} --port {port}", shim.display()))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            KokoroFault::Spawn(format!("spawn {} --port {port}: {e:#}", shim.display()))
+        })?;
         let deadline =
             tokio::time::Instant::now() + std::time::Duration::from_secs(READY_TIMEOUT_SECS);
         loop {
@@ -225,15 +265,15 @@ impl KokoroRuntime {
             // A server that died mid-boot fails fast instead of burning
             // the whole ready timeout against a dead port.
             if let Ok(Some(status)) = child.try_wait() {
-                return Err(anyhow!(
+                return Err(KokoroFault::Exited(format!(
                     "kokoro-server exited before serving on :{port}: {status}"
-                ));
+                )));
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(anyhow!(
+                return Err(KokoroFault::Timeout(format!(
                     "kokoro-server did not come up on :{port} within {READY_TIMEOUT_SECS}s \
                      (model load wedged?)"
-                ));
+                )));
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
@@ -255,8 +295,8 @@ impl KokoroRuntime {
         input: &str,
         voice: &str,
         speed: f32,
-    ) -> Result<Vec<u8>> {
-        let text = validate_input(input)?;
+    ) -> Result<Vec<u8>, KokoroFault> {
+        let text = validate_input(input).map_err(|e| KokoroFault::BadRequest(format!("{e:#}")))?;
         let port = self.ensure(shim).await?;
         let resp = self
             .http
@@ -268,17 +308,28 @@ impl KokoroRuntime {
             }))
             .send()
             .await
-            .context("kokoro POST /tts")?;
-        if !resp.status().is_success() {
+            .map_err(|e| KokoroFault::Synthesis(format!("kokoro POST /tts: {e:#}")))?;
+        let status = resp.status();
+        if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("kokoro synthesis failed: {body}"));
+            // The shim answers its own contract violations (unknown
+            // voice, bad speed) with 4xx and the teaching in the body;
+            // anything else is a failure on the lane's side.
+            return Err(if status.is_client_error() {
+                KokoroFault::Rejected(format!("kokoro synthesis failed: {body}"))
+            } else {
+                KokoroFault::Synthesis(format!("kokoro synthesis failed: {body}"))
+            });
         }
-        let wav = resp.bytes().await.context("kokoro read WAV body")?;
+        let wav = resp
+            .bytes()
+            .await
+            .map_err(|e| KokoroFault::BadOutput(format!("kokoro read WAV body: {e:#}")))?;
         if !wav.starts_with(b"RIFF") {
-            return Err(anyhow!(
+            return Err(KokoroFault::BadOutput(format!(
                 "kokoro /tts body is not RIFF/WAV (first bytes: {:?})",
                 &wav[..wav.len().min(8)]
-            ));
+            )));
         }
         // A completed synthesis refreshes the reaper clock: with
         // `whisper_idle_secs` shorter than a synthesis's wall time the
@@ -295,7 +346,9 @@ impl KokoroRuntime {
     /// child when cold - the listing is authoritative from the loaded
     /// voices file, never a stale embedded list.
     pub async fn voices(&self, shim: &Path) -> Result<Vec<String>> {
-        let port = self.ensure(shim).await?;
+        // A listing degrades to a warn + a missing section, so it keeps
+        // the untyped error; only synthesis needs the class.
+        let port = self.ensure(shim).await.map_err(|e| anyhow!("{e}"))?;
         let resp = self
             .http
             .get(format!("http://127.0.0.1:{port}/voices"))
