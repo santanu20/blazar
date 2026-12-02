@@ -3,10 +3,13 @@
  * Run: npx tsx examples/media_smoke.ts (instance on 127.0.0.1:45465). */
 
 import { writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Client } from "../src/index.ts";
 
 const BASE = process.env.BLAZAR_BASE ?? "http://127.0.0.1:45465";
 const client = new Client(BASE);
+const speechWav = join(tmpdir(), "blazar-ts-speech.wav");
 
 async function main(): Promise<void> {
   // 1. speech: kokoro lane
@@ -18,10 +21,10 @@ async function main(): Promise<void> {
     `[speech] ${speech.contentType} ${speech.audio.byteLength} bytes magic=${wavMagic}`,
   );
   if (wavMagic !== "RIFF") throw new Error("speech: expected a RIFF container");
-  writeFileSync("/tmp/opencode/blazar-p0/ts-speech.wav", speech.audio);
+  writeFileSync(speechWav, speech.audio);
 
   // 2. transcribe: whisper lane on the wav we just made
-  const text = await client.transcribe("/tmp/opencode/blazar-p0/ts-speech.wav", {
+  const text = await client.transcribe(speechWav, {
     model: "base",
   });
   const heard = typeof text === "string" ? text : JSON.stringify(text);
