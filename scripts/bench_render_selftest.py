@@ -10,11 +10,13 @@ full/sparse report renders. Run from the repo root:
 Exits nonzero on any regression.
 """
 
+import http.server
 import importlib.util
 import json
 import struct
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -2066,5 +2068,194 @@ _fast_tail = "\n".join(
 )
 assert "1.3x tighter" in _fast_tail and "looser" not in _fast_tail, _fast_tail
 print("ollama version stamp + ITL verdict direction OK")
+
+# --- receipt honesty: spec draft counters, sampling stamp, workload shape.
+# The three shortcuts from "How to Lie With Tokens/sec" must each be answered
+# by a stamped field, an honest n/a, or an explicit not-recorded caption -
+# never by a synthesized number.
+_PROM = (
+    "# HELP llamacpp:prompt_tokens_total Number of prompt tokens processed\n"
+    "llamacpp:prompt_tokens_total 8192\n"
+    "llamacpp:tokens_predicted_total 96\n"
+    "llamacpp:spec_decode_num_draft_tokens_total 48\n"
+    "llamacpp:spec_decode_num_accepted_tokens_total 37\n"
+    "llamacpp:spec_decode_num_drafts_total 1\n"
+    'llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="0"} 9\n'
+    'llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="1"} 28\n'
+    "this line is not prometheus exposition\n"
+    "\n"
+)
+_sm = bm.parse_spec_metrics(_PROM)
+assert _sm["spec_draft_tokens"] == 48.0, _sm
+assert _sm["spec_accepted_tokens"] == 37.0, _sm
+assert _sm["spec_verifications"] == 1.0, _sm
+assert _sm["spec_output_tokens"] == 96.0, _sm
+assert _sm["spec_acceptance"] is not None, _sm
+assert abs(_sm["spec_acceptance"] - 37 / 48) < 1e-9, _sm
+
+# per-pos labeled series without the bare totals: aggregate, accept the
+# acceptance guard (no drafted denominator -> None, not 0.0)
+_pos = bm.parse_spec_metrics(
+    'llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="0"} 3\n'
+    'llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="1"} 4\n'
+)
+assert _pos["spec_accepted_tokens"] == 7.0, _pos
+assert _pos["spec_draft_tokens"] is None and _pos["spec_acceptance"] is None, _pos
+
+# counters the engine never emitted (novel workload / engine without spec):
+# None across the board, never a zero that reads like a measured rate
+_bare = bm.parse_spec_metrics("llamacpp:tokens_predicted_total 5\n")
+assert _bare["spec_draft_tokens"] is None, _bare
+assert _bare["spec_acceptance"] is None and _bare["spec_verifications"] is None
+
+# the /metrics scrape wraps the parser: real local endpoint, dead port
+
+
+class _PromHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/metrics":
+            body = _PROM.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+_srv = http.server.HTTPServer(("127.0.0.1", 0), _PromHandler)
+_sport = _srv.server_address[1]
+threading.Thread(target=_srv.serve_forever, daemon=True).start()
+try:
+    _sc = bm.scrape_spec_metrics(_sport)
+    assert _sc["spec_draft_tokens"] == 48.0, _sc
+    assert abs(_sc["spec_acceptance"] - 37 / 48) < 1e-9, _sc
+    assert "cumulative" in _sc["spec_metrics_note"], _sc
+finally:
+    _srv.shutdown()
+    _srv.server_close()
+_dead = bm.scrape_spec_metrics(1)  # nothing listens on port 1
+assert "not scraped" in _dead["spec_metrics_note"], _dead
+print("spec metrics: parser + /metrics scrape + honest-absence notes OK")
+
+# the speed suites stamp their workload shape and sampling posture
+_orig_stream_wl, _orig_sized_wl = bm.openai_stream_timed, bm.sized_prompt
+
+
+def _usage_stream(port, body, timeout=None):
+    d = dict(_fake_stream(port, body, timeout))
+    d["tokens_source"] = "usage"
+    return d
+
+
+try:
+    bm.openai_stream_timed = _usage_stream
+    bm.sized_prompt = lambda port, pp, ollama, model: "prefill probe"
+    _m = bm.median_run_suite(0, "m", runs=3, pp=64, tg=32)
+    assert _m["sampling"] == bm.SPEED_SAMPLING_NOTE, _m.get("sampling")
+    _w = _m["workload"]
+    assert _w["decode_prompt_tokens"] == 512 and _w["prefill_target_tokens"] == 64, _w
+    assert _w["generated_tokens"] == 32 and _w["runs"] == 3, _w
+    assert _w["decode_prompt"] == bm.DECODE_PROMPT, _w
+    assert "cache" in _w["cache_state"], _w
+    _c = bm.conc_suite(0, "m", level=4, tg=32)
+    assert _c["sampling"] == bm.SPEED_SAMPLING_NOTE, _c.get("sampling")
+    _cw = _c["workload"]
+    assert _cw["streams"] == 4 and _cw["generated_tokens"] == 32, _cw
+    assert _cw["rounds"] >= 1 and "prefill" in _cw["prompt"], _cw
+finally:
+    bm.openai_stream_timed = _orig_stream_wl
+    bm.sized_prompt = _orig_sized_wl
+print("suite stamps: workload + sampling on median and conc suites OK")
+
+# captions and receipt tables render the stamped shape; legacy receipts
+# render an explicit not-recorded line - never the old baked-in 512/128
+_wl_rec = rec(
+    "direct",
+    {"ctx": 4096, "np": 1},
+    decode_tps_p50=42.0,
+    workload={
+        "decode_prompt_tokens": 19,
+        "prefill_target_tokens": 512,
+        "generated_tokens": 128,
+        "runs": 5,
+        "cache_state": "decode runs 2+ prompt-cache hits",
+    },
+)
+_note = bm.speed_workload_note([_wl_rec])
+assert _note == (
+    "### Single-stream decode (19-token decode prompt; 512-token prefill "
+    "prompt; 128 generated; median of 5 runs; decode runs 2+ prompt-cache hits)"
+), _note
+assert "not stamped" in bm.speed_workload_note([base4096]), "legacy fallback"
+assert "short fixed decode prompt" in bm.speed_workload_note(
+    [rec("direct", {"ctx": 4096, "np": 1}, workload={"generated_tokens": 128})]
+), "chunks-only decode prompt wording"
+assert "19" in bm.workload_cell(_wl_rec) and "512" in bm.workload_cell(_wl_rec)
+assert bm.workload_cell(base4096) == "-", "legacy workload cell"
+with tempfile.TemporaryDirectory() as _td:
+    _sp = Path(_td) / "speed.txt"
+    bm.write_speed_table([_wl_rec, base4096], _sp)
+    _st = _sp.read_text()
+    assert " | workload | " in _st or " | workload |" in _st.splitlines()[0], _st
+    assert "19-tok decode prompt; 512-tok prefill; 128 gen; 5 runs" in _st, _st
+    _st_rows = [ln for ln in _st.splitlines() if ln and not ln.startswith("-")]
+    assert any(ln.split(" | ")[4] == "-" for ln in _st_rows[1:]), "legacy dash row"
+print("workload disclosure: caption, cells, receipt-table column OK")
+
+# variant axes carry the draft-acceptance column only when a spec receipt
+# actually holds counters; the 0-draft case renders the honest n/a
+_spec_acc = rec(
+    "direct",
+    {"ctx": 4096, "np": 1, "spec": "ngram-simple"},
+    decode_tps_p50=34.0,
+    prefill_tps_cold=400.0,
+    spec_draft_tokens=48.0,
+    spec_accepted_tokens=37.0,
+    spec_verifications=1.0,
+    spec_acceptance=37 / 48,
+    spec_output_tokens=96.0,
+    spec_metrics_note="cumulative since child start",
+)
+_spec_zero = rec(
+    "direct",
+    {"ctx": 4096, "np": 1, "spec": "ngram-simple"},
+    decode_tps_p50=34.0,
+    prefill_tps_cold=400.0,
+    spec_draft_tokens=0.0,
+    spec_accepted_tokens=0.0,
+    spec_verifications=0.0,
+    spec_acceptance=None,
+    spec_output_tokens=96.0,
+    spec_metrics_note="cumulative since child start",
+)
+_vt8 = bm.variant_table([base4096, _spec_acc, kv_var])
+assert "| draft accept |" in _vt8, _vt8
+assert "77% (37/48)" in _vt8, _vt8
+_vt7 = bm.variant_table([base4096, spec_var, kv_var])
+assert "draft accept" not in _vt7, _vt7
+assert "| spec | ngram |" in _vt7, _vt7
+_f = bm._findings([base4096, _spec_acc, kv_var])
+_fl = next(ln for ln in _f if "spec=ngram-simple" in ln)
+assert "draft acceptance 77% (37/48 accepted/drafted)" in _fl, _fl
+_f0 = bm._findings([base4096, _spec_zero])
+_fl0 = next(ln for ln in _f0 if "spec=ngram-simple" in ln)
+assert "draft acceptance n/a (0 draft tokens fired)" in _fl0, _fl0
+print("variant axes: acceptance column + findings bullets OK")
+
+# the findings verdict weaves acceptance into the spec sentence, or the
+# honest 0-draft note - never a bare speed delta
+_out = bm.text_findings([base4096, _spec_acc, d16, gw])
+_sb = [b for b, _ in _out if b and "Speculative" in b]
+assert _sb and "draft acceptance 77%" in _sb[0] and "37/48" in _sb[0], _sb
+_out0 = bm.text_findings([base4096, _spec_zero, d16, gw])
+_sb0 = [b for b, _ in _out0 if b and "Speculative" in b]
+assert _sb0 and "0 draft tokens fired" in _sb0[0], _sb0
+print("spec verdict: acceptance woven into findings sentence OK")
 
 print("ALL FIXTURE CHECKS GREEN")

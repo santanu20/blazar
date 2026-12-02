@@ -88,6 +88,56 @@ def http_json(
             return e.code, raw, wall, raw
 
 
+def http_multipart(
+    url: str,
+    fields: list[tuple[str, str]],
+    file_field: str,
+    file_name: str,
+    file_bytes: bytes,
+    timeout: int = 600,
+) -> tuple[int, dict | bytes, float, bytes | None]:
+    """POST multipart/form-data (plain fields + one audio file part).
+    Returns (status, parsed-json-or-raw, wall_s, raw) — the http_json shape,
+    so ladder code treats both transports identically."""
+    boundary = "----blazarbench7f3a"
+    body = bytearray()
+    for name, value in fields:
+        body += (
+            f"--{boundary}\r\n"
+            f'content-disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
+        ).encode()
+    body += (
+        f"--{boundary}\r\n"
+        f'content-disposition: form-data; name="{file_field}"; '
+        f'filename="{file_name}"\r\n'
+        f"content-type: audio/wav\r\n\r\n"
+    ).encode()
+    body += file_bytes
+    body += f"\r\n--{boundary}--\r\n".encode()
+    req = urllib.request.Request(
+        url,
+        data=bytes(body),
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    t0 = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            wall = time.perf_counter() - t0
+            ct = resp.headers.get("Content-Type", "")
+            if "json" in ct:
+                return resp.status, json.loads(raw), wall, raw
+            return resp.status, raw, wall, raw
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        wall = time.perf_counter() - t0
+        try:
+            return e.code, json.loads(raw), wall, raw
+        except Exception:
+            return e.code, raw, wall, raw
+
+
 def pct(samples: list[float], p: float) -> float:
     if not samples:
         return float("nan")
@@ -473,8 +523,14 @@ def lane_embeddings(args, rc: Receipts, env: dict) -> None:
     )
     if st != 200:
         sys.exit(f"warmup failed ({st}): {str(body)[:200]}")
-    dim = len(body["data"][0]["embedding"])
-    l2 = round(l2_norm(body["data"][0]["embedding"]), 4)
+    warm = body if isinstance(body, dict) else {}
+    items = warm.get("data")
+    first = items[0] if isinstance(items, list) and items else None
+    vec = first.get("embedding") if isinstance(first, dict) else None
+    if not isinstance(vec, list):
+        sys.exit(f"warmup returned no embedding: {str(body)[:200]}")
+    dim = len(vec)
+    l2 = round(l2_norm([v for v in vec if isinstance(v, (int, float))]), 4)
 
     rows = []
     for c in [int(x) for x in args.conc.split(",")]:
@@ -807,6 +863,262 @@ def lane_speech_direct(args, rc: Receipts, env: dict) -> None:
         child.kill()
 
 
+# ------------------------------------------------------- transcriptions lane
+#
+# The speech.cpp lane serves STT: `speech serve <model>` speaks the
+# OpenAI multipart contract on POST /v1/audio/transcriptions, and the
+# gateway relays the same shape. Both arms below drive that endpoint so
+# gateway overhead isolates exactly like the llama-server /tts lane.
+
+
+STT_CSV = [
+    "lane_mode",
+    "conc",
+    "ok",
+    "errors",
+    "req_per_s",
+    "p50_ms",
+    "p95_ms",
+    "mean_ms",
+    "audio_s_mean",
+    "rtf_mean",
+    "transcript_chars",
+    "wall_total_s",
+]
+
+DEFAULT_STT_MODEL = "parakeet-tdt-0.6b-v3-q4_k"
+
+
+def synth_wav(seconds: float = 2.5, rate: int = 16000) -> bytes:
+    """Deterministic amplitude-modulated tone as a 16-bit mono WAV — a
+    fixture that needs no file on disk and transcribes the same every run."""
+    n = int(seconds * rate)
+    samples = [
+        int(
+            9000
+            * math.sin(2 * math.pi * 220 * i / rate)
+            * (0.6 + 0.4 * math.sin(2 * math.pi * 3 * i / rate))
+        )
+        for i in range(n)
+    ]
+    data = struct.pack(f"<{n}h", *samples)
+    return (
+        b"RIFF"
+        + struct.pack("<I", 36 + len(data))
+        + b"WAVE"
+        + b"fmt "
+        + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16)
+        + b"data"
+        + struct.pack("<I", len(data))
+        + data
+    )
+
+
+def stt_fixture(args) -> tuple[bytes, str]:
+    """(--wav file | deterministic synthetic tone, fixture label)."""
+    if args.wav:
+        with open(args.wav, "rb") as f:
+            return f.read(), os.path.basename(args.wav)
+    return synth_wav(), "synthetic-tone"
+
+
+def stt_one(url: str, model: str, wav: bytes, timeout: int) -> tuple[float, str]:
+    st, body, wall, _ = http_multipart(
+        url, [("model", model)], "file", "audio.wav", wav, timeout=timeout
+    )
+    if st != 200 or not isinstance(body, dict) or not isinstance(body.get("text"), str):
+        raise RuntimeError(f"status {st}: {str(body)[:120]}")
+    return wall, body["text"]
+
+
+def lane_transcriptions(args, rc: Receipts, env: dict) -> None:
+    model = args.model or DEFAULT_STT_MODEL
+    wav, fixture = stt_fixture(args)
+    audio_s = wav_seconds(wav) or 0.0
+
+    def one() -> float:
+        wall, _ = stt_one(
+            f"{args.gateway}/v1/audio/transcriptions", model, wav, args.timeout
+        )
+        return wall
+
+    # warmup also pays the lazy speech-child boot + model load
+    stt_one(f"{args.gateway}/v1/audio/transcriptions", model, wav, args.timeout)
+    rows = []
+    for c in [int(x) for x in args.conc.split(",")]:
+        m = run_ladder(one, c, args.reps)
+        _, transcript = stt_one(
+            f"{args.gateway}/v1/audio/transcriptions", model, wav, args.timeout
+        )
+        m.update(
+            {
+                "lane_mode": "gateway-speechcpp",
+                "audio_s_mean": round(audio_s, 3),
+                "rtf_mean": round(audio_s / m["mean_ms"] * 1000, 4)
+                if m["mean_ms"]
+                else None,
+                "transcript_chars": len(transcript.strip()),
+            }
+        )
+        rows.append(m)
+        print(
+            f"  gateway-speechcpp C={c}: {m['req_per_s']} req/s "
+            f"rtf={m['rtf_mean']} chars={m['transcript_chars']}"
+        )
+    rc.lane(
+        {
+            "lane": "transcriptions",
+            "mode": "gateway-speechcpp",
+            "model": model,
+            "fixture": fixture,
+            "audio_s": round(audio_s, 3),
+            "env": env,
+            "rows": rows,
+        },
+        STT_CSV,
+        rows,
+    )
+
+
+def speechcpp_engine(args) -> str:
+    """Engine binary for the direct arm: the store's speechcpp row names
+    the tag, the engines root holds the tree (portable — both derive from
+    --store / --engines-root, never a machine path)."""
+    tag = None
+    with contextlib.closing(
+        sqlite3.connect(f"file:{args.store}?mode=ro", uri=True)
+    ) as db:
+        for (row_tag,) in db.execute(
+            "SELECT tag FROM engines WHERE kind = 'speechcpp' ORDER BY active DESC, tag"
+        ):
+            tag = row_tag
+            break
+    if tag:
+        _d, bin_path = find_binary(args.engines_root, tag, ["speech"])
+        return bin_path
+    _d, bin_path = find_binary(args.engines_root, "", ["speech"])
+    return bin_path
+
+
+def speechcpp_model_file(args, model: str) -> str:
+    """The lane resolves models from the filesystem (no store row):
+    <data>/speech/models/<stem>.gguf matching the requested name."""
+    root = os.path.join(os.path.dirname(args.store), "speech", "models")
+    wanted = model.replace("_", "-")
+    for name in sorted(os.listdir(root)):
+        if not name.lower().endswith(".gguf"):
+            continue
+        stem = name[: -len(".gguf")].replace("_", "-").lower()
+        if stem == wanted:
+            return os.path.join(root, name)
+    raise FileNotFoundError(f"no speech model matching '{model}' under {root}")
+
+
+def lane_transcriptions_direct(args, rc: Receipts, env: dict) -> None:
+    model = args.model or DEFAULT_STT_MODEL
+    wav, fixture = stt_fixture(args)
+    audio_s = wav_seconds(wav) or 0.0
+    bin_path = speechcpp_engine(args)
+    model_path = speechcpp_model_file(args, model)
+    port = args.direct_port
+    argv = [
+        bin_path,
+        "serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        model_path,
+    ]
+    child = spawn_child(
+        argv, {"LD_LIBRARY_PATH": os.path.dirname(bin_path)}, port, args.log_dir
+    )
+
+    # The direct child speaks its own dialect: /v1/models advertises the
+    # served id (the raw file stem, not the gateway-normalized spelling
+    # the request carries). Resolve it once and request that; a child
+    # that will not even list its models fails here, before the ladder.
+    st_models, models_body, _, _ = http_json(
+        f"http://127.0.0.1:{port}/v1/models", timeout=args.timeout
+    )
+    if st_models != 200:
+        child.kill()
+        sys.exit(
+            f"direct child /v1/models status {st_models}: {str(models_body)[:120]}"
+        )
+    served_ids = [
+        m["id"]
+        for m in (models_body.get("data", []) if isinstance(models_body, dict) else [])
+        if isinstance(m, dict) and isinstance(m.get("id"), str)
+    ]
+    served = next(
+        (
+            i
+            for i in served_ids
+            if i.lower().replace("_", "-") == model.lower().replace("_", "-")
+        ),
+        served_ids[0] if served_ids else model,
+    )
+
+    def one() -> float:
+        wall, _ = stt_one(
+            f"http://127.0.0.1:{port}/v1/audio/transcriptions",
+            served,
+            wav,
+            args.timeout,
+        )
+        return wall
+
+    try:
+        stt_one(
+            f"http://127.0.0.1:{port}/v1/audio/transcriptions",
+            served,
+            wav,
+            args.timeout,
+        )
+        rows = []
+        for c in [int(x) for x in args.conc.split(",")]:
+            m = run_ladder(one, c, args.reps)
+            _, transcript = stt_one(
+                f"http://127.0.0.1:{port}/v1/audio/transcriptions",
+                served,
+                wav,
+                args.timeout,
+            )
+            m.update(
+                {
+                    "lane_mode": "direct-engine",
+                    "audio_s_mean": round(audio_s, 3),
+                    "rtf_mean": round(audio_s / m["mean_ms"] * 1000, 4)
+                    if m["mean_ms"]
+                    else None,
+                    "transcript_chars": len(transcript.strip()),
+                }
+            )
+            rows.append(m)
+            print(
+                f"  engine-direct C={c}: {m['req_per_s']} req/s "
+                f"rtf={m['rtf_mean']} chars={m['transcript_chars']}"
+            )
+        rc.lane(
+            {
+                "lane": "transcriptions",
+                "mode": "direct-engine",
+                "model": model,
+                "engine_model": served,
+                "fixture": fixture,
+                "audio_s": round(audio_s, 3),
+                "engine": bin_path,
+                "env": env,
+                "rows": rows,
+            },
+            STT_CSV,
+            rows,
+        )
+    finally:
+        child.kill()
+
+
 IMAGE_CSV = ["mode", "rep", "wall_s", "bytes", "valid_png", "vram_watermark_mib"]
 
 
@@ -1087,6 +1399,21 @@ def main() -> None:
         help="direct llama-server /tts baseline (engine lane only)",
     )
 
+    tr = sub.add_parser(
+        "transcriptions", help="speech.cpp STT: gateway lane vs direct server"
+    )
+    tr.add_argument("--model", default=None)
+    tr.add_argument("--conc", default="1,2,4")
+    tr.add_argument("--reps", type=int, default=8)
+    tr.add_argument(
+        "--wav",
+        default=None,
+        help="real-speech WAV fixture; default is a deterministic synthetic tone",
+    )
+    tr.add_argument(
+        "--direct", action="store_true", help="direct speech-server baseline"
+    )
+
     im = sub.add_parser("image", help="diffusion render wall-time + VRAM")
     im.add_argument("--model", required=True)
     im.add_argument("--prompt", default="a red lighthouse on a rocky cliff at dusk")
@@ -1112,6 +1439,10 @@ def main() -> None:
         lane_embeddings(args, rc, env)
         if args.direct:
             lane_embeddings_direct(args, rc, env)
+    elif args.lane == "transcriptions":
+        lane_transcriptions(args, rc, env)
+        if args.direct:
+            lane_transcriptions_direct(args, rc, env)
     elif args.lane == "speech":
         lane_speech(args, rc, env)
         if args.direct:
