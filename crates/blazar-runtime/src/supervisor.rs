@@ -7072,7 +7072,10 @@ impl Supervisor {
                 }
                 // Unreachable: the lazy-lane guard above returns early
                 // (whisper transcription, piper/kokoro synthesis).
-                EngineKind::Whisper | EngineKind::Piper | EngineKind::Kokoro => return None,
+                EngineKind::Whisper
+                | EngineKind::Piper
+                | EngineKind::Kokoro
+                | EngineKind::SpeechCpp => return None,
             })
         };
         let roster = || {

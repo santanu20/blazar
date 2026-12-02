@@ -4,7 +4,7 @@ title: Engines
 description: The nine serving engines Blazar orchestrates - roles, model formats, and how routing picks between them.
 doc_kind: Documentation
 ---
-## One gateway, nine engines
+## One gateway, eleven engines
 
 Blazar does not replace inference engines - it orchestrates them. Each lane
 is the real upstream binary, managed end-to-end: download or build, keep
@@ -24,6 +24,7 @@ matters.
 | **MLX** | Apple-Silicon and CUDA-backed serving | MLX quantized model directories (mlx-community) |
 | **stable-diffusion.cpp** | Media generation | Diffusion images and video |
 | **whisper.cpp** | Speech recognition | Transcription and translation |
+| **speech.cpp** | Parakeet-class fast ASR | Model classes whisper.cpp cannot load (Parakeet-TDT) |
 | **piper** | Offline speech synthesis | Local TTS voices |
 | **kokoro** | Neural speech synthesis | Kokoro ONNX voices (24 kHz, CPU) |
 | **LiteRT-LM** (`openaihost`) | Edge-optimized text serving | `.litertlm` bundles (LiteRT-LM mobile/edge/NPU builds) |
@@ -41,6 +42,7 @@ Plain safetensors         -> policy order (Throughput: vLLM / SGLang / mistral.r
 MLX quant directories     -> MLX
 Diffusion component sets  -> stable-diffusion.cpp
 Audio transcription       -> whisper.cpp
+Fast ASR (Parakeet-TDT)   -> speech.cpp (speechcpp)
 Offline TTS               -> piper
 Neural TTS (kokoro)       -> kokoro
 .litertlm bundles         -> LiteRT-LM (openaihost)
@@ -72,7 +74,7 @@ blazar explain <model>            # the routing decision, with reasons
 Every lane records a digest at install time, and any recorded digest can be
 re-checked later with `blazar engine verify <tag>`:
 
-- **GitHub lanes** (llama.cpp, whisper, kokoro model assets, mistral.rs) are
+- **GitHub lanes** (llama.cpp, whisper, speech.cpp, kokoro model assets, mistral.rs) are
   digest-verified as the archive downloads - size-truncation guard plus
   sha256 match against the release manifest. `engine verify` re-hashes the
   cached download archive; when the cache has been pruned the command prints
@@ -328,6 +330,19 @@ under `/v1/audio/voices` (kokoro section). Buffered WAV only - streaming
 and mp3/opus/aac/flac continue to ride the piper voices. Install with
 `blazar engine install 1.0 --kind kokoro`; the gateway owns the child
 lifecycle (lazy spawn + idle reap under `whisper_idle_secs`).
+
+### speech.cpp
+
+Parakeet-class fast ASR (nyosegawa/speech.cpp `speech serve`, prebuilt,
+CPU/GPU) for transcription model classes whisper.cpp cannot load -
+Parakeet-TDT today. An OpenAI-audio-shaped HTTP child spawned per request
+class, lazily like the other audio lanes (never the serving-active engine;
+pin with `blazar speech --pin <tag>`). Models pull from the upstream
+catalog: `blazar speech --pull parakeet-tdt-0.6b-v3-q4_k` (bare `--pull`
+takes the smallest), `blazar speech --list` inventories them, and
+requests ride `POST /v1/audio/transcriptions` with the parakeet model
+name. Install with `blazar engine install --kind speechcpp` or
+`blazar speech --install`; currency shows under `doctor versions speech`.
 
 ### LiteRT-LM (openaihost)
 

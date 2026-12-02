@@ -35,7 +35,7 @@ The inference engines still execute the model. Blazar coordinates the serving st
 | Need | What Blazar provides |
 |---|---|
 | One endpoint for existing AI applications | Native OpenAI, Ollama and Anthropic API dialects, plus a Python SDK |
-| Multiple model/runtime families | Capability-aware routing across 10 inference-engine lanes |
+| Multiple model/runtime families | Capability-aware routing across 11 inference-engine lanes |
 | Hardware-aware serving | VRAM/KV fit planning, admission control, adaptive slots and co-residency |
 | Better throughput and latency | Speculative decoding, cache/session management, workload-aware scheduling and measured optimization |
 | Answers that hold up under checks | Adaptive inference on by default for local models: repair, resampling, think re-ask and decomposition, each gated by trusted checks, with honest receipts and live per-model stats |
@@ -173,7 +173,7 @@ If one model, one runtime and one process meet the need, a direct engine server 
 
 ## Engines and routing
 
-Blazar ships these 10 engine lanes:
+Blazar ships these 11 engine lanes:
 
 | Engine | Role | Typical workloads |
 |---|---|---|
@@ -184,6 +184,7 @@ Blazar ships these 10 engine lanes:
 | **MLX** | Apple-Silicon and CUDA-backed serving (Apple Silicon: experimental, no live receipt yet) | MLX quantized model directories |
 | **stable-diffusion.cpp** | Media generation | Diffusion images and video |
 | **whisper.cpp** | Speech recognition | Transcription and translation |
+| **speech.cpp** | Parakeet-class fast ASR | Transcription model classes whisper.cpp cannot load |
 | **Piper** | Offline speech synthesis | Local TTS voices |
 | **Kokoro** | Neural speech synthesis | Kokoro-82M ONNX voices |
 | **LiteRT-LM** (`openaihost`) | Edge-optimized text serving | `.litertlm` bundles |
@@ -422,7 +423,7 @@ This README is the product entry point; implementation and operational detail li
 | [`docs/2.ARCHITECTURE.md`](https://github.com/santanu20/blazar/blob/main/docs/2.ARCHITECTURE.md) | Internal architecture and lifecycle |
 | [`docs/3.DATA_MODEL.md`](https://github.com/santanu20/blazar/blob/main/docs/3.DATA_MODEL.md) | SQLite schema and invariants |
 | [`docs/4.API_SPEC.md`](https://github.com/santanu20/blazar/blob/main/docs/4.API_SPEC.md) | HTTP API and CLI reference |
-| [`docs/engines.md`](https://github.com/santanu20/blazar/blob/main/docs/engines.md) | Ten engine lanes, format routing, engine lifecycle and capability cards |
+| [`docs/engines.md`](https://github.com/santanu20/blazar/blob/main/docs/engines.md) | Eleven engine lanes, format routing, engine lifecycle and capability cards |
 | [`docs/engine-coverage.md`](https://github.com/santanu20/blazar/blob/main/docs/engine-coverage.md) | Machine-checked engine capability and inventory coverage |
 | [`docs/error-codes.md`](https://github.com/santanu20/blazar/blob/main/docs/error-codes.md) | Stable gateway error classifications and remediation |
 | [`docs/benchmarks.md`](https://github.com/santanu20/blazar/blob/main/docs/benchmarks.md) | Benchmark methodology and selected campaign results |
@@ -448,7 +449,7 @@ This README is the product entry point; implementation and operational detail li
 
 Blazar is an orchestration layer built on upstream open-source projects:
 
-- Inference runtimes: [llama.cpp](https://github.com/ggml-org/llama.cpp), [mistral.rs](https://github.com/EricLBuehler/mistral.rs), [SGLang](https://github.com/sgl-project/sglang), [vLLM](https://github.com/vllm-project/vllm), [MLX](https://github.com/ml-explore/mlx), [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp), [whisper.cpp](https://github.com/ggml-org/whisper.cpp), [Piper](https://github.com/rhasspy/piper), [Kokoro](https://github.com/hexgrad/kokoro) and [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM).
+- Inference runtimes: [llama.cpp](https://github.com/ggml-org/llama.cpp), [mistral.rs](https://github.com/EricLBuehler/mistral.rs), [SGLang](https://github.com/sgl-project/sglang), [vLLM](https://github.com/vllm-project/vllm), [MLX](https://github.com/ml-explore/mlx), [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp), [whisper.cpp](https://github.com/ggml-org/whisper.cpp), [speech.cpp](https://github.com/nyosegawa/speech.cpp), [Piper](https://github.com/rhasspy/piper), [Kokoro](https://github.com/hexgrad/kokoro) and [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM).
 - Models and architectures: [Silero VAD](https://github.com/snakers4/silero-vad) for speech detection in streaming audio; [ModernBERT](https://github.com/AnswerDotAI/modernbert) for the System One decision-model family.
 
 Those projects provide inference runtimes and supporting components. Model weights remain subject to their publishers' licenses and distribution terms.

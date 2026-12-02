@@ -46,6 +46,12 @@ pub enum EngineKind {
     /// model once and serves /tts, so it serves no model rows and never
     /// appears in format routing in either direction).
     Kokoro,
+    /// nyosegawa/speech.cpp `speech serve` (prebuilt assets; lazy audio
+    /// lane for the ASR model classes whisper.cpp cannot load -
+    /// Parakeet-TDT today. An OpenAI-audio-shaped HTTP child spawned
+    /// per request class, so like Whisper it serves no model rows and
+    /// never appears in format routing in either direction).
+    SpeechCpp,
     /// ml-explore/mlx-lm `mlx_lm.server` (pip venv; MLX-format
     /// community dirs - safetensors + a `quantization` block in
     /// config.json. Backend matrix: `mlx-cuda` on Linux/NVIDIA,
@@ -68,7 +74,7 @@ impl EngineKind {
     /// row here is silently skipped by those walks while their summaries
     /// still report success, so grow this in the same edit that adds a
     /// variant (every `match` in this file forces the visit anyway).
-    pub const ALL: [EngineKind; 10] = [
+    pub const ALL: [EngineKind; 11] = [
         EngineKind::LlamaCpp,
         EngineKind::MistralRs,
         EngineKind::Sglang,
@@ -77,6 +83,7 @@ impl EngineKind {
         EngineKind::Whisper,
         EngineKind::Piper,
         EngineKind::Kokoro,
+        EngineKind::SpeechCpp,
         EngineKind::Mlx,
         EngineKind::OpenAiHost,
     ];
@@ -92,6 +99,7 @@ impl EngineKind {
             EngineKind::Whisper => "whisper",
             EngineKind::Piper => "piper",
             EngineKind::Kokoro => "kokoro",
+            EngineKind::SpeechCpp => "speechcpp",
             EngineKind::Mlx => "mlx",
             EngineKind::OpenAiHost => "openaihost",
         }
@@ -106,7 +114,7 @@ impl EngineKind {
     pub fn is_lazy_lane(self) -> bool {
         matches!(
             self,
-            EngineKind::Whisper | EngineKind::Piper | EngineKind::Kokoro
+            EngineKind::Whisper | EngineKind::Piper | EngineKind::Kokoro | EngineKind::SpeechCpp
         )
     }
 
@@ -128,7 +136,8 @@ impl EngineKind {
             | EngineKind::SdCpp
             | EngineKind::Whisper
             | EngineKind::Piper
-            | EngineKind::Kokoro => false,
+            | EngineKind::Kokoro
+            | EngineKind::SpeechCpp => false,
         }
     }
 
@@ -648,7 +657,9 @@ impl EngineKind {
             EngineKind::SdCpp => ("image", vec!["image"], vec!["diffusion-components"]),
             // Lazy audio lanes: transcription / speech synthesis. They
             // serve no model rows, so no format can land on them.
-            EngineKind::Whisper => ("transcription", vec!["audio"], Vec::new()),
+            EngineKind::Whisper | EngineKind::SpeechCpp => {
+                ("transcription", vec!["audio"], Vec::new())
+            }
             EngineKind::Piper | EngineKind::Kokoro => ("speech", vec!["audio"], Vec::new()),
             // MLX quant layout - one-kind domain gate.
             EngineKind::Mlx => ("text", vec!["text"], vec!["mlx"]),
@@ -686,10 +697,11 @@ impl FromStr for EngineKind {
             "whisper" => Ok(EngineKind::Whisper),
             "piper" => Ok(EngineKind::Piper),
             "kokoro" => Ok(EngineKind::Kokoro),
+            "speechcpp" => Ok(EngineKind::SpeechCpp),
             "mlx" => Ok(EngineKind::Mlx),
             "openaihost" => Ok(EngineKind::OpenAiHost),
             other => Err(format!(
-                "unknown engine kind {other:?} (supported: llamacpp, mistralrs, sglang, vllm, sdcpp, whisper, piper, kokoro, mlx, openaihost)"
+                "unknown engine kind {other:?} (supported: llamacpp, mistralrs, sglang, vllm, sdcpp, whisper, piper, kokoro, speechcpp, mlx, openaihost)"
             )),
         }
     }
@@ -742,7 +754,17 @@ mod tests {
             .filter(|k| !k.is_venv_serving_lane())
             .map(|k| k.as_str())
             .collect();
-        assert_eq!(native, ["llamacpp", "sdcpp", "whisper", "piper", "kokoro"]);
+        assert_eq!(
+            native,
+            [
+                "llamacpp",
+                "sdcpp",
+                "whisper",
+                "piper",
+                "kokoro",
+                "speechcpp"
+            ]
+        );
     }
 
     #[test]
@@ -763,11 +785,12 @@ mod tests {
                 EngineKind::Whisper => "whisper",
                 EngineKind::Piper => "piper",
                 EngineKind::Kokoro => "kokoro",
+                EngineKind::SpeechCpp => "speechcpp",
                 EngineKind::Mlx => "mlx",
                 EngineKind::OpenAiHost => "openaihost",
             })
             .collect();
-        assert_eq!(names.len(), 10, "ALL must carry all 10 lanes");
+        assert_eq!(names.len(), 11, "ALL must carry all 11 lanes");
         let mut uniq = names.clone();
         uniq.sort_unstable();
         uniq.dedup();
@@ -854,7 +877,7 @@ mod tests {
         }
         assert_eq!(
             EngineKind::from_str("notalane").unwrap_err(),
-            "unknown engine kind \"notalane\" (supported: llamacpp, mistralrs, sglang, vllm, sdcpp, whisper, piper, kokoro, mlx, openaihost)"
+            "unknown engine kind \"notalane\" (supported: llamacpp, mistralrs, sglang, vllm, sdcpp, whisper, piper, kokoro, speechcpp, mlx, openaihost)"
         );
         // serde default on missing field = llamacpp (old rows).
         assert_eq!(
@@ -1399,7 +1422,7 @@ mod tests {
             // Lane class matches the audio/text/image split.
             let expected_class = match kind {
                 EngineKind::SdCpp => "image",
-                EngineKind::Whisper => "transcription",
+                EngineKind::Whisper | EngineKind::SpeechCpp => "transcription",
                 EngineKind::Piper | EngineKind::Kokoro => "speech",
                 _ => "text",
             };

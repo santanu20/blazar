@@ -18,7 +18,7 @@ emission-truth registry.
   the contract.
 - census: the same gate also fails when a user-facing inventory
   surface (README, engine/usage docs, system overview, validate
-  harness, CLI) stops mentioning any of the 10
+  harness, CLI) stops mentioning any of the 11
   census lanes - exempt files and their reasons live in
   CENSUS_EXEMPT.
 
@@ -113,9 +113,9 @@ Registry lane `llamacpp` pins 94 first-class flags (compile + spawn-time emissio
 
 ## b5907 (whisper) - 54 flags probed
 
-**certified: 1 | first-class: 14 | passthrough: 39 | intentionally-unsupported: 0 | not-applicable: 0 | unverified: 0**
+**certified: 1 | first-class: 15 | passthrough: 38 | intentionally-unsupported: 0 | not-applicable: 0 | unverified: 0**
 
-Registry lane `whisper` pins 15 first-class flags (compile + spawn-time emission).
+Registry lane `whisper` pins 16 first-class flags (compile + spawn-time emission).
 
 ### Capability matrix
 
@@ -138,7 +138,7 @@ Registry lane `whisper` pins 15 first-class flags (compile + spawn-time emission
 
 ### Passthrough families
 
-- **uncategorized long-tail** (24): --audio-ctx, --convert, --debug-mode, --device, --dtw, --flash-attn (+18 more)
+- **uncategorized long-tail** (23): --audio-ctx, --convert, --debug-mode, --device, --flash-attn, --help (+17 more)
 - **segmentation/timing** (8): --duration, --max-context, --max-len, --no-timestamps, --offset-n, --offset-t (+2 more)
 - **transcription/translation** (6): --carry-initial-prompt, --detect-language, --language, --no-language-probabilities, --prompt, --translate
 - **decoding quality** (1): --no-fallback
@@ -387,6 +387,29 @@ Registry lane `sglang` pins 73 first-class flags (compile + spawn-time emission)
 Intentionally-unsupported (gateway-owned, refused in `extra_args`): --api-key, --cpu-offload-gb
 
 Scope disposition: Blazar integrates the SGLang server launch path, not a separate router / disaggregated-PD tier. Router and disagg flags the installed server advertises are passthrough-reachable through extra_args where the manifest gate allows; a dedicated router tier is a documented scope decision, not a wiring gap.
+
+## v0.11.3 (speechcpp) - 4 flags probed
+
+**certified: 0 | first-class: 0 | passthrough: 0 | intentionally-unsupported: 0 | not-applicable: 0 | unverified: 4**
+
+### Capability matrix
+
+| Family | Evidence | Flags | Notes |
+|---|---|---|---|
+| batching_scheduling | unsupported | - | single-utterance transcription; no batch surface |
+| kv_cache_quantization | unsupported | - | no persistent KV on the audio lane |
+| prefix_caching | unsupported | - | no decode cache on the audio lane |
+| speculative_decoding | unsupported | - | not applicable to transcription |
+| multi_gpu_parallelism | unsupported | - | CPU lane for the pinned model classes |
+| memory_offload | unsupported | - | 0.6B ASR models are device-memory-sized by design |
+| structured_output | unsupported | - | plain text/json transcription output; no grammar surface |
+| lora | unsupported | - | no adapter surface advertised |
+| multimodal | first-class | - | audio-in transcription lane |
+| cancellation_streaming | unsupported | - | one buffered response per request; no streaming surface to cancel |
+
+Unverified: this lane has no emission-truth registry entry yet - every flag above is listed as unverified until it grows one (see knob_registry.rs).
+
+Unverified (no first-class emission and no `extra_args` path on this lane): --help, --open, --version, --voice
 
 ## v0.9.5 (mistralrs) - 91 flags probed
 

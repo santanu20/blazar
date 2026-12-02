@@ -2926,6 +2926,64 @@ impl EngineManager {
                 .join(", ")
         ))
     }
+    /// Install/refresh the speech.cpp lane (prebuilt `speech serve`
+    /// binary). Mirrors [`Self::update_whisper`]: tag pins, latest
+    /// resolves the newest asset-bearing release, the platform pick is
+    /// CPU-shaped on Linux (the lane's ASR models run on CPU), and the
+    /// same asset-upload retry applies.
+    pub async fn update_speech(&self, tag: Option<&str>) -> Result<EngineRow> {
+        let release = if let Some(t) = tag {
+            self.gh.release_by_tag_repo(gh::SPEECH_REPO, t).await?
+        } else {
+            let latest = self.gh.latest_speech_release().await?;
+            self.gh
+                .release_by_tag_repo(gh::SPEECH_REPO, &latest.tag_name)
+                .await?
+        };
+        let patterns = gh::speech_asset_patterns(std::env::consts::OS, std::env::consts::ARCH)?;
+
+        let mut last_missing: Option<Vec<gh::SdAssetPattern>> = None;
+        for attempt in 0..=ASSET_UPLOAD_RETRY_ATTEMPTS {
+            if let Some((asset, pattern)) =
+                gh::resolve_sdcpp_asset(&release, &patterns, gh::host_ubuntu_distro()).matched()
+            {
+                tracing::debug!(tag = %release.tag_name, asset = %asset.name, "speech asset resolved");
+                return self
+                    .install_picked_asset(
+                        &release,
+                        asset,
+                        pattern.label,
+                        pattern.cpu_fallback,
+                        EngineKind::SpeechCpp,
+                    )
+                    .await;
+            }
+            last_missing = Some(patterns.clone());
+            if !release_is_fresh(&release) || attempt == ASSET_UPLOAD_RETRY_ATTEMPTS {
+                break;
+            }
+            tokio::time::sleep(ASSET_UPLOAD_RETRY_DELAY).await;
+        }
+        Err(anyhow!(
+            "no usable speech.cpp asset in release {} (wanted one of: {}; available: {})",
+            release.tag_name,
+            last_missing.map_or_else(
+                || "n/a".into(),
+                |p| {
+                    p.iter()
+                        .map(|x| x.includes.join("+"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+            ),
+            release
+                .assets
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    }
     /// Install/refresh the piper lane (prebuilt `piper` TTS CLI).
     /// Mirrors [`Self::update_whisper`]: tag pins, latest resolves the
     /// newest asset-bearing release, the platform pick is CPU-shaped
@@ -3152,6 +3210,9 @@ impl EngineManager {
             // writes the shim that execs the venv python on the lane's
             // resident TTS server.
             EngineKind::Kokoro => find_engine_binary(dir, &[kokoro_install::SHIM_NAME]),
+            // speech.cpp's prebuilt `speech` binary (no shim): the
+            // install lane extracts the release zip verbatim.
+            EngineKind::SpeechCpp => find_engine_binary(dir, &["speech", "speech.exe"]),
         }
         .map_err(|e| e.context(ENGINE_PROBE_FAILED))?;
         make_executable(&server);
@@ -3226,7 +3287,12 @@ impl EngineManager {
             }
             // kokoro keeps a resident HTTP child for synthesis (the 325
             // MB model pays its load once); the gateway TTS handler owns
-            // the lifecycle - no supervised spawn, no devices.
+            // the lifecycle - no supervised spawn, no devices.            // speech.cpp serves lazily from the gateway audio handler
+            // (no supervised spawn; the lane's ASR models are CPU-shaped).
+            EngineKind::SpeechCpp => {
+                tracing::debug!(target: "blazar::engine", "registered speech {tag} ({asset_label})");
+            }
+
             EngineKind::Kokoro => {
                 tracing::debug!(target: "blazar::engine", "registered kokoro {tag} ({asset_label})");
             }
@@ -3602,6 +3668,7 @@ impl EngineManager {
                     EngineKind::Kokoro => {
                         format!("blazar engine install {tag} --kind kokoro")
                     }
+                    EngineKind::SpeechCpp => format!("blazar speech --pin {tag}"),
                     // Serving lanes never reach past the is_lazy_lane()
                     // guard above; enumerated so a future lazy lane is a
                     // compile error here until it grows its pin command.
@@ -4896,7 +4963,9 @@ pub fn smoke_probe(
         // verified b5130) and piper answers --help with its option
         // table the same way - the shared lazy-lane liveness shape:
         // usage on stdout/stderr, exit 0.
-        EngineKind::Whisper | EngineKind::Piper => native_help_probe(manifest),
+        EngineKind::Whisper | EngineKind::Piper | EngineKind::SpeechCpp => {
+            native_help_probe(manifest)
+        }
         // kokoro's shim speaks HTTP, not CLI flags: the venv python
         // reading the installed package version is the liveness probe
         // (the sglang/mlx venv-lane shape).

@@ -130,6 +130,7 @@ CONFIG_DIR="$USER_HOME/.config/blazar"
 DATA_DIR="$USER_HOME/.local/share/blazar"
 MODELS_DIR="$DATA_DIR/models"
 WHISPER_MODELS_DIR="$DATA_DIR/whisper/models"
+SPEECH_MODELS_DIR="$DATA_DIR/speech/models"
 USER_UNIT="$USER_HOME/.config/systemd/user/blazar.service"
 UNIT_DROPIN="$UNIT_PATH.d"
 
@@ -304,11 +305,15 @@ done
 # whisper binary lane (server binaries, registry) - re-downloadable.
 [ -e "$DATA_DIR/whisper" ] && [ ! -e "$WHISPER_MODELS_DIR" ] &&
     run "remove $DATA_DIR/whisper" rm -rf "$DATA_DIR/whisper"
+# speech STT models are pulled user data (asked below, like whisper
+# ggml models); the engine binaries live in engines/ and already went.
+[ -e "$DATA_DIR/speech" ] && [ ! -e "$SPEECH_MODELS_DIR" ] &&
+    run "remove $DATA_DIR/speech" rm -rf "$DATA_DIR/speech"
 
 # ----------------------------------------------------------- 4. models
 _hum() { du -sh "$1" 2>/dev/null | cut -f1 || echo '?'; }
 if [ "$MODELS" = ask ]; then
-    if [ ! -d "$MODELS_DIR" ] && [ ! -d "$WHISPER_MODELS_DIR" ]; then
+    if [ ! -d "$MODELS_DIR" ] && [ ! -d "$WHISPER_MODELS_DIR" ] && [ ! -d "$SPEECH_MODELS_DIR" ]; then
         status "no models present - nothing to ask"
         MODELS=none
     elif [ "$DRY" = 1 ]; then
@@ -318,6 +323,7 @@ if [ "$MODELS" = ask ]; then
         printf '>>> models found:\n'
         [ -d "$MODELS_DIR" ] && printf '    %s  %s\n' "$(_hum "$MODELS_DIR")" "$MODELS_DIR"
         [ -d "$WHISPER_MODELS_DIR" ] && printf '    %s  %s\n' "$(_hum "$WHISPER_MODELS_DIR")" "$WHISPER_MODELS_DIR"
+        [ -d "$SPEECH_MODELS_DIR" ] && printf '    %s  %s\n' "$(_hum "$SPEECH_MODELS_DIR")" "$SPEECH_MODELS_DIR"
         printf '    remove them? re-downloading later costs the full pull again [y/N] '
         read -r _ans || _ans=
         case "$_ans" in
@@ -330,6 +336,7 @@ case "$MODELS" in
     remove)
         [ -d "$MODELS_DIR" ] && run "remove $MODELS_DIR" rm -rf "$MODELS_DIR"
         [ -d "$WHISPER_MODELS_DIR" ] && run "remove $WHISPER_MODELS_DIR" rm -rf "$WHISPER_MODELS_DIR"
+        [ -d "$SPEECH_MODELS_DIR" ] && run "remove $SPEECH_MODELS_DIR" rm -rf "$SPEECH_MODELS_DIR"
         ;;
     keep)
         # Server binaries are engine-class (cheap re-download) even when
@@ -342,9 +349,11 @@ case "$MODELS" in
 esac
 
 # Leftover empty parents: harmless, remove only when empty (rmdir chain
-# clears whisper/ after its models went, then the data dir itself).
+# clears whisper/ and speech/ after their models went, then the data
+# dir itself).
 if [ "$DRY" != 1 ] && [ -d "$DATA_DIR" ]; then
     rmdir "$DATA_DIR/whisper" 2>/dev/null || true
+    rmdir "$DATA_DIR/speech" 2>/dev/null || true
     rmdir "$DATA_DIR" 2>/dev/null || true
 fi
 

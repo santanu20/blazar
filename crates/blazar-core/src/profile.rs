@@ -3705,7 +3705,8 @@ pub fn host_mem_lane(kind: crate::engine_kind::EngineKind) -> HostMemLane {
         | EngineKind::MistralRs
         | EngineKind::SdCpp
         | EngineKind::Whisper
-        | EngineKind::Mlx => HostMemLane::MmapStreaming,
+        | EngineKind::Mlx
+        | EngineKind::SpeechCpp => HostMemLane::MmapStreaming,
     }
 }
 

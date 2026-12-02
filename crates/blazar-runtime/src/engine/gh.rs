@@ -1239,6 +1239,21 @@ impl GhClient {
             .ok_or_else(|| anyhow!("no {PIPER_REPO} release ships the {asset} asset"))
     }
 
+    /// The newest speech.cpp release shipping a prebuilt this machine
+    /// can use (asset-existence currency, like piper's).
+    pub async fn latest_speech_release(&self) -> Result<GhRelease> {
+        let patterns = speech_asset_patterns(std::env::consts::OS, std::env::consts::ARCH)?;
+        let releases = self.list_releases_repo(SPEECH_REPO).await?;
+        releases
+            .into_iter()
+            .find(|r| {
+                r.assets
+                    .iter()
+                    .any(|a| patterns.iter().any(|p| p.matches(&a.name)))
+            })
+            .ok_or_else(|| anyhow!("no {SPEECH_REPO} release ships a prebuilt for this machine"))
+    }
+
     /// The kokoro-onnx release carrying a model line's assets. Model
     /// files do NOT tag-match their version - v1.0 files live under
     /// `model-files-v1.1` (the upstream README's canonical link, live
@@ -2007,6 +2022,7 @@ pub const SDCPP_REPO: &str = "leejet/stable-diffusion.cpp";
 
 pub const WHISPER_REPO: &str = "ggml-org/whisper.cpp";
 pub const PIPER_REPO: &str = "rhasspy/piper";
+pub const SPEECH_REPO: &str = "nyosegawa/speech.cpp";
 /// kokoro-onnx model assets (kokoro-v*.onnx + voices-v*.bin releases).
 pub const KOKORO_ONNX_REPO: &str = "thewh1teagle/kokoro-onnx";
 
@@ -2201,6 +2217,49 @@ impl SdAssetPattern {
     pub fn matches(&self, name: &str) -> bool {
         self.includes.iter().all(|f| name.contains(f))
             && self.excludes.iter().all(|f| !name.contains(f))
+    }
+}
+
+/// Ordered speech.cpp asset preferences for this machine. Names
+/// verified against the v0.11.3 release list:
+/// `speech-<ver>-linux-x64-cpu.zip`, `speech-<ver>-linux-x64-vulkan.zip`,
+/// `speech-<ver>-macos-arm64-metal.zip`,
+/// `speech-<ver>-windows-x64-vulkan.zip` (plus wasm, never picked).
+/// Linux serving is a CPU contract for this lane (the ASR models this
+/// lane pulls run on CPU); on Windows the Vulkan build is the only
+/// prebuilt; macOS ships arm64 only.
+pub fn speech_asset_patterns(os: &str, arch: &str) -> Result<Vec<SdAssetPattern>> {
+    match (os, arch) {
+        ("linux", "x86_64" | "x64" | "amd64") => Ok(vec![
+            SdAssetPattern {
+                includes: &["linux", "x64", "cpu"],
+                excludes: &["vulkan"],
+                label: "cpu",
+                cpu_fallback: false,
+            },
+            SdAssetPattern {
+                includes: &["linux", "x64", "vulkan"],
+                excludes: &[],
+                label: "vulkan",
+                cpu_fallback: true,
+            },
+        ]),
+        ("macos", "aarch64" | "arm64") => Ok(vec![SdAssetPattern {
+            includes: &["macos", "arm64"],
+            excludes: &[],
+            label: "metal",
+            cpu_fallback: false,
+        }]),
+        ("windows", "x86_64" | "x64" | "amd64") => Ok(vec![SdAssetPattern {
+            includes: &["windows", "x64"],
+            excludes: &[],
+            label: "vulkan",
+            cpu_fallback: false,
+        }]),
+        (os, arch) => Err(anyhow!(
+            "speech.cpp publishes no prebuilt for {os}/{arch} - build `speech` from \
+             source and place it under the engines dir"
+        )),
     }
 }
 

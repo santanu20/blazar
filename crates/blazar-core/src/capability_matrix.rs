@@ -844,6 +844,82 @@ const OPENAIHOST: &[CapabilityDisposition] = &[
     ),
 ];
 
+/// speech.cpp lane: a lazy OpenAI-audio-shaped `speech serve` child
+/// for the ASR classes whisper.cpp cannot load. Single-utterance
+/// transcription surface, same class of dispositions as whisper's.
+const SPEECHCPP: &[CapabilityDisposition] = &[
+    row(
+        "batching_scheduling",
+        Unsupported,
+        &[],
+        None,
+        "single-utterance transcription; no batch surface",
+    ),
+    row(
+        "kv_cache_quantization",
+        Unsupported,
+        &[],
+        None,
+        "no persistent KV on the audio lane",
+    ),
+    row(
+        "prefix_caching",
+        Unsupported,
+        &[],
+        None,
+        "no decode cache on the audio lane",
+    ),
+    row(
+        "speculative_decoding",
+        Unsupported,
+        &[],
+        None,
+        "not applicable to transcription",
+    ),
+    row(
+        "multi_gpu_parallelism",
+        Unsupported,
+        &[],
+        None,
+        "CPU lane for the pinned model classes",
+    ),
+    row(
+        "memory_offload",
+        Unsupported,
+        &[],
+        None,
+        "0.6B ASR models are device-memory-sized by design",
+    ),
+    row(
+        "structured_output",
+        Unsupported,
+        &[],
+        None,
+        "plain text/json transcription output; no grammar surface",
+    ),
+    row(
+        "lora",
+        Unsupported,
+        &[],
+        None,
+        "no adapter surface advertised",
+    ),
+    row(
+        "multimodal",
+        FirstClass,
+        &[],
+        None,
+        "audio-in transcription lane",
+    ),
+    row(
+        "cancellation_streaming",
+        Unsupported,
+        &[],
+        None,
+        "one buffered response per request; no streaming surface to cancel",
+    ),
+];
+
 /// Dispositions for a lane, canonical families first.
 #[must_use]
 pub fn lane_capabilities(kind: EngineKind) -> &'static [CapabilityDisposition] {
@@ -856,6 +932,7 @@ pub fn lane_capabilities(kind: EngineKind) -> &'static [CapabilityDisposition] {
         EngineKind::Whisper => WHISPER,
         EngineKind::Piper => PIPER,
         EngineKind::Kokoro => KOKORO,
+        EngineKind::SpeechCpp => SPEECHCPP,
         EngineKind::Mlx => MLX,
         EngineKind::OpenAiHost => OPENAIHOST,
     }

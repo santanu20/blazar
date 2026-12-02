@@ -700,6 +700,78 @@
         "receipt": null
       }
     ],
+    "speechcpp": [
+      {
+        "evidence": "unsupported",
+        "family": "batching_scheduling",
+        "flags": [],
+        "note": "single-utterance transcription; no batch surface",
+        "receipt": null
+      },
+      {
+        "evidence": "unsupported",
+        "family": "kv_cache_quantization",
+        "flags": [],
+        "note": "no persistent KV on the audio lane",
+        "receipt": null
+      },
+      {
+        "evidence": "unsupported",
+        "family": "prefix_caching",
+        "flags": [],
+        "note": "no decode cache on the audio lane",
+        "receipt": null
+      },
+      {
+        "evidence": "unsupported",
+        "family": "speculative_decoding",
+        "flags": [],
+        "note": "not applicable to transcription",
+        "receipt": null
+      },
+      {
+        "evidence": "unsupported",
+        "family": "multi_gpu_parallelism",
+        "flags": [],
+        "note": "CPU lane for the pinned model classes",
+        "receipt": null
+      },
+      {
+        "evidence": "unsupported",
+        "family": "memory_offload",
+        "flags": [],
+        "note": "0.6B ASR models are device-memory-sized by design",
+        "receipt": null
+      },
+      {
+        "evidence": "unsupported",
+        "family": "structured_output",
+        "flags": [],
+        "note": "plain text/json transcription output; no grammar surface",
+        "receipt": null
+      },
+      {
+        "evidence": "unsupported",
+        "family": "lora",
+        "flags": [],
+        "note": "no adapter surface advertised",
+        "receipt": null
+      },
+      {
+        "evidence": "first_class",
+        "family": "multimodal",
+        "flags": [],
+        "note": "audio-in transcription lane",
+        "receipt": null
+      },
+      {
+        "evidence": "unsupported",
+        "family": "cancellation_streaming",
+        "flags": [],
+        "note": "one buffered response per request; no streaming surface to cancel",
+        "receipt": null
+      }
+    ],
     "vllm": [
       {
         "evidence": "first_class",
@@ -1263,6 +1335,7 @@
       "--beam-size",
       "--best-of",
       "--diarize",
+      "--dtw",
       "--entropy-thold",
       "--host",
       "--logprob-thold",

@@ -11,6 +11,7 @@ exposure
 gpu driver
 gpu vram
 hardware
+hardware receipts
 inventory mlx
 keys
 kv budget llamacpp
@@ -43,4 +44,5 @@ versions mlx
 versions piper
 versions sdcpp
 versions sglang
+versions speech
 versions vllm

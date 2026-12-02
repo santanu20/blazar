@@ -177,7 +177,7 @@ RESERVED: dict[str, list[str]] = {
 # its fixture probes flags, but Blazar emits none first-class, and a
 # zero-flag lane is not a valid registry entry. Every probed kokoro
 # flag therefore reports unverified, not passthrough.
-LANES_DISPOSITION_ONLY: set[str] = {"kokoro"}
+LANES_DISPOSITION_ONLY: set[str] = {"kokoro", "speechcpp"}
 # Lanes with NO extra_args surface: argv is composed per call by Blazar,
 # so a non-first-class flag is unreachable, not passthrough. Piper is a
 # one-shot synthesizer spawn (no config knob, no user argv tail).
@@ -203,6 +203,7 @@ CENSUS_LANE_TOKENS: dict[str, str] = {
     "whisper": r"whisper",
     "piper": r"piper",
     "kokoro": r"kokoro",
+    "speechcpp": r"speechcpp|speech\.cpp|speech serve",
     "mlx": r"\bmlx\b|mlx-lm",
     "openaihost": r"openaihost|litert",
 }

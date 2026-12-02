@@ -813,6 +813,7 @@ pub fn probe_kind(
         blazar_core::engine_kind::EngineKind::Whisper => probe_whisper(server_path, tag),
         blazar_core::engine_kind::EngineKind::Piper => probe_piper(server_path, tag),
         blazar_core::engine_kind::EngineKind::Kokoro => probe_kokoro(server_path, tag),
+        blazar_core::engine_kind::EngineKind::SpeechCpp => probe_speech(server_path, tag),
         blazar_core::engine_kind::EngineKind::Mlx => probe_mlx(server_path, tag),
         blazar_core::engine_kind::EngineKind::OpenAiHost => probe_openaihost(server_path, tag),
     }
@@ -1656,6 +1657,59 @@ fn probe_piper(server_path: &Path, tag: &str) -> Result<Manifest> {
             .collect::<Vec<_>>()
             .join(" | ");
         return Err(zero_flag_help_error("piper", &help_out, &preview));
+    }
+
+    Ok(Manifest {
+        tag: tag.to_string(),
+        build_number,
+        version_raw,
+        devices: Vec::new(),
+        flags,
+        spec_types: Vec::new(),
+        cache_types: Vec::new(),
+        server_path: server.to_string(),
+        probe_version: MANIFEST_PROBE_VERSION,
+        ..Default::default()
+    })
+}
+
+/// Probe a speech.cpp lane. Tags are v-tags (`v0.11.3`); liveness is
+/// `--help` exiting 0 (verified 0.11.3). The lane's argv is fixed by
+/// the runtime (`serve --host --port 0 <model>`), so the flag surface
+/// is recorded but never gates a user flag - it exists for the manifest
+/// contract and doctor display only.
+fn probe_speech(server_path: &Path, tag: &str) -> Result<Manifest> {
+    let server = server_path
+        .to_str()
+        .ok_or_else(|| anyhow!("non-UTF-8 engine path {}", server_path.display()))?;
+
+    let build_number = tag
+        .chars()
+        .filter(char::is_ascii_digit)
+        .take(18)
+        .collect::<String>()
+        .parse()
+        .unwrap_or(0);
+    let version_raw = format!("speech.cpp {tag}");
+
+    let help_out = crate::probe::probe_output(Command::new(server).arg("--help"), 30)
+        .with_context(|| format!("run {server} --help (timed out or failed to spawn)"))?;
+    let err_help = String::from_utf8_lossy(&help_out.stderr).to_string();
+    let out_help = String::from_utf8_lossy(&help_out.stdout).to_string();
+    let help_text = if err_help.trim().is_empty() {
+        &out_help
+    } else {
+        &err_help
+    };
+    let (flags, _, _) = parse_help(help_text);
+    if flags.is_empty() {
+        let preview = err_help
+            .lines()
+            .chain(out_help.lines())
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        return Err(zero_flag_help_error("speech", &help_out, &preview));
     }
 
     Ok(Manifest {

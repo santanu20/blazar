@@ -476,6 +476,10 @@ enum Cmd {
         /// Download a ggml model by size (base, small.en, large-v3-turbo, ...)
         #[arg(long)]
         pull: Option<String>,
+        /// Download the managed Silero VAD model (MIT) behind the whisper
+        /// VAD pre-pass (`vad_simple`) - whisper.cpp ships no VAD model
+        #[arg(long)]
+        pull_vad: bool,
         /// List installed whisper server tag + local models
         #[arg(long)]
         list: bool,
@@ -487,7 +491,7 @@ enum Cmd {
             value_name = "SUBSTR",
             num_args = 0..=1,
             default_missing_value = "",
-            conflicts_with_all = ["install", "tag", "pull", "list", "file", "model", "pin"]
+            conflicts_with_all = ["install", "tag", "pull", "pull_vad", "list", "file", "model", "pin"]
         )]
         search: Option<String>,
         /// Pin the whisper server to an installed tag ("none" unpins -
@@ -495,8 +499,29 @@ enum Cmd {
         #[arg(
             long,
             value_name = "TAG|none",
-            conflicts_with_all = ["install", "tag", "pull", "list", "file", "search"]
+            conflicts_with_all = ["install", "tag", "pull", "pull_vad", "list", "file", "search"]
         )]
+        pin: Option<String>,
+    },
+    Speech {
+        /// Install the speech.cpp engine (prebuilt `speech serve`) from
+        /// its GitHub release
+        #[arg(long)]
+        install: bool,
+        /// Install this specific release tag and pin the lane to it
+        /// (plain --install tracks the latest release)
+        #[arg(long, requires = "install")]
+        tag: Option<String>,
+        /// Download a catalog model by name (parakeet-tdt-0.6b-v3-q4_k,
+        /// ...; bare --pull takes the smallest)
+        #[arg(long, value_name = "NAME")]
+        pull: Option<String>,
+        /// List the installed engine tag + pulled models
+        #[arg(long)]
+        list: bool,
+        /// Pin the lane to an installed engine tag ("none" unpins -
+        /// tracks the newest installed tag). No download involved.
+        #[arg(long, value_name = "TAG|none", conflicts_with_all = ["install", "tag", "pull", "list"])]
         pin: Option<String>,
     },
     /// Offline text-to-speech (piper): install the binary, pull a voice,
@@ -1137,7 +1162,8 @@ enum EngineCmd {
     /// `blazar engine install master-1052-... --kind sdcpp`.
     Update {
         /// Engine lane to update: llamacpp (default) | mistralrs |
-        /// sglang | vllm | sdcpp | whisper | piper | mlx | openaihost
+        /// sglang | vllm | sdcpp | whisper | piper | kokoro | speechcpp |
+        /// mlx | openaihost
         #[arg(long, default_value = "llamacpp")]
         kind: String,
         tag: Option<String>,
@@ -1191,9 +1217,10 @@ enum EngineCmd {
         /// with --kind.
         tag: Option<String>,
         /// Engine kind name: llamacpp | mistralrs | sglang | vllm |
-        /// sdcpp | whisper | piper | mlx | openaihost - activates the
-        /// newest installed row of that lane. Mutually exclusive with a
-        /// positional tag.
+        /// sdcpp | whisper | piper | kokoro | speechcpp | mlx |
+        /// openaihost - activates the newest installed row of that
+        /// lane (audio lanes refuse and teach their pin command).
+        /// Mutually exclusive with a positional tag.
         #[arg(long)]
         kind: Option<String>,
     },
@@ -1221,8 +1248,10 @@ enum EngineCmd {
     /// they have no GitHub release notes. llama.cpp b-tags ship without
     /// notes, so that lane reports the build-count gap.
     Changelog {
-        /// Engine lane to inspect: llamacpp | mistralrs | sdcpp |
-        /// whisper | piper | kokoro
+        /// Engine lane to inspect: GitHub-notes lanes llamacpp |
+        /// mistralrs | sdcpp | whisper | piper | kokoro | speechcpp;
+        /// `PyPI` lanes sglang | vllm | mlx | openaihost teach their
+        /// version source instead
         #[arg(long)]
         kind: String,
         /// Show at most N releases (default 5, minimum 1)
@@ -1302,9 +1331,9 @@ enum EngineCmd {
     /// safetensors models.
     Install {
         /// Engine lane to install: mistralrs | sglang | vllm | sdcpp |
-        /// whisper | piper | kokoro | mlx | openaihost (the `LiteRT`
-        /// venv lane) - required; bare `engine install` prints the lane
-        /// chooser; llama.cpp installs ride `engine update` /
+        /// whisper | piper | kokoro | speechcpp | mlx | openaihost (the
+        /// `LiteRT` venv lane) - required; bare `engine install` prints
+        /// the lane chooser; llama.cpp installs ride `engine update` /
         /// `engine build`. With --lane: build a curated capability lane
         /// from the registry by id (see `blazar engine offers`).
         #[arg(long)]
@@ -1384,8 +1413,8 @@ enum EngineCmd {
         /// Exact engine tag (see `blazar engine list`)
         tag: Option<String>,
         /// Engine lane: llamacpp | mistralrs | sglang | vllm | sdcpp |
-        /// whisper | piper | kokoro | mlx | openaihost - newest
-        /// installed row of that lane
+        /// whisper | piper | kokoro | speechcpp | mlx | openaihost -
+        /// newest installed row of that lane
         #[arg(long, conflicts_with = "tag")]
         kind: Option<String>,
         /// Emit the machine-readable card (JSON) instead of the
@@ -1608,6 +1637,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "config",
             "keys",
             "whisper",
+            "speech",
             "tts",
             "doctor",
             "migrate",
@@ -2860,10 +2890,31 @@ blazar mmproj <model> <mmproj.gguf path>"
             install,
             tag,
             pull,
+            pull_vad,
             list,
             search,
             pin,
-        } => whisper_cmd(file.as_ref(), model, install, tag, pull, list, search, pin).await,
+        } => {
+            whisper_cmd(
+                file.as_ref(),
+                model,
+                install,
+                tag,
+                pull,
+                pull_vad,
+                list,
+                search,
+                pin,
+            )
+            .await
+        }
+        Cmd::Speech {
+            install,
+            tag,
+            pull,
+            list,
+            pin,
+        } => speech_cmd(install, tag, pull.as_deref(), list, pin.as_deref()).await,
         Cmd::Tts {
             text,
             voice,
@@ -3298,7 +3349,9 @@ async fn rpc_worker_joined(opts: RpcWorkerOpts) -> Result<()> {
         req
     };
     let leave = || {
-        let mut req = http.post(format!("{}/api/fleet/leave", opts.base));
+        let mut req = http
+            .post(format!("{}/api/fleet/leave", opts.base))
+            .json(&serde_json::json!({ "worker_id": opts.worker_id }));
         if let Some(token) = session_token.borrow().clone() {
             req = req.header("x-blazar-fleet-token", token);
         }
@@ -6144,6 +6197,19 @@ fn engine_install_command(kind: blazar_core::engine_kind::EngineKind) -> String 
     }
 }
 
+/// The `a|b|c` kind menu runtime teaching strings print (e.g. the
+/// `engine use` needs-tag-or-kind error). Derived from
+/// [`blazar_core::engine_kind::EngineKind::ALL`], never hand-written:
+/// a lane added to the enum joins every menu the day it ships, and a
+/// menu can never again drift behind the census.
+fn engine_kind_menu() -> String {
+    blazar_core::engine_kind::EngineKind::ALL
+        .iter()
+        .map(|k| k.as_str())
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
 /// One line of the just-in-time install menu: what the kind is, what
 /// it costs, and why you'd want it. Sizes are disclosures, not quotes.
 fn engine_offer_line(kind: blazar_core::engine_kind::EngineKind) -> String {
@@ -6162,6 +6228,10 @@ fn engine_offer_line(kind: blazar_core::engine_kind::EngineKind) -> String {
         }
         EngineKind::OpenAiHost => {
             "openaihost (~0.4 GiB venv, any platform) - .litertlm bundles (LiteRT-LM: mobile/edge/NPU)".to_string()
+        }
+        EngineKind::SpeechCpp => {
+            "speechcpp (~7 MB engine zip, any platform with a prebuilt; ~364 MB default model) -              Parakeet-class ASR whisper.cpp cannot load"
+                .to_string()
         }
         EngineKind::MistralRs => {
             "mistral.rs (~0.8 GiB, any platform) - fastest cold boot, GGUF + safetensors"
@@ -6201,6 +6271,7 @@ async fn install_missing_kind(
         EngineKind::Whisper => engine_install_whisper(d, None).await,
         EngineKind::Piper => engine_install_piper(d, None).await,
         EngineKind::Kokoro => engine_install_kokoro(d, None).await,
+        EngineKind::SpeechCpp => engine_install_speech(d, None).await,
         EngineKind::LlamaCpp => engine_update(d, None, false, false).await,
     }
 }
@@ -10769,6 +10840,7 @@ fn doctor_versions_name(kind: EngineKind) -> &'static str {
         EngineKind::Whisper => "versions whisper",
         EngineKind::Piper => "versions piper",
         EngineKind::Kokoro => "versions kokoro",
+        EngineKind::SpeechCpp => "versions speech",
         EngineKind::OpenAiHost => "versions litert",
     }
 }
@@ -10792,6 +10864,7 @@ async fn doctor_engine_versions(d: &BlazarDirs, active_kind: Option<EngineKind>)
         // kokoro ride this loop like any engines-lane citizen.
         EngineKind::Piper,
         EngineKind::Kokoro,
+        EngineKind::SpeechCpp,
         EngineKind::OpenAiHost,
     ] {
         let name = doctor_versions_name(kind);
@@ -10864,6 +10937,7 @@ async fn doctor_engine_versions(d: &BlazarDirs, active_kind: Option<EngineKind>)
             EngineKind::SdCpp => live_sdcpp_currency(d, &judged.tag).await,
             EngineKind::OpenAiHost => live_litert_currency(&judged.tag).await,
             EngineKind::Piper => live_piper_currency(d, &judged.tag).await,
+            EngineKind::SpeechCpp => live_speech_currency(d, &judged.tag).await,
             EngineKind::Kokoro => live_kokoro_currency(d, &judged.tag).await,
             EngineKind::LlamaCpp => {
                 // Active llama.cpp lane: prefer reconciling the daemon's
@@ -10937,7 +11011,8 @@ async fn latest_engine_tag(kind: EngineKind) -> Option<String> {
         | EngineKind::MistralRs
         | EngineKind::SdCpp
         | EngineKind::Whisper
-        | EngineKind::Piper => {
+        | EngineKind::Piper
+        | EngineKind::SpeechCpp => {
             let token = std::env::var("GH_TOKEN")
                 .or_else(|_| std::env::var("GITHUB_TOKEN"))
                 .ok();
@@ -10949,6 +11024,7 @@ async fn latest_engine_tag(kind: EngineKind) -> Option<String> {
                 EngineKind::SdCpp => gh.latest_sdcpp_release().await,
                 EngineKind::Piper => gh.latest_piper_release().await,
                 EngineKind::Whisper => gh.latest_whisper_release().await,
+                EngineKind::SpeechCpp => gh.latest_speech_release().await,
                 // The pip lanes resolved in their own arms above and
                 // never reach this GitHub-releases block; listed so a
                 // future EngineKind is a compile error here until it
@@ -12257,7 +12333,8 @@ async fn serve() -> Result<()> {
         // reaching this arm means a hand-edited store - name recovery.
         audio_kind @ (blazar_core::engine_kind::EngineKind::Whisper
         | blazar_core::engine_kind::EngineKind::Piper
-        | blazar_core::engine_kind::EngineKind::Kokoro) => {
+        | blazar_core::engine_kind::EngineKind::Kokoro
+        | blazar_core::engine_kind::EngineKind::SpeechCpp) => {
             let surface = match audio_kind {
                 blazar_core::engine_kind::EngineKind::Whisper => {
                     "POST /v1/audio/transcriptions and /v1/audio/translations"
@@ -12265,6 +12342,9 @@ async fn serve() -> Result<()> {
                 blazar_core::engine_kind::EngineKind::Piper => "POST /v1/audio/speech",
                 blazar_core::engine_kind::EngineKind::Kokoro => {
                     "POST /v1/audio/speech (kokoro voices)"
+                }
+                blazar_core::engine_kind::EngineKind::SpeechCpp => {
+                    "POST /v1/audio/transcriptions (parakeet-class ASR)"
                 }
                 // The binding above admits only the audio lanes; the
                 // serving lanes are enumerated so a future audio lane is
@@ -20012,33 +20092,13 @@ fn chrono_now_compact() -> String {
     format!("{millis}-{seq:03}")
 }
 
-/// WAV duration from the RIFF header: walks the chunk list for `fmt `
-/// (byte rate) and `data` (payload length); 0.0 when the bytes are not
-/// a parseable WAV. Chunks are word-aligned per RIFF.
-#[allow(clippy::cast_precision_loss)] // WAV byte sizes sit far below 2^52
+/// WAV duration from the shared RIFF reader (`fmt ` byte rate over the
+/// `data` payload); 0.0 when the bytes are not a parseable WAV.
 fn wav_duration_secs(wav: &[u8]) -> f64 {
-    if wav.len() < 12 || &wav[..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
-        return 0.0;
-    }
-    let le = |off: usize| -> u32 {
-        u32::from_le_bytes([wav[off], wav[off + 1], wav[off + 2], wav[off + 3]])
-    };
-    let mut pos = 12;
-    let mut byte_rate = 0u32;
-    while pos + 8 <= wav.len() {
-        let id = &wav[pos..pos + 4];
-        let len = le(pos + 4) as usize;
-        let body = pos + 8;
-        if id == b"fmt " && body + 12 <= wav.len() {
-            // fmt layout: format(2) channels(2) rate(4) byte_rate(4).
-            byte_rate = le(body + 8);
-        } else if id == b"data" && byte_rate > 0 {
-            let data_len = len.min(wav.len().saturating_sub(body));
-            return data_len as f64 / f64::from(byte_rate);
-        }
-        pos = body + len + (len & 1);
-    }
-    0.0
+    blazar_core::wav::parse_lenient(wav)
+        .ok()
+        .and_then(|header| header.duration_secs())
+        .unwrap_or(0.0)
 }
 
 /// `blazar whisper file.mp3` - STT via the `whisper` [[remotes]] entry.
@@ -20051,6 +20111,7 @@ async fn whisper_cmd(
     install: bool,
     tag: Option<String>,
     pull: Option<String>,
+    pull_vad: bool,
     list: bool,
     search: Option<String>,
     pin: Option<String>,
@@ -20107,6 +20168,37 @@ async fn whisper_cmd(
                 println!("  {m}");
             }
         }
+        match blazar_runtime::whisper::vad_model_file(&d) {
+            Some(path) => println!(
+                "vad model: {} (managed, {})",
+                blazar_runtime::whisper::VAD_MODEL_FILE,
+                path.display()
+            ),
+            None => println!(
+                "vad model: none ({})",
+                blazar_runtime::whisper::VAD_PULL_COMMAND
+            ),
+        }
+        return Ok(());
+    }
+    if pull_vad {
+        let token = std::env::var("HF_TOKEN").ok();
+        let hf = blazar_runtime::hf::HfClient::new(token)?
+            .with_download_connections(config()?.download_connections)
+            .with_download_speed_limit(config()?.download_speed_limit_mb);
+        let file = blazar_runtime::whisper::VAD_MODEL_FILE;
+        let dest = blazar_runtime::whisper::pull_vad_model(&hf, &d, |done, total| {
+            use std::io::Write as _;
+            let pct = (done * 100).checked_div(total).unwrap_or(0);
+            print!(
+                "\rpulling {file}: {}/{} ({pct}%)",
+                humansize(i64::try_from(done).unwrap_or(i64::MAX)),
+                humansize(i64::try_from(total).unwrap_or(i64::MAX))
+            );
+            let _ = std::io::stdout().flush();
+        })
+        .await?;
+        println!("\nvad model pulled {}", dest.display());
         return Ok(());
     }
     if install {
@@ -20160,8 +20252,9 @@ async fn whisper_cmd(
         println!("\npulled {}", dest.display());
         return Ok(());
     }
-    let file = file
-        .ok_or_else(|| anyhow!("no audio file given - pass one, or use --install/--pull/--list"))?;
+    let file = file.ok_or_else(|| {
+        anyhow!("no audio file given - pass one, or use --install/--pull/--pull-vad/--list")
+    })?;
     let bytes = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
     let base = ensure_daemon().await?;
     // `/v1/audio/transcriptions` is key-gated once [[keys]] exist; pick the
@@ -23137,6 +23230,7 @@ fn knob_hint_block(model: &str, kind: blazar_core::engine_kind::EngineKind, tag:
         EngineKind::Whisper => "whisper-server",
         EngineKind::Piper => "piper",
         EngineKind::Kokoro => "kokoro-server",
+        EngineKind::SpeechCpp => "speech serve",
     };
     out.push(format!("# engine lane: {lane} ({tag})"));
     out.push(
@@ -23205,6 +23299,10 @@ fn knob_hint_block(model: &str, kind: blazar_core::engine_kind::EngineKind, tag:
             // voice/speed/lang ride the request body; the lane boots
             // lazily on the first synthesis, nothing to pin in config.
             EngineKind::Kokoro => Some(("kokoro", vec![])),
+            // Speech lane: language/response_format ride the
+            // transcription form, not config knobs - same
+            // request-driven discipline as the other audio lanes.
+            EngineKind::SpeechCpp => Some(("speech", vec![])),
             // MLX lane knobs ride the [mlx] table (MlxTuning): draft
             // speculation, KV quantization, concurrency and cache sizing.
             EngineKind::Mlx => Some(("mlx", mlx_hint_families())),
@@ -23689,6 +23787,7 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                     EngineKind::Whisper => engine_update_whisper(&d, tag, check).await?,
                     EngineKind::Piper => engine_update_piper(&d, tag, check).await?,
                     EngineKind::Kokoro => engine_update_kokoro(&d, tag, check).await?,
+                    EngineKind::SpeechCpp => engine_update_speech(&d, tag, check).await?,
                     EngineKind::OpenAiHost => engine_update_litert(&d, tag, check).await?,
                 }
             }
@@ -23834,6 +23933,12 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                     "blazar engine install --kind sglang (safetensors; Linux + CUDA/ROCm)",
                 );
             }
+            if !seen.contains(&"vllm") {
+                lane(
+                    "vllm",
+                    "blazar engine install --kind vllm (safetensors, throughput-first; Linux + CUDA)",
+                );
+            }
             if !seen.contains(&"sdcpp") {
                 lane(
                     "sdcpp",
@@ -23858,6 +23963,36 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                         "blazar engine install --kind whisper (audio transcription/translation; legacy: blazar whisper --install)",
                     );
                 }
+            }
+            if !seen.contains(&"piper") {
+                lane(
+                    "piper",
+                    "blazar engine install --kind piper (offline text-to-speech, rhasspy voices; CPU)",
+                );
+            }
+            if !seen.contains(&"kokoro") {
+                lane(
+                    "kokoro",
+                    "blazar engine install --kind kokoro (neural text-to-speech, kokoro-onnx voices; CPU)",
+                );
+            }
+            if !seen.contains(&"speechcpp") {
+                lane(
+                    "speech.cpp",
+                    "blazar engine install --kind speechcpp (Parakeet-class fast ASR; CPU/GPU)",
+                );
+            }
+            if !seen.contains(&"mlx") {
+                lane(
+                    "mlx",
+                    "blazar engine install --kind mlx (MLX quant dirs, mlx-community; CUDA linux + Apple Silicon)",
+                );
+            }
+            if !seen.contains(&"openaihost") {
+                lane(
+                    "openaihost",
+                    "blazar engine install --kind openaihost (.litertlm bundles, LiteRT-LM; any platform)",
+                );
             }
         }
         EngineCmd::Use { tag, kind } => {
@@ -23885,8 +24020,8 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                 }
                 (None, None) => {
                     return Err(anyhow!(
-                        "engine use needs a tag or --kind \
-                         (llamacpp|mistralrs|sglang|sdcpp|whisper|piper|mlx|openaihost)"
+                        "engine use needs a tag or --kind ({})",
+                        engine_kind_menu()
                     ));
                 }
             };
@@ -24013,9 +24148,11 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                      --kind mlx        MLX quant dirs (mlx-community) - pip venv (CUDA linux + Apple Silicon)\n  \
                      --kind sdcpp      diffusion GGUF component sets - prebuilt sd-server (Vulkan/CPU/Metal)\n  \
                      --kind whisper    audio transcription/translation - prebuilt whisper-server (CPU)\n  \
-                      --kind piper      text-to-speech - prebuilt piper CLI, rhasspy voices (CPU)\n  \
-                      --kind kokoro     text-to-speech - kokoro-onnx venv + neural voices (CPU)\n  \
-                      capability lane   blazar engine offers + install --lane <id> (fork builds)"
+                     --kind piper      text-to-speech - prebuilt piper CLI, rhasspy voices (CPU)\n  \
+                     --kind kokoro     text-to-speech - kokoro-onnx venv + neural voices (CPU)\n  \
+                     --kind speechcpp  Parakeet-class fast ASR - prebuilt speech serve (CPU/GPU)\n  \
+                     --kind openaihost .litertlm bundles - LiteRT-LM pip venv (any platform)\n  \
+                     capability lane   blazar engine offers + install --lane <id> (fork builds)"
                 ));
             };
             let engine_kind: EngineKind = kind
@@ -24032,6 +24169,7 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                     engine_install_mistralrs(&d, tag).await?;
                 }
                 EngineKind::Sglang => engine_install_sglang(&d, tag, &with).await?,
+                EngineKind::SpeechCpp => engine_install_speech(&d, tag).await?,
                 EngineKind::Vllm => engine_install_vllm(&d, tag, &with).await?,
                 EngineKind::Mlx => {
                     if !with.is_empty() {
@@ -24725,6 +24863,195 @@ fn teach_sdcpp_skipped(skipped: &[String]) {
 /// are source-only). Serving is CPU-contract, so the asset pick is
 /// platform-shaped. The F7 decode-regression gate is llama-server-only:
 /// skipped, and SAID so.
+/// `blazar speech` - the speech.cpp lane: engine install, catalog
+/// model pulls, listing, and the lane pin. Mirrors `blazar whisper`.
+async fn speech_cmd(
+    install: bool,
+    tag: Option<String>,
+    pull: Option<&str>,
+    list: bool,
+    pin: Option<&str>,
+) -> Result<()> {
+    let d = dirs();
+    if let Some(pin) = pin {
+        if pin.eq_ignore_ascii_case("none") {
+            blazar_runtime::speech::set_pin(&d, None)?;
+            println!("speech lane unpinned (tracks the newest installed tag)");
+        } else {
+            blazar_runtime::speech::set_pin(&d, Some(pin))?;
+            println!("speech lane pinned to {pin}");
+        }
+        return Ok(());
+    }
+    if list {
+        match blazar_runtime::speech::server_bin(&d) {
+            Some((bin, _lib)) => {
+                let pinned = blazar_runtime::speech::pinned_tag(&d)
+                    .map(|t| format!(" (pinned: {t})"))
+                    .unwrap_or_default();
+                println!("server: installed{pinned} ({})", bin.display());
+            }
+            None => println!("server: not installed (blazar speech --install)"),
+        }
+        let models = blazar_runtime::speech::list_models(&d);
+        if models.is_empty() {
+            println!("models: none (blazar speech --pull parakeet-tdt-0.6b-v3-q4_k)");
+        } else {
+            println!("models:");
+            for m in models {
+                println!("  {m}");
+            }
+        }
+        return Ok(());
+    }
+    if install {
+        engine_install_speech(&d, tag).await?;
+        return Ok(());
+    }
+    if let Some(name) = pull {
+        let hf = blazar_runtime::hf::HfClient::new(std::env::var("HF_TOKEN").ok())?
+            .with_download_connections(config()?.download_connections)
+            .with_download_speed_limit(config()?.download_speed_limit_mb);
+        let wanted = if name.is_empty() { None } else { Some(name) };
+        let shown = wanted.unwrap_or("parakeet-tdt-0.6b-v3-q4_k");
+        let dest = blazar_runtime::speech::pull(&hf, &d, wanted, |done, total| {
+            use std::io::Write as _;
+            let pct = (done * 100).checked_div(total).unwrap_or(0);
+            print!(
+                "\rpulling {shown}: {}/{} ({pct}%)",
+                humansize(i64::try_from(done).unwrap_or(i64::MAX)),
+                humansize(i64::try_from(total).unwrap_or(i64::MAX))
+            );
+            let _ = std::io::stdout().flush();
+        })
+        .await?;
+        println!("\npulled {}", dest.display());
+        return Ok(());
+    }
+    anyhow::bail!(
+        "nothing to do - use --install, --pull NAME, --list or --pin (see blazar speech --help)"
+    )
+}
+
+/// `blazar engine install --kind speech` / `blazar speech --install` -
+/// prebuilt `speech serve` from the speech.cpp releases.
+async fn engine_install_speech(d: &BlazarDirs, tag: Option<String>) -> Result<()> {
+    let mgr = local_engine_manager(d)?;
+    let wanted = tag.clone().unwrap_or_else(|| "latest".to_string());
+    println!(
+        "{}",
+        dim_line(&format!(
+            "installing speech.cpp {wanted} (prebuilt upstream `speech serve`)"
+        ))
+    );
+    let row = mgr.update_speech(tag.as_deref()).await?;
+    let m: blazar_runtime::Manifest = serde_json::from_str(&row.manifest)?;
+    println!(
+        "engine {} installed ({} flags probed, build {})",
+        row.tag,
+        m.flags.len(),
+        m.build_number
+    );
+    // Same one-build-per-lane contract as the other engine lanes.
+    for (tag, bytes) in mgr.prune_siblings(EngineKind::SpeechCpp.as_str(), &row.tag)? {
+        #[allow(clippy::cast_possible_wrap)]
+        let freed = bytes as i64;
+        println!(
+            "removed superseded engine {tag} (freed {})",
+            humansize(freed)
+        );
+    }
+    println!(
+        "{}",
+        dim_line("next: blazar speech --pull parakeet-tdt-0.6b-v3-q4_k (~364 MB, sha256-pinned)")
+    );
+    Ok(())
+}
+
+/// `blazar engine update --kind speech [tag]` - currency lane parity:
+/// a bare call resolves the newest speech.cpp release and installs it;
+/// an explicit tag force-installs; `--check` resolves and reports only.
+async fn engine_update_speech(d: &BlazarDirs, tag: Option<String>, check: bool) -> Result<()> {
+    let store = Store::open(d)?;
+    let installed = store
+        .list_engines()?
+        .into_iter()
+        .filter(|r| r.kind == EngineKind::SpeechCpp)
+        .max_by_key(|r| r.installed_at);
+    let target = if let Some(t) = tag.clone() {
+        t
+    } else {
+        let mgr = local_engine_manager(d)?;
+        let fetched = mgr.gh.latest_speech_release().await;
+        match fetched {
+            Ok(rel) => rel.tag_name,
+            Err(e) => {
+                if check {
+                    anyhow::bail!("could not resolve the newest speech.cpp release: {e:#}");
+                }
+                let Some(row) = &installed else {
+                    anyhow::bail!(
+                        "no speech engine installed and the newest release is unreachable - \
+                         `blazar speech --install --tag <tag>`"
+                    );
+                };
+                row.tag.clone()
+            }
+        }
+    };
+    if check {
+        match &installed {
+            Some(row) => {
+                if row.tag == target {
+                    println!("engine currency: up to date ({}, speech.cpp)", row.tag);
+                } else {
+                    println!(
+                        "engine currency: update available: {target} (running: {}) - \
+                         blazar speech --install --tag {target}",
+                        row.tag
+                    );
+                }
+            }
+            None => {
+                println!("engine currency: no speech engine installed - blazar speech --install");
+            }
+        }
+        return Ok(());
+    }
+    engine_install_speech(d, Some(target)).await
+}
+
+/// Live currency for the speech lane: newest release vs installed tag.
+async fn live_speech_currency(d: &BlazarDirs, active: &str) -> Check {
+    let probe = match local_engine_manager(d) {
+        Ok(mgr) => mgr.gh.latest_speech_release().await.map(|r| r.tag_name),
+        Err(e) => Err(e),
+    };
+    match probe {
+        Ok(latest) => {
+            if active == latest {
+                Check::ok(
+                    "engine currency",
+                    format!("up to date ({active}, speech.cpp)"),
+                )
+            } else {
+                Check::warn(
+                    "engine currency",
+                    format!(
+                        "update available: {latest} (running: {active}) - blazar speech --install --tag {latest}"
+                    ),
+                )
+            }
+        }
+        Err(e) => Check::warn(
+            "engine currency",
+            format!(
+                "latest unknown ({e:#}) - blazar speech --install --tag <tag> (running {active})"
+            ),
+        ),
+    }
+}
+
 async fn engine_install_whisper(d: &BlazarDirs, tag: Option<String>) -> Result<()> {
     let mgr = local_engine_manager(d)?;
     let wanted = tag.clone().unwrap_or_else(|| "latest".to_string());
@@ -25068,6 +25395,7 @@ async fn engine_changelog(d: &BlazarDirs, kind: &str, max: usize) -> Result<()> 
         EngineKind::Whisper => blazar_runtime::engine::gh::WHISPER_REPO,
         EngineKind::Piper => blazar_runtime::engine::gh::PIPER_REPO,
         EngineKind::Kokoro => blazar_runtime::engine::gh::KOKORO_ONNX_REPO,
+        EngineKind::SpeechCpp => blazar_runtime::engine::gh::SPEECH_REPO,
         EngineKind::Sglang | EngineKind::Mlx | EngineKind::OpenAiHost | EngineKind::Vllm => {
             anyhow::bail!(
                 "the {kind} lane versions from PyPI, not GitHub releases - \
@@ -25864,6 +26192,7 @@ async fn engine_update_all(d: &BlazarDirs, no_gate: bool, check: bool) -> Result
             EngineKind::Whisper => engine_update_whisper(d, None, check).await,
             EngineKind::Piper => engine_update_piper(d, None, check).await,
             EngineKind::Kokoro => engine_update_kokoro(d, None, check).await,
+            EngineKind::SpeechCpp => engine_update_speech(d, None, check).await,
             EngineKind::OpenAiHost => engine_update_litert(d, None, check).await,
         };
         if let Err(e) = result {
@@ -32726,6 +33055,57 @@ mod tests {
         assert!(!resolve_engine_update_all(false, None).unwrap());
         // Flag-shaped intent plus a pinned tag stays an error.
         assert!(resolve_engine_update_all(true, Some("b11515")).is_err());
+    }
+
+    /// Lane-census parity on the compiled help: every engine lane
+    /// [`EngineKind::ALL`] knows must appear somewhere in the `engine`
+    /// subcommand's rendered help. The parent help carries only
+    /// sub-subcommand about lines, so every sub-subcommand's help is
+    /// rendered too (short and long forms - the --kind enumerations
+    /// live in the arg doc comments). A lane whose help text drifts
+    /// behind the census (the speechcpp landing missed four --kind
+    /// lists) fails here before it can ship.
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__engine_help__names_every_lane_in_the_census() {
+        let mut cmd = Cli::command();
+        let engine = cmd
+            .find_subcommand_mut("engine")
+            .expect("engine subcommand exists");
+        let mut rendered = format!("{}{}", engine.render_help(), engine.render_long_help());
+        for sub in engine.get_subcommands_mut() {
+            rendered.push_str(&sub.render_help().to_string());
+            rendered.push_str(&sub.render_long_help().to_string());
+        }
+        for kind in EngineKind::ALL {
+            let name = kind.as_str();
+            assert!(
+                rendered.contains(name),
+                "engine subcommand help never mentions lane {name} - every --kind/help \
+                 enumeration must name all {} lanes (EngineKind::ALL)",
+                EngineKind::ALL.len()
+            );
+        }
+    }
+
+    /// The runtime kind menu (the `engine use` teaching) is DERIVED from
+    /// the census, so it cannot drift by construction - pinned anyway
+    /// so a future hand-edit replacing the derivation fails loudly.
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__engine_kind_menu__is_every_lane_pipe_joined() {
+        let menu = engine_kind_menu();
+        for kind in EngineKind::ALL {
+            let name = kind.as_str();
+            assert!(
+                menu.contains(&format!("|{name}|"))
+                    || menu.starts_with(&format!("{name}|"))
+                    || menu.ends_with(&format!("|{name}"))
+                    || menu == name,
+                "menu {menu:?} must carry lane {name} as a whole segment"
+            );
+        }
+        assert_eq!(menu.matches('|').count() + 1, EngineKind::ALL.len());
     }
 
     #[test]
