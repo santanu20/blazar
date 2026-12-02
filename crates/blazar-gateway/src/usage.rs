@@ -22,19 +22,7 @@ type UsageAcc = UsageDelta;
 /// accounting; local-date bucketing would need a date dependency for
 /// a cosmetic difference.
 fn today_key() -> i64 {
-    let secs = blazar_core::store::unix_now();
-    let days = secs.div_euclid(86_400);
-    // Civil-from-days (Howard Hinnant's algorithm): no date crate.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (yoe * 365 + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    y * 10_000 + m * 100 + d
+    blazar_core::store::utc_day_key(blazar_core::store::unix_now())
 }
 
 /// Shared meter. `record` is synchronous and lock-scoped (cheap);

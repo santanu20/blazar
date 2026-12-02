@@ -917,6 +917,31 @@ pub fn unix_now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
 }
 
+/// UTC day key (`yyyymmdd`) for a unix timestamp. Usage days are UTC
+/// buckets - the same convention the OpenAI/Anthropic usage APIs use
+/// for server-side accounting; local-date bucketing would need a date
+/// dependency for a cosmetic difference. Tests MUST derive their day
+/// keys from this (a hardcoded date slides out of the 30-day window
+/// the day after it passes).
+#[must_use]
+pub fn utc_day_key(unix_secs: i64) -> i64 {
+    let days = unix_secs.div_euclid(86_400);
+    // Civil-from-days (Howard Hinnant's algorithm): no date crate.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (yoe * 365 + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    // January and February belong to the next civil year (March-based
+    // era math); without this, Jan/Feb day keys land one year behind.
+    let y = if m <= 2 { y + 1 } else { y };
+    y * 10_000 + m * 100 + d
+}
+
 impl Store {
     /// Open (creating directories and file as needed) and migrate.
     pub fn open(dirs: &BlazarDirs) -> CoreResult<Self> {
@@ -4591,6 +4616,19 @@ mod tests {
     }
 
     #[test]
+    fn unit__utc_day_key__known_dates_and_a_sane_today() {
+        // Epoch and a couple of known civil dates pin the algorithm
+        // after its move out of the gateway.
+        assert_eq!(utc_day_key(0), 1970_0101);
+        assert_eq!(utc_day_key(86_400), 1970_0102);
+        assert_eq!(utc_day_key(1_767_225_600), 2026_0101);
+        // The live key must always be a current yyyymmdd: a hardcoded
+        // test date slides out of the 30-day usage window the day
+        // after it passes.
+        assert!(utc_day_key(unix_now()) >= 2026_0101);
+    }
+
+    #[test]
     fn unit__usage_deltas__single_transaction_batch_accumulates() {
         let tmp = tempfile::tempdir().unwrap();
         let dirs = BlazarDirs {
@@ -4605,10 +4643,13 @@ mod tests {
         };
         // Two buckets in one batch, one of them twice - the batch tx
         // must accumulate exactly like N sequential single deltas.
+        // Day key derived from the clock: a hardcoded date slides out
+        // of list_usage_days' 30-day window the day after it passes.
+        let today = utc_day_key(unix_now());
         let batch = vec![
-            (2026_1101, "a".to_string(), d(10, 1)),
-            (2026_1101, "b".to_string(), d(5, 1)),
-            (2026_1101, "a".to_string(), d(7, 2)),
+            (today, "a".to_string(), d(10, 1)),
+            (today, "b".to_string(), d(5, 1)),
+            (today, "a".to_string(), d(7, 2)),
         ];
         s.add_usage_deltas(&batch).unwrap();
         let rows = s.list_usage_days(30).unwrap();
@@ -4622,7 +4663,7 @@ mod tests {
         // A failing batch is all-or-nothing: dropping the table makes
         // every row fail together, nothing partial lands.
         s.conn().execute_batch("DROP TABLE usage_daily;").unwrap();
-        let failing = vec![(2026_1101, "a".to_string(), d(1, 1))];
+        let failing = vec![(today, "a".to_string(), d(1, 1))];
         assert!(s.add_usage_deltas(&failing).is_err());
         assert!(
             s.list_usage_days(30).is_err(),
