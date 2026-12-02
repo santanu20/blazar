@@ -1024,8 +1024,10 @@ mod tests {
         let row = model_row("m", "/models/m.gguf");
         let e = engine("b1-cuda", Some("gpu=X"));
         s.upsert_engine(&e).unwrap();
+        // Day key derived from the clock: a hardcoded date slides out
+        // of list_usage_days' 30-day window the day after it passes.
         s.add_usage_delta(
-            20_261_101,
+            crate::store::utc_day_key(crate::store::unix_now()),
             "m",
             &crate::store::UsageDelta {
                 in_tokens: 1,
