@@ -44,6 +44,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socketserver
 import threading
 import time
 import urllib.error
@@ -270,10 +271,22 @@ def boot_server(
     serve_token: str,
 ) -> ThreadingHTTPServer:
     """Bind the verifier on the given port; the caller serves or shuts it down."""
+
+    class Server(ThreadingHTTPServer):
+        # HTTPServer.server_bind resolves the bind host by reverse DNS
+        # before listening; where that lookup stalls (slow resolvers,
+        # VPN DNS, some macOS hosts) the port sits bound-but-not-listening
+        # and probes hang. Nothing here reads server_name, so bind
+        # without the lookup.
+        def server_bind(self) -> None:
+            socketserver.TCPServer.server_bind(self)
+            self.server_name = host
+            self.server_port = self.server_address[1]
+
     VerifierHandler.state = ServiceState(
         expected, mode, case_sensitive, reveal, serve_token
     )
-    return ThreadingHTTPServer((host, port), VerifierHandler)
+    return Server((host, port), VerifierHandler)
 
 
 def post_verdict(

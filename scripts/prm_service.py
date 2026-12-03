@@ -49,6 +49,7 @@ import argparse
 import hashlib
 import json
 import os
+import socketserver
 import sys
 import threading
 import time
@@ -57,6 +58,19 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PROTOCOL = "blazar-process-reward-v1"
+
+
+class LookuplessServer(ThreadingHTTPServer):
+    # HTTPServer.server_bind resolves the bind host by reverse DNS
+    # before listening; where that lookup stalls (slow resolvers, VPN
+    # DNS, some macOS hosts) the port sits bound-but-not-listening and
+    # every judge call hangs. Nothing here reads server_name, so bind
+    # without the lookup.
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = str(self.server_address[0])
+        self.server_port = self.server_address[1]
+
 
 # Bumped whenever RUBRIC below changes in a way that re-calibration should
 # be demanded for: the manifest carries it, so a new rubric produces a new
@@ -587,7 +601,7 @@ def boot_state(args: argparse.Namespace) -> tuple[ServiceState, ThreadingHTTPSer
         serve_token=serve_token,
         permits=threading.BoundedSemaphore(args.max_concurrency),
     )
-    server = ThreadingHTTPServer((args.host, args.port), RewardHandler)
+    server = LookuplessServer((args.host, args.port), RewardHandler)
     RewardHandler.state = state
     return state, server
 
@@ -774,7 +788,7 @@ def self_test() -> int:
             return base
 
         # Fake judge on an ephemeral port, one scripted reply per case.
-        fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeJudgeHandler)
+        fake = LookuplessServer(("127.0.0.1", 0), FakeJudgeHandler)
         FakeJudgeHandler.replies = [
             '{"score": 1.0, "confidence": 0.9}',  # boot probe
             '{"score": 1.0, "confidence": 0.9}',  # valid scoring request

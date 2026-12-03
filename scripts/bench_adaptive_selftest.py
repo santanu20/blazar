@@ -792,6 +792,7 @@ def test_stats_delta() -> None:
 def test_server_version() -> None:
     """The receipt must name the daemon's own build, not the ollama API
     level it emulates; the reader is pointed at a real local responder."""
+    import socketserver
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     pages: dict[str, bytes] = {}
@@ -808,7 +809,17 @@ def test_server_version() -> None:
         def log_message(self, format: str, *args: object) -> None:
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Responder)
+    class Server(ThreadingHTTPServer):
+        # HTTPServer.server_bind resolves the bind host by reverse DNS
+        # before listening; where that lookup stalls (slow resolvers,
+        # VPN DNS, some macOS hosts) the port sits bound-but-not-listening
+        # and the probing below hangs. Bind without the lookup.
+        def server_bind(self) -> None:
+            socketserver.TCPServer.server_bind(self)
+            self.server_name = "127.0.0.1"
+            self.server_port = self.server_address[1]
+
+    server = Server(("127.0.0.1", 0), Responder)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = f"http://127.0.0.1:{server.server_address[1]}"

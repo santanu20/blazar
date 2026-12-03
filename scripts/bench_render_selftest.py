@@ -13,6 +13,7 @@ Exits nonzero on any regression.
 import http.server
 import importlib.util
 import json
+import socketserver
 import struct
 import sys
 import tempfile
@@ -2128,7 +2129,18 @@ class _PromHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-_srv = http.server.HTTPServer(("127.0.0.1", 0), _PromHandler)
+class _PromServer(http.server.HTTPServer):
+    # HTTPServer.server_bind resolves the bind host by reverse DNS
+    # before listening; where that lookup stalls (slow resolvers, VPN
+    # DNS, some macOS hosts) the port sits bound-but-not-listening and
+    # the scrape below hangs. Bind without the lookup.
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "127.0.0.1"
+        self.server_port = self.server_address[1]
+
+
+_srv = _PromServer(("127.0.0.1", 0), _PromHandler)
 _sport = _srv.server_address[1]
 threading.Thread(target=_srv.serve_forever, daemon=True).start()
 try:

@@ -101,8 +101,17 @@ trap cleanup EXIT INT TERM
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
 
 cat > "$TMP/serve.py" <<EOF
-import http.server, os, sys
+import http.server, os, socketserver, sys
 srv_dir, port = sys.argv[1], int(sys.argv[2])
+class Server(http.server.HTTPServer):
+    # HTTPServer.server_bind resolves the bind host by reverse DNS
+    # before listening; where that lookup stalls (slow resolvers, VPN
+    # DNS, some macOS hosts) the port sits bound-but-not-listening and
+    # the readiness probe below hangs. Bind without the lookup.
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = '127.0.0.1'
+        self.server_port = self.server_address[1]
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/releases/latest':
@@ -148,7 +157,7 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
     def log_message(self, *a):
         pass
-http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
+Server(('127.0.0.1', port), H).serve_forever()
 EOF
 python3 "$TMP/serve.py" "$SRV" "$PORT" &
 SERVER_PID=$!
