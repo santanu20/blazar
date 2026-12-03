@@ -1174,6 +1174,11 @@ _COMMAND_ATTRS = {
     "tts.synthesize": (False, False, True, False, False),
     "tts.synthesize.no-voice": (False, False, False, False, True),
     "tts.pin.refusal": (False, False, False, False, True),
+    "speech.install": (False, False, True, True, False),
+    "speech.pull": (False, False, True, True, False),
+    "speech.list": (False, False, False, False, True),
+    "speech.pin": (False, False, False, False, False),
+    "speech.pin.refusal": (False, False, False, False, True),
     "engine.update": (False, False, True, True, False),
     "engine.list": (False, False, False, False, True),
     "engine.verify": (False, False, False, False, True),
@@ -9397,6 +9402,7 @@ def _eng_sdcpp_images(lane: str, row: dict | None) -> None:
             ph,
             "image generation returns a PNG",
             "no GPU tooling on this box (nvidia-smi absent) - diffusion lane unmeasured",
+            env=True,
         )
         return
     free = _gpu_free_mib()
@@ -9405,6 +9411,7 @@ def _eng_sdcpp_images(lane: str, row: dict | None) -> None:
             ph,
             "image generation returns a PNG",
             "GPU free-memory probe failed - diffusion lane unmeasured (unknown VRAM)",
+            env=True,
         )
         return
     if free < 2048:
@@ -9412,6 +9419,7 @@ def _eng_sdcpp_images(lane: str, row: dict | None) -> None:
             ph,
             "image generation returns a PNG",
             f"only {free} MiB VRAM free - diffusion lane skipped rather than thrash",
+            env=True,
         )
         return
     log_offset = os.path.getsize(DAEMON.log_path)
@@ -9434,10 +9442,14 @@ def _eng_sdcpp_images(lane: str, row: dict | None) -> None:
             tok in refusal
             for tok in ("oom", "out of memory", "vram", "insufficient", "fit")
         ):
+            # A typed resource refusal (the host RAM floor, the VRAM guard)
+            # is the box refusing the recipe, not the product failing: the
+            # spawn guard names the arithmetic and the levers in the body.
             boundary(
                 ph,
                 "image generation returns a PNG",
                 f"engine refused on resources: {str(v)[:160]}",
+                env=True,
             )
             return
         # Host-pressure eviction is a resource refusal the engine never sees:
@@ -9469,6 +9481,7 @@ def _eng_sdcpp_images(lane: str, row: dict | None) -> None:
                 "evictor reclaimed the diffusion child mid-generation (its "
                 "offloaded DiT streams through system RAM); lane unmeasured on "
                 "this host state rather than fail the product's protection",
+                env=True,
             )
             return
         check(
@@ -10750,6 +10763,7 @@ def _eng_spec_draft(rows: list[dict], kinds_by_tag: dict, disk_kinds: set) -> No
                     f"pin: MemAvailable {mem_available_mib()} MiB clamps it "
                     f"to {carryable_gb} GiB (product spawn guard) - free "
                     f"host RAM or rerun the lane on an idle box",
+                    env=True,
                 )
                 return
         default_need = int(target_mib * 1.25) + 1024
@@ -16320,6 +16334,82 @@ def phase_commands() -> None:
 
     lane("tts.install", _tts_heavy, "tts.pull", "tts.synthesize")
 
+    def _speech_state():
+        # Offline, deterministic: the sandbox hardlink-copies the engines
+        # tree AND the speech/ models dir, so an installed speechcpp lane
+        # lists its tag + pulled ASR model without touching the network.
+        p = cli("speech", "--list")
+        out = p.stdout + p.stderr
+        installed = "server: installed" in out
+        models_line = next(
+            (ln for ln in out.splitlines() if ln.startswith("models:")), ""
+        )
+        reg(
+            "speech.list",
+            p.returncode == 0 and (installed or "not installed" in out),
+            f"rc={p.returncode} head={out.strip().splitlines()[0][:90]!r}",
+        )
+        if installed and "none (" not in models_line:
+            result = _speech_pin_lifecycle()
+            reg("speech.pin", result["ok"], result["evidence"])
+        else:
+            regb(
+                "speech.pin",
+                "no installed speechcpp tag in the sandbox store - "
+                "lifecycle needs the engine row (install lane or manual "
+                "engine install first)",
+            )
+        # Bogus-tag pin teaches through the resolver in every state (the
+        # live CLI exits 0 with the teaching line - pinned by probe).
+        p = cli("speech", "--pin", "no-such-tag-xyz")
+        out = p.stdout + p.stderr
+        reg(
+            "speech.pin.refusal",
+            "no-such-tag-xyz" in out and "not installed" in out,
+            f"rc={p.returncode} teach={out.strip()[:90]!r}",
+        )
+
+    def _speech_pin_lifecycle():
+        p = cli("speech", "--pin", "v0.11.3")
+        ok = p.returncode == 0 and "pinned to v0.11.3" in p.stdout
+        p = cli("speech", "--list")
+        ok = ok and "(pinned: v0.11.3)" in p.stdout
+        p = cli("speech", "--pin", "none")
+        ok = ok and "unpinned" in (p.stdout + p.stderr)
+        p = cli("speech", "--list")
+        ok = ok and "(pinned" not in p.stdout
+        return {"ok": ok, "evidence": "pin v0.11.3 -> list echo -> unpin -> list echo"}
+
+    def _speech_heavy():
+        p = cli("speech", "--install", timeout=900)
+        if p.returncode != 0:
+            regb(
+                "speech.install",
+                f"install blocked this window: {(p.stderr or p.stdout).strip()[:120]}",
+            )
+            regb("speech.pull", "install unavailable this run")
+            return
+        reg(
+            "speech.install",
+            True,
+            "rc0 (cache hit when the engine tag is already present)",
+        )
+        p = cli("speech", "--pull", "parakeet-tdt-0.6b-v3-q4_k", timeout=900)
+        if p.returncode != 0:
+            regb(
+                "speech.pull",
+                f"model pull blocked this window: {(p.stderr or p.stdout).strip()[:120]}",
+            )
+            return
+        reg(
+            "speech.pull",
+            True,
+            "rc0 (dedupe when the model file is already present)",
+        )
+
+    lane("speech.list", _speech_state, "speech.pin", "speech.pin.refusal")
+    lane("speech.install", _speech_heavy, "speech.pull")
+
     def _pull():
         # The store normally already holds the canonical row this repo
         # normalizes to (`qwen3-0.6b`); pulling the repo ref again is the
@@ -19261,6 +19351,13 @@ _FLAG_EVIDENCE: dict[str, dict[str, str]] = {
         "--out": "tts.synthesize",
         "--speed": "tts.synthesize",
     },
+    "speech": {
+        "--install": "speech.install",
+        "--pull": "speech.pull",
+        "--list": "speech.list",
+        "--pin": "speech.pin.refusal",
+        "--tag": "flag.speech.--tag",
+    },
     "doctor": {
         "--flat": "flag.doctor.--flat",
         "--json": "flag.doctor.--json",
@@ -20263,6 +20360,16 @@ def phase_coverage() -> None:
                 p.returncode != 0 and "no-such-tag-xyz" in p.stdout + p.stderr,
                 f"rc={p.returncode} tag rejected",
             )
+        p = cli("speech", "--install", "--tag", "no-such-tag-xyz", timeout=300)
+        out = p.stdout + p.stderr
+        if "403" in p.stderr or "rate" in p.stderr.lower():
+            regb("flag.speech.--tag", "GitHub rate-limited")
+        else:
+            reg(
+                "flag.speech.--tag",
+                p.returncode != 0 and "no-such-tag-xyz" in out,
+                f"rc={p.returncode} tag rejected",
+            )
     else:
         for path in [
             "flag.fit.--json",
@@ -20275,6 +20382,7 @@ def phase_coverage() -> None:
             "flag.why.--watch",
             "flag.whisper.--tag",
             "flag.tts.--tag",
+            "flag.speech.--tag",
         ]:
             regb(path, "FAST mode: network-bound flag probe skipped")
 
