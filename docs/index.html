@@ -19,6 +19,7 @@ permalink: /
         <span class="chip"><b>OpenAI</b> SDK</span>
         <span class="chip"><b>Ollama</b> clients</span>
         <span class="chip"><b>Anthropic</b> SDK</span>
+        <span class="chip"><b>Gemini</b> SDK</span>
       </div>
       <div class="hero-actions">
         <a class="btn btn-primary" href="#quickstart">Get started <span class="carrot">→</span></a>
@@ -36,7 +37,7 @@ permalink: /
 <section class="section" id="quickstart">
   <div class="section-head">
     <h2>Running in under a minute</h2>
-    <p>One install script, one command to find a model, one to serve. Your existing OpenAI, Ollama and Anthropic clients keep working — point them at the local gateway.</p>
+    <p>One install script, one command to find a model, one to serve. Your existing OpenAI, Ollama, Anthropic and Gemini clients keep working - point them at the local gateway.</p>
   </div>
   <div class="term">
     <div class="term-bar"><i></i><i></i><i></i><span class="term-title">sh — blazar quickstart</span></div>
@@ -57,7 +58,7 @@ permalink: /
   </div>
   <p class="hero-meta" style="margin-top:14px">
     also available: <code>cargo install blazar</code> ·
-    client setup for OpenAI, Ollama and Anthropic dialects: <a href="{{ '/integrations.html' | relative_url }}">Integrations</a>
+    client setup for OpenAI, Ollama, Anthropic and Gemini dialects: <a href="{{ '/integrations.html' | relative_url }}">Integrations</a>
   </p>
 </section>
 
@@ -70,7 +71,7 @@ permalink: /
     <div class="card">
       <div class="glyph"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h10M4 17h7"/></svg></div>
       <h3>Multi-engine serving</h3>
-      <p>llama.cpp, mistral.rs, SGLang, vLLM and MLX serve text and embeddings; sd.cpp, whisper.cpp, Piper and Kokoro cover images, video, speech-to-text and TTS — all behind one endpoint.</p>
+      <p>llama.cpp, mistral.rs, SGLang, vLLM and MLX serve text and embeddings; sd.cpp, whisper.cpp, speech.cpp, Piper and Kokoro cover images, video, speech-to-text and TTS - all behind one endpoint.</p>
     </div>
     <div class="card">
       <div class="glyph"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9z"/></svg></div>
@@ -90,7 +91,7 @@ permalink: /
     <div class="card">
       <div class="glyph"><svg viewBox="0 0 24 24"><path d="M4 17l6-6 4 4 6-8"/><path d="M14 7h6v6"/></svg></div>
       <h3>Multimodal in one place</h3>
-      <p>Image generation and upscaling, CLIP/SigLIP image embeddings, streaming transcription with Silero VAD, text-to-speech - same gateway, same API surface, same diagnostics.</p>
+      <p>Image generation and upscaling, CLIP/SigLIP image embeddings, streaming transcription with Silero VAD, Parakeet-class fast ASR, text-to-speech, and realtime voice sessions with server-side VAD and input denoising - same gateway, same API surface, same diagnostics.</p>
     </div>
     <div class="card">
       <div class="glyph"><svg viewBox="0 0 24 24"><path d="M4 5h16M4 12h16M4 19h10"/><circle cx="19" cy="19" r="2.5"/></svg></div>

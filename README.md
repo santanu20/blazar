@@ -34,7 +34,7 @@ The inference engines still execute the model. Blazar coordinates the serving st
 
 | Need | What Blazar provides |
 |---|---|
-| One endpoint for existing AI applications | Native OpenAI, Ollama and Anthropic API dialects, plus a Python SDK |
+| One endpoint for existing AI applications | Native OpenAI, Ollama, Anthropic and Gemini API dialects, plus first-party Python and TypeScript SDKs |
 | Multiple model/runtime families | Capability-aware routing across 11 inference-engine lanes |
 | Hardware-aware serving | VRAM/KV fit planning, admission control, adaptive slots and co-residency |
 | Better throughput and latency | Speculative decoding, cache/session management, workload-aware scheduling and measured optimization |
@@ -115,10 +115,11 @@ No application rewrite is required: point clients at the compatible Blazar surfa
 | OpenAI SDK | `http://127.0.0.1:11435/v1` | Chat/completions, Responses, embeddings, rerank, batches, files, audio, images and videos |
 | Ollama clients | `OLLAMA_HOST=http://127.0.0.1:11435` | Chat, generate, tags, ps, pull, embeddings, rerank, tokenize and model inspection |
 | Anthropic SDK | `http://127.0.0.1:11435` | Messages and Messages Batch API |
+| Gemini SDK / Gemini CLI | `http://127.0.0.1:11435` | `generateContent` and `streamGenerateContent` on the same serving lane (`gemini_translate`, on by default) |
 | SGLang-native clients | `http://127.0.0.1:11435` | Native `/generate` passthrough for SGLang-lane models |
 | Blazar Python SDK | `BLAZAR_URL=http://127.0.0.1:11435` | Chat, streaming, best-of/MCP tools, process listing, explain, failover, realtime voice and Anthropic batches |
 
-The first-party Python SDK lives in [`sdk/python`](https://github.com/santanu20/blazar/tree/main/sdk/python); an independently packaged, zero-dependency TypeScript client lives in [`sdk/ts`](https://github.com/santanu20/blazar/tree/main/sdk/ts). They are separate clients with different coverage: the Python SDK includes realtime voice and Anthropic batch workflows, while the TypeScript SDK currently focuses on chat/streaming and core operations. See each SDK README for its exact surface.
+The first-party Python SDK lives in [`sdk/python`](https://github.com/santanu20/blazar/tree/main/sdk/python); an independently packaged, zero-dependency TypeScript client lives in [`sdk/ts`](https://github.com/santanu20/blazar/tree/main/sdk/ts). They are separate clients with different coverage: the Python SDK includes realtime voice and Anthropic batch workflows, while the TypeScript SDK covers chat and streaming, speech, transcription, voices and realtime voice sessions. See each SDK README for its exact surface.
 
 Blazar can run alongside an existing Ollama installation and can later serve on port `11434` as a port-level replacement.
 
@@ -201,7 +202,7 @@ For newly released GGUF architectures, Blazar can build a matching active curate
 
 ### 1. Unified API gateway and request-path intelligence
 
-Three native API dialects: OpenAI, Ollama and Anthropic. Request-path features include thinking-effort mapping, `<think>` leak suppression, structured-output receipts, forced-tool-choice handling, Anthropic cache accounting and Batch API, Responses API conversation chains and background jobs, plus engine passthrough utilities such as tokenize, detokenize, apply-template and infill.
+Four native API dialects: OpenAI, Ollama, Anthropic and Gemini (the `generateContent`/`streamGenerateContent` translate lane, on by default - `gemini_translate = false` unmounts it). Request-path features include thinking-effort mapping, `<think>` leak suppression, structured-output receipts, forced-tool-choice handling, Anthropic cache accounting and Batch API, Responses API conversation chains and background jobs, plus engine passthrough utilities such as tokenize, detokenize, apply-template and infill.
 
 Local chat requests run adaptive inference by default: `auto` runs one targeted repair, headroom-gated resampling, the think re-ask and prompt decomposition, each stage only while a trusted check or a measured gain justifies it. Remote lanes stay legacy until asked. `X-Blazar-Adaptive: auto|deep|off` overrides the mode per call, `X-Blazar-Adaptive-Budget` tightens the per-request ceiling, every adaptive answer carries an honest `x-blazar-adaptive-result` receipt, and `GET /api/adaptive/stats` exposes the per-model measured gains. One shared controller allocates bounded refinement and schema verification across the local engines and, when explicitly asked, the OpenAI-compatible remote lane; MCP is optional. See the adaptive runtime contract in [the API specification](https://github.com/santanu20/blazar/blob/main/docs/4.API_SPEC.md). The longer-term integration design is documented in [the unified adaptive analysis loop](https://github.com/santanu20/blazar/blob/main/docs/research/2026-11-24-unified-adaptive-analysis-loop.md); it distinguishes current request-time behavior from planned evidence-driven policy learning.
 
@@ -221,7 +222,7 @@ Speculative decoding supports MTP, EAGLE and draft-pair modes, with lane-aware d
 
 ### 5. Model registry, storage reuse and lifecycle
 
-Search, pull, import, inspect, pin, snapshot, restore, quantize and tune models. `import --scan` finds reusable models in Ollama, Hugging Face Hub and LM Studio caches. Matching files are checked by size and SHA-256 before hardlink reuse. Engine installs are versioned side-by-side, verified, capability-probed and protected by regression gates and rollback.
+Search, pull, import, inspect, pin, snapshot, restore, quantize and tune models. Pulls capture licence notices (registry licence layer or the HF model card) and `blazar show` prints them. Sharded diffusion checkpoints install as one set (index + safetensors shards), and `blazar engine verify` re-proves every installed lane's digests. `import --scan` finds reusable models in Ollama, Hugging Face Hub and LM Studio caches. Matching files are checked by size and SHA-256 before hardlink reuse. Engine installs are versioned side-by-side, verified, capability-probed and protected by regression gates and rollback.
 
 ### 6. Federation, GPU fleets and logical model pools
 
@@ -237,7 +238,7 @@ Persistent vLLM KV offload is configured separately under `[vllm.kv_offload]` an
 
 ### 8. Multimodal inference and realtime voice
 
-Text generation, embeddings, late-chunking opt-in, reranking, image generation and editing, ESRGAN upscaling, image embeddings through CLIP/SigLIP, video generation, streaming transcription with Silero VAD, word timestamps, Piper TTS and realtime WebSocket voice (Whisper STT → chat → Piper TTS).
+Text generation, embeddings, late-chunking opt-in, reranking, image generation and editing, ESRGAN upscaling, image embeddings through CLIP/SigLIP, video generation (with `?format=source|mp4|mp4_h264` content delivery), streaming transcription with Silero VAD, word timestamps, Parakeet-class fast ASR on the speech.cpp lane, Piper TTS and realtime WebSocket voice (Whisper STT -> chat -> Piper TTS) with server-side VAD, input denoising and MCP tool calls inside the session.
 
 ### 9. MCP and agent infrastructure
 
@@ -344,11 +345,11 @@ blazar config unset <key>
 | Distributed inference worker | `blazar rpc` |
 | Health / diagnostics | `blazar doctor`, `blazar doctor --fix`, `blazar why`, `blazar watch` |
 | Preview fit / co-residency | `blazar fit <target>`, `blazar coreside` |
-| Manage engines and inspect capabilities | `blazar engine update / list / use / rollback / install / build / prune / delta`; `blazar engine card [tag|--kind]` |
+| Manage engines and inspect capabilities | `blazar engine update / list / use / rollback / install / build / prune / delta / verify`; `blazar engine card [tag|--kind]` |
 | Federation and fleets | `blazar warm`, `blazar replicate`, `blazar route`, `blazar rpc status`, `blazar init`, `blazar join`, `blazar agent run`, `blazar adopt` |
 | Sessions / KV / LoRA | `blazar session save/restore`, `blazar kv status/inspect/gc/import`, `blazar lora add/rm/list` |
 | Pools / operations | `blazar pool status/watch/drain/undrain/pin/unpin` |
-| Audio | `blazar whisper <file>`, `blazar tts "<text>"` |
+| Audio | `blazar whisper <file>`, `blazar whisper --pull-vad` (managed Silero VAD), `blazar tts "<text>"` |
 | Disk | `blazar storage`, `blazar prune --orphans/--unused` |
 | Keys / snapshots / registry | `blazar keys ...`, `blazar snapshot`, `blazar registry keygen/sign/verify` |
 | Search / self-update | `blazar search ...`, `blazar upgrade` |

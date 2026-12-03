@@ -66,3 +66,33 @@ battery) is receipted at
 `bench-artifacts/2026-11-23-sota-roadmap/m1-ollama-head-to-head-receipt.md`.
 `python3 scripts/bench_archive.py --check` keeps the tracked receipt set
 in step with what the docs cite.
+
+## 4. Version bump, docs sync and tag
+
+The workspace version in `Cargo.toml` is the single source of truth; every
+other release-facing version string must agree with it before the tag is
+pushed. The release workflow re-checks this and fails the tag build loudly.
+
+1. **Bump the workspace version** - `Cargo.toml`: `[workspace.package]`
+   version plus the three `blazar-*` entries in `[workspace.dependencies]`
+   (crates inherit via `version.workspace = true`), then regenerate
+   `Cargo.lock` (`cargo update --workspace`). Pick the next version from
+   the change scope since the last tag (SemVer: features -> minor, fixes
+   -> patch).
+2. **Sync the user-facing version spots** - `python3 scripts/sync_docs_version.py`
+   rewrites the nine spots (README + site install URLs, hero eyebrow, demo
+   banners, and the `BLAZAR_VERSION=` quickstart pins) to the workspace
+   version. `--check` is the gate: any spot disagreeing with the tag fails
+   the release workflow.
+3. **Cut the CHANGELOG section** - rename `## [Unreleased]` to
+   `## [X.Y.Z] - YYYY-MM-DD`. The release workflow extracts exactly this
+   section for the GitHub release notes and fails the build when it is
+   missing.
+4. **Commit and tag** - one release-prep commit (`chore(release): vX.Y.Z`),
+   push `main`, then push tag `vX.Y.Z` on that commit. The tag build runs
+   the full release gate (fmt/clippy/tests, all platform targets, smoke,
+   SBOM, packages) and creates the GitHub release with the CHANGELOG notes
+   and binaries; the release only materializes when every job passes.
+5. **Verify after publish** - the workflow's site check confirms the Pages
+   build mentions the new tag; spot-check the release assets and confirm a
+   downloaded binary reports the new version (`./blazar --version`).
