@@ -3760,6 +3760,31 @@ pub fn host_floor_mib(model_mib: u64, offload_mib: u64) -> u64 {
     model_mib / 2 + HOST_SPAWN_FLOOR_OVERHEAD_MIB + offload_mib
 }
 
+/// Load-process slice of the full-staging spawn floor: the Python
+/// interpreter, torch runtime and CUDA context a staging loader holds
+/// in host RAM on top of the weight bytes while copying them to the
+/// card. Calibrated from the granite-4.0-h-micro receipt (2026-12-03):
+/// ~6.2 GiB staged weights + ~1.5 GiB process overhead against ~6.7 GiB
+/// effective RAM - the kernel OOM-killed the child mid-load.
+pub const HOST_STAGING_PROCESS_OVERHEAD_MIB: u64 = 1536;
+
+/// Spawn-time host floor for lanes whose DEFAULT loader stages the
+/// ENTIRE weight file through host RAM before the H2D copy (sglang's
+/// default loader; receipt: granite-4.0-h-micro bf16 6087 MiB - the
+/// mmap-calibrated [`host_floor_mib`] of ~3.6 GiB waved the spawn
+/// through on ~6.7 GiB effective RAM and the kernel OOM-killed the
+/// child mid-load twice, ~60 s apart, 2026-12-03). Full model bytes +
+/// [`HOST_STAGING_PROCESS_OVERHEAD_MIB`] + the resident offload pin.
+/// Streaming loaders would relax this, but the pinned engine build
+/// ships without them (`--load-format fastsafetensors` fails with
+/// `ImportError`, verified 2026-12-03). Always >= [`host_floor_mib`] for
+/// the same inputs, so the paged-experts `max()` invariant keeps
+/// holding when a lane selects this floor.
+#[must_use]
+pub fn host_staging_floor_mib(model_mib: u64, offload_mib: u64) -> u64 {
+    model_mib + HOST_STAGING_PROCESS_OVERHEAD_MIB + offload_mib
+}
+
 /// Predicted PEAK host demand of a spawn, in bytes (explain/plan
 /// cards; the guard refuses on [`host_floor_mib`], not this). Mmap
 /// lanes peak with the full file resident (worst case every page
@@ -18244,6 +18269,33 @@ mod tests {
         assert_eq!(host_floor_mib(3, 1), 1 + 512 + 1);
         // Zero offload on a big model keeps the half-weights shape.
         assert_eq!(host_floor_mib(16_384, 0), 8_192 + 512);
+    }
+
+    #[test]
+    fn unit__host_staging_floor_mib__full_file_plus_process_overhead() {
+        // The granite-4.0-h-micro receipt (2026-12-03): 6087 MiB bf16
+        // weights, zero offload, ~6.7 GiB effective RAM. The classic
+        // mmap floor (~3.6 GiB) waved the spawn through and the kernel
+        // OOM-killed the child mid-load, twice; the staging floor
+        // (6087 + 1536 = 7623) would have refused at admission.
+        assert_eq!(host_staging_floor_mib(6_087, 0), 6_087 + 1_536);
+        assert_eq!(host_staging_floor_mib(6_087, 0), 7_623);
+        // Offload stays additive, mirroring the classic floor's pin.
+        assert_eq!(host_staging_floor_mib(3, 1), 3 + 1_536 + 1);
+        // Dominance invariant (keeps the paged-experts max() sound):
+        // staging >= classic for every input pair.
+        for (model, offload) in [
+            (0_u64, 0_u64),
+            (1, 0),
+            (500, 1_907),
+            (5_816, 1_907),
+            (16_384, 4_096),
+        ] {
+            assert!(
+                host_staging_floor_mib(model, offload) >= host_floor_mib(model, offload),
+                "staging floor below classic at {model}/{offload}"
+            );
+        }
     }
 
     #[test]

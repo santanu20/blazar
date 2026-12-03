@@ -3774,16 +3774,27 @@ impl Supervisor {
         committed_mib: u64,
         need_mib: u64,
         offload_mib: u64,
+        staging_floor: bool,
     ) -> String {
+        let lane_note = if staging_floor {
+            " The floor charges the FULL staging window: this lane's default \
+             loader copies the whole weight file through host RAM before the \
+             GPU upload, so freeing RAM or picking a smaller quant are the \
+             real levers (the mmap-tuned half-weights estimate does not apply \
+             here)."
+        } else {
+            ""
+        };
         format!(
             "insufficient memory to load {name:?}: MemAvailable {avail_mib} MiB - {committed_mib} \
              MiB held by resident/in-flight loads = {effective} MiB effective, below the {need_mib} \
              MiB floor (model {model_mib} MiB + {offload_mib} MiB host offload). The planner \
              already trims a pinned offload to what live RAM can carry - reaching this refusal \
-             means even that relief left no headroom. Stop co-resident engines (blazar ps / \
-             ollama stop) or free RAM; disable this guard with spawn_mem_guard = false. This \
-             per-spawn host check precedes VRAM admission, so a starved box can refuse here \
-             before any pair-fit verdict (multi-role spawns: freeing RAM reaches the numbers)",
+             means even that relief left no headroom.{lane_note} Stop co-resident engines \
+             (blazar ps / ollama stop) or free RAM; disable this guard with spawn_mem_guard \
+             = false. This per-spawn host check precedes VRAM admission, so a starved box can \
+             refuse here before any pair-fit verdict (multi-role spawns: freeing RAM reaches \
+             the numbers)",
             effective = avail_mib.saturating_sub(committed_mib),
         )
     }
@@ -8235,17 +8246,33 @@ impl Supervisor {
             };
             let offload_mib = offload_mib + sdcpp_offload_bytes / (1024 * 1024);
             let expert_mib = paged_host_pinned_bytes / (1024 * 1024);
-            // Paged spawns charge the HIGHER of the classic and paged
+            // Lane-calibrated base floor: sglang's DEFAULT loader stages
+            // the whole weight file through host RAM before the GPU copy,
+            // so its floor charges the full staging window - the
+            // mmap-tuned half-weights floor waved granite-4.0-h-micro
+            // (bf16, 6087 MiB) onto ~6.7 GiB effective RAM and the kernel
+            // OOM-killed the child mid-load, twice, ~60 s apart
+            // (2026-12-03). The staging floor is always >= the classic
+            // one, so the paged-experts max() invariant below is
+            // preserved; every other lane keeps the mmap-calibrated
+            // arithmetic byte-identical.
+            let staging_lane = engine.kind() == blazar_core::engine_kind::EngineKind::Sglang;
+            let base_floor_mib = if staging_lane {
+                blazar_core::profile::host_staging_floor_mib(model_mib, offload_mib)
+            } else {
+                blazar_core::profile::host_floor_mib(model_mib, offload_mib)
+            };
+            // Paged spawns charge the HIGHER of the base and paged
             // floors: never below the pre-feature floor (the classic
             // posture may still be what the ladder picks), never blind
             // to the page-locked store (the pinned bytes persist for
             // the child's whole life; the dense slice streams).
             let need = if expert_mib > 0 {
-                blazar_core::profile::host_floor_mib(model_mib, offload_mib).max(
-                    blazar_core::profile::paged_host_floor_mib(model_mib, expert_mib),
-                )
+                base_floor_mib.max(blazar_core::profile::paged_host_floor_mib(
+                    model_mib, expert_mib,
+                ))
             } else {
-                blazar_core::profile::host_floor_mib(model_mib, offload_mib)
+                base_floor_mib
             };
             let committed_mib = self.host_committed_bytes() / (1024 * 1024);
             let effective = avail.saturating_sub(committed_mib);
@@ -8267,6 +8294,7 @@ impl Supervisor {
                         committed_mib,
                         need,
                         offload_mib,
+                        staging_lane,
                     )
                 }));
             }
@@ -17185,7 +17213,8 @@ mod routing_tests {
     #[tokio::test]
     #[allow(non_snake_case)]
     async fn unit__host_refusal_teaching__names_ledger_numbers() {
-        let t = Supervisor::host_refusal_teaching("qwen3:8b", 5_816, 4_100, 1_227, 5_327, 1_907);
+        let t =
+            Supervisor::host_refusal_teaching("qwen3:8b", 5_816, 4_100, 1_227, 5_327, 1_907, false);
         // Every number the decision used is named - the receipt shape
         // the 2026-11-21 Qwen3-8B refusal pinned, now with the ledger
         // committed slice and the effective supply it implies.
@@ -17194,6 +17223,30 @@ mod routing_tests {
         assert!(t.contains("2873 MiB effective"));
         assert!(t.contains("5327 MiB floor"));
         assert!(t.contains("spawn_mem_guard = false"));
+        // Classic floor: no staging-lane note renders.
+        assert!(!t.contains("FULL staging window"));
+    }
+
+    #[tokio::test]
+    #[allow(non_snake_case)]
+    async fn unit__host_refusal_teaching__staging_lane_names_the_full_staging_window() {
+        // The granite-4.0-h-micro refusal shape (2026-12-03): the floor
+        // is the full file + process overhead, and the teaching says
+        // WHY it differs from the mmap estimate - the default loader
+        // stages the whole file through host RAM before the GPU copy.
+        let t = Supervisor::host_refusal_teaching(
+            "granite-4.0-h-micro",
+            6_087,
+            6_716,
+            0,
+            6_087 + 1_536,
+            0,
+            true,
+        );
+        assert!(t.contains("7623 MiB floor"));
+        assert!(t.contains("FULL staging window"));
+        assert!(t.contains("half-weights estimate does not apply"));
+        assert!(t.contains("smaller quant"));
     }
 
     #[tokio::test]
