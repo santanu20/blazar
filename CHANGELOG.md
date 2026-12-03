@@ -4,6 +4,24 @@ All notable changes to Blazar are documented here. Format follows
 Keep a Changelog; versions follow SemVer. Earlier releases were not
 tracked here.
 
+## [0.35.1] - 2026-12-04
+
+### Added
+- **`blazar evals` scores model quality offline.** Ten seeded suites - arithmetic reasoning (thinking budget 8192), instruction-shape following, Python code against hidden tests, JSON schema, needle-in-haystack at 2k/8k chars, multilingual, refusal calibration, knowledge MCQ, tool-call JSON and multi-turn recall - drive a live daemon through `/v1/chat/completions` and write a per-task receipt (latency, prompt and response excerpts, checker verdict, transport causes when the lane faults) under the data dir. `--suites fast` runs the quick pair, `--json` emits the whole receipt, `evals list`/`evals show` inspect the seeded task set; scores are deterministic for a model+seed, and transport failures are never counted as model failures - the run names the fault instead of scoring it. The Python harness retries once on transient spawn/timeout classes so host load cannot fail a correct answer.
+- **The speech.cpp catalog is pinned to engine v0.11.4 with nine recognition families.** `blazar speech --pull` serves Qwen3-ASR 0.6b/1.7b (29 languages), ReazonSpeech v2, the Parakeet ja and Haas ja fine-tunes (plus their dialogue variants) and Nemotron 3.5 ASR streaming (plus ja dialogue), every quant sha256-pinned from speech.cpp's own catalog; the engine itself rides `blazar engine update --kind speechcpp` and the 0.11.4 binary is live-proven (exact-match TTS-to-STT roundtrips on the parakeet default and the new Qwen3-ASR entry).
+- **Kokoro's knob surface is emission-truth-registered.** The TTS shim's `--port` flag is pinned by a registry lane matched to the live spawn argv, so the coverage census reports the lane's one first-class flag instead of "no emission-truth registry entry".
+
+### Fixed
+- **The spawn guard charges the full staging window for SGLang.** A model whose default loader copies the whole weight file through host RAM (the granite-4.0-h-micro class, ~6.1 GiB plus ~1.5 GiB of interpreter/torch/CUDA host overhead) is now refused with a typed `INSUFFICIENT_MEMORY` that names the floor and the real levers, instead of passing the mmap-tuned half-weights estimate and dying to the kernel OOM-killer in a ~60 s load-crash loop. Refusals render the full teaching text; both the pass boundary and the refusal were field-proven.
+- **The MLX lane accepts `mlx_lm`'s `reasoning` spelling** at every chat-choice ingest site, so thinking content from the MLX server is no longer misread.
+- **The evals code-checker renders Python booleans as `True`/`False`.** The harness previously emitted Rust-style `true`/`false` into the generated test table, a bare-name error that killed the table before the try/except could catch it - exactly one spec (is_prime) carries boolean expectations, and it silently failed for every model that solved it.
+- **Evals transport errors carry the gateway's own error body** - a `MODEL_NOT_FOUND` 404 names the model and hints `blazar list` instead of a bare status line.
+- **`engine_coverage.py --refresh` renders the doc with the KV matrix** it had omitted, so the `--check` gate no longer flags the freshly-refreshed doc as stale.
+
+### Changed
+- **`blazar list` reports an honest inventory** - alias links, duplicate pulls, family grouping and real disk usage per row.
+- The engine coverage census now certifies the speech.cpp transcription lane live (exact-match roundtrip receipt), snapshots the live store manifests (14 engines), and the docs carry the OpenVINO CPU-device receipt with the quantized-KV build class, the E3/C2-delta/A3 frontier-leftovers validation, the session-bank drain-time invariant, and the multi-axis competitive-landscape research note.
+
 ## [0.35.0] - 2026-12-03
 
 ### Added

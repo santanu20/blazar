@@ -59,14 +59,14 @@ The inference engines still execute the model. Blazar coordinates the serving st
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL \
-  https://raw.githubusercontent.com/santanu20/blazar/v0.35.0/scripts/install.sh \
-  | BLAZAR_REPO=santanu20/blazar BLAZAR_VERSION=0.35.0 sh
+  https://raw.githubusercontent.com/santanu20/blazar/v0.35.1/scripts/install.sh \
+  | BLAZAR_REPO=santanu20/blazar BLAZAR_VERSION=0.35.1 sh
 ```
 
 #### Windows PowerShell
 
 ```powershell
-irm https://raw.githubusercontent.com/santanu20/blazar/v0.35.0/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/santanu20/blazar/v0.35.1/scripts/install.ps1 | iex
 ```
 
 Also available: `cargo binstall blazar` for the prebuilt binary, `cargo install blazar` to compile it, or [build from source](#installation).
