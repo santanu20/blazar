@@ -548,6 +548,36 @@ fn count_tokens(s: &str) -> i64 {
     }
 }
 
+/// The engine child serves the tts relay and the supervisor's warm chat
+/// probes on concurrent axum threads, and a `writeln!` formats piece by
+/// piece - several separate append syscalls that two threads can
+/// interleave mid-line (windows runners hit it; linux only stayed whole
+/// by luck). One lock plus a single `write_all` keeps every diag line
+/// atomic no matter which handlers append at the same time.
+static DIAG_APPEND: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Append one pre-formatted line to `STUB_DIAG_FILE`, whole or not at
+/// all. Every diag writer in the child goes through here.
+fn diag_append(line: &str) {
+    let Ok(diag) = std::env::var("STUB_DIAG_FILE") else {
+        return;
+    };
+    let _guard = DIAG_APPEND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&diag)
+    {
+        use std::io::Write as _;
+        let mut whole = String::with_capacity(line.len() + 1);
+        whole.push_str(line);
+        whole.push('\n');
+        let _ = f.write_all(whole.as_bytes());
+    }
+}
+
 /// Marker matched and one-shot claimed (if configured)? Shared by the
 /// hang markers and the die marker so every one-shot shape claims
 /// identically. `once_knob` names the env var holding the claim file.
@@ -565,19 +595,10 @@ fn marker_claimed(marker: &str, text: &str, once_knob: &str) -> bool {
             .is_ok(),
         Err(_) => true,
     };
-    if let Ok(diag) = std::env::var("STUB_DIAG_FILE")
-        && let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&diag)
-    {
-        use std::io::Write;
-        let _ = writeln!(
-            f,
-            "[pid {}] marker_hit=true marker={marker:?} once_claimed={once}",
-            std::process::id()
-        );
-    }
+    diag_append(&format!(
+        "[pid {}] marker_hit=true marker={marker:?} once_claimed={once}",
+        std::process::id()
+    ));
     once
 }
 
@@ -998,20 +1019,11 @@ async fn chat_completions(
     // Sentinel test knobs: shape the response semantics, never the route.
     // The diag line comes first so even a wedged or failed round records
     // what the child was asked to think with.
-    if let Ok(diag) = std::env::var("STUB_DIAG_FILE")
-        && let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&diag)
-    {
-        use std::io::Write;
-        let _ = writeln!(
-            f,
-            "[pid {}] chat {}",
-            std::process::id(),
-            think_reflect(&req)
-        );
-    }
+    diag_append(&format!(
+        "[pid {}] chat {}",
+        std::process::id(),
+        think_reflect(&req)
+    ));
     let text = stub_think_shape(stub_knob_text(&state, &req), &req);
     // Variant-ride reflection rides AFTER think shaping so the tag stays
     // outside any <think> wrap.
@@ -1900,15 +1912,7 @@ async fn engine_tts(body: axum::body::Bytes) -> axum::response::Response {
         .ok()
         .and_then(|v| v["input"].as_str().map(str::to_string))
         .unwrap_or_default();
-    if let Ok(diag) = std::env::var("STUB_DIAG_FILE")
-        && let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&diag)
-    {
-        use std::io::Write;
-        let _ = writeln!(f, "[pid {}] tts {input}", std::process::id());
-    }
+    diag_append(&format!("[pid {}] tts {input}", std::process::id()));
     // 320 samples of ±1500 square wave: audible-energy shape, well
     // under the peak limiter's ceiling.
     let samples: Vec<u8> = (0..320)
