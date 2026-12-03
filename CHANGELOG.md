@@ -4,7 +4,7 @@ All notable changes to Blazar are documented here. Format follows
 Keep a Changelog; versions follow SemVer. Earlier releases were not
 tracked here.
 
-## [Unreleased]
+## [0.35.0] - 2026-12-03
 
 ### Added
 - **Adaptive inference runs the chat ladder.** A `[adaptive]` section drives a staged controller on the OpenAI, Ollama and Anthropic lanes: a thinking re-ask for objective non-answers, map-reduce and agent decomposition for oversized or multi-part asks, a budgeted reasoning search, trusted deterministic checks, answer consensus, and one escalation to a warm bigger sibling. `mode = "auto"` is the default on local chat lanes; `off` restores the plain path, and the per-stage knobs (budgets, thresholds, `escalate_to`, `decompose_embedder`, `optimistic_stream`) are documented in `docs/config-code-paths.md` with their consumption sites.
