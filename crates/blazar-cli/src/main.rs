@@ -13580,6 +13580,7 @@ fn list_json_row(
     engine_rows: &[blazar_core::EngineRow],
     m: &blazar_core::store::ModelRow,
     speed_tps: Option<f64>,
+    alias_of: Option<&str>,
 ) -> serde_json::Value {
     let mmproj_bytes = m
         .mmproj_path
@@ -13629,6 +13630,10 @@ fn list_json_row(
         // Measured decode tok/s on record (best `tg` test); null = never
         // benched - the JSON mirror of the table's SPEED dash.
         "speed_tps": speed_tps,
+        // Name of the owning row when this row is a `blazar cp`
+        // hardlink alias (zero extra bytes; the size fields above are
+        // the shared blob's, not this row's cost). null = own bytes.
+        "alias_of": alias_of,
         "path": m.path,
     });
     if let Some(arch) = engine.as_deref().and_then(|tag| {
@@ -13652,6 +13657,10 @@ fn list_json_row(
 fn list(json: bool) -> Result<()> {
     let store = Store::open(&dirs())?;
     let models = store.list_models()?;
+    // Inventory facts the size column cannot carry: hardlink aliases
+    // minted by `blazar cp` (zero extra bytes), genuine duplicate
+    // pulls, variant families, and the deduplicated disk truth.
+    let inv = blazar_core::model_inventory::inventory(&models);
     // Routed-engine column: the same lane decision the gateway's
     // /v1/models and /api/tags rows carry, so the three listings can
     // never disagree (manual = the active engine; auto = format+policy
@@ -13670,7 +13679,14 @@ fn list(json: bool) -> Result<()> {
             let speed_tps = measured_decode_tps(&store, &m.name);
             println!(
                 "{}",
-                list_json_row(&cfg, global.as_ref(), &engine_rows, m, speed_tps)
+                list_json_row(
+                    &cfg,
+                    global.as_ref(),
+                    &engine_rows,
+                    m,
+                    speed_tps,
+                    inv.aliases.get(&m.name).map(String::as_str),
+                )
             );
         }
         return Ok(());
@@ -13687,21 +13703,27 @@ fn list(json: bool) -> Result<()> {
     let rows: Vec<Vec<String>> = models
         .iter()
         .map(|m| {
-            // Multimodal visibility: the projector is a real on-disk cost
-            // the user otherwise cannot see anywhere (list was
-            // LLM-bytes only).
-            let vision = m.mmproj_path.as_ref().map_or_else(
-                || "-".to_string(),
-                |p| {
-                    let mm = std::fs::metadata(p)
-                        .map_or(0, |md| i64::try_from(md.len()).unwrap_or(i64::MAX));
-                    if mm > 0 {
-                        format!("+{}", humansize(mm))
-                    } else {
-                        "missing!".to_string()
-                    }
-                },
-            );
+            let is_alias = inv.aliases.contains_key(&m.name);
+            // VISION cell: the projector is a real on-disk cost the user
+            // otherwise cannot see anywhere (list was LLM-bytes only). An
+            // alias row shares the owner's projector file - "shared"
+            // beats a second +size that reads like another copy.
+            let vision = if is_alias {
+                "shared".to_string()
+            } else {
+                m.mmproj_path.as_ref().map_or_else(
+                    || "-".to_string(),
+                    |p| {
+                        let mm = std::fs::metadata(p)
+                            .map_or(0, |md| i64::try_from(md.len()).unwrap_or(i64::MAX));
+                        if mm > 0 {
+                            format!("+{}", humansize(mm))
+                        } else {
+                            "missing!".to_string()
+                        }
+                    },
+                )
+            };
             let engine = match routed_engine_lane(
                 &cfg,
                 global.as_ref(),
@@ -13734,10 +13756,18 @@ fn list(json: bool) -> Result<()> {
             // the honest dash - never a bandwidth-model guess.
             let speed = measured_decode_tps(&store, &m.name)
                 .map_or_else(|| "-".to_string(), |v| format!("{v:.0} t/s"));
+            // SIZE cell: an alias row points at another row's bytes via
+            // hardlink - printing its full size again reads as a second
+            // download. Show the owner instead; the footer carries the
+            // deduplicated disk truth.
+            let size = inv
+                .aliases
+                .get(&m.name)
+                .map_or_else(|| humansize(m.bytes), |owner| format!("→ {owner}"));
             vec![
                 m.name.clone(),
                 quant,
-                humansize(m.bytes),
+                size,
                 vision,
                 m.arch.clone().unwrap_or_else(|| "?".to_string()),
                 m.ctx_train.map_or_else(String::new, |c| c.to_string()),
@@ -13762,7 +13792,113 @@ fn list(json: bool) -> Result<()> {
     for note in &paradigm_notes {
         println!("\n  {note}");
     }
+    print_inventory_footer(&inv, &models);
     Ok(())
+}
+
+/// Footer below the list table: the size column alone cannot say what
+/// the store really costs. Aliases are hardlinks (zero extra bytes, an
+/// `rm` drops just the link), a duplicate pull stores the same weights
+/// twice, families share lineage but not bytes, and the honest total
+/// is the inode-deduplicated walk - all four facts belong together.
+fn print_inventory_footer(
+    inv: &blazar_core::model_inventory::ModelInventory,
+    models: &[blazar_core::store::ModelRow],
+) {
+    use blazar_core::model_inventory::{disk_footprint, idle_rows};
+
+    if inv.aliases.is_empty() && inv.duplicate_pulls.is_empty() && inv.families.is_empty() {
+        // Nothing to teach beyond the plain total.
+        let truth = disk_footprint(models);
+        println!(
+            "\n  disk: {} across {} file(s)",
+            humansize(i64::try_from(truth.unique_bytes).unwrap_or(i64::MAX)),
+            truth.blobs
+        );
+        return;
+    }
+    if !inv.aliases.is_empty() {
+        let pairs: Vec<String> = inv
+            .aliases
+            .iter()
+            .map(|(alias, owner)| format!("{alias} → {owner}"))
+            .collect();
+        println!(
+            "\n  {} alias{} (hardlink, 0 extra bytes; `blazar rm <alias>` drops just the link): {}",
+            inv.aliases.len(),
+            if inv.aliases.len() == 1 { "" } else { "es" },
+            pairs.join(", ")
+        );
+    }
+    for dup in &inv.duplicate_pulls {
+        println!(
+            "\n  duplicate pull (same repo+quant+bytes, bytes stored twice): {}",
+            dup.join(", ")
+        );
+    }
+    if !inv.families.is_empty() {
+        println!(
+            "\n  {} model famil{} with multiple variants on disk:",
+            inv.families.len(),
+            if inv.families.len() == 1 { "y" } else { "ies" }
+        );
+        for (base, members) in inv.families.iter().take(8) {
+            println!(
+                "    {base}: {} variants ({})",
+                members.len(),
+                members.join(", ")
+            );
+        }
+        if inv.families.len() > 8 {
+            println!("    +{} more", inv.families.len() - 8);
+        }
+    }
+    let truth = disk_footprint(models);
+    println!(
+        "\n  disk: {} unique across {} file(s) (rows sum to {})",
+        humansize(i64::try_from(truth.unique_bytes).unwrap_or(i64::MAX)),
+        truth.blobs,
+        humansize(inv.listed_bytes)
+    );
+    if !truth.missing.is_empty() {
+        println!(
+            "\n  {} referenced file(s) missing on disk (stale rows; `blazar rm` to clean):",
+            truth.missing.len()
+        );
+        for p in truth.missing.iter().take(4) {
+            println!("    {}", leaf_name(p));
+        }
+    }
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    )
+    .unwrap_or(i64::MAX);
+    let idle = idle_rows(models, now, 30 * 86_400);
+    if !idle.is_empty() {
+        let idle_bytes: i64 = idle.iter().map(|m| m.bytes).sum();
+        let mut largest: Vec<&blazar_core::store::ModelRow> = idle.clone();
+        largest.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+        let top: Vec<String> = largest
+            .iter()
+            .take(3)
+            .map(|m| format!("{} ({})", m.name, humansize(m.bytes)))
+            .collect();
+        println!(
+            "\n  {} model{} unused for 30+ days, {} reclaimable (`blazar rm <name>`): largest: {}",
+            idle.len(),
+            if idle.len() == 1 { "" } else { "s" },
+            humansize(idle_bytes),
+            top.join(", ")
+        );
+    }
+}
+
+/// Final path segment of a stored (POSIX-style) row path.
+fn leaf_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 // One field-list fn by design: text card and JSON card render the

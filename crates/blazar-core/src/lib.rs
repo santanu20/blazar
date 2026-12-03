@@ -21,6 +21,7 @@ pub mod hfmeta;
 pub mod knob_registry;
 pub mod kv;
 pub mod kv_quality;
+pub mod model_inventory;
 pub mod mp4;
 pub mod optimize;
 pub mod predict;
