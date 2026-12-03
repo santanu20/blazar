@@ -61,7 +61,6 @@ pub struct DiskTruth {
 /// stay, so distinct lineages never merge.
 #[must_use]
 pub fn family_base(name: &str) -> String {
-    let mut s = name.replace(':', "-").to_lowercase();
     // Longest-first so `-dflash-b16` strips as one unit before the
     // bare quant token behind it could pair up.
     const SUFFIXES: &[&str] = &[
@@ -98,13 +97,11 @@ pub fn family_base(name: &str) -> String {
         "8bit",
         "mtp",
     ];
-    loop {
-        let Some(tail) = SUFFIXES
-            .iter()
-            .find(|sfx| s.ends_with(&format!("-{sfx}")) && s.len() > sfx.len() + 1)
-        else {
-            break;
-        };
+    let mut s = name.replace(':', "-").to_lowercase();
+    while let Some(tail) = SUFFIXES
+        .iter()
+        .find(|sfx| s.ends_with(&format!("-{sfx}")) && s.len() > sfx.len() + 1)
+    {
         let cut = s.len() - tail.len() - 1;
         s.truncate(cut);
     }
@@ -244,9 +241,8 @@ fn count_blob(
     #[cfg(unix)] seen_inodes: &mut BTreeSet<(u64, u64)>,
     #[cfg(not(unix))] _seen_inodes: &mut BTreeSet<(u64, u64)>,
 ) {
-    let md = match std::fs::metadata(path) {
-        Ok(md) => md,
-        Err(_) => return,
+    let Ok(md) = std::fs::metadata(path) else {
+        return;
     };
     #[cfg(unix)]
     {
@@ -297,6 +293,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(non_snake_case)]
     fn unit__inventory__alias_row_resolves_to_owner() {
         let models = vec![
             row(
@@ -320,10 +317,11 @@ mod tests {
             Some("qwen3.5-9b")
         );
         // The alias shares repo+quant+bytes but is NOT a re-pull.
-        assert!(inv.duplicate_pulls.is_empty());
+        assert_eq!(inv.duplicate_pulls, Vec::<Vec<String>>::new());
     }
 
     #[test]
+    #[allow(non_snake_case)]
     fn unit__inventory__same_triple_without_alias_is_a_duplicate_pull() {
         let models = vec![
             row("a", "org/repo", "Q4", "/m/a.gguf", 100),
@@ -336,6 +334,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(non_snake_case)]
     fn unit__inventory__families_merge_lanes_and_split_lineages() {
         let models = vec![
             row("qwen2.5-0.5b-instruct", "o/r", "Q4_K_M", "/m/a.gguf", 1),
@@ -357,6 +356,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(non_snake_case)]
     fn unit__family_base__strips_known_tails_only() {
         assert_eq!(family_base("qwen3-4b-dflash-b16"), "qwen3-4b");
         assert_eq!(family_base("qwen3-4b-instruct-2507"), "qwen3-4b-instruct");
@@ -370,6 +370,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(non_snake_case)]
     fn unit__disk_footprint__hardlink_blobs_count_once() {
         let tmp = tempfile::tempdir().unwrap();
         let blob = tmp.path().join("w.gguf");
@@ -383,10 +384,11 @@ mod tests {
         let truth = disk_footprint(&[a, b]);
         assert_eq!(truth.unique_bytes, 4096 + 512);
         assert_eq!(truth.blobs, 2);
-        assert!(truth.missing.is_empty());
+        assert_eq!(truth.missing, Vec::<String>::new());
     }
 
     #[test]
+    #[allow(non_snake_case)]
     fn unit__disk_footprint__dir_rows_count_their_shards() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("model.d");
@@ -400,6 +402,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(non_snake_case)]
     fn unit__disk_footprint__missing_paths_do_not_count() {
         let models = vec![row("ghost", "o/r", "Q4", "/nonexistent/ghost.gguf", 100)];
         let truth = disk_footprint(&models);
@@ -408,11 +411,12 @@ mod tests {
     }
 
     #[test]
+    #[allow(non_snake_case)]
     fn unit__idle_rows__threshold_boundary() {
         let mut m = row("m", "o/r", "Q4", "/m/m.gguf", 1);
         m.last_used_at = 1000;
         let now = 1000 + 30 * 86_400;
         assert_eq!(idle_rows(&[m.clone()], now, 30 * 86_400).len(), 1);
-        assert!(idle_rows(&[m], now - 1, 30 * 86_400).is_empty());
+        assert_eq!(idle_rows(&[m], now - 1, 30 * 86_400).len(), 0);
     }
 }

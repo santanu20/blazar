@@ -13654,6 +13654,9 @@ fn list_json_row(
     row
 }
 
+// One cohesive inventory report (rows, families, dupes, idle, disk
+// truth) - splitting it would scatter one table across helpers.
+#[allow(clippy::too_many_lines)]
 fn list(json: bool) -> Result<()> {
     let store = Store::open(&dirs())?;
     let models = store.list_models()?;
@@ -13880,7 +13883,7 @@ fn print_inventory_footer(
     if !idle.is_empty() {
         let idle_bytes: i64 = idle.iter().map(|m| m.bytes).sum();
         let mut largest: Vec<&blazar_core::store::ModelRow> = idle.clone();
-        largest.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+        largest.sort_by_key(|m| std::cmp::Reverse(m.bytes));
         let top: Vec<String> = largest
             .iter()
             .take(3)
