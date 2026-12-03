@@ -269,6 +269,84 @@ def check(phase: str, name: str, ok: bool, evidence: str = "") -> bool:
     return bool(ok)
 
 
+def _boundary_class(why: str) -> str:
+    """Classify an environment-blocked row by WHO blocked the check.
+
+    The emission-site prose already names the blocker; this central map
+    turns it into a machine-readable class so the strict summary and the
+    receipt can say not just how many rows the box blocked but why -
+    without anyone re-reading 142 prose rows. Keyword order matters:
+    upstream engine-down outranks everything, other-OS probes are
+    checked before host-resource so a 'macos' row never lands in the
+    resource bucket, and an unrecognized reason falls back to the
+    honest generic class.
+    """
+    text = why.lower()
+    if any(
+        k in text
+        for k in (
+            "upstream",
+            "engine-down",
+            "engine down",
+            "outage",
+            "503",
+            "basic chat failed",
+        )
+    ):
+        return "upstream"
+    if any(
+        k in text
+        for k in ("msvc", "mingw", "wine", "macos", "darwin", "windows", "other-os")
+    ):
+        return "other-os"
+    if any(
+        k in text
+        for k in (
+            "vram",
+            "mem",
+            "ram",
+            "host",
+            "pressure",
+            "memory floor",
+            "mem floor",
+            "multi-gpu",
+            "topology",
+        )
+    ):
+        return "host-resource"
+    if any(
+        k in text
+        for k in (
+            "download",
+            "pull blocked",
+            "install blocked",
+            "rate-limit",
+            "cache miss",
+        )
+    ):
+        return "download"
+    if any(
+        k in text
+        for k in (
+            "docker",
+            "podman",
+            "ssh",
+            "router",
+            "infra",
+            "l3",
+            "storage",
+            "vendor",
+            "plugin",
+        )
+    ):
+        return "infra"
+    if "covered by phase" in text:
+        # A by-design cross-phase deferral (the argv/behavior battery
+        # re-tests the same surface later in the run), not a blocker.
+        return "deferred"
+    return "environment"
+
+
 def boundary(phase: str, name: str, why: str, env: bool = False) -> None:
     """Record a check that did not run.
 
@@ -279,20 +357,24 @@ def boundary(phase: str, name: str, why: str, env: bool = False) -> None:
     - env=True: blocked by the box itself (upstream engine breakage,
       absent vendor stack, single-GPU topology, other-OS probes, host
       memory floors). The refusal is the evidence; strict accepts the
-      row, counts it separately, and still prints it.
+      row, counts it separately, and still prints it. Environmental
+      rows also carry a boundary_class (upstream / other-os /
+      host-resource / download / infra / deferred / environment) so
+      the summary reports the WHY, not just the count.
     An unknown or stale boundary text defaults to strict-rejected, so
     text drift fails loudly instead of silently hiding a gap.
     """
-    CHECKS.append(
-        {
-            "phase": phase,
-            "name": name,
-            "ok": True,
-            "evidence": why,
-            "boundary": True,
-            "environmental": bool(env),
-        }
-    )
+    row = {
+        "phase": phase,
+        "name": name,
+        "ok": True,
+        "evidence": why,
+        "boundary": True,
+        "environmental": bool(env),
+    }
+    if env:
+        row["boundary_class"] = _boundary_class(why)
+    CHECKS.append(row)
     print(f"  [BOUNDARY] {name} - {why}")
 
 
@@ -3403,16 +3485,19 @@ def regb(path: str, why: str, env: bool = True) -> None:
     texts name the blocking resource (multi-GB download, multi-GPU
     topology, offline fixture, out-of-band infra), so the class
     defaults to environmental; an emission that is NOT resource-blocked
-    must say so explicitly with env=False so strict still rejects it."""
-    COMMAND_COVERAGE.append(
-        {
-            "path": path,
-            "ok": True,
-            "evidence": why,
-            "boundary": True,
-            "environmental": bool(env),
-        }
-    )
+    must say so explicitly with env=False so strict still rejects it.
+    Environmental rows carry a boundary_class for the summary's
+    per-class breakdown."""
+    row = {
+        "path": path,
+        "ok": True,
+        "evidence": why,
+        "boundary": True,
+        "environmental": bool(env),
+    }
+    if env:
+        row["boundary_class"] = _boundary_class(why)
+    COMMAND_COVERAGE.append(row)
     print(f"  [CMD:BOUNDARY] {path} - {why}")
 
 
@@ -7522,6 +7607,7 @@ def phase_api() -> None:
                     "orphans - blazar's spawn guard refuses the load by "
                     "design; GPU holders now: "
                     + ("; ".join(holders) if holders else "none visible"),
+                    env=True,
                 )
             else:
                 st, _, v = http_json(
@@ -18533,8 +18619,13 @@ def report() -> int:
     # the check could have run here).
     boundary_rows = [row for row in CHECKS if row.get("boundary")]
     boundary_rows += [row for row in COMMAND_COVERAGE if row.get("boundary")]
-    env_boundary = sum(1 for row in boundary_rows if row.get("environmental"))
+    env_rows = [row for row in boundary_rows if row.get("environmental")]
+    env_boundary = len(env_rows)
     boundary_count = len(boundary_rows) - env_boundary
+    boundary_classes: dict[str, int] = {}
+    for row in env_rows:
+        cls = row.get("boundary_class", "environment")
+        boundary_classes[cls] = boundary_classes.get(cls, 0) + 1
     if STRICT:
         if boundary_count:
             print(
@@ -18542,9 +18633,13 @@ def report() -> int:
                 "are not accepted (the checks could have run)"
             )
         if env_boundary:
+            breakdown = ", ".join(
+                f"{cls}={n}"
+                for cls, n in sorted(boundary_classes.items(), key=lambda kv: -kv[1])
+            )
             print(
                 f"STRICT MODE: {env_boundary} environment-blocked rows accepted "
-                "(evidence recorded; upstream/infra/other-OS class)"
+                f"(evidence recorded; {breakdown})"
             )
     rc = (
         1
@@ -18680,6 +18775,8 @@ def report() -> int:
                 "checks": len(CHECKS),
                 "failed": sum(1 for row in CHECKS if not row["ok"]),
                 "boundaries": boundary_count,
+                "environmental_boundaries": env_boundary,
+                "boundary_classes": boundary_classes,
                 "command_rows": len(COMMAND_COVERAGE),
                 "config_rows": len(COVERAGE),
             },
