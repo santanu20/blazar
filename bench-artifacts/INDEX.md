@@ -2,6 +2,7 @@
 
 | Campaign | Date | Lanes | Cells | blazar |
 |---|---|---|---:|---|
+| 2026-12-04-w7-improvements | 2026 | bestof-fullfan,metric-honesty,quality-escalation,drain-bank,gap-reaudit | 0 | tree (0.35.0) |
 | 2026-12-03-w5-frontier-leftovers | 2026 | bestof,cross-restart-kv,escalate-cascade,live-proofs | 0 | tree (0.35.0) |
 | 2026-12-03-w3-openvino-cpu-receipt | 2026 | openvino,cpu-device,direct,gateway,greedy,quality,conc | 36 | tree (0.35.0) |
 | 2026-10-07-overhead | 2026 | blazar,cold,conc,direct,greedy,greedy_gw,greedy_ollama,ollama | 34 | mixed |
