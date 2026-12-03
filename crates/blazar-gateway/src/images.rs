@@ -1327,8 +1327,10 @@ async fn deliver_native(
             // Keep the child non-idle for the whole await (audit MM5):
             // the poll loop below bypasses `ensure`, so this bracket is
             // the only thing telling the reaper a render is in flight.
-            let _activity =
-                ChildActivityGuard::begin(std::sync::Arc::clone(&state.sup), &engine.name);
+            let _activity = crate::proxy::ChildActivityGuard::begin(
+                std::sync::Arc::clone(&state.sup),
+                &engine.name,
+            );
             let job = match await_native_job(&state, &engine, job_id).await {
                 Ok(j) => j,
                 Err(resp) => return *resp,
@@ -1879,34 +1881,6 @@ async fn submit_native_job(
     })
 }
 
-/// Holds supervision activity for a native job's poll lifetime. Sync
-/// and stream renders poll the child DIRECTLY (not through `ensure`),
-/// so the supervisor's idle clock never sees them: without this bracket
-/// the reaper can evict the child mid-render once `media_job_wait_secs`
-/// outruns `idle_timeout_secs` (audit MM5). Same begin/end bracket the
-/// text lanes hold via `InFlightGuard` - begin marks in-flight (the
-/// reaper never evicts under load) and both ends refresh `last_used`.
-struct ChildActivityGuard {
-    sup: std::sync::Arc<blazar_runtime::Supervisor>,
-    name: String,
-}
-
-impl ChildActivityGuard {
-    fn begin(sup: std::sync::Arc<blazar_runtime::Supervisor>, name: &str) -> Self {
-        sup.begin_request(name);
-        Self {
-            sup,
-            name: name.to_string(),
-        }
-    }
-}
-
-impl Drop for ChildActivityGuard {
-    fn drop(&mut self) {
-        self.sup.end_request(&self.name);
-    }
-}
-
 /// One poll of the child's job state; `Err` = transport/decode
 /// failure (child died mid-poll), `Ok(None)` = HTTP 404 from the
 /// child (job unknown there).
@@ -2125,7 +2099,10 @@ fn stream_native_job(
         // Same bracket as the sync arm (audit MM5): the relay's poll
         // loop must read as activity for as long as it runs, or the
         // reaper can idle-evict the child under a long stream.
-        let _activity = ChildActivityGuard::begin(std::sync::Arc::clone(&state.sup), &engine.name);
+        let _activity = crate::proxy::ChildActivityGuard::begin(
+            std::sync::Arc::clone(&state.sup),
+            &engine.name,
+        );
         let budget_secs = state.cfg().media_job_wait_secs;
         let mut polled = 0_u64;
         let mut transport_fails = 0_u32;

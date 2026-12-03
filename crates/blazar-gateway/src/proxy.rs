@@ -840,11 +840,49 @@ pub fn child_auth(rb: reqwest::RequestBuilder, engine: &EngineRef) -> reqwest::R
 /// builders are single-use. Rides [`child_send`], so the header-phase
 /// bound (and its synchronous wedged-child eviction) covers the image
 /// lanes exactly as it covers every text lane.
+/// In-flight bracket for one supervisor-owned child send. `begin`
+/// marks the instance busy - the host-pressure reaper never evicts a
+/// resident that is serving a request - and `Drop` releases the mark
+/// and refreshes `last_used`. The text lanes hold the same bracket via
+/// `InFlightGuard` around their body streams; the media lanes ride it
+/// inside `send_with_child_retry` (one funnel, every child send) and
+/// the native poll arms hold it around their loops.
+pub(crate) struct ChildActivityGuard {
+    sup: std::sync::Arc<blazar_runtime::Supervisor>,
+    name: String,
+}
+
+impl ChildActivityGuard {
+    /// Mark `name` in-flight for the lifetime of the returned guard.
+    pub(crate) fn begin(sup: std::sync::Arc<blazar_runtime::Supervisor>, name: &str) -> Self {
+        sup.begin_request(name);
+        Self {
+            sup,
+            name: name.to_string(),
+        }
+    }
+}
+
+impl Drop for ChildActivityGuard {
+    fn drop(&mut self) {
+        self.sup.end_request(&self.name);
+    }
+}
+
 pub(crate) async fn send_with_child_retry(
     state: &AppState,
     engine: &EngineRef,
     build: impl Fn(&EngineRef) -> reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, ChildRetryFailure> {
+    // Bracket the whole send (first attempt, revival, retry) with the
+    // activity guard: a media child serving a render reads as busy to
+    // the host-pressure reaper, not as an evictable idle resident. The
+    // sdcpp 502 receipt (2026-12-03) came from the opposite - the
+    // compat image forward held a POST open for the whole render while
+    // the supervisor saw `in_flight == 0`, so the reaper evicted the
+    // rendering child mid-load and the retry met a lane it could not
+    // revive.
+    let _activity = ChildActivityGuard::begin(Arc::clone(&state.sup), &engine.name);
     let first = match child_send(state, engine, build(engine).send()).await {
         Ok(r) => return Ok(r),
         Err(e) => e,
