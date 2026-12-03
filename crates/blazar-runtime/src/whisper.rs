@@ -1641,6 +1641,9 @@ mod tests {
         bin
     }
 
+    // Unix-gated like its only callers: the boot tests stand in a
+    // chmod'd shell-script server.
+    #[cfg(unix)]
     fn stub_model(dir: &Path) -> PathBuf {
         let model = dir.join("ggml-base.bin");
         std::fs::write(&model, [0u8; 16]).expect("write stub model");

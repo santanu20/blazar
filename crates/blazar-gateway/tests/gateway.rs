@@ -3742,6 +3742,7 @@ const DYING_WHISPER_BOUNDARY: &str = "blazar-p02-boundary";
 
 /// A multipart transcription body: the `file` part plus one field per
 /// `(name, value)` pair.
+#[cfg(unix)]
 fn transcription_multipart(fields: &[(&str, &str)]) -> String {
     String::from_utf8(transcription_multipart_of(
         b"RIFF-binary-bytes-here",
@@ -3774,6 +3775,7 @@ fn transcription_multipart_of(file: &[u8], fields: &[(&str, &str)]) -> Vec<u8> {
 
 /// A PCM16LE mono 16 kHz WAVE container whose `data` chunk declares
 /// 1 GiB over the 64 bytes it carries.
+#[cfg(unix)]
 fn overrunning_wav() -> Vec<u8> {
     let mut wav = b"RIFF\xff\xff\xff\xffWAVEfmt ".to_vec();
     wav.extend_from_slice(&16u32.to_le_bytes());
@@ -3862,6 +3864,7 @@ async fn e2e__audio_transcriptions__dying_whisper_child_is_a_typed_engine_crash(
 
 /// 2 s of silent 16 kHz mono PCM16 inside a well-formed RIFF/WAVE
 /// container: long enough to trip the collapsed-segment duration gate.
+#[cfg(unix)]
 fn two_second_wav() -> Vec<u8> {
     let audio = vec![0u8; 64_000];
     let data_len = u32::try_from(audio.len()).expect("test fixture fits a u32");
@@ -4123,6 +4126,8 @@ async fn e2e__audio_transcriptions__speech_lane_teaches_install_and_pull_without
 
 /// Plant a speech.cpp engine row whose `speech` binary dies at boot -
 /// the same shape `plant_dying_whisper` uses for the whisper lane.
+/// Unix-gated like its sibling: the stub is a chmod'd shell script.
+#[cfg(unix)]
 fn plant_dying_speech(ts: &TestServer) {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = ts.dirs.data_dir.join("engines").join("e2e-speech");
@@ -4147,6 +4152,7 @@ fn plant_dying_speech(ts: &TestServer) {
 }
 
 /// Pull-side half of the pair: a stub model file the resolver finds.
+#[cfg(unix)]
 fn plant_speech_model(ts: &TestServer) {
     let models = ts.dirs.data_dir.join("speech").join("models");
     std::fs::create_dir_all(&models).expect("speech models dir");
