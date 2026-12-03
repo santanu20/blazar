@@ -230,19 +230,61 @@ fn pid_marks_owner(pid: u32, data_dir: &std::path::Path) -> bool {
 /// only be a stray from a dead predecessor - never a sibling's child
 /// (a live sibling would hold the lock). Linux-only: `/proc`-based, in
 /// parity with PDEATHSIG being Linux-only.
+///
+/// A `/proc` read that fails (open or mid-listing) is transient under
+/// memory pressure or EINTR and must not read as "no orphans" - the
+/// boot sweep would silently skip reclamation. The scan retries a
+/// bounded number of times and gives up loudly.
 #[cfg(target_os = "linux")]
 fn marker_orphan_pids(data_dir: &std::path::Path) -> Vec<u32> {
     let own_pid = std::process::id();
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    dir.flatten()
-        .filter_map(|e| {
-            let pid = e.file_name().to_str()?.parse::<u32>().ok()?;
-            (pid > 1 && pid != own_pid).then_some(pid)
-        })
-        .filter(|pid| pid_marks_owner(*pid, data_dir))
-        .collect()
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..3u64 {
+        // A getdents error mid-listing yields Err entries; treating a
+        // partial listing as the whole pid table would silently miss
+        // orphans after the failure point, so any Err aborts the scan.
+        let scan: Result<Vec<u32>, std::io::Error> = std::fs::read_dir("/proc").and_then(|dir| {
+            let mut pids = Vec::new();
+            for entry in dir {
+                let entry = entry?;
+                let Some(pid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                if pid > 1 && pid != own_pid {
+                    pids.push(pid);
+                }
+            }
+            Ok(pids)
+        });
+        match scan {
+            Ok(candidates) => {
+                if let Some(err) = &last_err {
+                    tracing::warn!("orphan scan recovered after /proc read error: {err}");
+                }
+                return candidates
+                    .into_iter()
+                    .filter(|pid| pid_marks_owner(*pid, data_dir))
+                    .collect();
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "orphan scan could not read /proc (attempt {} of 3): {err}",
+                    attempt + 1
+                );
+                last_err = Some(err);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25 * attempt + 25));
+    }
+    tracing::error!(
+        "orphan scan gave up: /proc unreadable after 3 attempts ({last_err:?}) - \
+         skipping orphan reclaim"
+    );
+    Vec::new()
 }
 
 /// Signal `pid` through a pidfd pinned BEFORE the identity check, so a
