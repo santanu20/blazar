@@ -8226,7 +8226,7 @@ impl Supervisor {
                     model.components.iter().map(|c| c.path.as_str()).collect();
                 blazar_core::profile::sdcpp_host_offload_bytes(
                     model.path.as_str(),
-                    model.bytes.max(0) as u64,
+                    model.bytes.max(0).cast_unsigned(),
                     &component_paths,
                     sdcpp_vram,
                 )
