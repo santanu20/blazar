@@ -8203,6 +8203,37 @@ impl Supervisor {
             });
             let model_mib = u64::try_from(model.bytes.max(0)).unwrap_or(u64::MAX) / (1024 * 1024);
             let offload_mib = sglang_offload_bytes / (1024 * 1024);
+            // sdcpp blanket offload: compile_sdcpp's `--offload-to-cpu`
+            // posture streams the WHOLE recipe (DiT + VAE + TE) through
+            // system RAM, the same resident slice sglang's offload pin
+            // charges. Uncharged, the floor waves a 12 GiB recipe onto a
+            // 13.7 GiB-RAM box and the host-pressure reaper kills the
+            // child mid-load (live receipt 2026-12-03, qwen-image-2.1
+            // Q6_K 502). Mirrors the compile's 75% fence so the charge
+            // and the argv stay the same decision; the module-split TE
+            // slice (reclaimable one-shot page cache) stays uncharged.
+            let sdcpp_offload_bytes = if engine.kind()
+                == blazar_core::engine_kind::EngineKind::SdCpp
+                && !model.components.is_empty()
+            {
+                let sdcpp_vram = self
+                    .admission_candidates(name)
+                    .iter()
+                    .filter_map(|c| self.device_budget_bytes(c))
+                    .max()
+                    .unwrap_or(0);
+                let component_paths: Vec<&str> =
+                    model.components.iter().map(|c| c.path.as_str()).collect();
+                blazar_core::profile::sdcpp_host_offload_bytes(
+                    model.path.as_str(),
+                    model.bytes.max(0) as u64,
+                    &component_paths,
+                    sdcpp_vram,
+                )
+            } else {
+                0
+            };
+            let offload_mib = offload_mib + sdcpp_offload_bytes / (1024 * 1024);
             let expert_mib = paged_host_pinned_bytes / (1024 * 1024);
             // Paged spawns charge the HIGHER of the classic and paged
             // floors: never below the pre-feature floor (the classic

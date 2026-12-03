@@ -5228,6 +5228,43 @@ fn sdcpp_offload_decision(vram_bytes: u64, resident: u64) -> SdOffload {
     }
 }
 
+/// Host-RAM bytes an sdcpp spawn will stream: the compile-time offload
+/// decision (same resident estimate, same 75% fence) mirrored for the
+/// supervisor's host floor, so a blanket `--offload-to-cpu` recipe is
+/// charged BEFORE the child loads. Live receipt 2026-12-03:
+/// qwen-image-2.1 `Q6_K` (resident ~12.1 GiB, 13.7 GiB-RAM box) passed the
+/// uncharged floor, loaded, and the host-pressure reaper killed the
+/// mid-load child - the request died as a 502 instead of a typed
+/// refusal. The GPU-fit posture rides VRAM and charges nothing. The
+/// module-split posture (TE one-shot streaming from page cache) is
+/// intentionally uncharged - its pages are reclaimable, not committed.
+#[must_use]
+pub fn sdcpp_host_offload_bytes(
+    model_path: &str,
+    model_bytes: u64,
+    component_paths: &[&str],
+    vram_bytes: u64,
+) -> u64 {
+    // No component set: the compile gate refuses the spawn outright
+    // (sdcpp_components), so the floor has nothing to charge.
+    if component_paths.is_empty() {
+        return 0;
+    }
+    // The standalone `--model` component self-references the model file -
+    // counting it would double the resident estimate.
+    let component_bytes = component_paths
+        .iter()
+        .filter(|p| **p != model_path)
+        .map(|p| std::fs::metadata(p).map_or(0, |m| m.len()))
+        .sum::<u64>();
+    let resident = model_bytes.saturating_add(component_bytes);
+    if vram_bytes > 0 && resident <= vram_bytes * 75 / 100 {
+        return 0;
+    }
+    // Blanket offload (or a CPU-only box): the full recipe rides host RAM.
+    resident
+}
+
 /// Apply the offload decision to the argv. Between the blanket posture
 /// (everything streams from RAM) and full-GPU sits a third shape the
 /// qwen-image family made common: the DiT+VAE pair fits the card while
@@ -12876,6 +12913,75 @@ mod tests {
             !ps.argv.iter().any(|a| a == "--diffusion-model"),
             "{:?}",
             ps.argv
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unit__sdcpp_host_offload_bytes__mirrors_the_compile_posture() {
+        // Floor-charge receipt (2026-12-03): the host floor waved a 12 GiB
+        // blanket-offload recipe onto a 13.7 GiB-RAM box, the child died
+        // mid-load under the pressure reaper, and the request surfaced as
+        // a 502. The helper must mirror compile_sdcpp exactly: same
+        // resident estimate (self-reference skipped), same 75% fence,
+        // full charge only when the recipe actually rides host RAM.
+        let tmp = std::env::temp_dir().join(format!("blazar-sdcpp-floor-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("temp dir");
+        let mib: u64 = 1024 * 1024;
+        // Sizes stay u64 to match the helper's arithmetic; the two vec
+        // lengths need usize and cannot exceed a few MiB on any target.
+        let mib_us = usize::try_from(mib).expect("mib fits usize");
+        let dit = tmp.join("dit.gguf");
+        let te = tmp.join("te.gguf");
+        std::fs::write(&dit, vec![0u8; 2 * mib_us]).expect("write dit");
+        std::fs::write(&te, vec![0u8; 6 * mib_us]).expect("write te");
+        let dit_p = dit.to_str().expect("utf8 path");
+        let te_p = te.to_str().expect("utf8 path");
+        let model_bytes = 2 * mib;
+
+        // Empty set: the compile gate refuses the spawn before the floor.
+        assert_eq!(
+            sdcpp_host_offload_bytes(dit_p, model_bytes, &[], 8 * mib),
+            0
+        );
+
+        // Blanket posture: 8 GiB recipe over a 4 GiB card's 75% fence
+        // (3 GiB) charges the whole recipe.
+        assert_eq!(
+            sdcpp_host_offload_bytes(dit_p, model_bytes, &[te_p], 4 * mib),
+            8 * mib
+        );
+
+        // GPU-fit posture: same 8 GiB recipe under a 12 GiB card's fence
+        // (9 GiB) rides VRAM and charges nothing.
+        assert_eq!(
+            sdcpp_host_offload_bytes(dit_p, model_bytes, &[te_p], 12 * mib),
+            0
+        );
+
+        // CPU-only box: no fence to trip, the recipe rides host RAM.
+        assert_eq!(
+            sdcpp_host_offload_bytes(dit_p, model_bytes, &[te_p], 0),
+            8 * mib
+        );
+
+        // Standalone self-reference in the blanket arm: the --model
+        // component IS the model file, counting it would double the
+        // resident estimate (4 MiB model on a 2 MiB card trips the fence;
+        // the charge is the recipe, not twice the recipe).
+        assert_eq!(
+            sdcpp_host_offload_bytes(dit_p, 4 * mib, &[dit_p], 2 * mib),
+            4 * mib
+        );
+
+        // Dead component path: metadata fails closed to zero size, so a
+        // blanket-armed recipe (1 MiB card) degrades to the model bytes
+        // alone - the charge never invents load.
+        let dead = tmp.join("gone.gguf").display().to_string();
+        assert_eq!(
+            sdcpp_host_offload_bytes(dit_p, model_bytes, &[&dead], mib),
+            2 * mib
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
