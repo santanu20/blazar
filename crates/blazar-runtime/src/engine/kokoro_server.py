@@ -45,14 +45,14 @@ synthesis_lock = threading.Lock()
 
 def voice_names():
     """Voice packs as a sorted list, whatever container np.load gave us
-    (NpzFile exposes .files; a pickled dict exposes .keys)."""
+    (NpzFile exposes .files; a pickled dict iterates its keys)."""
     try:
         return sorted(str(v) for v in kokoro.voices.files)
     except AttributeError:
         pass
     try:
-        return sorted(str(v) for v in kokoro.voices.keys())
-    except AttributeError:
+        return sorted(str(v) for v in kokoro.voices)
+    except (AttributeError, TypeError):
         return []
 
 
@@ -176,7 +176,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(wav_bytes)
 
-    def log_message(self, format, *args):  # noqa: A002 - stdlib signature
+    def log_message(self, format, *args):  # name mirrors the stdlib signature
         # Lane child: stay quiet unless BLAZAR_DEBUG is set. os.environ,
         # not sys.environ - some hardened interpreters scrub the latter
         # while os.environ keeps working.

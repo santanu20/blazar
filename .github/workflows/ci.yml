@@ -176,7 +176,7 @@ jobs:
       - run: sh tests/install_e2e.sh
 
   python:
-    name: ruff + py_compile (scripts)
+    name: ruff + py_compile (scripts + engine python)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -185,8 +185,11 @@ jobs:
       # ruff releases cannot flip CI red overnight; ruff.toml freezes
       # the rule set, this freezes the binary.
       - run: python3 -m pip install ruff==0.16.8
-      - run: ruff check scripts/
-      - run: python3 -m py_compile scripts/*.py
+      # crates/ holds python shipped inside the engine lanes
+      # (kokoro_server.py is include_str!'d into the binary) - it must
+      # not sit outside the gate the tooling lives under.
+      - run: ruff check scripts/ crates/
+      - run: python3 -m py_compile scripts/*.py $(git ls-files 'crates/**/*.py')
       # Config doc drift: fails when a Config struct field has no row in
       # docs/config-code-paths.md (or vice versa). Pure stdlib (re/sys/
       # pathlib), so it runs on any runner python.
