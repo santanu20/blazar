@@ -2,6 +2,7 @@
 
 | Campaign | Date | Lanes | Cells | blazar |
 |---|---|---|---:|---|
+| 2026-12-03-w5-frontier-leftovers | 2026 | bestof,cross-restart-kv,escalate-cascade,live-proofs | 0 | tree (0.35.0) |
 | 2026-12-03-w3-openvino-cpu-receipt | 2026 | openvino,cpu-device,direct,gateway,greedy,quality,conc | 36 | tree (0.35.0) |
 | 2026-10-07-overhead | 2026 | blazar,cold,conc,direct,greedy,greedy_gw,greedy_ollama,ollama | 34 | mixed |
 | 2026-11-20-effective-verify | 2026 | effective-verify,kv-unified,live-spawn,runtime-truth | 0 | tree (0.34.x) |
