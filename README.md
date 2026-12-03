@@ -247,7 +247,7 @@ Server-mediated MCP tool calling for OpenAI, Anthropic and Ollama clients. Blaza
 
 ### 10. Autopilot, benchmarking and evidence-based optimization
 
-`plan` previews the run decision; `run` produces a readiness card; `scorecard` assembles stored benchmark and certificate evidence; `autopilot` recommends work and can apply supported actions. `optimize --plan` audits evidence and recommends tuning; `optimize --run` measures candidates through the live gateway; `optimize --apply` adopts only verified winners. Experiments are recorded in an append-only ledger. Capability certificates gate admission on verified failures.
+`plan` previews the run decision; `run` produces a readiness card; `scorecard` assembles stored benchmark and certificate evidence; `autopilot` recommends work and can apply supported actions. `optimize --plan` audits evidence and recommends tuning; `optimize --run` measures candidates through the live gateway; `optimize --apply` adopts only verified winners. Experiments are recorded in an append-only ledger. Capability certificates gate admission on verified failures. `evals` runs seeded, offline-scored quality suites (reasoning, instruction following, code, JSON schema, long-context retrieval, multilingual, safety refusal, factual knowledge MCQ, tool-call selection, multi-turn recall) against a live model through the daemon and writes a per-run JSON receipt.
 
 ### 11. Durable jobs and request reliability
 
@@ -339,6 +339,7 @@ blazar config unset <key>
 | Inspect models | `blazar list`, `blazar show <model>`, `blazar ps` |
 | Quantize | `blazar quantize <model> <out-quant>` |
 | Benchmark | `blazar bench <model>` |
+| Evaluate model quality | `blazar evals run <model>` |
 | Connect AI clients | `blazar connect --write` |
 | Explain serving configuration | `blazar explain <model>` |
 | Certify model capabilities | `blazar model-doctor <model>` / `blazar certify <model>` |

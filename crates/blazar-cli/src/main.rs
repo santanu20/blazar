@@ -32,6 +32,7 @@ use blazar_runtime::engine::{EngineManager, STALLED_INSTALL_GRACE};
 use blazar_runtime::engine_impl::Engine;
 use blazar_runtime::{LlamaCppEngine, MistralRsEngine, Supervisor};
 
+mod evals;
 mod launch_presets;
 
 // Only compiled with `--features mimalloc`; the default build keeps the
@@ -293,6 +294,13 @@ enum Cmd {
     },
     /// Benchmark a model (pp/tg table; history kept for tune gates)
     Bench { model: String },
+    /// Quality evals: seeded task suites (reasoning, instruction
+    /// following, code, JSON schema, long-context, multilingual,
+    /// safety) scored through the running gateway; receipts on disk
+    Evals {
+        #[command(subcommand)]
+        cmd: evals::EvalsCmd,
+    },
     /// Tune a model's launch profile (--search = measured grid argmax;
     /// live probes: --slots/--ngram/--load/--replicas/--cache-reuse)
     Tune {
@@ -1619,6 +1627,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
         &[
             "autopilot",
             "bench",
+            "evals",
             "tune",
             "optimize",
             "scorecard",
@@ -2704,6 +2713,7 @@ blazar mmproj <model> <mmproj.gguf path>"
             run_dispatch(&model, &prompt, verbose, max_tokens, no_draft, intent).await
         }
         Cmd::Bench { model } => bench(&resolve_model_cli(&model)),
+        Cmd::Evals { cmd } => Box::pin(evals::evals_cmd(cmd)).await,
         Cmd::Tune {
             model,
             search,
