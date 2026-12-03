@@ -2,10 +2,13 @@
 """Keep user-facing version strings in lockstep with releases.
 
 The site (docs/, served via GitHub Pages from main) and the README
-quickstart carry the release version in exactly seven places: the hero
+quickstart carry the release version in exactly nine places: the hero
 eyebrow, the two install command URLs, and the demo banner in
-index.html, the banner's SVG twin, and the two quickstart install URLs
-in README.md. These are "current release" claims - a stale one is the
+index.html, the banner's SVG twin, the two quickstart install URLs
+in README.md, and the BLAZAR_VERSION pin beside each sh quickstart
+(the pin added by the installer-release fix rides the same claim: an
+unpinned pin makes the quickstart install the previous release).
+These are "current release" claims - a stale one is the
 site (or README) lying about what shipping today looks like; v0.28.0
 shipped with README still pointing at v0.27.0 install URLs because the
 sync did not cover them. Verification-date stamps inside the markdown
@@ -68,6 +71,16 @@ VERSION_SPOTS: list[tuple[str, str, str]] = [
         "README.md",
         r"(raw\.githubusercontent\.com/\S+?/blazar/v)(\d+\.\d+\.\d+)(/scripts/install\.ps1)",
         "README quickstart install URL (ps1)",
+    ),
+    (
+        "README.md",
+        r"(BLAZAR_VERSION=)(\d+\.\d+\.\d+)( sh)",
+        "README quickstart install pin (BLAZAR_VERSION)",
+    ),
+    (
+        "docs/index.html",
+        r"(BLAZAR_VERSION=)(\d+\.\d+\.\d+)( sh)",
+        "site quickstart install pin (BLAZAR_VERSION)",
     ),
 ]
 
