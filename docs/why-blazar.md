@@ -106,6 +106,11 @@ Receipt honesty cuts both ways:
   CUDA Linux (see BENCHMARK.md); the published on-metal receipt for
   Apple hardware is still being captured. On a Mac today, ollama's
   default path is the safer choice until our Apple receipt lands.
+- **NPU devices**: the OpenVINO lane is real and receipted on the CPU
+  device (gateway ≈ free, greedy parity 20/20 — see BENCHMARK.md), but
+  Intel-GPU and NPU device receipts need Intel hardware, and the GPU
+  plugin is Intel-only (it cannot run on an NVIDIA box). Snapdragon/AMD
+  NPU classes are served through federation, not locally.
 - **Single-box scope**: no Kubernetes control plane, no multi-node
   disaggregation. If you need >1-box serving, use vLLM or SGLang — we
   speak their engines but the federation is LAN-scale.

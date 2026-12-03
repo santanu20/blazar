@@ -192,3 +192,40 @@ No NPU number exists in this record. The first run on a Core Ultra machine write
 - S12 https://github.com/TonyA2024/NPU-vs-CPU-LLM-Inference-Benchmark
 - S13 https://github.com/ollama/ollama/issues/3004 (and issues 5186, 5360, 2169 and 1590
   in the same repository)
+
+---
+
+## Addendum — live validation receipts (2026-12-03, W3)
+
+The accepted design ran end-to-end on the CUDA dev box (receipt:
+`bench-artifacts/2026-12-03-w3-openvino-cpu-receipt/`):
+
+- **Install flow (D2) verified**: `engine_asset = "ubuntu-openvino-2026.5-x64"`
+  → `blazar engine update` installed prebuilt b12950 (2 devices, 342
+  flags), the override config reverted to `auto` (by design), the CUDA
+  engine kept the active slot with the loud warn, and the rig never
+  stopped serving. Per-model routing exercised through the bench sandbox.
+- **Open mystery from the original spike, closed**: the b12686-era
+  'GPU: exit 1 usage text' is `ov::Exception from plugin.cpp:94:
+  Incompatible OpenCL runtime: program is not in expected ELF format`
+  (SIGABRT 134 on b12950) — the OpenVINO GPU plugin is Intel-only and
+  cannot run on the NVIDIA card its enumeration row names. Intel-GPU
+  device receipts therefore need Intel hardware.
+- **NPU (D3 stance) verified**: `GGML_OPENVINO_DEVICE=NPU` → upstream
+  teaching abort listing available devices — the hard-error design.
+- **CPU-device serving receipt** (qwen2.5-0.5b-instruct Q4_K_M): direct
+  TTFT 35 ms / decode 32.1 t/s / prefill 1221 t/s; gateway ≈ free
+  (36 ms / 32.2 / 1286); greedy parity 20/20 exact through the gateway;
+  concurrency 16 streams sys 33.3 t/s ITL p99 53.8 ms.
+- **Tuning notes**: flash-attention posture matters on this lane (fa_off
+  halves CPU speed); `--kv-unified` is a +21% decode win not currently
+  in the default posture ladder (follow-up candidate).
+- **New upstream limit, guarded**: quantized KV (`--cache-type-k q8_0`)
+  aborts at generation time (`PERMUTE` on an OPENVINO buffer, rc=-6).
+  The profile compiler now drops quantized K/V to f16 with a loud
+  warning whenever the engine census is all-OPENVINO* rows (build-class
+  detection, mirroring the f8_e4m3 drop precedent). Pin:
+  `unit__kv_quant__openvino_build_class_drops_quantized_kv_with_warning`.
+
+Open follow-ups: Intel-GPU/NPU on-metal receipts (hardware-gated);
+`--kv-unified` posture-ladder decision for openvino-class builds.

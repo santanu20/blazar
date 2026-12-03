@@ -179,6 +179,7 @@ Blazar ships these 11 engine lanes:
 | Engine | Role | Typical workloads |
 |---|---|---|
 | **llama.cpp** | Mainstream local text serving | GGUF and quantized local models |
+| **llama.cpp (OpenVINO build)** | Opt-in CPU lane for OpenVINO hosts (per the [NPU decision](https://github.com/santanu20/blazar/blob/main/docs/research/2026-11-25-npu-decision.md): `engine_asset` override + `GGML_OPENVINO_DEVICE` env; never `--device`) | CPU-device receipted 2026-12-03 on b12950: gateway ≈ free (TTFT 36 ms vs 35 ms direct, decode 32.2 t/s), greedy parity 20/20; Intel-GPU/NPU devices need Intel hardware — the GPU plugin is Intel-only; quantized KV unsupported upstream (guarded with a loud drop-to-f16 warning) |
 | **mistral.rs** | Alternative text runtime | Supported GGUF and safetensors models |
 | **SGLang** | Safetensors-oriented serving | AWQ, GPTQ and FP8 safetensors models |
 | **vLLM** | Throughput-first OpenAI-native serving | Hugging Face safetensors directories |

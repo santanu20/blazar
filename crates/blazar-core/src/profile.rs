@@ -1040,6 +1040,37 @@ pub fn compile(input: &ProfileInput<'_>, tuning: &TuningOverrides) -> Result<Pro
             (drop_unsupported(kv_k, 'k'), drop_unsupported(kv_v, 'v'))
         }
     };
+    // Quantized KV on the OpenVINO build class: upstream ACCEPTS the
+    // --cache-type flags syntactically but aborts at generation time
+    // (PERMUTE on its buffer class; live receipt: bench-artifacts/
+    // 2026-12-03-w3-openvino-cpu-receipt, rc=-6 on cache_k_l0 in an
+    // OPENVINO buffer). No help-probe vocabulary distinguishes the
+    // build, but the engine census does: every device row OPENVINO* =
+    // the OpenVINO build class (same discriminator family the
+    // supervisor's auto-GPU-pick skip uses). Drop both quantized sides
+    // to f16 with a loud warning instead of spawning a child that dies
+    // mid-request as an honest 502 - f16 KV serves fine there.
+    let openvino_class = !input.engine_census.is_empty()
+        && input
+            .engine_census
+            .iter()
+            .all(|g| g.name.starts_with("OPENVINO"));
+    let (kv_k, kv_v) = if openvino_class
+        && (kv_k.as_deref().is_some_and(|k| k != "f16")
+            || kv_v.as_deref().is_some_and(|v| v != "f16"))
+    {
+        warnings.push(format!(
+            "cache_type_k {} / cache_type_v {} dropped: quantized KV aborts inside the \
+             OpenVINO backend at generation time (upstream PERMUTE limit on OPENVINO \
+             buffers); serving with f16 KV - switch engines (blazar engine use <tag>) \
+             for quantized KV",
+            kv_k.as_deref().unwrap_or("f16"),
+            kv_v.as_deref().unwrap_or("f16")
+        ));
+        (None, None)
+    } else {
+        (kv_k, kv_v)
+    };
     if let Some(k) = kv_k.clone() {
         argv.push("--cache-type-k".into());
         argv.push(k);
@@ -13443,6 +13474,45 @@ mod tests {
         assert_eq!(total, 21_760);
         let (per_slot, slots) = p.ctx_autofit.expect("autofit marker set");
         assert_eq!(u64::from(per_slot) * u64::from(slots), total);
+    }
+
+    #[test]
+    fn unit__kv_quant__openvino_build_class_drops_quantized_kv_with_warning() {
+        // Pin: upstream's OpenVINO backend ACCEPTS --cache-type-k/v
+        // syntactically but aborts at generation time (PERMUTE on its
+        // buffer class; live receipt: bench-artifacts/2026-12-03-w3-
+        // openvino-cpu-receipt, rc=-6 "pre-allocated tensor (cache_k_l0
+        // ...) in a buffer (OPENVINO0) that cannot run the operation").
+        // No help-probe vocabulary distinguishes the build, but the
+        // ENGINE CENSUS does (every device row OPENVINO* = the OpenVINO
+        // build class). Quantized KV grades must drop to f16 with a
+        // loud warning instead of spawning a child that dies
+        // mid-request.
+        let cfg = Config {
+            cache_type_k: "q8_0".into(),
+            ..Config::default()
+        };
+        // Global hardware stays a normal CUDA-style census (capacity
+        // math must not see a 1 MiB card); the ENGINE census is what
+        // marks the routed build class - the production shape when a
+        // CUDA census box routes to an OpenVINO engine row.
+        let hw = gpu_hw(6_000, 13_674, 8);
+        let g = meta();
+        let flags = full_flags();
+        let mut inp = input(&g, &hw, &cfg, &flags);
+        inp.engine_census = vec![GpuInfo {
+            name: "OPENVINO0".into(),
+            description: "GGML_OPENVINO_DEVICE=CPU".into(),
+            total_mib: 1,
+            free_mib: 1,
+        }];
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        assert!(
+            !p.argv.windows(2).any(|w| w == ["--cache-type-k", "q8_0"]),
+            "quantized K must not reach the OpenVINO child argv: {:?}",
+            p.argv
+        );
+        assert!(p.warnings.iter().any(|w| w.contains("OpenVINO")));
     }
 
     #[test]
