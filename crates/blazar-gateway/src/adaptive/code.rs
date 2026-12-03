@@ -292,10 +292,17 @@ mod tests {
     /// Whether the host can start the configured interpreter at all:
     /// assertions on executed verdicts hold where a Python exists, and
     /// the abstain path is what a Python-less host must produce.
+    /// A budget-timeout on the probe still proves the interpreter
+    /// STARTED - a cold spawn can out-run the whole budget on a loaded
+    /// runner, and `check` returns a definitive verdict on such a host -
+    /// so only an `Unavailable` probe (the interpreter did not start)
+    /// may route the assertions into the abstain branch. Matching on
+    /// `Passed` alone misread that slow start as "no Python" and then
+    /// disagreed with the verdict `check` produced for the same runner.
     async fn interpreter_answers(runner: &CodeRunner) -> bool {
-        matches!(
+        !matches!(
             runner.run_block("print('ok', end='')").await,
-            BlockOutcome::Passed
+            BlockOutcome::Unavailable(_)
         )
     }
 

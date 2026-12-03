@@ -225,6 +225,67 @@ fn pid_marks_owner(pid: u32, data_dir: &std::path::Path) -> bool {
         .is_ok_and(|env| environ_marks_owner(&env, data_dir))
 }
 
+/// Scan-level marker read. Unlike the single fresh read the identity
+/// checks beside the signal calls demand (there a conservative miss is
+/// the safety property - never signal a pid we cannot verify), the
+/// scan must not read a transient `/proc` shape as "unmarked": a boot
+/// sweep that silently skips a live orphan is the miss this closes.
+///
+/// Two transient shapes, two treatments:
+/// - an EMPTY environ read is a candidate between execs (the old
+///   environment is already gone, the new one not yet readable).
+///   `posix_spawn` returns when the FIRST exec lands and a shell decoy
+///   immediately re-execs, so the sweep can meet the second exec's
+///   window microseconds later. It clears in microseconds: one
+///   immediate re-read. A permanently empty environ (a kernel thread)
+///   stays empty and reads as unmarked.
+/// - a read error other than permission-denied or not-found is the
+///   same transient read-failure class the listing retry above covers
+///   (memory pressure, EINTR): bounded backoff, loud give-up.
+///
+/// Permission-denied (another user's process) and not-found (already
+/// gone) are permanent: retrying cannot make either ours.
+#[cfg(target_os = "linux")]
+fn scan_marks_owner(pid: u32, data_dir: &std::path::Path) -> bool {
+    let environ = format!("/proc/{pid}/environ");
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..3u64 {
+        match std::fs::read(&environ) {
+            Ok(env) if !env.is_empty() => return environ_marks_owner(&env, data_dir),
+            // The execve window: re-read immediately, no backoff - a
+            // kernel thread reads empty on every attempt and decides
+            // on the second read.
+            Ok(_) => {
+                return match std::fs::read(&environ) {
+                    Ok(env) if !env.is_empty() => environ_marks_owner(&env, data_dir),
+                    _ => false,
+                };
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                ) =>
+            {
+                return false;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "orphan scan could not read /proc/{pid}/environ (attempt {} of 3): {err}",
+                    attempt + 1
+                );
+                last_err = Some(err);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25 * attempt + 25));
+    }
+    tracing::warn!(
+        "orphan scan gave up reading /proc/{pid}/environ after 3 attempts ({last_err:?}) - \
+         pid {pid} is skipped this sweep"
+    );
+    false
+}
+
 /// Every live process whose exec-time env carries OUR data-dir marker.
 /// The sweep runs while this daemon holds [`DaemonLock`], so a match can
 /// only be a stray from a dead predecessor - never a sibling's child
@@ -233,8 +294,9 @@ fn pid_marks_owner(pid: u32, data_dir: &std::path::Path) -> bool {
 ///
 /// A `/proc` read that fails (open or mid-listing) is transient under
 /// memory pressure or EINTR and must not read as "no orphans" - the
-/// boot sweep would silently skip reclamation. The scan retries a
-/// bounded number of times and gives up loudly.
+/// boot sweep would silently skip reclamation. The listing and the
+/// per-candidate environ reads (see [`scan_marks_owner`]) each retry a
+/// bounded number of times and give up loudly.
 #[cfg(target_os = "linux")]
 fn marker_orphan_pids(data_dir: &std::path::Path) -> Vec<u32> {
     let own_pid = std::process::id();
@@ -267,7 +329,7 @@ fn marker_orphan_pids(data_dir: &std::path::Path) -> Vec<u32> {
                 }
                 return candidates
                     .into_iter()
-                    .filter(|pid| pid_marks_owner(*pid, data_dir))
+                    .filter(|pid| scan_marks_owner(*pid, data_dir))
                     .collect();
             }
             Err(err) => {
