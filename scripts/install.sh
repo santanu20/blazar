@@ -891,7 +891,25 @@ EOF
         $SUDO chmod 0644 "$STAGED" || { rm -f "$UNIT_TMP"; $SUDO rm -f "$STAGED"; error "chmod on staged unit failed"; }
         $SUDO mv -f "$STAGED" "$UNIT_PATH" || { rm -f "$UNIT_TMP"; $SUDO rm -f "$STAGED"; error "installing $UNIT_PATH failed"; }
         rm -f "$UNIT_TMP"
-        $SUDO "$SYSTEMCTL" daemon-reload || error "systemctl daemon-reload failed"
+        # daemon-reload talks to the system-wide manager, which can stall
+        # transiently (live-observed: a dbus method timeout on a busy
+        # box aborts a 90%-complete install - binary verified, unit
+        # written). Retry bounded - 3 attempts, 2s/4s backoff - then
+        # fail LOUD with the manual remedy. Never a silent skip: an
+        # unloaded unit must never read as "installed and running".
+        reload_tries=0
+        reload_ok=0
+        while [ "$reload_tries" -lt 3 ]; do
+            reload_tries=$((reload_tries + 1))
+            if $SUDO "$SYSTEMCTL" daemon-reload; then
+                reload_ok=1
+                break
+            fi
+            [ "$reload_tries" -lt 3 ] && sleep $((reload_tries * 2))
+        done
+        if [ "$reload_ok" -ne 1 ]; then
+            error "systemctl daemon-reload failed after 3 attempts - the binary is installed at ${BIN_DIR}/blazar and the unit is written at ${UNIT_PATH}; finish manually: systemctl daemon-reload && systemctl enable blazar (restart blazar if it was previously active)"
+        fi
         # Upgrade-in-place: restart an already-active unit (like ollama).
         # Fresh install: enable WITHOUT --now - starting the unit before
         # the engine bootstrap below crash-loops serve() ("no engine

@@ -2,6 +2,7 @@
 
 | Campaign | Date | Lanes | Cells | blazar |
 |---|---|---|---:|---|
+| 2026-12-03-w1-release-artifact | 2026 | release-channel,install,e2e,shutdown,loopback | 0 | tree (0.35.0) |
 | 2026-10-07-overhead | 2026 | blazar,cold,conc,direct,greedy,greedy_gw,greedy_ollama,ollama | 34 | mixed |
 | 2026-11-20-effective-verify | 2026 | effective-verify,kv-unified,live-spawn,runtime-truth | 0 | tree (0.34.x) |
 | 2026-11-20-kokoro-vllm-cert | 2026 | kokoro,vllm,live-spawn,capability-cert | 0 | tree (0.34.x) |

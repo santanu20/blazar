@@ -2,12 +2,15 @@
 # the doc layout links them with .html URLs.
 - section: Product
   items:
+    - title: Why Blazar
+      path: /why-blazar.html
+      note: The receipt-backed case for switching - ollama pain ledger, honest losses
     - title: Benchmarks
       path: /benchmarks.html
       note: Measured gateway overhead, concurrency scaling, charts
     - title: Engines & Routing
       path: /engines.html
-      note: The ten serving lanes and how models map to them
+      note: The eleven serving lanes and how models map to them
     - title: Integrations
       path: /integrations.html
       note: Client dialects, blazar connect, the Ollama drop-in path

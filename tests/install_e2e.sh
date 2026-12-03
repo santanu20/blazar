@@ -657,6 +657,89 @@ else
 fi
 [ -f "$TMP/home/.config/blazar/config.toml" ] && ok "install.sh --uninstall keeps config" || bad "install.sh --uninstall keeps config"
 
+# --- 9i. daemon-reload transient stall: bounded retry must recover ----------
+# Live-observed (bench-artifacts/2026-12-03-w1-release-artifact): a busy
+# system manager can time out the daemon-reload dbus call. The install is
+# 90% complete at that point - binary verified + unit written - so a
+# first-failure abort strands a healthy install. Retry policy must be
+# explicit and bounded: 3 attempts, then a loud fatal with the manual
+# remedy (9j). Flaky stand-in: daemon-reload fails twice, then succeeds.
+rm -rf "$SYSTEM_BIN" "$UNIT_OUT" "${TMP:?}/home"
+mkdir -p "$TMP/home"
+printf '{"tag_name":"%s","assets":[{"name":"%s","digest":"sha256:%s","browser_download_url":"%s/download/%s"}]}' \
+    "$TAG" "$ASSET" "$SHA" "$BASE" "$ASSET" > "$SRV/release.json"
+cat > "$TMP/fakesystemctl-flaky" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$TMP/systemctl.log"
+case "\$*" in
+    *daemon-reload*)
+        n=\$(cat "$TMP/flaky.count" 2>/dev/null || echo 0)
+        n=\$((n + 1)); echo "\$n" > "$TMP/flaky.count"
+        [ "\$n" -le 2 ] && exit 1
+        exit 0
+        ;;
+    *)
+        case "\$1" in
+            is-active) exit 3 ;;
+            *) exit 0 ;;
+        esac
+        ;;
+esac
+EOF
+chmod +x "$TMP/fakesystemctl-flaky"
+: > "$TMP/systemctl.log"; rm -f "$TMP/flaky.count"
+OUT=$(env $INSTALL_ENV BLAZAR_SYSTEMCTL="$TMP/fakesystemctl-flaky" sh "$INSTALL_SH" 2>&1) && RC=0 || RC=$?
+if [ "$RC" = 0 ] && [ -x "$SYSTEM_BIN/blazar" ] && [ -f "$UNIT_OUT" ]; then
+    ok "transient daemon-reload stall retried to a successful install"
+else
+    bad "transient daemon-reload stall aborted install (rc=$RC)"; echo "$OUT" | sed 's/^/    /'
+fi
+FLAKY_TRIES=$(grep -c 'daemon-reload' "$TMP/systemctl.log" 2>/dev/null) || FLAKY_TRIES=0
+[ "$FLAKY_TRIES" = 3 ] &&
+    ok "retry made exactly 3 daemon-reload attempts (2 failed + 1 ok)" ||
+    bad "daemon-reload attempts: $FLAKY_TRIES (want 3)"
+
+# --- 9j. daemon-reload persistently down: loud fatal + manual remedy --------
+# The failure must stay fatal (the unit is not loaded - claiming
+# "installed and running" would be a lie), say WHAT failed, acknowledge
+# the binary IS in place, and name the manual completion commands.
+rm -rf "$SYSTEM_BIN" "$UNIT_OUT" "${TMP:?}/home"
+mkdir -p "$TMP/home"
+cat > "$TMP/fakesystemctl-dead" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$TMP/systemctl.log"
+case "\$*" in
+    *daemon-reload*) exit 1 ;;
+    *)  case "\$1" in
+            is-active) exit 3 ;;
+            *) exit 0 ;;
+        esac
+        ;;
+esac
+EOF
+chmod +x "$TMP/fakesystemctl-dead"
+: > "$TMP/systemctl.log"
+OUT=$(env $INSTALL_ENV BLAZAR_SYSTEMCTL="$TMP/fakesystemctl-dead" sh "$INSTALL_SH" 2>&1) && RC=0 || RC=$?
+[ "$RC" != 0 ] &&
+    ok "persistent daemon-reload failure stays fatal" ||
+    bad "install claimed success while systemd was unreachable"
+[ -x "$SYSTEM_BIN/blazar" ] &&
+    ok "binary remains installed (partial state acknowledged)" ||
+    bad "binary missing after daemon-reload failure"
+echo "$OUT" | grep -q "daemon-reload failed" &&
+    ok "failure names the failed operation" ||
+    bad "no failed-operation text in error"
+echo "$OUT" | grep -q "finish manually" &&
+    ok "failure names the manual remedy" ||
+    bad "no manual remedy in error"
+grep -q 'enable' "$TMP/systemctl.log" &&
+    bad "enable ran after a fatal daemon-reload" ||
+    ok "no enable/restart attempted after fatal daemon-reload"
+DEAD_TRIES=$(grep -c 'daemon-reload' "$TMP/systemctl.log" 2>/dev/null) || DEAD_TRIES=0
+[ "$DEAD_TRIES" = 3 ] &&
+    ok "persistent failure exhausted exactly 3 attempts" ||
+    bad "persistent-failure attempts: $DEAD_TRIES (want 3)"
+
 # --- 10. data-dir ownership: the unit runs unprivileged ---------------------
 # The service-user data dir is created through sudo, so without an
 # explicit ownership hand-off it lands root-owned and the daemon dies
