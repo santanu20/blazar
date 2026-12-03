@@ -17265,7 +17265,19 @@ def phase_knobs_argv() -> None:
 
 def phase_knobs_behavior() -> None:
     print("\n== phase knobs_behavior: tls/cors/otlp/auth/remotes probes ==")
+    import socketserver
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _CollectorServer(ThreadingHTTPServer):
+        # HTTPServer.server_bind resolves the bind host by reverse DNS
+        # before listening; where that lookup stalls (slow resolvers, VPN
+        # DNS, some macOS hosts) the port sits bound-but-not-listening and
+        # the daemon's OTLP exports silently never land. Bind without the
+        # lookup.
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            self.server_name = "127.0.0.1"
+            self.server_port = self.server_address[1]
 
     d = DAEMON
 
@@ -17370,7 +17382,7 @@ def phase_knobs_behavior() -> None:
         def log_message(self, *a):
             pass
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    srv = _CollectorServer(("127.0.0.1", 0), _H)
     col_port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     d.start(
