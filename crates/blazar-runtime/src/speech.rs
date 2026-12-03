@@ -42,10 +42,20 @@ pub const SPEECH_INSTALL_COMMAND: &str = "blazar speech --install";
 /// The command that pulls the default (smallest) model.
 pub const SPEECH_PULL_COMMAND: &str = "blazar speech --pull parakeet-tdt-0.6b-v3-q4_k";
 
-/// The speech.cpp catalog's Parakeet-TDT-v3 repository (real GGUF
-/// containers, unlike the legacy-ggml `.bin` files of
-/// ggml-org/parakeet-GGUF).
+/// The speech.cpp catalog repositories the lane pulls from (one per
+/// recognition family; real GGUF containers, unlike the legacy-ggml
+/// `.bin` files of ggml-org/parakeet-GGUF).
 const PARAKEET_REPO: &str = "sakasegawa/parakeet-tdt-0.6b-v3-GGUF";
+const QWEN3_ASR_06B_REPO: &str = "sakasegawa/Qwen3-ASR-0.6B-GGUF";
+const QWEN3_ASR_17B_REPO: &str = "sakasegawa/Qwen3-ASR-1.7B-GGUF";
+const REAZONSPEECH_V2_REPO: &str = "sakasegawa/reazonspeech-nemo-v2-GGUF";
+const PARAKEET_JA_REPO: &str = "sakasegawa/parakeet-tdt_ctc-0.6b-ja-GGUF";
+const PARAKEET_JA_DIALOGUE_REPO: &str = "sakasegawa/parakeet-tdt_ctc-0.6b-ja-dialogue-GGUF";
+const HAAS_JA_REPO: &str = "sakasegawa/Haas-ja-v1.0-GGUF";
+const HAAS_JA_DIALOGUE_REPO: &str = "sakasegawa/Haas-ja-v1.0-dialogue-GGUF";
+const NEMOTRON_ASR_REPO: &str = "sakasegawa/nemotron-3.5-asr-streaming-0.6b-GGUF";
+const NEMOTRON_ASR_JA_DIALOGUE_REPO: &str =
+    "sakasegawa/nemotron-3.5-asr-streaming-0.6b-ja-dialogue-GGUF";
 
 /// One pinned catalog entry: what `blazar speech --pull NAME` fetches.
 pub struct SpeechModel {
@@ -55,13 +65,18 @@ pub struct SpeechModel {
     pub file: &'static str,
     /// Exact size in bytes (catalog value - the download verifies).
     pub bytes: u64,
-    /// sha256 pinned from speech.cpp's own catalog (v0.11.3).
+    /// sha256 pinned from speech.cpp's own catalog (v0.11.4).
     pub sha256: &'static str,
+    /// The Hugging Face repository the file downloads from.
+    pub repo: &'static str,
 }
 
-/// The Parakeet-TDT-v3 quant ladder the lane pins. Sizes and digests
-/// are the catalog's own values; `q4_k` is the default pull (smallest).
+/// The recognition-model catalog the lane pins, one quant ladder per
+/// family (parakeet first: it is the default pull). Sizes and digests
+/// are speech.cpp's own catalog values; each family's `q4_k` is its
+/// smallest quant and the natural pull target.
 #[must_use]
+#[allow(clippy::too_many_lines)] // the catalog is a pinned data table, not logic
 pub const fn speech_models() -> &'static [SpeechModel] {
     &[
         SpeechModel {
@@ -69,30 +84,345 @@ pub const fn speech_models() -> &'static [SpeechModel] {
             file: "parakeet-tdt-0.6B-v3-Q4_K.gguf",
             bytes: 363_627_424,
             sha256: "b70220bc8d8762d75e46461149c0f8a1267db6e53ffae0a393d05f52cf85b3e7",
+            repo: PARAKEET_REPO,
         },
         SpeechModel {
             name: "parakeet-tdt-0.6b-v3-q5_k",
             file: "parakeet-tdt-0.6B-v3-Q5_K.gguf",
             bytes: 439_747_488,
             sha256: "607e89af2cf06099df5aac9ae4f6a1abe09a29656e75710079bbe84156568a4b",
+            repo: PARAKEET_REPO,
         },
         SpeechModel {
             name: "parakeet-tdt-0.6b-v3-q6_k",
             file: "parakeet-tdt-0.6B-v3-Q6_K.gguf",
             bytes: 520_625_056,
             sha256: "e67bf221e89d042daa7da39457c97895fae9296e8bb441b83d50e800900267bb",
+            repo: PARAKEET_REPO,
         },
         SpeechModel {
             name: "parakeet-tdt-0.6b-v3-q8_0",
             file: "parakeet-tdt-0.6B-v3-Q8_0.gguf",
             bytes: 668_107_680,
             sha256: "7e61f3f5bb8db536ae649a541eb23349833d3d62565aff1da5bcd7c4f163639a",
+            repo: PARAKEET_REPO,
         },
         SpeechModel {
             name: "parakeet-tdt-0.6b-v3-f16",
             file: "parakeet-tdt-0.6B-v3-F16.gguf",
             bytes: 1_255_370_688,
             sha256: "7b74de31ac48427934104f0d074613f8d759d7d108777c114476346789d94426",
+            repo: PARAKEET_REPO,
+        },
+        // qwen3-asr-0.6b: multilingual (30 langs incl. en) - the
+        // smallest multilingual alternative to parakeet.
+        SpeechModel {
+            name: "qwen3-asr-0.6b-q4_k",
+            file: "Qwen3-ASR-0.6B-Q4_K.gguf",
+            bytes: 511_168_128,
+            sha256: "981c7842de271f53684ff83362c4c9a2d84394d4d7acadabddaa1d3a7b51c0fa",
+            repo: QWEN3_ASR_06B_REPO,
+        },
+        SpeechModel {
+            name: "qwen3-asr-0.6b-q5_k",
+            file: "Qwen3-ASR-0.6B-Q5_K.gguf",
+            bytes: 593_751_680,
+            sha256: "bb75c2612468e1940753a605ab81655d2a139e1a926a9ca721e7f3079787ca90",
+            repo: QWEN3_ASR_06B_REPO,
+        },
+        SpeechModel {
+            name: "qwen3-asr-0.6b-q6_k",
+            file: "Qwen3-ASR-0.6B-Q6_K.gguf",
+            bytes: 681_496_704,
+            sha256: "8bd6c92f19ef50e65b1f489d2427bc611d122eaf967ccc7f1b7e8f8996112a79",
+            repo: QWEN3_ASR_06B_REPO,
+        },
+        SpeechModel {
+            name: "qwen3-asr-0.6b-q8_0",
+            file: "Qwen3-ASR-0.6B-Q8_0.gguf",
+            bytes: 841_502_336,
+            sha256: "416e10c15b4a3d9002bd337d18fc450233fdf68502b6e10d1379d2789838afd0",
+            repo: QWEN3_ASR_06B_REPO,
+        },
+        // qwen3-asr-1.7b: the larger multilingual sibling.
+        SpeechModel {
+            name: "qwen3-asr-1.7b-q4_k",
+            file: "Qwen3-ASR-1.7B-Q4_K.gguf",
+            bytes: 1_159_383_712,
+            sha256: "38f6f0ca89e51c4adee8313016a580b297f42753829b93fce7e820668bf4c8b7",
+            repo: QWEN3_ASR_17B_REPO,
+        },
+        SpeechModel {
+            name: "qwen3-asr-1.7b-q5_k",
+            file: "Qwen3-ASR-1.7B-Q5_K.gguf",
+            bytes: 1_413_565_088,
+            sha256: "985f7cdf65cbbb578a4b5eeef52e4c08725bb212dbaba26dc759e50c61e70e40",
+            repo: QWEN3_ASR_17B_REPO,
+        },
+        SpeechModel {
+            name: "qwen3-asr-1.7b-q6_k",
+            file: "Qwen3-ASR-1.7B-Q6_K.gguf",
+            bytes: 1_683_632_800,
+            sha256: "2a05df6866d3e033ca3ca2bc8f9573abf57b431328e85ccc40eb367e93bdc987",
+            repo: QWEN3_ASR_17B_REPO,
+        },
+        SpeechModel {
+            name: "qwen3-asr-1.7b-q8_0",
+            file: "Qwen3-ASR-1.7B-Q8_0.gguf",
+            bytes: 2_176_109_216,
+            sha256: "5f219b78a1d9c3b9e97da27708b36f8a0bc1bfc1650b541c0a6dbaf87c9a62d0",
+            repo: QWEN3_ASR_17B_REPO,
+        },
+        // reazonspeech-v2: Japanese conversational.
+        SpeechModel {
+            name: "reazonspeech-v2-q4_k",
+            file: "reazonspeech-nemo-619M-v2-Q4_K.gguf",
+            bytes: 357_216_832,
+            sha256: "d761f6b65572a0ec46db04f3f9cc829d25084608bcdcb86bc2aae4b95e4bb4c9",
+            repo: REAZONSPEECH_V2_REPO,
+        },
+        SpeechModel {
+            name: "reazonspeech-v2-q5_k",
+            file: "reazonspeech-nemo-619M-v2-Q5_K.gguf",
+            bytes: 433_140_288,
+            sha256: "a5d2518d263c36802f2aa8caf87952fdcc22e7c557e1891bacf15ceb8d72fece",
+            repo: REAZONSPEECH_V2_REPO,
+        },
+        SpeechModel {
+            name: "reazonspeech-v2-q6_k",
+            file: "reazonspeech-nemo-619M-v2-Q6_K.gguf",
+            bytes: 513_808_960,
+            sha256: "05e02062233afc6aeb8228624050d93e124b0f8b02185ee6c8923d28c8dac13c",
+            repo: REAZONSPEECH_V2_REPO,
+        },
+        SpeechModel {
+            name: "reazonspeech-v2-q8_0",
+            file: "reazonspeech-nemo-619M-v2-Q8_0.gguf",
+            bytes: 660_910_656,
+            sha256: "944411cb740938f858c939aa1d42f7eb4bb884fc350d9daae8b7e724853e54a3",
+            repo: REAZONSPEECH_V2_REPO,
+        },
+        SpeechModel {
+            name: "reazonspeech-v2-f16",
+            file: "reazonspeech-nemo-619M-v2-F16.gguf",
+            bytes: 1_240_465_696,
+            sha256: "1492147d7d18fbb0503db2cbbb05df4932cb3451e391524c6a2411632e4823bf",
+            repo: REAZONSPEECH_V2_REPO,
+        },
+        // parakeet-tdt_ctc-0.6b-ja: Japanese (the -dialogue variants
+        // are DeNA's dialogue fine-tunes of the same classes).
+        SpeechModel {
+            name: "parakeet-tdt_ctc-0.6b-ja-q4_k",
+            file: "parakeet-tdt_ctc-0.6B-ja-Q4_K.gguf",
+            bytes: 357_318_592,
+            sha256: "3eb2e75ccef3169d54f8a256ff593c73b3302b33ae4a3accbae10fee0dc8c800",
+            repo: PARAKEET_JA_REPO,
+        },
+        SpeechModel {
+            name: "parakeet-tdt_ctc-0.6b-ja-q5_k",
+            file: "parakeet-tdt_ctc-0.6B-ja-Q5_K.gguf",
+            bytes: 433_242_048,
+            sha256: "3c2d57243a4ccd0013596edf8d3201aeff6446d22229330adca70f6ba2c6071a",
+            repo: PARAKEET_JA_REPO,
+        },
+        SpeechModel {
+            name: "parakeet-tdt_ctc-0.6b-ja-q6_k",
+            file: "parakeet-tdt_ctc-0.6B-ja-Q6_K.gguf",
+            bytes: 513_910_720,
+            sha256: "98cf616f93bc46076174b02050d108a2774e45497aa79cdf2d57b0706af8edbf",
+            repo: PARAKEET_JA_REPO,
+        },
+        SpeechModel {
+            name: "parakeet-tdt_ctc-0.6b-ja-q8_0",
+            file: "parakeet-tdt_ctc-0.6B-ja-Q8_0.gguf",
+            bytes: 661_012_416,
+            sha256: "6ff90c5240f0778dfb44816916eb3c8e634645e120170d6ae43c0f50a11d79d0",
+            repo: PARAKEET_JA_REPO,
+        },
+        SpeechModel {
+            name: "parakeet-tdt_ctc-0.6b-ja-f16",
+            file: "parakeet-tdt_ctc-0.6B-ja-F16.gguf",
+            bytes: 1_240_656_832,
+            sha256: "71ddc10381a9d3b59e18fbc51422059293f1268676b1ca62adb45b791df05497",
+            repo: PARAKEET_JA_REPO,
+        },
+        SpeechModel {
+            name: "parakeet-tdt_ctc-0.6b-ja-dialogue-q4_k",
+            file: "parakeet-tdt_ctc-0.6B-ja-dialogue-Q4_K.gguf",
+            bytes: 357_318_784,
+            sha256: "e198ab988cecbfaabba1cde1ae4b0dec0e8adc4ab729c4e54fcad2c1937775a7",
+            repo: PARAKEET_JA_DIALOGUE_REPO,
+        },
+        SpeechModel {
+            name: "parakeet-tdt_ctc-0.6b-ja-dialogue-q5_k",
+            file: "parakeet-tdt_ctc-0.6B-ja-dialogue-Q5_K.gguf",
+            bytes: 433_242_240,
+            sha256: "1a0f49d2748e4856f49f16964a2789cc70843d3155d45f2cabc495103fb1aeda",
+            repo: PARAKEET_JA_DIALOGUE_REPO,
+        },
+        SpeechModel {
+            name: "parakeet-tdt_ctc-0.6b-ja-dialogue-q6_k",
+            file: "parakeet-tdt_ctc-0.6B-ja-dialogue-Q6_K.gguf",
+            bytes: 513_910_912,
+            sha256: "7f3dfad8160b948c05c85bb30cb0932851a15f96d90824f4b59ed8e3b7224d99",
+            repo: PARAKEET_JA_DIALOGUE_REPO,
+        },
+        SpeechModel {
+            name: "parakeet-tdt_ctc-0.6b-ja-dialogue-q8_0",
+            file: "parakeet-tdt_ctc-0.6B-ja-dialogue-Q8_0.gguf",
+            bytes: 661_012_608,
+            sha256: "d0239343a9148010e54e55e24b703395a356a06d50980494b3f2d15ac26d3ab3",
+            repo: PARAKEET_JA_DIALOGUE_REPO,
+        },
+        SpeechModel {
+            name: "parakeet-tdt_ctc-0.6b-ja-dialogue-f16",
+            file: "parakeet-tdt_ctc-0.6B-ja-dialogue-F16.gguf",
+            bytes: 1_240_657_056,
+            sha256: "ae22c518bba62ed6ad6e87df2f28c12cb85a8d1022d891c10700c46706841d9a",
+            repo: PARAKEET_JA_DIALOGUE_REPO,
+        },
+        // haas-ja-v1.0: Japanese.
+        SpeechModel {
+            name: "haas-ja-v1.0-q4_k",
+            file: "Haas-616M-ja-v1.0-Q4_K.gguf",
+            bytes: 351_901_216,
+            sha256: "d24d53f29b75214a933ff482b0de1217e0a800f4118cca39ad6cf03609a89d6f",
+            repo: HAAS_JA_REPO,
+        },
+        SpeechModel {
+            name: "haas-ja-v1.0-q5_k",
+            file: "Haas-616M-ja-v1.0-Q5_K.gguf",
+            bytes: 428_021_280,
+            sha256: "880ee2d3068b98834d88cff5794442a7f36f1808a6b365a5f6188a060b689658",
+            repo: HAAS_JA_REPO,
+        },
+        SpeechModel {
+            name: "haas-ja-v1.0-q6_k",
+            file: "Haas-616M-ja-v1.0-Q6_K.gguf",
+            bytes: 508_898_848,
+            sha256: "19b33195b691abda293648a02702086754e1392728871d0dafcd3d50682f5dc3",
+            repo: HAAS_JA_REPO,
+        },
+        SpeechModel {
+            name: "haas-ja-v1.0-q8_0",
+            file: "Haas-616M-ja-v1.0-Q8_0.gguf",
+            bytes: 656_381_472,
+            sha256: "cd5f60b2f1c411404b83fca4a65e3ce30a26d9e951b6a346529e65f22758afeb",
+            repo: HAAS_JA_REPO,
+        },
+        SpeechModel {
+            name: "haas-ja-v1.0-f16",
+            file: "Haas-616M-ja-v1.0-F16.gguf",
+            bytes: 1_233_128_832,
+            sha256: "f752e02f68c1dfff795900e40aa82e5302976fb5360080fcbd330d8b3c992cd8",
+            repo: HAAS_JA_REPO,
+        },
+        SpeechModel {
+            name: "haas-ja-v1.0-dialogue-q4_k",
+            file: "Haas-616M-ja-dialogue-v1.0-Q4_K.gguf",
+            bytes: 351_901_216,
+            sha256: "7a167e2679749eec360a2c7f7884b233ce7e12f71479df502c4bdfbe200acc3a",
+            repo: HAAS_JA_DIALOGUE_REPO,
+        },
+        SpeechModel {
+            name: "haas-ja-v1.0-dialogue-q5_k",
+            file: "Haas-616M-ja-dialogue-v1.0-Q5_K.gguf",
+            bytes: 428_021_280,
+            sha256: "1a7a8daf054d3a67abc9b1e7574ff557efeab9d90f5d72f78715670c0f7f5223",
+            repo: HAAS_JA_DIALOGUE_REPO,
+        },
+        SpeechModel {
+            name: "haas-ja-v1.0-dialogue-q6_k",
+            file: "Haas-616M-ja-dialogue-v1.0-Q6_K.gguf",
+            bytes: 508_898_848,
+            sha256: "5aba7cdba59ea6f739529ef4c70a476dcf45f2d148b8990a8808b73f01c34b25",
+            repo: HAAS_JA_DIALOGUE_REPO,
+        },
+        SpeechModel {
+            name: "haas-ja-v1.0-dialogue-q8_0",
+            file: "Haas-616M-ja-dialogue-v1.0-Q8_0.gguf",
+            bytes: 656_381_472,
+            sha256: "6869ab9ecabf62709041282ddf4602531e16462f5377bb9ece1f5e01de4a0cdf",
+            repo: HAAS_JA_DIALOGUE_REPO,
+        },
+        SpeechModel {
+            name: "haas-ja-v1.0-dialogue-f16",
+            file: "Haas-616M-ja-dialogue-v1.0-F16.gguf",
+            bytes: 1_233_128_832,
+            sha256: "43ce4a3e17350a86715e1a26ef8de0e206856bb0e33c9e9c91b8f3b6c687b0ea",
+            repo: HAAS_JA_DIALOGUE_REPO,
+        },
+        // nemotron-3.5-asr-streaming-0.6b: multilingual streaming
+        // ASR class (28 langs incl. en and ja).
+        SpeechModel {
+            name: "nemotron-3.5-asr-streaming-0.6b-q4_k",
+            file: "nemotron-3.5-asr-streaming-0.6B-Q4_K.gguf",
+            bytes: 374_014_432,
+            sha256: "4996dc5c74e1cadba70376a9c340452572541cb7366a4373c79c2d6d713adf89",
+            repo: NEMOTRON_ASR_REPO,
+        },
+        SpeechModel {
+            name: "nemotron-3.5-asr-streaming-0.6b-q5_k",
+            file: "nemotron-3.5-asr-streaming-0.6B-Q5_K.gguf",
+            bytes: 450_691_552,
+            sha256: "0a2b7ec388e0cfbf66122ae3dd75f7eeff7f3b1fa756f3aa6017deb217f7812d",
+            repo: NEMOTRON_ASR_REPO,
+        },
+        SpeechModel {
+            name: "nemotron-3.5-asr-streaming-0.6b-q6_k",
+            file: "nemotron-3.5-asr-streaming-0.6B-Q6_K.gguf",
+            bytes: 532_160_992,
+            sha256: "76fe6b935e3705b972c40a7d0e64f0f6755771e9e5f28ef8ab968b6949181045",
+            repo: NEMOTRON_ASR_REPO,
+        },
+        SpeechModel {
+            name: "nemotron-3.5-asr-streaming-0.6b-q8_0",
+            file: "nemotron-3.5-asr-streaming-0.6B-Q8_0.gguf",
+            bytes: 680_722_912,
+            sha256: "31e92a211b3e7a2f13f050008472e756f15985fb2285adf6515b5d8b5c72a389",
+            repo: NEMOTRON_ASR_REPO,
+        },
+        SpeechModel {
+            name: "nemotron-3.5-asr-streaming-0.6b-f16",
+            file: "nemotron-3.5-asr-streaming-0.6B-F16.gguf",
+            bytes: 1_278_034_880,
+            sha256: "f6c17df98da38cac017e5410a94ced5cfbe76536a1e28ab68e67bd80c389135a",
+            repo: NEMOTRON_ASR_REPO,
+        },
+        SpeechModel {
+            name: "nemotron-3.5-asr-streaming-0.6b-ja-dialogue-q4_k",
+            file: "nemotron-3.5-asr-streaming-0.6B-ja-dialogue-Q4_K.gguf",
+            bytes: 374_013_792,
+            sha256: "6b8eccdd67b381b3ac1c198375fe8e56f940e703bac425177511b7194908a349",
+            repo: NEMOTRON_ASR_JA_DIALOGUE_REPO,
+        },
+        SpeechModel {
+            name: "nemotron-3.5-asr-streaming-0.6b-ja-dialogue-q5_k",
+            file: "nemotron-3.5-asr-streaming-0.6B-ja-dialogue-Q5_K.gguf",
+            bytes: 450_690_912,
+            sha256: "6358ecc565f7275484c09838e98f5596f75edf244e8a4f54ab6f827648494db1",
+            repo: NEMOTRON_ASR_JA_DIALOGUE_REPO,
+        },
+        SpeechModel {
+            name: "nemotron-3.5-asr-streaming-0.6b-ja-dialogue-q6_k",
+            file: "nemotron-3.5-asr-streaming-0.6B-ja-dialogue-Q6_K.gguf",
+            bytes: 532_160_352,
+            sha256: "c4af8d39cbd8574f70edab74950016173b1c9dbf87bc19f16ea74ac056e12ad3",
+            repo: NEMOTRON_ASR_JA_DIALOGUE_REPO,
+        },
+        SpeechModel {
+            name: "nemotron-3.5-asr-streaming-0.6b-ja-dialogue-q8_0",
+            file: "nemotron-3.5-asr-streaming-0.6B-ja-dialogue-Q8_0.gguf",
+            bytes: 680_722_272,
+            sha256: "af6c77031f1ae5d8e46a931bf5b5df1c6cf933a514316d55e40e10d3ec10c587",
+            repo: NEMOTRON_ASR_JA_DIALOGUE_REPO,
+        },
+        SpeechModel {
+            name: "nemotron-3.5-asr-streaming-0.6b-ja-dialogue-f16",
+            file: "nemotron-3.5-asr-streaming-0.6B-ja-dialogue-F16.gguf",
+            bytes: 1_278_034_208,
+            sha256: "b29c31f72729404d9c557cf0658c05989092cac12b8cf17ce971b8ad686ee246",
+            repo: NEMOTRON_ASR_JA_DIALOGUE_REPO,
         },
     ]
 }
@@ -319,9 +649,9 @@ pub async fn pull(
         bytes: model.bytes,
         sha256: Some(model.sha256.to_string()),
     };
-    hf.download_file(PARAKEET_REPO, &plan, &dest, on_progress)
+    hf.download_file(model.repo, &plan, &dest, on_progress)
         .await
-        .with_context(|| format!("download {} {}", PARAKEET_REPO, model.file))?;
+        .with_context(|| format!("download {} {}", model.repo, model.file))?;
     // Metadata companion: display/license/source facts the engine
     // reads; unpinned by the catalog, so a failure is a warning, never
     // a failed pull.
@@ -332,7 +662,7 @@ pub async fn pull(
     };
     let json_dest = models_dir(dirs).join(&json_plan.filename);
     if let Err(e) = hf
-        .download_file(PARAKEET_REPO, &json_plan, &json_dest, |_, _| {})
+        .download_file(model.repo, &json_plan, &json_dest, |_, _| {})
         .await
     {
         tracing::warn!("speech model metadata companion not fetched: {e:#}");
@@ -611,7 +941,65 @@ mod tests {
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
                 && m.sha256.len() == 64
+                && m.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                && m.bytes > 0
+                && !m.repo.is_empty()
         }));
+        // Names and files are the catalog's identity: duplicates would
+        // make pull/resolve ambiguous.
+        let mut names: Vec<_> = models.iter().map(|m| m.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), models.len(), "duplicate catalog names");
+        let mut files: Vec<_> = models.iter().map(|m| m.file).collect();
+        files.sort_unstable();
+        files.dedup();
+        assert_eq!(files.len(), models.len(), "duplicate catalog files");
+        // Every entry's name is family + quant suffix and its file
+        // carries that quant, so a pull hint always round-trips back
+        // to the same entry.
+        assert!(models.iter().all(|m| {
+            let (family, quant) = m.name.rsplit_once('-').expect("family-quant name");
+            !family.is_empty() && m.file.to_lowercase().ends_with(&format!("{quant}.gguf"))
+        }));
+        // The default pull stays a catalog member (and the smallest of
+        // its family).
+        let default = models
+            .iter()
+            .find(|m| m.name == DEFAULT_SPEECH_MODEL)
+            .expect("default model in catalog");
+        assert!(
+            models
+                .iter()
+                .filter(|m| m.repo == default.repo)
+                .all(|m| m.bytes >= default.bytes)
+        );
+    }
+
+    #[test]
+    fn unit__speech_models__every_repo_is_a_pinned_family_repository() {
+        let repos: Vec<&str> = speech_models().iter().map(|m| m.repo).collect();
+        let known = [
+            PARAKEET_REPO,
+            QWEN3_ASR_06B_REPO,
+            QWEN3_ASR_17B_REPO,
+            REAZONSPEECH_V2_REPO,
+            PARAKEET_JA_REPO,
+            PARAKEET_JA_DIALOGUE_REPO,
+            HAAS_JA_REPO,
+            HAAS_JA_DIALOGUE_REPO,
+            NEMOTRON_ASR_REPO,
+            NEMOTRON_ASR_JA_DIALOGUE_REPO,
+        ];
+        assert!(repos.iter().all(|r| known.contains(r)));
+        // All ten families carry entries.
+        assert_eq!(
+            repos
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            known.len()
+        );
     }
 
     #[test]

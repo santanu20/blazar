@@ -24,7 +24,7 @@ matters.
 | **MLX** | Apple-Silicon and CUDA-backed serving | MLX quantized model directories (mlx-community) |
 | **stable-diffusion.cpp** | Media generation | Diffusion images and video |
 | **whisper.cpp** | Speech recognition | Transcription and translation |
-| **speech.cpp** | Parakeet-class fast ASR | Model classes whisper.cpp cannot load (Parakeet-TDT) |
+| **speech.cpp** | Parakeet-class fast ASR | Model classes whisper.cpp cannot load (Parakeet-TDT, Qwen3-ASR, ReazonSpeech, Haas, Nemotron ASR) |
 | **piper** | Offline speech synthesis | Local TTS voices |
 | **kokoro** | Neural speech synthesis | Kokoro ONNX voices (24 kHz, CPU) |
 | **LiteRT-LM** (`openaihost`) | Edge-optimized text serving | `.litertlm` bundles (LiteRT-LM mobile/edge/NPU builds) |
@@ -335,12 +335,16 @@ lifecycle (lazy spawn + idle reap under `whisper_idle_secs`).
 
 Parakeet-class fast ASR (nyosegawa/speech.cpp `speech serve`, prebuilt,
 CPU/GPU) for transcription model classes whisper.cpp cannot load -
-Parakeet-TDT today. An OpenAI-audio-shaped HTTP child spawned per request
+Parakeet-TDT, Qwen3-ASR, ReazonSpeech, Haas, and the Nemotron ASR
+streaming classes (multilingual and Japanese, including the dialogue
+fine-tunes). An OpenAI-audio-shaped HTTP child spawned per request
 class, lazily like the other audio lanes (never the serving-active engine;
 pin with `blazar speech --pin <tag>`). Models pull from the upstream
-catalog: `blazar speech --pull parakeet-tdt-0.6b-v3-q4_k` (bare `--pull`
-takes the smallest), `blazar speech --list` inventories them, and
-requests ride `POST /v1/audio/transcriptions` with the parakeet model
+catalog (sha256-pinned per quant): `blazar speech --pull
+parakeet-tdt-0.6b-v3-q4_k` (bare `--pull` takes the smallest), a family
+name quant-suffixed like `qwen3-asr-0.6b-q4_k` pulls that entry,
+`blazar speech --list` inventories them, and
+requests ride `POST /v1/audio/transcriptions` with the model
 name. Install with `blazar engine install --kind speechcpp` or
 `blazar speech --install`; currency shows under `doctor versions speech`.
 
