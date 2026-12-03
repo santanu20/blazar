@@ -183,7 +183,9 @@ pub fn inventory(models: &[ModelRow]) -> ModelInventory {
 pub fn disk_footprint(models: &[ModelRow]) -> DiskTruth {
     let mut truth = DiskTruth::default();
     let mut seen_paths: BTreeSet<String> = BTreeSet::new();
-    #[cfg(unix)]
+    // Unix dedups hardlinked blobs by (dev, ino); Windows has no stable
+    // pair in std, so the set stays empty there and the path-level
+    // `seen_paths` walk above carries the dedup alone.
     let mut seen_inodes: BTreeSet<(u64, u64)> = BTreeSet::new();
 
     let mut roots: Vec<String> = Vec::new();
