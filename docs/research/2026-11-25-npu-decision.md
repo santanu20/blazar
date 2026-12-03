@@ -218,8 +218,16 @@ The accepted design ran end-to-end on the CUDA dev box (receipt:
   (36 ms / 32.2 / 1286); greedy parity 20/20 exact through the gateway;
   concurrency 16 streams sys 33.3 t/s ITL p99 53.8 ms.
 - **Tuning notes**: flash-attention posture matters on this lane (fa_off
-  halves CPU speed); `--kv-unified` is a +21% decode win not currently
-  in the default posture ladder (follow-up candidate).
+  halves CPU speed). An earlier draft of this addendum reported
+  `--kv-unified` as a +21% decode win not in the default posture; a
+  re-read of the campaign's `child_argv` cells corrected that on both
+  counts: the default posture ALREADY emits `--kv-unified` (profile
+  compiler default-on; `kv_unified = false` opts out), and the +21%
+  cell (38.9 t/s vs the 31.6-32.2 band of every other unified cell,
+  including one with a byte-identical argv) was single-cell CPU
+  variance, not a posture delta. At np=1 unified vs split are near
+  equivalent on this lane; the openvino-class posture ladder needs
+  multi-slot receipts before any further tuning claims.
 - **New upstream limit, guarded**: quantized KV (`--cache-type-k q8_0`)
   aborts at generation time (`PERMUTE` on an OPENVINO buffer, rc=-6).
   The profile compiler now drops quantized K/V to f16 with a loud
@@ -228,4 +236,5 @@ The accepted design ran end-to-end on the CUDA dev box (receipt:
   `unit__kv_quant__openvino_build_class_drops_quantized_kv_with_warning`.
 
 Open follow-ups: Intel-GPU/NPU on-metal receipts (hardware-gated);
-`--kv-unified` posture-ladder decision for openvino-class builds.
+multi-slot kv-unified posture receipts on the openvino lane (np>1,
+where unified vs split can genuinely diverge).
