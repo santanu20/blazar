@@ -21,6 +21,7 @@ import io
 import json
 import math
 import os
+import socketserver
 import sys
 import threading
 import wave
@@ -188,7 +189,19 @@ def main():
     port = 8201
     if "--port" in argv:
         port = int(argv[argv.index("--port") + 1])
-    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+
+    class Server(ThreadingHTTPServer):
+        # ThreadingHTTPServer inherits HTTPServer.server_bind, which
+        # resolves the bind host by reverse DNS before listen(); where
+        # that lookup stalls (slow resolvers, VPN DNS) the port sits
+        # bound-but-not-listening and health probes hang. The lane
+        # never reads server_name, so bind without the lookup.
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            self.server_name = "127.0.0.1"
+            self.server_port = self.server_address[1]
+
+    Server(("127.0.0.1", port), Handler).serve_forever()
 
 
 if __name__ == "__main__":

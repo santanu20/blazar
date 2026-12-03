@@ -3899,6 +3899,7 @@ fn plant_http_whisper(ts: &TestServer) {
     std::fs::write(
         tag.join("whisper_stub.py"),
         r#"
+import socketserver
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -3930,7 +3931,18 @@ def main():
         def log_message(self, *_):
             pass
 
-    HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    class Server(HTTPServer):
+        # HTTPServer.server_bind resolves the bind host by reverse DNS
+        # before listen(); on hosts where that lookup stalls (the macOS
+        # CI runners) the port sits bound-but-not-listening and every
+        # health connect hangs. The stub never reads server_name, so
+        # bind without the lookup.
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            self.server_name = "127.0.0.1"
+            self.server_port = self.server_address[1]
+
+    Server(("127.0.0.1", port), Handler).serve_forever()
 
 main()
 "#,
@@ -4341,7 +4353,7 @@ fn plant_sd_stub(ts: &TestServer) {
     let dir = ts.dirs.data_dir.join("engines").join("e2e-sd");
     std::fs::create_dir_all(&dir).expect("engine dir");
     let stub = r#"
-import json, os, sys
+import json, os, socketserver, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOST, PORT = "127.0.0.1", 0
@@ -4403,7 +4415,18 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+class Server(ThreadingHTTPServer):
+    # ThreadingHTTPServer inherits HTTPServer.server_bind, which
+    # resolves the bind host by reverse DNS before listen(); on hosts
+    # where that lookup stalls (the macOS CI runners) the port sits
+    # bound-but-not-listening and every health connect hangs. The
+    # stub never reads server_name, so bind without the lookup.
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = HOST
+        self.server_port = PORT
+
+Server((HOST, PORT), Handler).serve_forever()
 "#;
     std::fs::write(dir.join("stub_sd.py"), stub).expect("write stub_sd.py");
     let bin = dir.join("sd-server");
