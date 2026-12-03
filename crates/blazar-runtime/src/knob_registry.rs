@@ -1,9 +1,10 @@
 //! Runtime half of the emission-truth knob registry: folds the
 //! spawn-time argv builders into the compile-time lane unions from
-//! [`blazar_core::knob_registry`], and adds the whisper, piper and
-//! openaihost lanes (whisper composes its argv at spawn, piper per
-//! synthesis call; openaihost's grammar lives in the engine trait,
-//! pinned to live emission by the test in this module).
+//! [`blazar_core::knob_registry`], and adds the whisper, piper, kokoro
+//! and openaihost lanes (whisper composes its argv at spawn, piper per
+//! synthesis call; kokoro's shim argv is a single transport token;
+//! openaihost's grammar lives in the engine trait, pinned to live
+//! emission by the tests in this module).
 //!
 //! llama.cpp and stable-diffusion.cpp children run `profile.argv`
 //! verbatim, so the compile-time slice is already their full spawn
@@ -22,6 +23,7 @@ use blazar_core::knob_registry::{MISTRALRS_SUPPORTED, is_flag_token};
 use blazar_core::profile::Endpoint;
 
 use crate::engine_impl::{mistralrs_argv, mlx_argv, sglang_argv, vllm_argv};
+use crate::kokoro;
 use crate::piper;
 use crate::whisper;
 
@@ -106,6 +108,13 @@ pub fn lane_flags() -> BTreeMap<&'static str, Vec<String>> {
     // Piper: one-shot synthesis spawns, argv composed per call.
     lanes.insert("piper", piper::knob_surface());
 
+    // Kokoro: the python shim's argv grammar is a single transport
+    // token (`--port <p>`, composed inline at spawn). `knob_surface`
+    // routes through the same argv fn the spawn uses, so the registry
+    // lane is pinned to live emission by construction and by the test
+    // below.
+    lanes.insert("kokoro", kokoro::knob_surface());
+
     // OpenAiHost: argv grammar is owned by the engine trait itself - the
     // child is registry-wide (no model row pins a listen pair), the
     // supervisor's synthetic row rides an empty profile, and
@@ -155,6 +164,28 @@ mod tests {
     use super::*;
     use crate::Manifest;
     use crate::engine_impl::Engine;
+
+    /// The `kokoro` lane above must stay identical to what a live shim
+    /// spawn emits: `shim_argv` is the same fn `ensure` routes through,
+    /// so the registry lane, the spawn site and the committed JSON can
+    /// never drift apart.
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__knob_registry__kokoro_lane_matches_live_shim_argv_emission() {
+        let registry_lane = lane_flags()
+            .get("kokoro")
+            .expect("kokoro lane registered")
+            .clone();
+        let expected = crate::kokoro::knob_surface();
+        assert_eq!(
+            registry_lane, expected,
+            "registry kokoro lane must mirror the live shim argv surface"
+        );
+        assert!(
+            expected.iter().all(|t| is_flag_token(t)),
+            "knob_surface must emit flag tokens only"
+        );
+    }
 
     /// The static `openaihost` lane above must stay identical to what
     /// `OpenAiHostEngine::build_argv` emits for the supervisor's real

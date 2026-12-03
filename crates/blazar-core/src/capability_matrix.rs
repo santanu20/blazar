@@ -706,7 +706,7 @@ const KOKORO: &[CapabilityDisposition] = &[
         LiveCertified,
         &[],
         Some("bench-artifacts/20261120-kokoro-vllm-cert/README.md"),
-        "zero-CLI-flag python shim: Blazar composes the whole serving path (venv + ONNX model + /tts endpoint); af_heart 24 kHz wav certified live 2026-11-20",
+        "python shim with a single transport flag (--port): Blazar composes the whole serving path (venv + ONNX model + /tts endpoint); af_heart 24 kHz wav certified live 2026-11-20",
     ),
 ];
 
@@ -917,6 +917,13 @@ const SPEECHCPP: &[CapabilityDisposition] = &[
         &[],
         None,
         "one buffered response per request; no streaming surface to cancel",
+    ),
+    row(
+        "speech_transcription",
+        LiveCertified,
+        &[],
+        Some("bench-artifacts/20261203-speechcpp-cert/README.md"),
+        "fixed-argv speech serve child (no CLI knob surface by design): parakeet q4_k transcription of piper-synthesized speech round-trips to the exact 44-char transcript, deterministic across cold and warm runs; certified live 2026-12-03",
     ),
 ];
 

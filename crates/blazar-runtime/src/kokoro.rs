@@ -197,6 +197,26 @@ fn parse_voices(list: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Full shim argv (minus the script itself) for a lane spawn: the
+/// listen port is the only token Blazar ever passes. Pure so the exact
+/// bytes are pinnable by unit test.
+#[must_use]
+fn shim_argv(port: u16) -> Vec<String> {
+    vec!["--port".to_string(), port.to_string()]
+}
+
+/// Emission truth for the kokoro lane: every flag token a lane spawn
+/// can carry. The shim takes exactly one (`--port`; transport, not a
+/// capability knob). Feeds the knob registry
+/// (`crate::knob_registry::lane_flags`).
+#[must_use]
+pub fn knob_surface() -> Vec<String> {
+    shim_argv(49_152)
+        .into_iter()
+        .filter(|t| blazar_core::knob_registry::is_flag_token(t))
+        .collect()
+}
+
 impl KokoroRuntime {
     #[must_use]
     pub fn new() -> Self {
@@ -240,9 +260,12 @@ impl KokoroRuntime {
             }
         }
         let mut std_cmd = std::process::Command::new(shim);
+        // The argv is the registry's emission truth - route it through
+        // `shim_argv` so the two can never drift apart.
+        for token in shim_argv(port) {
+            std_cmd.arg(token);
+        }
         std_cmd
-            .arg("--port")
-            .arg(port.to_string())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         #[cfg(unix)]

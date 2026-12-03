@@ -72,9 +72,9 @@ Registry lane `piper` pins 10 first-class flags (compile + spawn-time emission).
 - --quiet: long-form alias of the first-class -q the lane emits
 - --tashkeel_model: Arabic diacritization; needs a separate model asset and an Arabic voice, and the lane has no extra_args surface
 
-## b12578-cuda (llamacpp) - 340 flags probed
+## b12864-cuda (llamacpp) - 342 flags probed
 
-**certified: 2 | first-class: 89 | passthrough: 249 | intentionally-unsupported: 0 | not-applicable: 0 | unverified: 0**
+**certified: 2 | first-class: 89 | passthrough: 251 | intentionally-unsupported: 0 | not-applicable: 0 | unverified: 0**
 
 Registry lane `llamacpp` pins 94 first-class flags (compile + spawn-time emission).
 
@@ -102,9 +102,48 @@ Registry lane `llamacpp` pins 94 first-class flags (compile + spawn-time emissio
 
 - **serving detail** (68): --cache-idle-slots, --cache-list, --cache-prompt, --cache-reuse, --check-tensors, --completion-bash (+62 more)
 - **draft/speculative detail** (60): --cache-type-k-draft, --cache-type-v-draft, --cpu-mask-batch-draft, --cpu-mask-draft, --cpu-moe-draft, --cpu-range-draft (+54 more)
-- **uncategorized long-tail** (55): --adaptive-decay, --adaptive-target, --agent, --allow-unauthenticated-tools, --connect, --connect-code (+49 more)
+- **uncategorized long-tail** (56): --adaptive-decay, --adaptive-target, --agent, --allow-unauthenticated-tools, --connect, --connect-code (+50 more)
 - **per-request sampling** (21): --backend-sampling, --chat-template-file, --dry-sequence-breaker, --dynatemp-exp, --dynatemp-range, --image-min-tokens (+15 more)
-- **gateway-owned transport** (17): --api-key, --api-key-file, --api-prefix, --cors-credentials, --cors-headers, --cors-methods (+11 more)
+- **gateway-owned transport** (18): --api-key, --api-key-file, --api-prefix, --cors-credentials, --cors-headers, --cors-methods (+12 more)
+- **observability** (13): --log-colors, --log-disable, --log-file, --log-jsonl, --log-prefix, --log-prompts-dir (+7 more)
+- **multimodal** (10): --image-max-tokens, --mmproj, --mmproj-auto, --mmproj-device, --mmproj-offload, --mmproj-url (+4 more)
+- **CPU affinity** (3): --cpu-range, --threads-batch, --threads-http
+- **LoRA advanced** (1): --lora
+- **rpc/multi-node** (1): --rpc
+
+## b12950 (llamacpp) - 342 flags probed
+
+**certified: 2 | first-class: 89 | passthrough: 251 | intentionally-unsupported: 0 | not-applicable: 0 | unverified: 0**
+
+Registry lane `llamacpp` pins 94 first-class flags (compile + spawn-time emission).
+
+### Capability matrix
+
+| Family | Evidence | Flags | Notes |
+|---|---|---|---|
+| batching_scheduling | first-class | `-np`, `--batch-size`, `--ubatch-size`, `--no-cont-batching` | slots=0 capacity-aware sizing, adaptive_slots governor and the decode gate manage batching |
+| kv_cache_quantization | live-certified | `--cache-type-k`, `--cache-type-v` | q4_0 KV quality-free at 2048/32k ctx; f8_e4m3 pin-only above 16k - ladder policy is receipt-driven ([proof](https://github.com/santanu20/blazar/blob/main/bench-artifacts/20261111-fp8-kv-quality/README.md)) |
+| prefix_caching | first-class | `--no-cache-prompt` | prompt cache default-on; cache_hit_rate hint feeds the spec/cache governors |
+| speculative_decoding | first-class | `--spec-default`, `--spec-draft-n-min`, `--spec-draft-p-min` | spec=auto family selection, ngram fallback and the adaptive spec governor |
+| multi_gpu_parallelism | passthrough | - | rpc/multi-node surface is extra_args-only; single-box layer splits auto-derive |
+| memory_offload | first-class | `--no-kv-offload`, `--op-offload`, `--cache-ram` | KV/operator offload and cache-ram budget are config knobs |
+| structured_output | first-class | `--grammar`, `--json-schema`, `--json-schema-file` | GGUF grammars and JSON-schema pins ride the launch line |
+| lora | first-class | `--lora-scaled`, `--lora-init-without-apply` | adapter scaling and no-apply load are first-class knobs |
+| multimodal | first-class | `--media-path`, `--no-mmproj-auto`, `--no-mmproj-offload` | mmproj auto-detect and offload knobs |
+| cancellation_streaming | first-class | - | gateway-owned SSE stream and cancel path |
+
+### Certified against a live engine
+
+- `--cache-type-k` [`bench-artifacts/20261111-fp8-kv-quality/README.md`](https://github.com/santanu20/blazar/blob/main/bench-artifacts/20261111-fp8-kv-quality/README.md) - q4_0 KV quality-free at 2048 and 32k ctx (20261005-kv-quality); f8_e4m3 parity at 2048 but +0.141 ppl at 16384 (~2x err bars) - pin-only, ladder never auto-selects
+- `--cache-type-v` [`bench-artifacts/20261111-fp8-kv-quality/README.md`](https://github.com/santanu20/blazar/blob/main/bench-artifacts/20261111-fp8-kv-quality/README.md) - q4_0 KV quality-free at 2048 and 32k ctx (20261005-kv-quality); f8_e4m3 parity at 2048 but +0.141 ppl at 16384 (~2x err bars) - pin-only, ladder never auto-selects
+
+### Passthrough families
+
+- **serving detail** (68): --cache-idle-slots, --cache-list, --cache-prompt, --cache-reuse, --check-tensors, --completion-bash (+62 more)
+- **draft/speculative detail** (60): --cache-type-k-draft, --cache-type-v-draft, --cpu-mask-batch-draft, --cpu-mask-draft, --cpu-moe-draft, --cpu-range-draft (+54 more)
+- **uncategorized long-tail** (56): --adaptive-decay, --adaptive-target, --agent, --allow-unauthenticated-tools, --connect, --connect-code (+50 more)
+- **per-request sampling** (21): --backend-sampling, --chat-template-file, --dry-sequence-breaker, --dynatemp-exp, --dynatemp-range, --image-min-tokens (+15 more)
+- **gateway-owned transport** (18): --api-key, --api-key-file, --api-prefix, --cors-credentials, --cors-headers, --cors-methods (+12 more)
 - **observability** (13): --log-colors, --log-disable, --log-file, --log-jsonl, --log-prefix, --log-prompts-dir (+7 more)
 - **multimodal** (10): --image-max-tokens, --mmproj, --mmproj-auto, --mmproj-device, --mmproj-offload, --mmproj-url (+4 more)
 - **CPU affinity** (3): --cpu-range, --threads-batch, --threads-http
@@ -225,6 +264,8 @@ Registry lane `llamacpp` pins 94 first-class flags (compile + spawn-time emissio
 
 **certified: 0 | first-class: 0 | passthrough: 0 | intentionally-unsupported: 0 | not-applicable: 0 | unverified: 0**
 
+Registry lane `kokoro` pins 1 first-class flags (compile + spawn-time emission).
+
 ### Capability matrix
 
 | Family | Evidence | Flags | Notes |
@@ -239,11 +280,9 @@ Registry lane `llamacpp` pins 94 first-class flags (compile + spawn-time emissio
 | lora | unsupported | - | no adapter surface |
 | multimodal | unsupported | - | single-modality audio-out lane (see speech_synthesis) |
 | cancellation_streaming | first-class | - | gateway-owned job cancel |
-| speech_synthesis | live-certified | - | zero-CLI-flag python shim: Blazar composes the whole serving path (venv + ONNX model + /tts endpoint); af_heart 24 kHz wav certified live 2026-11-20 ([proof](https://github.com/santanu20/blazar/blob/main/bench-artifacts/20261120-kokoro-vllm-cert/README.md)) |
+| speech_synthesis | live-certified | - | python shim with a single transport flag (--port): Blazar composes the whole serving path (venv + ONNX model + /tts endpoint); af_heart 24 kHz wav certified live 2026-11-20 ([proof](https://github.com/santanu20/blazar/blob/main/bench-artifacts/20261120-kokoro-vllm-cert/README.md)) |
 
-Unverified: this lane has no emission-truth registry entry yet - every flag above is listed as unverified until it grows one (see knob_registry.rs).
-
-## litert-0.19.2 (openaihost) - 6 flags probed
+## litert-0.20.0 (openaihost) - 6 flags probed
 
 **certified: 2 | first-class: 0 | passthrough: 0 | intentionally-unsupported: 0 | not-applicable: 4 | unverified: 0**
 
@@ -388,7 +427,7 @@ Intentionally-unsupported (gateway-owned, refused in `extra_args`): --api-key, -
 
 Scope disposition: Blazar integrates the SGLang server launch path, not a separate router / disaggregated-PD tier. Router and disagg flags the installed server advertises are passthrough-reachable through extra_args where the manifest gate allows; a dedicated router tier is a documented scope decision, not a wiring gap.
 
-## v0.11.3 (speechcpp) - 4 flags probed
+## v0.11.4 (speechcpp) - 4 flags probed
 
 **certified: 0 | first-class: 0 | passthrough: 0 | intentionally-unsupported: 0 | not-applicable: 0 | unverified: 4**
 
@@ -406,6 +445,7 @@ Scope disposition: Blazar integrates the SGLang server launch path, not a separa
 | lora | unsupported | - | no adapter surface advertised |
 | multimodal | first-class | - | audio-in transcription lane |
 | cancellation_streaming | unsupported | - | one buffered response per request; no streaming surface to cancel |
+| speech_transcription | live-certified | - | fixed-argv speech serve child (no CLI knob surface by design): parakeet q4_k transcription of piper-synthesized speech round-trips to the exact 44-char transcript, deterministic across cold and warm runs; certified live 2026-12-03 ([proof](https://github.com/santanu20/blazar/blob/main/bench-artifacts/20261203-speechcpp-cert/README.md)) |
 
 Unverified: this lane has no emission-truth registry entry yet - every flag above is listed as unverified until it grows one (see knob_registry.rs).
 

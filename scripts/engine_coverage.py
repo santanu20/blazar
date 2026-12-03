@@ -172,12 +172,13 @@ RESERVED: dict[str, list[str]] = {
 
 # Lanes whose flags cannot earn a disposition from the registry yet.
 # knob_registry.rs owns llamacpp/mistralrs/sglang/sdcpp/mlx/vllm;
-# whisper and piper ride knob_surface(). Kokoro composes its argv
-# inside the lazily-spawned python shim (kokoro-onnx), outside both -
-# its fixture probes flags, but Blazar emits none first-class, and a
-# zero-flag lane is not a valid registry entry. Every probed kokoro
-# flag therefore reports unverified, not passthrough.
-LANES_DISPOSITION_ONLY: set[str] = {"kokoro", "speechcpp"}
+# whisper, piper and kokoro ride knob_surface(). Speechcpp composes its
+# fixed serving argv inside the runtime (serve --host --port 0 <model>),
+# outside the registry - its fixture probes the top-level CLI, but
+# Blazar emits none of those first-class, and a zero-flag lane is not a
+# valid registry entry. Every probed speechcpp flag therefore reports
+# unverified, not passthrough.
+LANES_DISPOSITION_ONLY: set[str] = {"speechcpp"}
 # Lanes with NO extra_args surface: argv is composed per call by Blazar,
 # so a non-first-class flag is unreachable, not passthrough. Piper is a
 # one-shot synthesizer spawn (no config knob, no user argv tail).
@@ -950,8 +951,16 @@ def cmd_refresh(store: Path) -> int:
             print(f"  {tag}: {d} {arrow}{delta}")
     FIXTURES.write_text(json.dumps({"version": 1, "engines": engines}, indent=2) + "\n")
     capabilities = load_capabilities()
+    # Same render inputs as --markdown and --check: the doc written here
+    # must carry the KV matrix too, or the very next --check flags it stale.
     DOC.write_text(
-        render_markdown(audit(registry, receipts), registry, receipts, capabilities)
+        render_markdown(
+            audit(registry, receipts),
+            registry,
+            receipts,
+            capabilities,
+            load_kv_matrix(),
+        )
     )
     print(f"{FIXTURES}: {len(engines)} engines")
     print(f"{DOC}: regenerated")
