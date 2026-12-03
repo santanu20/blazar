@@ -558,7 +558,10 @@ pub fn openai_chat_to_ollama(model: &str, openai: &Value) -> Value {
             .collect::<Vec<_>>();
         msg["tool_calls"] = Value::Array(calls);
     }
-    if let Some(reasoning) = message.get("reasoning_content") {
+    if let Some(reasoning) = message
+        .get("reasoning_content")
+        .or_else(|| message.get("reasoning"))
+    {
         msg["thinking"] = reasoning.clone();
     }
     let mut v = json!({
@@ -710,6 +713,7 @@ pub fn openai_chunk_to_ollama(accum: &mut ToolCallAccum, model: &str, chunk: &Va
                 .is_some_and(|c| c.as_str().is_some_and(|s| !s.is_empty()));
             let has_thinking = delta
                 .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
                 .is_some_and(|c| c.as_str().is_some_and(|s| !s.is_empty()));
             let fragments = delta
                 .get("tool_calls")
@@ -734,7 +738,10 @@ pub fn openai_chunk_to_ollama(accum: &mut ToolCallAccum, model: &str, chunk: &Va
                 {
                     msg["content"] = c.clone();
                 }
-                if let Some(rc) = delta.get("reasoning_content") {
+                if let Some(rc) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                {
                     msg["thinking"] = rc.clone();
                 }
                 let mut line = json!({
@@ -981,7 +988,10 @@ pub fn openai_chat_to_generate(model: &str, openai: &Value) -> Value {
         "prompt_eval_count": openai["usage"]["prompt_tokens"].clone(),
         "eval_count": openai["usage"]["completion_tokens"].clone(),
     });
-    if let Some(reasoning) = message.get("reasoning_content") {
+    if let Some(reasoning) = message
+        .get("reasoning_content")
+        .or_else(|| message.get("reasoning"))
+    {
         v["thinking"] = reasoning.clone();
     }
     let cached = cached_prompt_tokens(openai.get("usage"));
@@ -1005,6 +1015,7 @@ pub fn openai_chunk_to_generate(model: &str, chunk: &Value) -> Vec<Value> {
                 .is_some_and(|c| c.as_str().is_some_and(|s| !s.is_empty()));
             let has_thinking = delta
                 .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
                 .is_some_and(|c| c.as_str().is_some_and(|s| !s.is_empty()));
             if has_content || has_thinking {
                 let mut v = json!({"model": model, "created_at": iso_now(), "done": false});
@@ -1012,7 +1023,11 @@ pub fn openai_chunk_to_generate(model: &str, chunk: &Value) -> Vec<Value> {
                     v["response"] = delta["content"].clone();
                 }
                 if has_thinking {
-                    v["thinking"] = delta["reasoning_content"].clone();
+                    v["thinking"] = delta
+                        .get("reasoning_content")
+                        .or_else(|| delta.get("reasoning"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
                 }
                 out.push(v);
             }

@@ -1806,6 +1806,7 @@ pub(crate) async fn run(
                 let failed_reasoning = samples[winner]
                     .body
                     .pointer("/choices/0/message/reasoning_content")
+                    .or_else(|| samples[winner].body.pointer("/choices/0/message/reasoning"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 let class = repair_class(
@@ -2552,6 +2553,7 @@ fn first_attempt_reasoning(samples: &[Sample], stop: Stop) -> Option<u32> {
             sample
                 .body
                 .pointer("/choices/0/message/reasoning_content")
+                .or_else(|| sample.body.pointer("/choices/0/message/reasoning"))
                 .and_then(Value::as_str)
                 .map_or(0, |reasoning| {
                     u32::try_from(reasoning.chars().count()).unwrap_or(u32::MAX)
@@ -3149,6 +3151,7 @@ async fn evaluate(
     // even when the answer below it looks complete.
     if let Some(reasoning) = body
         .pointer("/choices/0/message/reasoning_content")
+        .or_else(|| body.pointer("/choices/0/message/reasoning"))
         .and_then(Value::as_str)
     {
         verdicts.push(checks::steps(reasoning));

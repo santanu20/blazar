@@ -102,10 +102,10 @@ Receipt honesty cuts both ways:
 
 - **Ecosystem**: ollama has ~189k stars and years of tutorials; Blazar is
   young. If you want the biggest community, use ollama.
-- **Apple Silicon MLX receipts**: the MLX lane is wired (CUDA Linux +
-  Apple Silicon); the published on-metal receipt for Apple hardware is
-  still being captured. On a Mac today, ollama's default path is the safer
-  choice until our MLX receipt lands.
+- **Apple Silicon MLX receipts**: the MLX lane is live-certified on
+  CUDA Linux (see BENCHMARK.md); the published on-metal receipt for
+  Apple hardware is still being captured. On a Mac today, ollama's
+  default path is the safer choice until our Apple receipt lands.
 - **Single-box scope**: no Kubernetes control plane, no multi-node
   disaggregation. If you need >1-box serving, use vLLM or SGLang — we
   speak their engines but the federation is LAN-scale.

@@ -1709,7 +1709,15 @@ impl Accum {
             if let Some(s) = carrier.get("content").and_then(Value::as_str) {
                 Self::push_bounded(&mut self.content, &mut self.degraded, s);
             }
-            if let Some(s) = carrier.get("reasoning_content").and_then(Value::as_str) {
+            // Two spellings ship from engines: `reasoning_content`
+            // (the OpenAI/DeepSeek dialect) and `reasoning` (mlx_lm's).
+            // Either is thinking; the accumulator canonicalizes to the
+            // former so downstream consumers see one field name.
+            if let Some(s) = carrier
+                .get("reasoning_content")
+                .or_else(|| carrier.get("reasoning"))
+                .and_then(Value::as_str)
+            {
                 self.has_reasoning = true;
                 Self::push_bounded(&mut self.reasoning, &mut self.degraded, s);
             }
@@ -2711,6 +2719,33 @@ mod tests {
         assert_eq!(chat.content, "hi");
         let d3 = s.finalize(&RequestCtx::default(), &chat, 200);
         assert!(!d3.iter().any(|x| x.code == Code::EmptyResponse), "{d3:?}");
+    }
+
+    #[test]
+    fn unit__apply__chat_reasoning_dialects_both_keys_accumulate() {
+        // Pin: mlx_lm labels thinking `reasoning` on chat choices while
+        // the OpenAI/DeepSeek dialect uses `reasoning_content`. Reading
+        // only the latter made every mlx thinking response read as empty
+        // (observed live: adaptive rounds on qwen3-1.7b-4bit answered
+        // 502 "no content, tool calls, or reasoning" while the child
+        // streamed reasoning; the reasoning-consumed-the-budget
+        // recovery lane never triggered because the field was
+        // invisible).
+        let mut acc = Accum::default();
+        acc.apply(&serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": null,
+                "reasoning": "thinking hard"}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 8}
+        }));
+        assert!(acc.saw_any_choice);
+        assert!(acc.has_reasoning);
+        assert_eq!(acc.reasoning, "thinking hard");
+
+        // Stream delta spelling of the same dialect.
+        let mut sse = Accum::default();
+        sse.apply(&serde_json::json!({"choices": [{"delta": {"reasoning": "th"}}]}));
+        assert!(sse.has_reasoning);
+        assert_eq!(sse.reasoning, "th");
     }
 
     #[test]

@@ -182,7 +182,7 @@ Blazar ships these 11 engine lanes:
 | **mistral.rs** | Alternative text runtime | Supported GGUF and safetensors models |
 | **SGLang** | Safetensors-oriented serving | AWQ, GPTQ and FP8 safetensors models |
 | **vLLM** | Throughput-first OpenAI-native serving | Hugging Face safetensors directories |
-| **MLX** | Apple-Silicon and CUDA-backed serving (Apple Silicon: experimental, no live receipt yet) | MLX quantized model directories |
+| **MLX** | Apple-Silicon and CUDA-backed serving (CUDA-Linux live-certified 2026-12-03: gateway TTFT 1381 ms, prefill 655 t/s on qwen3-1.7b-4bit; Apple-Silicon on-metal receipt pending) | MLX quantized model directories |
 | **stable-diffusion.cpp** | Media generation | Diffusion images and video |
 | **whisper.cpp** | Speech recognition | Transcription and translation |
 | **speech.cpp** | Parakeet-class fast ASR | Transcription model classes whisper.cpp cannot load |

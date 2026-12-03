@@ -1225,7 +1225,10 @@ pub fn translate_response(openai: &Value, model: &str) -> Value {
     let mut content: Vec<Value> = Vec::new();
     // F47: engines exposing reasoning (DeepSeek-style `reasoning_content`)
     // surface it as a leading Anthropic `thinking` block, ahead of text.
-    if let Some(rc) = msg.get("reasoning_content").and_then(Value::as_str)
+    if let Some(rc) = msg
+        .get("reasoning_content")
+        .or_else(|| msg.get("reasoning"))
+        .and_then(Value::as_str)
         && !rc.is_empty()
     {
         content.push(json!({"type": "thinking", "thinking": rc}));
@@ -1324,6 +1327,7 @@ pub fn chunk_events(chunk: &Value, state: &mut StreamState) -> Vec<(String, Valu
     // orders thinking before text), same open-once semantics as text.
     if let Some(rc) = choice
         .pointer("/delta/reasoning_content")
+        .or_else(|| choice.pointer("/delta/reasoning"))
         .and_then(Value::as_str)
         && !rc.is_empty()
     {

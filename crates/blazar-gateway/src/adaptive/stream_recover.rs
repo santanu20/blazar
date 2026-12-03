@@ -867,7 +867,11 @@ impl StreamedAnswer {
         if let Some(content) = delta.get("content").and_then(Value::as_str) {
             self.content.push_str(content);
         }
-        if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
+        if let Some(reasoning) = delta
+            .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
+            .and_then(Value::as_str)
+        {
             self.reasoning_content.push_str(reasoning);
             self.reasoning_chars = self
                 .reasoning_chars
@@ -1081,6 +1085,7 @@ async fn judge_optimistic(
     }
     if let Some(reasoning) = body
         .pointer("/choices/0/message/reasoning_content")
+        .or_else(|| body.pointer("/choices/0/message/reasoning"))
         .and_then(Value::as_str)
     {
         let verdict = checks::steps(reasoning);
@@ -1131,6 +1136,7 @@ fn judge(
     }
     match body
         .pointer("/choices/0/message/reasoning_content")
+        .or_else(|| body.pointer("/choices/0/message/reasoning"))
         .and_then(Value::as_str)
     {
         None => Judgment::Passed,
@@ -1211,6 +1217,7 @@ async fn repair_and_stream(
     // the recovery, and the tail the caller saw still stands.
     if let Some(reasoning) = value
         .pointer("/choices/0/message/reasoning_content")
+        .or_else(|| value.pointer("/choices/0/message/reasoning"))
         .and_then(Value::as_str)
         && checks::steps(reasoning).failed()
     {
