@@ -21746,6 +21746,44 @@ mod routing_tests {
         kill_all(&[pid]);
     }
 
+    /// Drain-time banking pins the total wall window across ALL dirty
+    /// instances, not per instance: the shutdown itself must stay
+    /// bounded (S2) even with a fleet of dirty children. Past the cap
+    /// the remaining instances evict cold - whatever bank they already
+    /// have on disk still restores on respawn.
+    #[tokio::test]
+    async fn unit__bank_drain__shutdown_all_banks_dirty_session_before_evict() {
+        let (sup, _root) = gpu_sup();
+        let server = wiremock::MockServer::start().await;
+        // The drain pass must dial the slot save exactly once BEFORE
+        // the child is evicted - that is the whole point of the hook
+        // (SIGTERM otherwise drops KV the idle ladder never baked).
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/slots/0"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "n_saved": 5
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let endpoint = Endpoint::Tcp {
+            host: "127.0.0.1".into(),
+            port: server.address().port(),
+        };
+        let (inst, pid) = fake_instance_at("m", InstanceState::Ready, 0, endpoint);
+        inst.bank_dirty.store(true, Ordering::SeqCst);
+        sup.instances.insert("m".into(), inst);
+        sup.shutdown_all().await.expect("shutdown_all succeeds");
+        server.verify().await;
+        assert!(
+            sup.instances.get("m").is_none(),
+            "instance must be evicted by shutdown_all"
+        );
+        kill_all(&[pid]);
+    }
+
     /// Live-repro'd 2026-11-03 (F3 happy-path cell): the evict-time
     /// save of an already-banked, sleeping child returns `n_saved: 0`
     /// and the Some(0) branch deleted the GOOD pre-sleep payload. The
