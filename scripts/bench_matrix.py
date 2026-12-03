@@ -2326,6 +2326,7 @@ def openai_stream_timed(port: int, body: dict, timeout: float = 300.0) -> dict:
     ttfb = None
     stamps: list[float] = []
     usage = None
+    t_usage = None
     try:
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/chat/completions",
@@ -2362,13 +2363,24 @@ def openai_stream_timed(port: int, body: dict, timeout: float = 300.0) -> dict:
                 continue
             if isinstance(j.get("usage"), dict):
                 usage = j["usage"]
+                t_usage = time.perf_counter()
             choices = j.get("choices") or []
             if not choices:
                 continue
             delta = choices[0].get("delta") or {}
-            # thinking models (qwen3.5...) stream reasoning_content while
-            # content stays empty - count BOTH as tokens
-            if delta.get("content") or delta.get("reasoning_content"):
+            # thinking models stream reasoning while content stays empty
+            # - count ALL token-bearing fields, both spellings that ship
+            # from engines: `reasoning_content` (OpenAI/DeepSeek) and
+            # `reasoning` (mlx_lm). Missing the mlx spelling once made
+            # thinking streams count only the final content burst, and
+            # the decode-t/s ratio divided ~20 usage tokens by the
+            # microseconds between the last two burst chunks (observed:
+            # 63k t/s cells).
+            if (
+                delta.get("content")
+                or delta.get("reasoning_content")
+                or delta.get("reasoning")
+            ):
                 stamps.append(time.perf_counter())
                 if ttft is None:
                     ttft = stamps[-1]
@@ -2381,15 +2393,31 @@ def openai_stream_timed(port: int, body: dict, timeout: float = 300.0) -> dict:
         prompt_tokens = usage.get("prompt_tokens")
     tokens = tokens_usage or len(stamps)
     src = "usage" if tokens_usage else "chunks"
+    # Sparse-stamp guard: an engine that batches many tokens per SSE
+    # chunk (mlx_lm emits whole sentence fragments) reports the true
+    # token count via usage while stamping only a handful of chunks -
+    # the inter-stamp window then measures a burst gap, not generation.
+    # When stamps cover less than a third of the reported tokens, fall
+    # back to the stream-end window (t_done) for the denominator; it
+    # includes the same generation span without fabricating precision.
+    t_done = t_usage if (usage is not None and t_usage is not None) else t_last
+    if (
+        src == "usage"
+        and len(stamps) < tokens / 3
+        and ttft is not None
+        and t_done > ttft
+    ):
+        denom = t_done - ttft
+        decode_tps = (tokens - 1) / denom if tokens > 1 else 0.0
+    elif ttft is not None and tokens > 1 and t_last > ttft:
+        decode_tps = (tokens - 1) / (t_last - ttft)
+    else:
+        decode_tps = 0.0
     itls = [(b - a) * 1000 for a, b in itertools.pairwise(stamps)]
     return {
         "ttft_ms": (ttft - t0) * 1000 if ttft is not None else total * 1000,
         "ttfb_ms": (ttfb - t0) * 1000 if ttfb is not None else None,
-        "decode_tps": (
-            (tokens - 1) / (t_last - ttft)
-            if ttft is not None and tokens > 1 and t_last > ttft
-            else 0.0
-        ),
+        "decode_tps": decode_tps,
         "wall_tps": tokens / total if total > 0 else 0.0,
         "tokens": tokens,
         "prompt_tokens": prompt_tokens,
@@ -5002,6 +5030,7 @@ def run_quality_suites(
                 prompt = task["prompt"]
                 max_tokens = 400 if task["checker"] == "code" else 200
                 task_timeout = 300.0
+            budget_escalated = False
             try:
                 resp, lat_ms = chat(
                     port,
@@ -5011,6 +5040,55 @@ def run_quality_suites(
                     think=think,
                     timeout=task_timeout,
                 )
+            except urllib.error.HTTPError as exc:
+                # Lanes whose chat template ignores the enable_thinking
+                # pin (mlx_lm) still think in-band: a thinking model
+                # burns a 200-token task budget on reasoning and the
+                # gateway answers the honest 502 "reasoning consumed
+                # the budget". ONE bounded re-issue with a think-sized
+                # budget measures the task, not the lane's template
+                # support - the rationale the reason suite already
+                # encodes at 8192. Anything else stays a transport
+                # failure (quality is a score, not an exception).
+                detail = ""
+                try:
+                    detail = exc.read().decode("utf-8", "replace")
+                except OSError:
+                    detail = ""
+                if "reasoning consumed the budget" in detail and max_tokens * 4 <= 8192:
+                    # A still-starved re-issue is a transport-class
+                    # failure for the task (the lane's thinking cannot
+                    # fit even the escalated budget) - recorded, never
+                    # fatal to the cell (quality is a score).
+                    try:
+                        resp, lat_ms = chat(
+                            port,
+                            model_body,
+                            prompt,
+                            max_tokens * 4,
+                            think=think,
+                            timeout=task_timeout * 2,
+                        )
+                        budget_escalated = True
+                    except (
+                        urllib.error.URLError,
+                        OSError,
+                        json.JSONDecodeError,
+                    ) as exc2:
+                        if first_transport is None:
+                            first_transport = f"{suite}/{task['id']}: {exc2}"[:160]
+                        per_task.append(
+                            {
+                                "id": task["id"],
+                                "checker": task["checker"],
+                                "passed": False,
+                                "error": "budget-escalated re-issue failed",
+                                "budget_escalated": True,
+                            }
+                        )
+                        continue
+                else:
+                    raise
             except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
                 if first_transport is None:
                     first_transport = f"{suite}/{task['id']}: {exc}"[:160]
@@ -5031,6 +5109,7 @@ def run_quality_suites(
                     "checker": task["checker"],
                     "passed": passed,
                     "latency_ms": round(lat_ms, 1),
+                    "budget_escalated": budget_escalated,
                     "prompt_excerpt": prompt[:QUALITY_EXCERPT_PROMPT],
                     "raw_excerpt": resp[:QUALITY_EXCERPT_RAW],
                 }
