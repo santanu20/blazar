@@ -2112,7 +2112,19 @@ pub(crate) fn safetensors_index_files(index_path: &Path) -> Option<Vec<PathBuf>>
     let mut shards = std::collections::BTreeSet::new();
     for shard in refs.values() {
         let shard = shard.as_str()?;
-        if Path::new(shard).is_absolute() {
+        // `is_absolute` alone is not enough: a leading-slash ref like
+        // "/etc/passwd" is rooted without a drive on windows, so it
+        // parses as relative there - yet `join` still resolves it to
+        // the drive root, escaping the index directory. Reject any
+        // ref that carries a prefix (drive or UNC) or a root
+        // component, which on every platform is the set that joins
+        // outside the directory.
+        if Path::new(shard).components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::Prefix(_) | std::path::Component::RootDir
+            )
+        }) {
             return None;
         }
         shards.insert(shard.to_string());
