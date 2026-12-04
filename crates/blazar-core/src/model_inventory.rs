@@ -371,6 +371,11 @@ mod tests {
         assert_eq!(family_base("q8_0"), "q8_0");
     }
 
+    /// Hardlink dedup is a unix capability: `std` on Windows has no
+    /// stable file-id API (`windows_by_handle`, unstable issue 63010),
+    /// so `count_blob` dedups by canonical path there and this
+    /// assertion has no windows counterpart to check.
+    #[cfg(unix)]
     #[test]
     #[allow(non_snake_case)]
     fn unit__disk_footprint__hardlink_blobs_count_once() {
