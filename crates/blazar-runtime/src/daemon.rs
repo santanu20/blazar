@@ -801,23 +801,32 @@ mod tests {
             .spawn()
             .expect("control decoy");
 
-        // The sweep can only see the marker once execve has stamped it
-        // into /proc/<pid>/environ - between fork and exec the decoy
-        // still shows this process's unmarked env, and under heavy CPU
-        // load that window outlives the spawn call. Production never
-        // races this (the boot sweep meets children exec'd long ago);
-        // wait for the precondition the sweep actually depends on.
-        let mut marker_visible = false;
+        // The decoy is TWO execves: spawn lands on bash (whose own
+        // environ already carries the marker), then `exec sleep`
+        // replaces it in the same pid. Polling only for the marker can
+        // succeed on bash BEFORE the second exec - and mid-execve
+        // /proc/<pid>/environ reads transiently empty (the production
+        // scan re-reads once, by design: kernel threads read empty
+        // forever and extra retries would slow every boot). Under CI
+        // preemption that empty window can outlive both reads and the
+        // sweep misreads the decoy as unmarked (2/6 canary flakes).
+        // /proc/<pid>/comm flips from bash to sleep atomically WITH the
+        // final execve, so waiting for it guarantees the marker read
+        // comes from a settled environ - the precondition the sweep
+        // actually depends on.
+        let mut decoy_settled = false;
         for _ in 0..500 {
-            if pid_marks_owner(stubborn.id(), &d.data_dir) {
-                marker_visible = true;
+            let comm_is_sleep = std::fs::read_to_string(format!("/proc/{}/comm", stubborn.id()))
+                .is_ok_and(|c| c.trim() == "sleep");
+            if comm_is_sleep && pid_marks_owner(stubborn.id(), &d.data_dir) {
+                decoy_settled = true;
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(
-            marker_visible,
-            "decoy never exposed its marker (exec blocked >5s?) - sweep would race it"
+            decoy_settled,
+            "decoy never reached its final exec (blocked >5s?) - sweep would race it"
         );
 
         let lines =
