@@ -171,6 +171,33 @@ pub fn prompt_token_bounds(body: &serde_json::Value) -> (u64, u64) {
     finish(&bytes, images)
 }
 
+/// Tokens the chat template adds around a body (role markers, date, tool
+/// scaffolding). They live in no string `walk_body` visits, so the byte
+/// ceiling carries them as a flat allowance.
+const PROMPT_OVERHEAD_TOKENS: u64 = 64;
+
+/// Token CEILING of a chat-family body: the byte length of every string
+/// in it (messages, system, tools), plus the flat per-image figure. No
+/// byte-level or byte-fallback tokenizer emits more tokens than it has
+/// bytes, so a prompt whose ceiling sits under the limit fits on every
+/// tokenizer. The class priors are calibrated averages and under-bind
+/// token-dense text (isolated digits, tables, formulas split near one
+/// token per character), so they cannot gate a skip of the exact count.
+#[must_use]
+pub fn prompt_token_ceiling(body: &serde_json::Value) -> u64 {
+    let mut bytes = [0u64; CLASS_COUNT];
+    let mut images = 0u64;
+    walk_body(body, &mut bytes, &mut images);
+    bytes.iter().sum::<u64>() + images * IMAGE_TOKEN_EST + PROMPT_OVERHEAD_TOKENS
+}
+
+/// Cheap fit test on the byte ceiling: it sits under 90% of ctx, so a
+/// prompt anywhere near the limit still goes to the exact count.
+#[must_use]
+fn cheap_fits(ceiling: u64, ctx: u64) -> bool {
+    ceiling.saturating_mul(10) < ctx * 9
+}
+
 /// Context bound for prompt-fit admission: the LIVE limit of a resident
 /// instance when one exists (auto-fit or explicit slots may have traded
 /// the configured depth for width, e.g. 16K configured, 4x4096 compiled,
@@ -317,12 +344,12 @@ pub async fn enforce_prompt_fits(
         return Ok(false);
     }
     let ctx = u64::from(effective_ctx);
-    let (low, high) = prompt_token_bounds(body);
-    // Cheap path: even the upper bound sits under 90% of ctx.
-    if high.saturating_mul(10) < ctx * 9 {
+    // Cheap path: even the byte ceiling sits under 90% of ctx.
+    if cheap_fits(prompt_token_ceiling(body), ctx) {
         note_verdict(VERDICT_FITS);
         return Ok(false);
     }
+    let (low, _) = prompt_token_bounds(body);
     // Near or past the limit: a running child gives the exact count.
     if let Some(engine) = crate::tokenize::resident(state, model)
         && let Some(verdict) = exact_verdict(state, model, &engine, body, ctx, request_pin).await
@@ -349,8 +376,11 @@ pub async fn enforce_prompt_fits(
 /// Second half of prompt-fit admission for the cold path: `engine` is
 /// the child a request with a straddling estimate just saw started. The
 /// live tokenizer is available now, so a prompt over the limit is
-/// refused before it burns a prefill. Lanes without a tokenize route
-/// and failed calls pass: the engine reports the overflow itself.
+/// refused before it burns a prefill. The limit is the request's own
+/// context pin when it carries one (the window the child was compiled
+/// at), else the admission window. Lanes without a tokenize route and
+/// failed calls fall back to the prior upper bound: a shifted-off
+/// engine does not report an overflow, it truncates silently.
 pub async fn recheck_prompt_fits(
     state: &crate::state::AppState,
     model: &str,
@@ -361,12 +391,17 @@ pub async fn recheck_prompt_fits(
     if !state.cfg().prompt_preflight {
         return Ok(());
     }
-    let ctx = u64::from(admission_ctx(state, model));
+    // The engine serves a pinned request inside the pin's own window
+    // (a cold child is compiled at it), so the pin is the limit; the
+    // admission window only binds an unpinned request.
+    let ctx = match request_pin {
+        Some((v, _)) => u64::from(u32::try_from(v).unwrap_or(u32::MAX)),
+        None => u64::from(admission_ctx(state, model)),
+    };
     if ctx == 0 {
         return Ok(());
     }
-    let (_, high) = prompt_token_bounds(body);
-    if high.saturating_mul(10) < ctx * 9 {
+    if cheap_fits(prompt_token_ceiling(body), ctx) {
         return Ok(());
     }
     match exact_verdict(state, model, engine, body, ctx, request_pin).await {
@@ -378,7 +413,23 @@ pub async fn recheck_prompt_fits(
             note_verdict(VERDICT_EXACT_FIT);
             Ok(())
         }
-        _ => Ok(()),
+        // No exact count from a lane that cannot count: a tokenizer-independent
+        // ceiling decides instead of a free pass - no tokenizer emits more
+        // tokens than UTF-8 bytes, and with context shift off the engine would
+        // not report the overflow, it would truncate.
+        None => {
+            let ceiling = prompt_token_ceiling(body);
+            if !cheap_fits(ceiling, ctx) {
+                note_verdict(VERDICT_ESTIMATED_REFUSE);
+                Err(Box::new(
+                    prompt_too_long(state, model, ceiling, "estimated", ctx, request_pin)
+                        .into_response(),
+                ))
+            } else {
+                note_verdict(VERDICT_UNCERTAIN);
+                Ok(())
+            }
+        }
     }
 }
 
@@ -919,6 +970,55 @@ mod tests {
         });
         let (low, high) = prompt_token_bounds(&vision);
         assert!(low >= 1_500 && high < 2_000, "({low}, {high})");
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__preflight__cheap_path_cannot_skip_a_token_dense_prompt() {
+        // The class priors are calibrated averages: for ASCII letters and
+        // digits they promise at most 0.4 token per byte, so a ~1,900-byte
+        // body "fits" a 2048 ctx on the bracket. Token-dense text (isolated
+        // digits, formulas, table cells) runs near one token per character
+        // and does not - the byte ceiling refuses to skip the count.
+        let dense: String = "Al2O3 0.55 ".repeat(170);
+        let body = serde_json::json!({ "messages": [{ "role": "user", "content": dense }] });
+        let (_, prior_high) = prompt_token_bounds(&body);
+        assert!(prior_high.saturating_mul(10) < 2048 * 9);
+        assert!(!cheap_fits(prompt_token_ceiling(&body), 2048));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__preflight__cheap_fits__short_prompt_and_empty_body() {
+        let body = serde_json::json!({
+            "messages": [{ "role": "user", "content": "Summarise the paper. ".repeat(20) }]
+        });
+        assert!(cheap_fits(prompt_token_ceiling(&body), 16_384));
+        assert_eq!(
+            prompt_token_ceiling(&serde_json::json!({})),
+            PROMPT_OVERHEAD_TOKENS
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__preflight__ceiling__counts_every_string_and_the_flat_image_figure() {
+        let body = serde_json::json!({
+            "system": "abc",
+            "messages": [
+                { "role": "user", "content": "de", "images": ["AAAA", "BBBB"] },
+                { "role": "user", "content": [
+                    { "type": "text", "text": "f" },
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,x" } }
+                ] }
+            ]
+        });
+        // "abc" + "user" + "de" + "user" + "text" + "f" = 18 bytes; the two
+        // base64 strings and the image_url part are three flat images.
+        assert_eq!(
+            prompt_token_ceiling(&body),
+            18 + 3 * IMAGE_TOKEN_EST + PROMPT_OVERHEAD_TOKENS
+        );
     }
 
     fn meta(layers: u64, heads: u64, kv: u64, emb: u64) -> GgufMeta {

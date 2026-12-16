@@ -4,6 +4,13 @@ All notable changes to Blazar are documented here. Format follows
 Keep a Changelog; versions follow SemVer. Earlier releases were not
 tracked here.
 
+## [Unreleased]
+
+### Fixed
+
+- **The cold-start prompt recheck uses the request's own context pin and fails closed.** A first request after a model load was re-checked against the admission context rather than the pin the engine was compiled at, and passed whenever no exact token count was available; with context shift off the engine then truncated the prompt silently. The pin is now the recheck limit, and when the exact count is unavailable the recheck refuses on the UTF-8 byte ceiling (no tokenizer emits more tokens than bytes) instead of guessing.
+- **Prompt preflight can no longer wave a token-dense prompt past the exact count.** The cheap "fits" gate trusted the class-prior upper bound - a calibrated average of about four bytes per token that under-binds isolated digits, tables and formulas (near one token per character) - so such a prompt was admitted at a context it could not fill and the engine served a truncated window. The gate now decides on the byte ceiling of the body (every string plus the flat image figure): no byte-level tokenizer emits more tokens than bytes, so only a prompt that provably fits skips the count, and anything near the limit gets the live tokenizer's exact verdict or a `PROMPT_TOO_LONG` refusal. Ordinary prompts keep the cheap path.
+
 ## [0.35.1] - 2026-12-04
 
 ### Added
