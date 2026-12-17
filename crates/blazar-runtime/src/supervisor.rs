@@ -3274,6 +3274,16 @@ pub struct EngineRef {
     pub model_path: String,
 }
 
+impl EngineRef {
+    /// The name `ps` renders for this lane: the instance name without its
+    /// `@vision` or `#N` decoration, so a caller naming the model finds a
+    /// replica or projector lane that serves it.
+    #[must_use]
+    pub fn display_name(&self) -> &str {
+        display_name_of_key(&self.name)
+    }
+}
+
 /// Minted child-auth bundle from [`Supervisor::mint_child_auth`].
 struct ChildAuth {
     /// argv fragment appended to the spawn command.

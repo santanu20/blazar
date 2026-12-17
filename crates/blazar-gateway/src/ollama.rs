@@ -58,12 +58,13 @@ pub async fn version() -> Response {
 
 /// POST /api/tokenize — exact token count via the live engine.
 ///
-/// Ollama-compat shape: `{"model": "...", "prompt": "..."}` → `{"count": N}`.
-/// The gateway holds no in-process tokenizer (exact counts come from the
-/// running child engine, same source `enforce_prompt_fits` uses); a model
-/// that is not resident answers 503 with a warm-up hint rather than
-/// silently spawning a multi-GiB load from a counting probe. Engines
-/// without a tokenize route answer 501.
+/// Ollama-compat shape: `{"model": "...", "prompt": "..."}` -> `{"count": N}`.
+/// `model` resolves through the store ladder like a chat request (tag,
+/// alias or canonical name). The gateway holds no in-process tokenizer
+/// (exact counts come from the running child engine, same source
+/// `enforce_prompt_fits` uses); a model that is not resident answers 503
+/// with a warm-up hint rather than silently spawning a multi-GiB load
+/// from a counting probe. Engines without a tokenize route answer 501.
 pub async fn tokenize(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     use serde_json::json;
 
@@ -73,12 +74,14 @@ pub async fn tokenize(State(state): State<Arc<AppState>>, body: Bytes) -> Respon
     };
     let model = req["model"].as_str().unwrap_or_default();
     let prompt = req["prompt"].as_str().unwrap_or_default();
-    let Some(engine) = crate::tokenize::resident(&state, model) else {
-        return api_error(
-            503,
-            "model not running - /api/tokenize counts via the live engine; warm it with a request or blazar CLI first",
-        );
+    if model.is_empty() {
+        return api_error(400, "missing `model` field");
+    }
+    let engine = match crate::tokenize::resolve_resident(&state, model) {
+        Ok(engine) => engine,
+        Err((status, message)) => return api_error(status, &message),
     };
+
     match crate::tokenize::count_prompt(&state, &engine, prompt).await {
         Ok(count) => axum::Json(json!({ "count": count })).into_response(),
         Err(e @ crate::tokenize::TokenizeError::Unsupported(_)) => api_error(501, &e.to_string()),

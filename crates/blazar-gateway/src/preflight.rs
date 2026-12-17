@@ -419,15 +419,15 @@ pub async fn recheck_prompt_fits(
         // not report the overflow, it would truncate.
         None => {
             let ceiling = prompt_token_ceiling(body);
-            if !cheap_fits(ceiling, ctx) {
+            if cheap_fits(ceiling, ctx) {
+                note_verdict(VERDICT_UNCERTAIN);
+                Ok(())
+            } else {
                 note_verdict(VERDICT_ESTIMATED_REFUSE);
                 Err(Box::new(
                     prompt_too_long(state, model, ceiling, "estimated", ctx, request_pin)
                         .into_response(),
                 ))
-            } else {
-                note_verdict(VERDICT_UNCERTAIN);
-                Ok(())
             }
         }
     }

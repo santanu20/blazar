@@ -168,7 +168,14 @@ pub fn resident(state: &AppState, model: &str) -> Option<EngineRef> {
         .sup
         .live_http_endpoints()
         .into_iter()
-        .find(|engine| engine.name == model)
+        .find(|engine| serves(engine, model))
+}
+
+/// Whether `engine` is the child a caller naming `model` should count
+/// through: the instance name itself, or its display name (a replica
+/// `m#2` or projector `m@vision` lane serves `m` as `ps` renders it).
+fn serves(engine: &EngineRef, model: &str) -> bool {
+    engine.name == model || engine.display_name() == model
 }
 
 /// Exact token count of `text` under the model's own tokenizer.
@@ -232,27 +239,35 @@ fn request_input<'a>(request: &'a Value, name: &str) -> Option<&'a Value> {
     request.get(name).or_else(|| request.get("input"))
 }
 
-/// Resolve `model` and find its resident child: 404 for a name nothing
-/// answers to, 503 when the model is known but not loaded (counting
-/// through a cold model would silently pay its full load).
-#[allow(clippy::result_large_err)] // Response is the handlers' currency here
-fn resident_engine(state: &AppState, model: &str) -> Result<EngineRef, Response> {
+/// Resolve the caller's spelling of `model` (canonical name, tag or
+/// alias) through the store ladder, then find its resident child. The
+/// error carries the HTTP status with its teaching message: 404 for a
+/// name nothing answers to, 503 when the model is known but not loaded
+/// (counting through a cold model would silently pay its full load).
+pub(crate) fn resolve_resident(state: &AppState, model: &str) -> Result<EngineRef, (u16, String)> {
     let row = match crate::proxy::resolve_model_for_handler(state, model) {
         Ok(Ok(row)) => row,
-        Ok(Err(message)) => return Err(crate::proxy::openai_error(404, &message)),
-        Err(message) => return Err(crate::proxy::openai_error(503, &message)),
+        Ok(Err(message)) => return Err((404, message)),
+        Err(message) => return Err((503, message)),
     };
     match resident(state, &row.name) {
         Some(engine) => Ok(engine),
-        None => Err(crate::proxy::openai_error(
+        None => Err((
             503,
-            &format!(
+            format!(
                 "model {:?} is not running - the tokenizer lives inside its engine; warm it \
                  first with a chat request or `blazar warm {}`",
                 row.name, row.name
             ),
         )),
     }
+}
+
+/// `resolve_resident` in the handlers' currency.
+#[allow(clippy::result_large_err)] // Response is the handlers' currency here
+fn resident_engine(state: &AppState, model: &str) -> Result<EngineRef, Response> {
+    resolve_resident(state, model)
+        .map_err(|(status, message)| crate::proxy::openai_error(status, &message))
 }
 
 /// `prompt` (or its `input` alias): one text or a batch. Also reports
@@ -448,6 +463,28 @@ mod tests {
             parse_text(Dialect::Sglang, &json!({ "content": "a" })),
             None
         );
+    }
+
+    #[test]
+    fn unit__serves__instance_name_or_its_display_name() {
+        let lane = |name: &str| EngineRef {
+            name: name.into(),
+            key: name.into(),
+            kind: EngineKind::LlamaCpp,
+            endpoint: blazar_core::Endpoint::Tcp {
+                host: "127.0.0.1".into(),
+                port: 1,
+            },
+            auth: None,
+            model_path: String::new(),
+        };
+        for name in ["m1", "m1#2", "m1@vision"] {
+            assert!(super::serves(&lane(name), "m1"), "{name} serves m1");
+            assert!(super::serves(&lane(name), name), "{name} answers to itself");
+        }
+        assert!(!super::serves(&lane("m1#2"), "m2"));
+        // A variant keeps its marker: ps shows it, so it is not `m1`.
+        assert!(!super::serves(&lane("m1+foo#2"), "m1"));
     }
 
     #[test]

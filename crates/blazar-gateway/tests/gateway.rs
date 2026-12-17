@@ -10122,6 +10122,19 @@ async fn e2e__tokenize_routes__return_ids_and_text_from_the_live_engine() {
         r.json::<serde_json::Value>().await.unwrap(),
         serde_json::json!({"count": 3})
     );
+    // A tag spells the same model: the route resolves it through the
+    // store ladder instead of reporting a loaded model as not running.
+    let r = c
+        .post(format!("{}/api/tokenize", ts.base))
+        .json(&serde_json::json!({"model": "m1:latest", "prompt": "a bb ccc"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap(),
+        serde_json::json!({"count": 3})
+    );
     ts.state.sup.shutdown_all().await.unwrap();
 }
 
@@ -10164,6 +10177,43 @@ async fn e2e__tokenize_routes__teach_when_the_model_is_absent_or_cold() {
         .await
         .unwrap();
     assert_eq!(r.status(), 400);
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// The ollama-compat counting route resolves names like the chat lane:
+/// a missing field is malformed, an unknown name is 404, a cold model
+/// is a 503 that teaches warming.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__tokenize_routes__ollama_lane_resolves_names_and_teaches() {
+    let ts = start(Config::default()).await;
+    let c = client();
+    let r = c
+        .post(format!("{}/api/tokenize", ts.base))
+        .json(&serde_json::json!({"prompt": "a"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let r = c
+        .post(format!("{}/api/tokenize", ts.base))
+        .json(&serde_json::json!({"model": "nope", "prompt": "a"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    let r = c
+        .post(format!("{}/api/tokenize", ts.base))
+        .json(&serde_json::json!({"model": "m1:latest", "prompt": "a"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 503);
+    let text = r.text().await.unwrap();
+    assert!(
+        text.contains("warm"),
+        "cold model must teach warming: {text}"
+    );
     ts.state.sup.shutdown_all().await.unwrap();
 }
 
