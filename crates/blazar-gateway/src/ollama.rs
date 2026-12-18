@@ -2760,8 +2760,10 @@ pub(crate) async fn apply_num_ctx(
 /// back when the resident is evicted). `false` means the gate is inert
 /// (no live GPU census): the caller keeps today's evict behavior.
 /// How long a request that pins more ctx than its busy resident waits for
-/// that resident to go idle before it settles for the next spawn.
-const CTX_RESHAPE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// that resident to go idle before it settles for the next spawn. The engine
+/// runs one slot, so this has to outlast a typical in-flight call: a shorter
+/// wait sends the request to the narrow child, where the engine refuses it.
+const CTX_RESHAPE_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// Waits for the resident to go idle; returns its ctx, or `None` while it is
 /// still busy after `CTX_RESHAPE_WAIT`.
