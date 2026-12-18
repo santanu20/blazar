@@ -2708,23 +2708,41 @@ pub(crate) async fn apply_num_ctx(
     // (the pin is honored at the next spawn where free VRAM allows).
     let running = state.sup.ps().into_iter().find(|p| p.name == model);
     if let Some(p) = running {
-        if i64::from(p.ctx) < want && p.in_flight == 0 {
-            if idle_upgrade_would_refuse_post_evict(state, &model, want) {
-                tracing::info!(
-                    model = %model,
-                    want,
-                    resident_ctx = p.ctx,
-                    "idle-upgrade to ctx {want} would refuse on the post-evict free share - keeping the warm resident (ctx clamps to the pinned ask); honored at the next spawn where free VRAM allows"
-                );
-            } else {
-                if let Err(e) = state.sup.evict_model(&model).await {
-                    tracing::warn!(
-                        "idle-recycle evict failed for {model}: {e}; idle evictor will retry"
+        if i64::from(p.ctx) < want {
+            // A busy resident is never recycled under a live request, but the
+            // pin above its window is what this request needs: wait for the
+            // in-flight work to drain, then reshape. Dispatching on the
+            // narrower child only moves the failure into the engine
+            // ("Context size has been exceeded").
+            match wait_for_idle_resident(state, &model, p.ctx, p.in_flight == 0).await {
+                None => {
+                    tracing::info!(
+                        model = %model,
+                        want,
+                        "resident busy past the reshape wait: ctx {want} queues for the next spawn"
+                    );
+                    state
+                        .sup
+                        .set_next_ctx(&model, u32::try_from(want).unwrap_or(u32::MAX));
+                }
+                Some(resident_ctx) if idle_upgrade_would_refuse_post_evict(state, &model, want) => {
+                    tracing::info!(
+                        model = %model,
+                        want,
+                        resident_ctx,
+                        "idle-upgrade to ctx {want} would refuse on the post-evict free share - keeping the warm resident (ctx clamps to the pinned ask); honored at the next spawn where free VRAM allows"
                     );
                 }
-                state
-                    .sup
-                    .set_next_ctx(&model, u32::try_from(want).unwrap_or(u32::MAX));
+                Some(_) => {
+                    if let Err(e) = state.sup.evict_model(&model).await {
+                        tracing::warn!(
+                            "idle-recycle evict failed for {model}: {e}; idle evictor will retry"
+                        );
+                    }
+                    state
+                        .sup
+                        .set_next_ctx(&model, u32::try_from(want).unwrap_or(u32::MAX));
+                }
             }
         }
     } else {
@@ -2741,6 +2759,34 @@ pub(crate) async fn apply_num_ctx(
 /// VRAM plus the resident's measured settled VRAM - what actually comes
 /// back when the resident is evicted). `false` means the gate is inert
 /// (no live GPU census): the caller keeps today's evict behavior.
+/// How long a request that pins more ctx than its busy resident waits for
+/// that resident to go idle before it settles for the next spawn.
+const CTX_RESHAPE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Waits for the resident to go idle; returns its ctx, or `None` while it is
+/// still busy after `CTX_RESHAPE_WAIT`.
+async fn wait_for_idle_resident(
+    state: &AppState,
+    model: &str,
+    resident_ctx: u32,
+    idle: bool,
+) -> Option<u32> {
+    let mut resident_ctx = resident_ctx;
+    let mut idle = idle;
+    let wait_started = std::time::Instant::now();
+    while !idle && wait_started.elapsed() < CTX_RESHAPE_WAIT {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        match state.sup.ps().into_iter().find(|q| q.name == model) {
+            Some(q) => {
+                resident_ctx = q.ctx;
+                idle = q.in_flight == 0;
+            }
+            None => idle = true,
+        }
+    }
+    idle.then_some(resident_ctx)
+}
+
 fn idle_upgrade_would_refuse_post_evict(state: &AppState, model: &str, want: i64) -> bool {
     let live_free = state.sup.live_free_vram_mib();
     if live_free == 0 {

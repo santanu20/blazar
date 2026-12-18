@@ -373,12 +373,23 @@ pub async fn enforce_prompt_fits(
     Ok(true)
 }
 
+/// The window a pinned request can use: the pin, clamped to the live
+/// window of the resident child. A child kept busy by another request
+/// keeps the ctx it was compiled at, and an engine asked for more than
+/// that answers `Context size has been exceeded` instead of truncating.
+pub(crate) fn effective_ctx(pin: u64, live: Option<u32>) -> u64 {
+    match live {
+        Some(live) if live > 0 => pin.min(u64::from(live)),
+        _ => pin,
+    }
+}
+
 /// Second half of prompt-fit admission for the cold path: `engine` is
 /// the child a request with a straddling estimate just saw started. The
 /// live tokenizer is available now, so a prompt over the limit is
 /// refused before it burns a prefill. The limit is the request's own
-/// context pin when it carries one (the window the child was compiled
-/// at), else the admission window. Lanes without a tokenize route and
+/// context pin when it carries one, clamped to the live window of the
+/// child that served it, else the admission window. Lanes without a tokenize route and
 /// failed calls fall back to the prior upper bound: a shifted-off
 /// engine does not report an overflow, it truncates silently.
 pub async fn recheck_prompt_fits(
@@ -392,10 +403,15 @@ pub async fn recheck_prompt_fits(
         return Ok(());
     }
     // The engine serves a pinned request inside the pin's own window
-    // (a cold child is compiled at it), so the pin is the limit; the
-    // admission window only binds an unpinned request.
+    // (a cold child is compiled at it), so the pin is the limit; a
+    // resident kept busy by another request may still be compiled
+    // below the pin, so clamp to its live window. The admission window
+    // only binds an unpinned request.
     let ctx = match request_pin {
-        Some((v, _)) => u64::from(u32::try_from(v).unwrap_or(u32::MAX)),
+        Some((v, _)) => effective_ctx(
+            u64::from(u32::try_from(v).unwrap_or(u32::MAX)),
+            state.sup.prompt_ctx(model),
+        ),
         None => u64::from(admission_ctx(state, model)),
     };
     if ctx == 0 {
@@ -664,6 +680,16 @@ pub fn capability_cert_refusal(
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod tests {
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__effective_ctx__clamps_the_pin_to_the_live_window() {
+        assert_eq!(super::effective_ctx(16384, Some(8192)), 8192);
+        assert_eq!(super::effective_ctx(16384, Some(32768)), 16384);
+        assert_eq!(super::effective_ctx(16384, None), 16384);
+        assert_eq!(super::effective_ctx(16384, Some(0)), 16384);
+        assert_eq!(super::effective_ctx(0, Some(8192)), 0);
+    }
+
     #[test]
     #[allow(non_snake_case)]
     fn unit__verdict_metrics__renders_every_verdict_label() {
