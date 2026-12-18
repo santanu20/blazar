@@ -142,8 +142,14 @@ pub fn first_user_fp(req: &serde_json::Value) -> Option<u64> {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             match m.get("content") {
                 Some(serde_json::Value::String(s)) => {
-                    let cap = &s[..s.len().min(1024)];
-                    cap.hash(&mut h);
+                    // The cap counts bytes: floor it to a character boundary.
+                    // A multi-byte character across byte 1024 used to panic
+                    // the worker here and drop the client's connection.
+                    let mut end = s.len().min(1024);
+                    while !s.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    s[..end].hash(&mut h);
                 }
                 Some(other) => other.to_string().hash(&mut h),
                 None => serde_json::Value::Null.to_string().hash(&mut h),
@@ -210,6 +216,42 @@ mod tests {
 
     fn tracker() -> CacheBustTracker {
         CacheBustTracker::new()
+    }
+
+    fn first_user_fp_of(text: &str) -> Option<u64> {
+        let req = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "system prompt"},
+                {"role": "user", "content": text}
+            ]
+        });
+        first_user_fp(&req)
+    }
+
+    #[test]
+    fn unit__first_user_fp__multi_byte_char_across_the_cap_does_not_panic() {
+        // U+2013 EN DASH occupies bytes 1023..1026: byte 1024 is inside it.
+        let text = format!("{}–tail", "a".repeat(1023));
+        assert!(first_user_fp_of(&text).is_some());
+        // A 4-byte character across the cap (bytes 1021..1025) as well.
+        let text = format!("{}🙂tail", "a".repeat(1021));
+        assert!(first_user_fp_of(&text).is_some());
+    }
+
+    #[test]
+    fn unit__first_user_fp__cap_floors_to_the_char_boundary() {
+        let straddling = format!("{}–tail", "a".repeat(1023));
+        assert_eq!(
+            first_user_fp_of(&straddling),
+            first_user_fp_of(&"a".repeat(1023))
+        );
+        let straddling = format!("{}🙂tail", "a".repeat(1021));
+        assert_eq!(
+            first_user_fp_of(&straddling),
+            first_user_fp_of(&"a".repeat(1021))
+        );
+        let long = "b".repeat(2000);
+        assert_eq!(first_user_fp_of(&long), first_user_fp_of(&"b".repeat(1024)));
     }
 
     #[test]
