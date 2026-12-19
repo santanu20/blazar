@@ -1249,16 +1249,68 @@ pub(crate) fn context_pool_failure_metrics() -> String {
     out
 }
 
-/// `GET /slots` body -> is any slot mid-generation? `None` when the shape
-/// is not a bare array of slot objects (unknown is not guessed as idle).
-fn slots_any_processing(body: &serde_json::Value) -> Option<bool> {
-    body.as_array().map(|slots| {
-        slots.iter().any(|slot| {
-            slot.get("is_processing")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
-        })
-    })
+/// One sample of the child's own slot activity. `generating` is the busy
+/// flag; `progress` holds, per processing slot, the counters that must move
+/// while work is really advancing: `(id_task, n_prompt_tokens_processed,
+/// n_decoded)`. A slot that reports none of them contributes nothing, so an
+/// engine without counters reads as "busy, progress unknown".
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SlotActivity {
+    generating: bool,
+    progress: Vec<(Option<i64>, Option<i64>, Option<i64>)>,
+}
+
+/// `GET /slots` body -> slot activity. `None` when the shape is not a bare
+/// array of slot objects (unknown is not guessed as idle).
+fn slots_activity(body: &serde_json::Value) -> Option<SlotActivity> {
+    let slots = body.as_array()?;
+    let mut activity = SlotActivity {
+        generating: false,
+        progress: Vec::new(),
+    };
+    for slot in slots {
+        let processing = slot
+            .get("is_processing")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if !processing {
+            continue;
+        }
+        activity.generating = true;
+        let task = slot.get("id_task").and_then(serde_json::Value::as_i64);
+        let processed = slot
+            .get("n_prompt_tokens_processed")
+            .and_then(serde_json::Value::as_i64);
+        let decoded = slot
+            .pointer("/next_token/0/n_decoded")
+            .and_then(serde_json::Value::as_i64);
+        if task.is_some() || processed.is_some() || decoded.is_some() {
+            activity.progress.push((task, processed, decoded));
+        }
+    }
+    Some(activity)
+}
+
+/// What two slot samples one window apart say about a silent child.
+#[derive(Debug, PartialEq, Eq)]
+enum HeaderStall {
+    /// Keep waiting: no baseline yet, or the counters moved.
+    Generating,
+    /// Slots claim to be processing while nothing advanced for a window.
+    Stalled,
+}
+
+/// `previous` is the sample taken one window ago (`None` on the first
+/// elapse, which only records the baseline). Unknown progress (no counters
+/// on this engine) never reads as a stall: the probe must not make the
+/// decision less safe than the busy flag alone.
+fn header_stall(previous: Option<&SlotActivity>, now: &SlotActivity) -> HeaderStall {
+    match previous {
+        Some(before) if !now.progress.is_empty() && before.progress == now.progress => {
+            HeaderStall::Stalled
+        }
+        _ => HeaderStall::Generating,
+    }
 }
 
 #[cfg(test)]
@@ -1333,7 +1385,7 @@ fn unit__overlay_has_constraint__grammar_family_fields() {
 /// failure returns `None` and the caller falls back to the legacy
 /// wedged-child semantics - the probe must never make the decision
 /// LESS safe. Bounded at 2s: this runs on an already-degraded path.
-async fn child_slots_generating(state: &AppState, engine: &EngineRef) -> Option<bool> {
+async fn child_slot_activity(state: &AppState, engine: &EngineRef) -> Option<SlotActivity> {
     if engine.kind != EngineKind::LlamaCpp {
         return None;
     }
@@ -1350,7 +1402,7 @@ async fn child_slots_generating(state: &AppState, engine: &EngineRef) -> Option<
         return None;
     }
     let body: serde_json::Value = resp.json().await.ok()?;
-    slots_any_processing(&body)
+    slots_activity(&body)
 }
 
 /// Bounded child-bound send - the transport choke point for EVERY
@@ -1404,6 +1456,7 @@ pub(crate) async fn child_send(
             // was failed at 120 s while its slot was generating). Probe
             // unknown or slots idle means a wedged child, and the
             // synchronous eviction stands.
+            let mut last: Option<SlotActivity> = None;
             tokio::pin!(send);
             loop {
                 tokio::select! {
@@ -1413,14 +1466,36 @@ pub(crate) async fn child_send(
                             .map_err(ChildSendError::Transport);
                     }
                     () = tokio::time::sleep(std::time::Duration::from_secs(secs)) => {
-                        match child_slots_generating(state, engine).await {
-                            Some(true) => {
+                        match child_slot_activity(state, engine).await {
+                            Some(activity) if activity.generating => {
+                                // Busy is not the same as alive: after a system suspend the
+                                // slots keep claiming `is_processing` while the GPU sits idle
+                                // (live 2026-12-19: every request answered 504 / ALL_SLOTS_BUSY
+                                // until a manual evict). So the busy flag is believed only while
+                                // the slot counters move. The first elapse records the baseline,
+                                // so a stall is declared one window later; unknown counters keep
+                                // waiting.
+                                if let HeaderStall::Stalled =
+                                    header_stall(last.as_ref(), &activity)
+                                {
+                                    tracing::warn!(
+                                        target: "blazar::proxy",
+                                        model = %engine.key,
+                                        "child silent for {secs}s and its slots stopped advancing - \
+                                         evicting synchronously ({knob})"
+                                    );
+                                    if let Err(e) = state.sup.evict(&engine.key).await {
+                                        tracing::warn!("header-timeout evict failed for {}: {e}", engine.key);
+                                    }
+                                    break Err(ChildSendError::HeaderTimeout { secs, knob });
+                                }
                                 tracing::warn!(
                                     target: "blazar::proxy",
                                     model = %engine.key,
                                     "child silent for {secs}s but its slots are generating - \
                                      buffered long generation kept waiting ({knob})"
                                 );
+                                last = Some(activity);
                             }
                             slots => {
                                 tracing::warn!(
@@ -1428,7 +1503,9 @@ pub(crate) async fn child_send(
                                     model = %engine.key,
                                     "child produced no response headers in {secs}s - evicting \
                                      synchronously ({knob}; slot probe: {:?})",
-                                    slots.map_or("unavailable".to_string(), |b| b.to_string())
+                                    slots.as_ref().map_or("unavailable".to_string(), |a| {
+                                        a.generating.to_string()
+                                    })
                                 );
                                 if let Err(e) = state.sup.evict(&engine.key).await {
                                     tracing::warn!("header-timeout evict failed for {}: {e}", engine.key);
@@ -6230,7 +6307,13 @@ mod resolve_model_tests {
 #[cfg(test)]
 mod header_probe_tests {
     #![allow(non_snake_case)]
-    use super::slots_any_processing;
+    use super::{HeaderStall, SlotActivity, header_stall, slots_activity};
+
+    /// `GET /slots` body -> is any slot mid-generation? `None` when the shape
+    /// is not a bare array of slot objects (unknown is not guessed as idle).
+    fn slots_any_processing(body: &serde_json::Value) -> Option<bool> {
+        slots_activity(body).map(|activity| activity.generating)
+    }
 
     #[test]
     fn unit__slots_any_processing__busy_idle_and_unknown_shapes() {
@@ -6260,6 +6343,94 @@ mod header_probe_tests {
         assert_eq!(
             slots_any_processing(&serde_json::json!([{"id": 0}])),
             Some(false) // slot object without is_processing reads as not busy
+        );
+    }
+
+    #[test]
+    fn unit__slots_activity__collects_the_counters_that_must_move() {
+        let live = serde_json::json!([
+            {
+                "id": 0,
+                "is_processing": true,
+                "id_task": 3,
+                "n_prompt_tokens_processed": 30,
+                "next_token": [{"has_next_token": true, "n_decoded": 28}],
+            },
+            {
+                "id": 1,
+                "is_processing": false,
+                "id_task": 9,
+                "n_prompt_tokens_processed": 5,
+                "next_token": [{"n_decoded": 400}],
+            },
+        ]);
+        assert_eq!(
+            slots_activity(&live),
+            Some(SlotActivity {
+                generating: true,
+                progress: vec![(Some(3), Some(30), Some(28))],
+            })
+        );
+
+        // An engine that reports no counters is busy with unknown progress:
+        // nothing to compare, so it can never read as a stall.
+        let bare = serde_json::json!([{"id": 0, "is_processing": true, "prompt": ""}]);
+        assert_eq!(
+            slots_activity(&bare),
+            Some(SlotActivity {
+                generating: true,
+                progress: Vec::new(),
+            })
+        );
+
+        // An empty next_token array yields no decoded count, not an error.
+        let evaluating = serde_json::json!([
+            {
+                "id": 0,
+                "is_processing": true,
+                "id_task": 7,
+                "n_prompt_tokens_processed": 12,
+                "next_token": [],
+            },
+        ]);
+        assert_eq!(
+            slots_activity(&evaluating).map(|activity| activity.progress),
+            Some(vec![(Some(7), Some(12), None)])
+        );
+
+        assert_eq!(slots_activity(&serde_json::json!({})), None);
+        assert_eq!(
+            slots_activity(&serde_json::json!([{"id": 0, "is_processing": false}])),
+            Some(SlotActivity {
+                generating: false,
+                progress: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn unit__header_stall__only_counters_frozen_for_a_whole_window_stall() {
+        let before = SlotActivity {
+            generating: true,
+            progress: vec![(Some(3), Some(30), Some(28))],
+        };
+        let mut moved = before.clone();
+        moved.progress[0].2 = Some(156);
+
+        // First look: baseline only.
+        assert_eq!(header_stall(None, &before), HeaderStall::Generating);
+        // Counters moved: healthy, keep waiting.
+        assert_eq!(header_stall(Some(&before), &moved), HeaderStall::Generating);
+        // Same task, same counts, a whole window later: wedged.
+        assert_eq!(header_stall(Some(&before), &before), HeaderStall::Stalled);
+        // Unknown progress is never judged.
+        let unknown = SlotActivity {
+            generating: true,
+            progress: Vec::new(),
+        };
+        assert_eq!(
+            header_stall(Some(&unknown), &unknown),
+            HeaderStall::Generating
         );
     }
 }
