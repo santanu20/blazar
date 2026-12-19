@@ -2426,6 +2426,22 @@ impl Store {
                 m.name
             )));
         }
+        // A GGUF with architecture `clip` is a vision projector: it can only
+        // ride as a model's `mmproj` sidecar. Registered as weights, such a
+        // row costs every request the admission wait and a spawn that dies at
+        // load with `CLIP cannot be used as main model`. The safetensors
+        // image-embedding lane spells its class `CLIPModel` - a different
+        // string, which keeps loading.
+        if m.arch
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case("clip"))
+        {
+            return Err(CoreError::Catalog(format!(
+                "{:?} is a vision projector (GGUF architecture `clip`), not model weights; \
+                 attach it with `blazar mmproj <model> <mmproj.gguf path>`",
+                m.path
+            )));
+        }
         // `last_used_at = 0` means "never went resident"; a freshly
         // pulled model starts aged at its pull stamp so it is never
         // instantly "unused" (same semantics the v8->v9 migration
@@ -5518,6 +5534,25 @@ mod tests {
 
             license: None,
         }
+    }
+
+    #[test]
+    fn unit__upsert_model__rejects_a_projector_registered_as_weights() {
+        let (_t, s) = tmp_store();
+        for arch in ["clip", "CLIP"] {
+            let mut m = base_model(&format!("ocr-{arch}"));
+            m.arch = Some(arch.into());
+            let err = s.upsert_model(&m).unwrap_err();
+            assert!(
+                err.to_string().contains("is a vision projector"),
+                "teaching error, got: {err}"
+            );
+            assert!(s.get_model(&m.name).unwrap().is_none());
+        }
+        let mut lane = base_model("clip-vit");
+        lane.arch = Some("CLIPModel".into());
+        s.upsert_model(&lane).unwrap();
+        s.upsert_model(&base_model("ocr-unknown")).unwrap();
     }
 
     #[test]

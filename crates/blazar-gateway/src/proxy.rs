@@ -158,6 +158,16 @@ pub(crate) fn resolve_model_for_handler(
         .map(|handed| handed.unwrap_or_else(|| Err("store unavailable".to_string())))
 }
 
+/// `true` when the row's weights file is a vision projector: a GGUF whose
+/// architecture is `clip` can only be a model's `mmproj` sidecar. The
+/// safetensors image-embedding lane spells its class `CLIPModel`, which is
+/// a different string and must keep loading.
+pub(crate) fn weights_are_projector(row: &ModelRow) -> bool {
+    row.arch
+        .as_deref()
+        .is_some_and(|arch| arch.eq_ignore_ascii_case("clip"))
+}
+
 /// [`resolve_model_for_handler`] on the `OpenAI` error shape: the row, or
 /// the response to return (404 `MODEL_NOT_FOUND` for a ladder miss, 503
 /// for a store that could not answer).
@@ -530,6 +540,22 @@ async fn ensure_admission_inner(
     // the write.
     if !state.sup.ps().iter().any(|r| r.name == row.name) {
         let _ = state.with_store(|s| s.touch_model_used(&row.name));
+    }
+    // A legacy row may point its weights at a vision projector. Such a row
+    // cannot spawn - the engine loads the projector as the main model and
+    // dies - so teach up front instead of paying the admission wait for a
+    // 502 on every request.
+    if weights_are_projector(&row) {
+        return Err(Box::new(openai_error_code(
+            crate::error_codes::BlazarCode::Unprocessable,
+            &format!(
+                "{} points its weights at a vision projector ({}): a GGUF with architecture \
+                 `clip` can only be an mmproj sidecar. Re-fetch the main weights with \
+                 `blazar pull {}`, or attach the projector with \
+                 `blazar mmproj <model> <mmproj.gguf path>`",
+                row.name, row.path, row.name
+            ),
+        )));
     }
     // Domain mirror of images::images_gate: a diffusion component set on a
     // text/embedding surface must teach the images lane up front. Spawning
@@ -5770,6 +5796,24 @@ mod body_needs_vision_tests {
 mod resolve_model_tests {
     use super::*;
     use blazar_core::{BlazarDirs, ModelRow, Store};
+
+    #[test]
+    fn unit__weights_are_projector__matches_only_the_gguf_clip_architecture() {
+        for arch in ["clip", "CLIP", "Clip"] {
+            let mut r = row("ocr");
+            r.arch = Some(arch.into());
+            assert!(
+                weights_are_projector(&r),
+                "{arch} is the GGUF projector architecture"
+            );
+        }
+        for arch in ["CLIPModel", "glm4", "llama"] {
+            let mut r = row("m");
+            r.arch = Some(arch.into());
+            assert!(!weights_are_projector(&r), "{arch} is model weights");
+        }
+        assert!(!weights_are_projector(&row("m")));
+    }
 
     fn row(name: &str) -> ModelRow {
         ModelRow {
