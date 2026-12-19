@@ -2753,12 +2753,6 @@ pub(crate) async fn apply_num_ctx(
     Ok(())
 }
 
-/// Would the idle-upgrade evict leave the NEXT spawn a budget the pinned
-/// ctx would refuse? Re-judges the same kv ladder the preflight refuse
-/// pass used, but against the post-evict free share (live census free
-/// VRAM plus the resident's measured settled VRAM - what actually comes
-/// back when the resident is evicted). `false` means the gate is inert
-/// (no live GPU census): the caller keeps today's evict behavior.
 /// How long a request that pins more ctx than its busy resident waits for
 /// that resident to go idle before it settles for the next spawn. The engine
 /// runs one slot, so this has to outlast a typical in-flight call: a shorter
@@ -2789,6 +2783,12 @@ async fn wait_for_idle_resident(
     idle.then_some(resident_ctx)
 }
 
+/// Would the idle-upgrade evict leave the NEXT spawn a budget the pinned
+/// ctx would refuse? Re-judges the same kv ladder the preflight refuse
+/// pass used, but against the post-evict free share (live census free
+/// VRAM plus the resident's measured settled VRAM - what actually comes
+/// back when the resident is evicted). `false` means the gate is inert
+/// (no live GPU census): the caller keeps today's evict behavior.
 fn idle_upgrade_would_refuse_post_evict(state: &AppState, model: &str, want: i64) -> bool {
     let live_free = state.sup.live_free_vram_mib();
     if live_free == 0 {
