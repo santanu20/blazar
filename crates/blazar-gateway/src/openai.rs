@@ -1270,6 +1270,7 @@ pub async fn openai_proxy(
         || uri.path().ends_with("/completions")
         || uri.path().ends_with("/responses");
     let mut recheck_prompt = false;
+    let mut absorbed_overflow = false;
     if chat_family && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
         if let Some(err) = state.sentinel.strict_tool_def_error_cached(&v) {
             return openai_error(400, &format!("invalid tools: {err}"));
@@ -1303,12 +1304,14 @@ pub async fn openai_proxy(
         // the chat-completions path can absorb: the adaptive lane
         // never enters on completions or responses, so their
         // refusals stay byte-identical.
-        recheck_prompt = if uri.path().ends_with("/chat/completions")
+        let absorbed = uri.path().ends_with("/chat/completions")
             && crate::adaptive::decompose_absorbs_refusal(
                 adaptive_mode,
                 state.cfg().adaptive.decompose,
                 &v,
-            ) {
+            );
+        absorbed_overflow = absorbed;
+        recheck_prompt = if absorbed {
             false
         } else {
             match crate::preflight::enforce_prompt_fits(&state, &model, &v, eff, request_pin).await
@@ -1340,9 +1343,14 @@ pub async fn openai_proxy(
         if want <= 0 {
             return openai_error(400, "X-Blazar-Num-Ctx must be positive");
         }
-        if let Err(resp) = crate::ollama::apply_num_ctx(&state, &model, want).await {
-            return *resp;
-        }
+        let below_pin = match crate::ollama::apply_num_ctx(&state, &model, want).await {
+            Ok(below_pin) => below_pin,
+            Err(resp) => return *resp,
+        };
+        // Same reason as on the ollama dialect: a pin the resident could not
+        // take leaves the request on its narrower window, so the exact fit
+        // recheck must run - unless the adaptive decomposition absorbs it.
+        recheck_prompt |= below_pin && !absorbed_overflow;
     }
 
     // X-Blazar-Spec: per-request spec mode on the OpenAI path -

@@ -1788,7 +1788,7 @@ pub async fn chat(
     }
     // Prompt-fit preflight (num_ctx request override counts). A cold
     // model with a straddling estimate is counted exactly once loaded.
-    let recheck_prompt = {
+    let mut recheck_prompt = {
         let request_pin = req
             .pointer("/options/num_ctx")
             .and_then(serde_json::Value::as_u64)
@@ -1980,9 +1980,14 @@ pub async fn chat(
                 ),
             );
         }
-        if let Err(resp) = apply_num_ctx(&state, &row.name, want).await {
-            return *resp;
-        }
+        let below_pin = match apply_num_ctx(&state, &row.name, want).await {
+            Ok(below_pin) => below_pin,
+            Err(resp) => return *resp,
+        };
+        // A pin the resident could not take now leaves this request on its
+        // narrower window: the exact fit recheck below is the only thing
+        // standing between it and the engine's bare context refusal.
+        recheck_prompt |= below_pin;
     }
     // Per-request spec mode (`options.spec`): same restart-once shape
     // as num_ctx, and router mode refuses it for the same reason - one
@@ -2603,11 +2608,14 @@ fn semcache_hit_response(model: &str, cached: &Value, id: u64, sim: f32) -> Resp
 /// teaching (`cache_type = "q8_0" halves KV`) must not be a dead end
 /// when the user applies it. Per-phase pairs scale via
 /// `profile::scale_kv_pair` (K and V each hold half the f16 bytes).
+// `Ok(true)` means the request will run on a window narrower than its
+// pin: the caller owes the prompt an exact fit recheck against the
+// live window, because the engine's own refusal is a bare 400.
 pub(crate) async fn apply_num_ctx(
     state: &Arc<AppState>,
     model: &str,
     want: i64,
-) -> Result<(), Box<Response>> {
+) -> Result<bool, Box<Response>> {
     if want <= 0 {
         return Err(Box::new(api_error(400, "options.num_ctx must be positive")));
     }
@@ -2707,50 +2715,68 @@ pub(crate) async fn apply_num_ctx(
     // measured settled VRAM). A verdict of Refuse keeps the warm resident
     // (the pin is honored at the next spawn where free VRAM allows).
     let running = state.sup.ps().into_iter().find(|p| p.name == model);
-    if let Some(p) = running {
-        if i64::from(p.ctx) < want {
-            // A busy resident is never recycled under a live request, but the
-            // pin above its window is what this request needs: wait for the
-            // in-flight work to drain, then reshape. Dispatching on the
-            // narrower child only moves the failure into the engine
-            // ("Context size has been exceeded").
-            match wait_for_idle_resident(state, &model, p.ctx, p.in_flight == 0).await {
-                None => {
-                    tracing::info!(
-                        model = %model,
-                        want,
-                        "resident busy past the reshape wait: ctx {want} queues for the next spawn"
-                    );
-                    state
-                        .sup
-                        .set_next_ctx(&model, u32::try_from(want).unwrap_or(u32::MAX));
-                }
-                Some(resident_ctx) if idle_upgrade_would_refuse_post_evict(state, &model, want) => {
-                    tracing::info!(
-                        model = %model,
-                        want,
-                        resident_ctx,
-                        "idle-upgrade to ctx {want} would refuse on the post-evict free share - keeping the warm resident (ctx clamps to the pinned ask); honored at the next spawn where free VRAM allows"
-                    );
-                }
-                Some(_) => {
-                    if let Err(e) = state.sup.evict_model(&model).await {
-                        tracing::warn!(
-                            "idle-recycle evict failed for {model}: {e}; idle evictor will retry"
-                        );
-                    }
-                    state
-                        .sup
-                        .set_next_ctx(&model, u32::try_from(want).unwrap_or(u32::MAX));
-                }
-            }
+    let below_pin = match running {
+        Some(p) if i64::from(p.ctx) < want => {
+            reshape_resident_to_pin(state, &model, want, p.ctx, p.in_flight == 0).await
         }
-    } else {
-        state
-            .sup
-            .set_next_ctx(&model, u32::try_from(want).unwrap_or(u32::MAX));
+        Some(_) => false,
+        None => {
+            state
+                .sup
+                .set_next_ctx(&model, u32::try_from(want).unwrap_or(u32::MAX));
+            false
+        }
+    };
+    Ok(below_pin)
+}
+
+/// Reshapes a resident whose window is below `want`; `true` when the request
+/// is left on that narrower window.
+async fn reshape_resident_to_pin(
+    state: &Arc<AppState>,
+    model: &str,
+    want: i64,
+    resident_ctx: u32,
+    idle: bool,
+) -> bool {
+    // A busy resident is never recycled under a live request, but the
+    // pin above its window is what this request needs: wait for the
+    // in-flight work to drain, then reshape. Dispatching on the
+    // narrower child only moves the failure into the engine
+    // ("Context size has been exceeded").
+    match wait_for_idle_resident(state, model, resident_ctx, idle).await {
+        None => {
+            tracing::info!(
+                model = %model,
+                want,
+                "resident busy past the reshape wait: ctx {want} queues for the next spawn"
+            );
+            state
+                .sup
+                .set_next_ctx(model, u32::try_from(want).unwrap_or(u32::MAX));
+            true
+        }
+        Some(resident_ctx) if idle_upgrade_would_refuse_post_evict(state, model, want) => {
+            tracing::info!(
+                model = %model,
+                want,
+                resident_ctx,
+                "idle-upgrade to ctx {want} would refuse on the post-evict free share - keeping the warm resident (ctx clamps to the pinned ask); honored at the next spawn where free VRAM allows"
+            );
+            true
+        }
+        Some(_) => {
+            if let Err(e) = state.sup.evict_model(model).await {
+                tracing::warn!(
+                    "idle-recycle evict failed for {model}: {e}; idle evictor will retry"
+                );
+            }
+            state
+                .sup
+                .set_next_ctx(model, u32::try_from(want).unwrap_or(u32::MAX));
+            false
+        }
     }
-    Ok(())
 }
 
 /// How long a request that pins more ctx than its busy resident waits for
@@ -4667,7 +4693,7 @@ pub async fn generate(
     let keep_alive = parse_keep_alive(req.get("keep_alive"));
     // F13: prompt-fit preflight (num_ctx request override counts) - the
     // same pre-hoc contract /api/chat enforces.
-    let recheck_prompt = {
+    let mut recheck_prompt = {
         let request_pin = req
             .pointer("/options/num_ctx")
             .and_then(serde_json::Value::as_u64)
@@ -4706,9 +4732,14 @@ pub async fn generate(
                 ),
             );
         }
-        if let Err(resp) = apply_num_ctx(&state, &row.name, i64::from(want)).await {
-            return *resp;
-        }
+        let below_pin = match apply_num_ctx(&state, &row.name, i64::from(want)).await {
+            Ok(below_pin) => below_pin,
+            Err(resp) => return *resp,
+        };
+        // A pin the resident could not take now leaves this request on its
+        // narrower window: the exact fit recheck below is the only thing
+        // standing between it and the engine's bare context refusal.
+        recheck_prompt |= below_pin;
     }
     // options.spec parity on /api/generate (chat above explains the
     // router refusal).
