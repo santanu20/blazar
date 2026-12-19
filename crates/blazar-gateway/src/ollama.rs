@@ -1286,14 +1286,15 @@ pub async fn events(State(state): State<Arc<AppState>>) -> Response {
 
 fn event_kind(e: &blazar_runtime::BlazarEvent) -> &'static str {
     use blazar_runtime::BlazarEvent::{
-        AutotuneAdvice, AutotuneRace, BenchmarkDone, ConfigReloadFailed, ConfigReloaded,
-        EngineRemoved, EngineRolledBack, EngineUpdated, FailoverSwitched, FleetWorkerDeparted,
-        FleetWorkerJoined, InstanceStateChanged, ModelPreloaded, ModelPulled, ModelRemoved,
-        PullFailed, PullProgress, QueueDepth, SlotsAutoAdopted, SlotsCtxAutoFit, SlotsDecodeBound,
-        SlotsDrainCutover, SlotsPinnedPressure, SlotsPrewarmCutover, SlotsReshaped,
-        SpecGovernorOff, SpecGovernorRecovered,
+        AdmissionHoldReleased, AutotuneAdvice, AutotuneRace, BenchmarkDone, ConfigReloadFailed,
+        ConfigReloaded, EngineRemoved, EngineRolledBack, EngineUpdated, FailoverSwitched,
+        FleetWorkerDeparted, FleetWorkerJoined, InstanceStateChanged, ModelPreloaded, ModelPulled,
+        ModelRemoved, PullFailed, PullProgress, QueueDepth, SlotsAutoAdopted, SlotsCtxAutoFit,
+        SlotsDecodeBound, SlotsDrainCutover, SlotsPinnedPressure, SlotsPrewarmCutover,
+        SlotsReshaped, SpecGovernorOff, SpecGovernorRecovered,
     };
     match e {
+        AdmissionHoldReleased { .. } => "admission_hold_released",
         EngineUpdated { .. } => "engine_updated",
         EngineRemoved { .. } => "engine_removed",
         EngineRolledBack { .. } => "engine_rolled_back",

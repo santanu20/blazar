@@ -1741,10 +1741,11 @@ pub async fn serve(
     // --cache-ram clamp's input and the spec gauge's source. Bounded
     // (2 s) fetches; failures just skip a window.
     // Wake admission waiters when a child swap changes slot capacity:
-    // a completed adaptive reshape (SlotsReshaped) or an engine
-    // update/rollback replaced the child while requests were parked on
-    // the admission queue - only stream completions signal otherwise,
-    // so these waiters would sit until the 2-min park timeout.
+    // a completed adaptive reshape (SlotsReshaped), an engine
+    // update/rollback or a released admission hold (AdmissionHoldReleased)
+    // replaced or removed the child while requests were parked on the
+    // admission queue - only stream completions signal otherwise, so
+    // these waiters would sit until the 2-min park timeout.
     let reshape_wake_task = {
         let state = Arc::clone(&state);
         tokio::spawn(async move {
@@ -1754,7 +1755,8 @@ pub async fn serve(
                     Ok(
                         blazar_runtime::events::BlazarEvent::SlotsReshaped { .. }
                         | blazar_runtime::events::BlazarEvent::EngineUpdated { .. }
-                        | blazar_runtime::events::BlazarEvent::EngineRolledBack { .. },
+                        | blazar_runtime::events::BlazarEvent::EngineRolledBack { .. }
+                        | blazar_runtime::events::BlazarEvent::AdmissionHoldReleased { .. },
                     ) => state.queue.signal_free(),
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {

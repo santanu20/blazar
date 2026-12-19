@@ -55,6 +55,12 @@ pub enum BlazarEvent {
         model: String,
         slots: u32,
     },
+    /// An admission evict finished tearing `model` down (after its bounded
+    /// drain). Requests for it that parked while it was held re-run the
+    /// admission gate; nothing is implied about its slot shape.
+    AdmissionHoldReleased {
+        model: String,
+    },
     /// D2 pinned teach: sustained admission pressure on a model excluded
     /// from adaptation ONLY by a manual `slots` pin. The pin stays
     /// authoritative (no adoption happens) - the event makes the

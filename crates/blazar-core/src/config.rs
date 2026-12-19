@@ -840,6 +840,12 @@ pub struct Config {
     /// transport ceiling only).
     #[serde(default = "default_child_header_timeout_secs")]
     pub child_header_timeout_secs: u64,
+    /// How long an admission evict waits for the victim's in-flight
+    /// requests to finish before tearing it down. While it waits, new
+    /// requests for the victim park instead of reaching the dying child.
+    /// 0 disables (evict at once, as before).
+    #[serde(default = "default_admission_drain_secs")]
+    pub admission_drain_secs: u64,
     /// Same ceiling, scoped to the sdcpp (diffusion) lane. A diffusion
     /// child sends its first response byte only after the ENTIRE frame
     /// is computed - time-to-headers IS generation time, minutes at
@@ -4647,6 +4653,7 @@ impl Default for Config {
             preempt_after_ms: default_preempt_after_ms(),
             sentinel_stall_secs: 30,
             child_header_timeout_secs: 120,
+            admission_drain_secs: 30,
             sdcpp_child_header_timeout_secs: 900,
             sdcpp_cache_mode: None,
             sdcpp_flash_attention: true,
@@ -6744,6 +6751,12 @@ impl Config {
                 self.child_header_timeout_secs
             )));
         }
+        if self.admission_drain_secs > 300 {
+            return Err(CoreError::Config(format!(
+                "admission_drain_secs must be 0..=300, got {}",
+                self.admission_drain_secs
+            )));
+        }
         if self.sdcpp_child_header_timeout_secs != 0
             && !(5..=3600).contains(&self.sdcpp_child_header_timeout_secs)
         {
@@ -7700,6 +7713,10 @@ fn default_preempt_after_ms() -> u64 {
 
 fn default_child_header_timeout_secs() -> u64 {
     120
+}
+
+fn default_admission_drain_secs() -> u64 {
+    30
 }
 
 fn default_sdcpp_child_header_timeout_secs() -> u64 {
@@ -11073,6 +11090,29 @@ rpc_servers = "127.0.0.1:51001,127.0.0.1:51002"
             };
             cfg.validate()
                 .unwrap_or_else(|e| panic!("value {good} should be accepted: {e}"));
+        }
+    }
+
+    #[test]
+    fn unit__validate__admission_drain_secs_bounded() {
+        for bad in [301u64, 3600, 9999] {
+            let cfg = Config {
+                admission_drain_secs: bad,
+                ..Config::default()
+            };
+            let err = cfg.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("admission_drain_secs"),
+                "value {bad} should be rejected"
+            );
+        }
+        for good in [0u64, 1, 30, 300] {
+            Config {
+                admission_drain_secs: good,
+                ..Config::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("value {good} should be accepted: {e}"));
         }
     }
 

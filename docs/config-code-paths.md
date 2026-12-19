@@ -130,6 +130,7 @@ token quality are surfaced as drift.
 | preempt_after_ms | 250 | gateway-http | `crates/blazar-gateway/src/preempt.rs:726` in `arm` |
 | child_header_timeout_secs | 120 | gateway-http | `crates/blazar-gateway/src/proxy.rs:1310` in `child_send`; `crates/blazar-gateway/src/proxy.rs:1310` in `child_send` |
 | sdcpp_child_header_timeout_secs | 900 | gateway-http | `crates/blazar-gateway/src/proxy.rs:1310` in `child_send`; `crates/blazar-gateway/src/proxy.rs:1310` in `child_send` |
+| admission_drain_secs | 30 | runtime | `crates/blazar-runtime/src/supervisor.rs:10108` in `evict_for_admission`; holds admissions for the victim and waits for its in-flight requests before the teardown |
 | sdcpp_cache_mode | None | engine-argv | `crates/blazar-core/src/profile.rs:4964` in `push_sdcpp_tuning` |
 | sdcpp_flash_attention | true | engine-argv | `crates/blazar-core/src/profile.rs:4964` in `push_sdcpp_tuning` |
 | sdcpp_vae_tiling | false | engine-argv | `crates/blazar-core/src/profile.rs:4964` in `push_sdcpp_tuning` |

@@ -8170,7 +8170,7 @@ impl Supervisor {
                         incoming = name,
                         "admission evict: making room for the blocked spawn"
                     );
-                    self.evict(&v)
+                    self.evict_for_admission(&v)
                         .await
                         .map_err(|e| SupervisionError::Internal(anyhow!("{e}")))?;
                 }
@@ -8711,7 +8711,7 @@ impl Supervisor {
         {
             match self.blocked_action(key, captive) {
                 BlockedAction::Evict(v) => {
-                    self.evict(&v)
+                    self.evict_for_admission(&v)
                         .await
                         .map_err(|e| SupervisionError::Internal(anyhow!("{e}")))?;
                 }
@@ -10091,6 +10091,58 @@ drop them from rpc_servers in config.toml",
         let result = self.evict_teardown(name, &inst).await;
         evicting.release().await;
         self.park_adopted_shape(name);
+        result
+    }
+
+    /// Admission evict with a bounded drain. The victim ladder only picks a
+    /// resident whose in-flight count reads zero at that instant, but a
+    /// request parked on the admission queue, or one admitted between the
+    /// pick and the teardown, would still reach a child that is already
+    /// going down. So new admissions for the victim are held (the same
+    /// mark the adaptive drain uses), in-flight work gets up to
+    /// `admission_drain_secs` to finish, and only then does the ordinary
+    /// teardown run. Admission is never refused for the sake of the drain:
+    /// when the bound expires the victim is evicted anyway. An adaptive
+    /// drain that already holds the model keeps its own mark and its own
+    /// wake.
+    pub async fn evict_for_admission(&self, victim: &str) -> Result<()> {
+        let bound = self.cfg().admission_drain_secs;
+        if bound == 0 {
+            return self.evict(victim).await;
+        }
+        let model = model_of_key(victim).to_string();
+        let held = self
+            .reshape_draining
+            .insert(
+                model.clone(),
+                ReshapeDrain::Parking(std::time::Instant::now()),
+            )
+            .is_none();
+        let started = std::time::Instant::now();
+        tracing::info!(
+            victim = %victim,
+            bound_secs = bound,
+            "admission evict: holding admissions so in-flight work can finish"
+        );
+        let deadline = std::time::Duration::from_secs(bound);
+        while self.request_load(&model) > 0 && started.elapsed() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            victim = %victim,
+            waited_ms,
+            in_flight = self.request_load(&model),
+            "admission evict: drain window closed"
+        );
+        let result = self.evict(victim).await;
+        if held {
+            self.reshape_draining.remove(&model);
+        }
+        if !self.is_reshaping(&model) {
+            self.bus
+                .publish(BlazarEvent::AdmissionHoldReleased { model });
+        }
         result
     }
 
@@ -18812,6 +18864,104 @@ mod routing_tests {
             sup.adaptive_slots_tick();
         }
         assert_eq!(sup.adopted_slots.get("m").map(|v| *v), Some(2));
+        kill_all(&[ph]);
+    }
+
+    /// The victim ladder only picks a resident whose in-flight count reads
+    /// zero, so the drain mainly has to hold the line: new requests park
+    /// while the victim's live work finishes, then the teardown runs and
+    /// the parked waiters are woken.
+    #[tokio::test]
+    async fn unit__evict_for_admission__waits_for_in_flight_work_then_evicts() {
+        let sup = Arc::new(routing_sup(1));
+        sup.mut_config(|c| c.admission_drain_secs = 5);
+        let (inst, ph) = fake_instance("m", InstanceState::Ready, 1);
+        sup.instances.insert("m".to_string(), inst);
+        let mut rx = sup.bus.subscribe();
+        let waiter = {
+            let sup = sup.clone();
+            tokio::spawn(async move { sup.evict_for_admission("m").await })
+        };
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            sup.instances.get("m").is_some(),
+            "a live request keeps the victim resident"
+        );
+        assert!(
+            sup.is_reshaping("m"),
+            "admissions for the victim are held while it drains"
+        );
+        sup.end_request("m");
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("the evict completes once the work finishes")
+            .expect("evict task")
+            .expect("evict");
+        assert!(sup.instances.get("m").is_none(), "the victim is gone");
+        assert!(
+            !sup.is_reshaping("m"),
+            "the hold is released with the teardown"
+        );
+        let mut released = None;
+        while let Ok(event) = rx.try_recv() {
+            if let BlazarEvent::AdmissionHoldReleased { model } = event {
+                released = Some(model);
+            }
+        }
+        assert_eq!(released.as_deref(), Some("m"), "parked waiters are woken");
+        kill_all(&[ph]);
+    }
+
+    /// A victim whose work never ends is still evicted when the bound
+    /// expires: the drain delays the teardown, it never blocks admission.
+    #[tokio::test]
+    async fn unit__evict_for_admission__bound_expires_on_a_stuck_victim() {
+        let sup = routing_sup(1);
+        sup.mut_config(|c| c.admission_drain_secs = 1);
+        let (inst, ph) = fake_instance("m#2", InstanceState::Ready, 1);
+        sup.instances.insert("m#2".to_string(), inst);
+        let started = Instant::now();
+        sup.evict_for_admission("m#2").await.expect("evict");
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_secs(1),
+            "the drain waits out its bound, waited {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(4),
+            "the drain is bounded, waited {waited:?}"
+        );
+        assert!(
+            sup.instances.get("m#2").is_none(),
+            "the stuck victim is evicted"
+        );
+        assert!(
+            !sup.is_reshaping("m"),
+            "the hold is released even when the bound expires"
+        );
+        kill_all(&[ph]);
+    }
+
+    /// `admission_drain_secs = 0` is the old behaviour: no hold, no wait.
+    #[tokio::test]
+    async fn unit__evict_for_admission__disabled_evicts_at_once() {
+        let sup = routing_sup(1);
+        sup.mut_config(|c| c.admission_drain_secs = 0);
+        let (inst, ph) = fake_instance("m", InstanceState::Ready, 1);
+        sup.instances.insert("m".to_string(), inst);
+        let mut rx = sup.bus.subscribe();
+        sup.evict_for_admission("m").await.expect("evict");
+        assert!(
+            sup.instances.get("m").is_none(),
+            "a busy victim goes at once"
+        );
+        assert!(sup.reshape_draining.get("m").is_none(), "no hold was set");
+        while let Ok(event) = rx.try_recv() {
+            assert!(
+                !matches!(event, BlazarEvent::AdmissionHoldReleased { .. }),
+                "nothing was held, so nothing is announced"
+            );
+        }
         kill_all(&[ph]);
     }
 
