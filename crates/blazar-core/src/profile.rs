@@ -1433,6 +1433,19 @@ pub fn compile(input: &ProfileInput<'_>, tuning: &TuningOverrides) -> Result<Pro
             spec_mode = "ngram";
         }
     }
+    // n-gram self-drafting throws inside the engine when a batch holds
+    // more than one sequence ("speculative batch index N is not inside
+    // the current sub-batch [0, N)", observed live on 2- and 4-slot
+    // children), so a multi-slot child runs dense.
+    if is_ngram_spec(spec_mode) && slots > 1 {
+        warnings.push(format!(
+            "spec {spec_mode}: n-gram speculation is not used on a child with {slots} slots - \
+             the engine throws on multi-sequence speculative batches (\"speculative batch \
+             index N is not inside the current sub-batch\"); running dense - set \
+             slots = 1 to keep it",
+        ));
+        spec_mode = "off";
+    }
     if is_ngram_spec(spec_mode) {
         // Self-drafting n-gram speculation: no draft model to pull; drafts
         // from the context's own n-grams ("ngram" is blazar shorthand for
@@ -15212,6 +15225,84 @@ mod tests {
     }
 
     #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    #[test]
+    fn unit__spec_auto_ngram_fallback__a_multi_slot_child_runs_dense() {
+        // purpose-scoped: spec lane, not slot sizing
+        let cfg = Config {
+            spec: "auto".into(),
+            slots: 2,
+            ..Config::default()
+        };
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let g = meta();
+        let inp = input_named_with_spec(
+            "no-pair-model-x",
+            &g,
+            &hw,
+            &cfg,
+            &ALL_FLAGS,
+            &NGRAM_SPEC_TYPES,
+        );
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        assert!(
+            p.argv.windows(2).any(|w| w[0] == "-np" && w[1] == "2"),
+            "fixture must really be a two-slot child: {:?}",
+            p.argv
+        );
+        assert!(
+            !p.argv
+                .windows(2)
+                .any(|w| w[0] == "--spec-type" && w[1] == "ngram-simple"),
+            "a multi-slot child must run dense: {:?}",
+            p.argv
+        );
+        assert!(
+            p.warnings
+                .iter()
+                .any(|w| w.contains("n-gram speculation is not used")),
+            "the dropped speculation must be named: {:?}",
+            p.warnings
+        );
+    }
+
+    #[test]
+    fn unit__spec_ngram_explicit__a_multi_slot_child_runs_dense() {
+        // purpose-scoped: spec lane, not slot sizing
+        let cfg = Config {
+            spec: "ngram".into(),
+            slots: 2,
+            ..Config::default()
+        };
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let g = meta();
+        let inp = input_named_with_spec(
+            "no-pair-model-x",
+            &g,
+            &hw,
+            &cfg,
+            &ALL_FLAGS,
+            &NGRAM_SPEC_TYPES,
+        );
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        assert!(
+            p.argv.windows(2).any(|w| w[0] == "-np" && w[1] == "2"),
+            "fixture must really be a two-slot child: {:?}",
+            p.argv
+        );
+        assert!(
+            !p.argv.windows(2).any(|w| w[0] == "--spec-type"),
+            "an explicit n-gram request must not arm the engine on a multi-slot child: {:?}",
+            p.argv
+        );
+        assert!(
+            p.warnings
+                .iter()
+                .any(|w| w.contains("n-gram speculation is not used")),
+            "the dropped speculation must be named: {:?}",
+            p.warnings
+        );
+    }
+
     #[test]
     fn unit__spec_mode_input__resolved_off_beats_auto_config() {
         // Live incident shape: the governor (or a per-request
