@@ -384,6 +384,14 @@ pub(crate) fn effective_ctx(pin: u64, live: Option<u32>) -> u64 {
     }
 }
 
+/// `true` when a resident cannot serve `want` tokens to ONE request.
+/// A `--kv-unified` child keeps one shared pool (`pool`), so a single prompt
+/// may use the whole pool even when one slot's share (`per_slot_ctx`) is
+/// smaller; isolated per-slot buffers bound every request by its slot instead.
+pub(crate) fn pin_outgrows_resident(want: i64, per_slot_ctx: u32, pool: Option<u32>) -> bool {
+    i64::from(pool.unwrap_or(per_slot_ctx)) < want
+}
+
 /// Second half of prompt-fit admission for the cold path: `engine` is
 /// the child a request with a straddling estimate just saw started. The
 /// live tokenizer is available now, so a prompt over the limit is
@@ -688,6 +696,25 @@ mod tests {
         assert_eq!(super::effective_ctx(16384, None), 16384);
         assert_eq!(super::effective_ctx(16384, Some(0)), 16384);
         assert_eq!(super::effective_ctx(0, Some(8192)), 0);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__pin_outgrows_resident__unified_pool_serving_the_pin_needs_no_reshape() {
+        assert!(!super::pin_outgrows_resident(16_384, 8_192, Some(16_384)));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__pin_outgrows_resident__unified_pool_below_the_pin_needs_a_reshape() {
+        assert!(super::pin_outgrows_resident(16_384, 4_096, Some(8_192)));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__pin_outgrows_resident__isolated_slots_are_judged_by_one_slot() {
+        assert!(super::pin_outgrows_resident(16_384, 8_192, None));
+        assert!(!super::pin_outgrows_resident(8_192, 8_192, None));
     }
 
     #[test]

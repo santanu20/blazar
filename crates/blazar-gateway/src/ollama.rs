@@ -2716,17 +2716,21 @@ pub(crate) async fn apply_num_ctx(
     // measured settled VRAM). A verdict of Refuse keeps the warm resident
     // (the pin is honored at the next spawn where free VRAM allows).
     let running = state.sup.ps().into_iter().find(|p| p.name == model);
-    let below_pin = match running {
-        Some(p) if i64::from(p.ctx) < want => {
+    let below_pin = if let Some(p) = running {
+        // A unified-pool resident serves the pin with its whole pool; judging the
+        // pin against one slot's share evicted and respawned a resident that
+        // already served it on every idle request.
+        let pool = state.sup.prompt_ctx(&model);
+        if crate::preflight::pin_outgrows_resident(want, p.ctx, pool) {
             reshape_resident_to_pin(state, &model, want, p.ctx, p.in_flight == 0).await
-        }
-        Some(_) => false,
-        None => {
-            state
-                .sup
-                .set_next_ctx(&model, u32::try_from(want).unwrap_or(u32::MAX));
+        } else {
             false
         }
+    } else {
+        state
+            .sup
+            .set_next_ctx(&model, u32::try_from(want).unwrap_or(u32::MAX));
+        false
     };
     Ok(below_pin)
 }
