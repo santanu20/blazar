@@ -28,6 +28,25 @@ pub struct DaemonLock {
     pid: u32,
 }
 
+/// How long `DaemonLock::acquire` keeps re-reading a pidfile that holds no
+/// pid: a starting daemon writes its pid milliseconds after creating the
+/// file, and taking the file over inside that window would fork two
+/// daemons. Production waits 2 s (40 polls of 50 ms); tests shrink the
+/// window to 10 polls because the peer under test writes its pid after
+/// 80 ms.
+fn read_pid_after_write_window(path: &std::path::Path) -> Option<u32> {
+    let polls: u32 = if cfg!(test) { 10 } else { 40 };
+    for _ in 0..polls {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            return Some(pid);
+        }
+    }
+    None
+}
+
 impl DaemonLock {
     pub fn acquire(dirs: &BlazarDirs) -> Result<Self> {
         std::fs::create_dir_all(dirs.run_dir())?;
@@ -44,20 +63,19 @@ impl DaemonLock {
                 Ok(Self { path, pid })
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // An unreadable or unparseable pidfile is UNKNOWN state, not
-                // evidence of a stale lock: guessing "stale" could fork a
-                // second daemon under a live peer. Refuse and name the file.
+                // An unreadable pidfile is UNKNOWN state, not evidence of a
+                // stale lock: guessing "stale" could fork a second daemon
+                // under a live peer. Refuse and name the file. A file that
+                // parses to no pid is different: it names no peer, but a
+                // *starting* peer holds it empty for the few milliseconds
+                // between creating it and writing its pid, so that window
+                // is waited out before the file is taken over - an unclean
+                // shutdown that truncates the file otherwise wedges every
+                // restart until an operator deletes it by hand.
                 let existing = match std::fs::read_to_string(&path) {
                     Ok(s) => match s.trim().parse::<u32>() {
-                        Ok(pid) => pid,
-                        Err(why) => {
-                            return Err(anyhow::anyhow!(
-                                "pidfile {} is unparseable ({why}): no blazar can be \
-                                 verified running - remove the file if you are certain \
-                                 none is, then retry",
-                                path.display()
-                            ));
-                        }
+                        Ok(pid) => Some(pid),
+                        Err(_) => read_pid_after_write_window(&path),
                     },
                     Err(why) => {
                         return Err(anyhow::anyhow!(
@@ -68,20 +86,31 @@ impl DaemonLock {
                         ));
                     }
                 };
-                if existing > 1 && process_alive(existing) {
-                    // Remedy lives at the CLI boundary (one place, user-
-                    // facing); the chain stays fact-only so composed
-                    // output never repeats the instruction.
-                    return Err(anyhow::Error::new(LockHeld)
-                        .context(format!("blazar already running (pid {existing})")));
+                match existing {
+                    Some(pid) if pid > 1 && process_alive(pid) => {
+                        // Remedy lives at the CLI boundary (one place, user-
+                        // facing); the chain stays fact-only so composed
+                        // output never repeats the instruction.
+                        return Err(anyhow::Error::new(LockHeld)
+                            .context(format!("blazar already running (pid {pid})")));
+                    }
+                    // Stale lock from a dead daemon: take over. F90: loop
+                    // back through `create_new` instead of remove+plain-write
+                    // - the old sequence had a window where a concurrent
+                    // successor's fresh pidfile landed between our remove and
+                    // our write, and we clobbered it (two daemons, both
+                    // convinced they hold the lock).
+                    Some(pid) => {
+                        tracing::warn!("removing stale pidfile for dead pid {pid}");
+                    }
+                    None => {
+                        tracing::warn!(
+                            "removing unparseable pidfile {}: no pid was written within \
+                             the startup window, so no blazar can hold it",
+                            path.display()
+                        );
+                    }
                 }
-                // Stale lock from a dead daemon: take over. F90: loop
-                // back through `create_new` instead of remove+plain-write
-                // - the old sequence had a window where a concurrent
-                // successor's fresh pidfile landed between our remove and
-                // our write, and we clobbered it (two daemons, both
-                // convinced they hold the lock).
-                tracing::warn!("removing stale pidfile for dead pid {existing}");
                 std::fs::remove_file(&path)
                     .with_context(|| format!("remove {}", path.display()))?;
                 match std::fs::OpenOptions::new()
@@ -753,25 +782,31 @@ mod tests {
     }
 
     #[test]
-    fn unit__daemon_lock__garbage_pidfile_refuses_with_remedy() {
+    fn unit__daemon_lock__garbage_pidfile_is_taken_over() {
         let (_t, d) = dirs();
         std::fs::write(d.run_dir().join("blazar.pid"), "not-a-pid\n").unwrap();
+        let lock = DaemonLock::acquire(&d).unwrap();
+        // No pid inside: nothing to lose, the lock is ours now.
+        let on_disk = std::fs::read_to_string(d.run_dir().join("blazar.pid")).unwrap();
+        assert_eq!(on_disk.trim(), lock.pid().to_string());
+        drop(lock);
+        assert!(!d.run_dir().join("blazar.pid").exists());
+    }
+
+    #[test]
+    fn unit__daemon_lock__an_empty_pidfile_of_a_starting_peer_waits_for_its_pid() {
+        let (_t, d) = dirs();
+        let path = d.run_dir().join("blazar.pid");
+        std::fs::write(&path, "\n").unwrap();
+        // A starting peer writes its pid milliseconds after creating the
+        // file; this peer is alive (it is the test process itself).
+        let live = std::process::id();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            std::fs::write(&path, format!("{live}\n")).unwrap();
+        });
         let err = DaemonLock::acquire(&d).unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("unparseable"), "{msg}");
-        // The remedy names the exact file so the operator can act on it.
-        assert!(
-            msg.contains(
-                d.run_dir()
-                    .join("blazar.pid")
-                    .display()
-                    .to_string()
-                    .as_str()
-            ),
-            "{msg}"
-        );
-        // Refused, not taken over: the garbage file stays for inspection.
-        assert!(d.run_dir().join("blazar.pid").exists());
+        assert!(err.downcast_ref::<LockHeld>().is_some(), "{err:#}");
     }
 
     // V3 (escalation): a child that ignores SIGTERM must die to the KILL
