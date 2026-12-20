@@ -4592,12 +4592,10 @@ pub async fn hold_kv_pool(
     let Some(body) = body else {
         return Ok(guard);
     };
-    let Some(need) = crate::preflight::kv_pool_need(state, engine, body, num_predict).await else {
+    let counted = crate::preflight::kv_pool_need(state, engine, body, num_predict).await;
+    let Some(need) = crate::preflight::pool_need(pool, counted, num_predict) else {
         return Ok(guard);
     };
-    if need > u64::from(pool) {
-        return Ok(guard);
-    }
     let deadline = std::time::Instant::now() + KV_POOL_WAIT;
     let mut logged = false;
     loop {

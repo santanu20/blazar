@@ -406,6 +406,28 @@ pub(crate) fn output_reserve(num_predict: Option<i64>) -> u64 {
         .unwrap_or(DEFAULT_OUTPUT_RESERVE)
 }
 
+/// `true` when a request puts no limit on its answer (`num_predict` absent
+/// or negative): the answer may then grow until the pool is full.
+#[must_use]
+pub(crate) fn output_unbounded(num_predict: Option<i64>) -> bool {
+    num_predict.is_none_or(|limit| limit < 0)
+}
+
+/// Tokens of a `--kv-unified` child's shared KV pool one request must be
+/// promised before it is sent, given the pool size, its exact count
+/// (`kv_pool_need`) and its output limit. An unlimited answer may fill every
+/// cell that is left, so it takes the whole pool and runs alone; a limited
+/// one takes its count. `None` leaves the decision to the engine: a count
+/// above the pool, or a prompt that could not be counted.
+#[must_use]
+pub(crate) fn pool_need(pool: u32, counted: Option<u64>, num_predict: Option<i64>) -> Option<u64> {
+    let pool = u64::from(pool);
+    if output_unbounded(num_predict) {
+        return counted.map(|_| pool);
+    }
+    counted.filter(|need| *need <= pool)
+}
+
 /// Tokens of a `--kv-unified` child's shared KV pool one request needs:
 /// its exact prompt count plus the room for its output. `None` when the
 /// prompt cannot be counted exactly; the engine then stays the judge.
@@ -744,6 +766,30 @@ mod tests {
             super::output_reserve(Some(-1)),
             super::DEFAULT_OUTPUT_RESERVE
         );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__pool_need__an_unlimited_answer_takes_the_whole_pool() {
+        assert_eq!(super::pool_need(16_384, Some(9_264), None), Some(16_384));
+        assert_eq!(
+            super::pool_need(16_384, Some(9_264), Some(-1)),
+            Some(16_384)
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__pool_need__a_limited_answer_takes_its_count() {
+        assert_eq!(super::pool_need(16_384, Some(9_264), Some(64)), Some(9_264));
+        assert_eq!(super::pool_need(16_384, Some(9_264), Some(0)), Some(9_264));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__pool_need__a_count_above_the_pool_and_an_uncountable_prompt_stay_with_the_engine() {
+        assert_eq!(super::pool_need(8_192, Some(9_264), Some(64)), None);
+        assert_eq!(super::pool_need(16_384, None, None), None);
     }
 
     #[test]
