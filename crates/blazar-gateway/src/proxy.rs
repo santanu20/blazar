@@ -1904,6 +1904,32 @@ pub async fn proxy_request(
     let url = format!("{base}{fwd_path}");
     let began = std::time::Instant::now();
 
+    // A `--kv-unified` child shares one KV pool between its sequences:
+    // before a request that carries a prompt reaches the child, it
+    // promises its share of that pool (see `hold_kv_pool`).
+    let body_guard = match body_guard {
+        Some(guard) => {
+            let json = match parsed.clone() {
+                Some(json) => Some(json),
+                None => serde_json::from_slice::<serde_json::Value>(&body).ok(),
+            };
+            let num_predict = json.as_ref().and_then(|json| {
+                [
+                    "/max_tokens",
+                    "/max_completion_tokens",
+                    "/max_output_tokens",
+                ]
+                .iter()
+                .find_map(|pointer| json.pointer(pointer).and_then(serde_json::Value::as_i64))
+            });
+            match hold_kv_pool(guard, state, model, engine, json.as_ref(), num_predict).await {
+                Ok(guard) => Some(guard),
+                Err(resp) => return *resp,
+            }
+        }
+        None => None,
+    };
+
     // SGLang LoRA-variant stamp (`base:adapter` - the engine's own
     // per-request adapter selection), computed from the body's model
     // spelling; recomputed on the mid-request respawn retry below so
@@ -4108,15 +4134,20 @@ fn route_name(path_query: &str) -> &'static str {
 /// as in-flight (the reaper never evicts under load). `exclusive` marks a
 /// deterministic-isolation holder: its `Drop` releases the per-model
 /// exclusivity claim AFTER ending accounting, so woken waiters see a
-/// fully quiescent model.
+/// fully quiescent model. `kv` is this request's share of a
+/// `--kv-unified` child's shared KV pool; its `Drop` returns the share
+/// BEFORE ending accounting, so a waiter woken by `signal_free()` finds
+/// the room already there.
 pub struct InFlightGuard {
     state: Arc<AppState>,
     model: String,
     exclusive: bool,
+    kv: Option<blazar_runtime::KvLease>,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
+        drop(self.kv.take());
         self.state.sup.end_request(&self.model);
         if self.exclusive {
             self.state.sup.release_exclusive(&self.model);
@@ -4484,6 +4515,7 @@ pub fn begin_accounting(state: &Arc<AppState>, model: &str) -> InFlightGuard {
         state: state.clone(),
         model: model.to_string(),
         exclusive: false,
+        kv: None,
     }
 }
 
@@ -4514,6 +4546,85 @@ fn begin_accounting_exclusive(state: &Arc<AppState>, model: &str) -> InFlightGua
         state: state.clone(),
         model: model.to_string(),
         exclusive: true,
+        kv: None,
+    }
+}
+
+impl InFlightGuard {
+    /// Attach a share of the shared KV pool to this guard.
+    #[must_use]
+    pub fn holding_kv(mut self, lease: blazar_runtime::KvLease) -> Self {
+        self.kv = Some(lease);
+        self
+    }
+}
+
+/// How long a request waits for room in a `--kv-unified` child's shared
+/// KV pool before the gateway answers busy instead. Long enough to
+/// outlast a full generation on every slot; a request that still cannot
+/// fit would only be queued behind work it cannot share the pool with.
+const KV_POOL_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Promise this request its share of a `--kv-unified` resident's shared
+/// KV pool before it is sent. Such a child keeps ONE pool for all its
+/// sequences, and the engine cancels a task whose prompt no longer fits
+/// next to the running ones (`Context size has been exceeded`); slot
+/// admission alone never looked at the pool, so a few large prompts
+/// started together were answered with that bare engine error. A request
+/// waits here while the pool is promised to others; once promised, the
+/// share rides in the guard until the response body ends. Requests the
+/// pool could not hold even alone are sent unchanged - the engine stays
+/// the judge of those.
+pub async fn hold_kv_pool(
+    guard: InFlightGuard,
+    state: &Arc<AppState>,
+    model: &str,
+    engine: &EngineRef,
+    body: Option<&serde_json::Value>,
+    num_predict: Option<i64>,
+) -> Result<InFlightGuard, Box<Response>> {
+    if !state.sup.kv_unified(model) {
+        return Ok(guard);
+    }
+    let Some(pool) = state.sup.prompt_ctx(model).filter(|pool| *pool > 0) else {
+        return Ok(guard);
+    };
+    let Some(body) = body else {
+        return Ok(guard);
+    };
+    let Some(need) = crate::preflight::kv_pool_need(state, engine, body, num_predict).await else {
+        return Ok(guard);
+    };
+    if need > u64::from(pool) {
+        return Ok(guard);
+    }
+    let deadline = std::time::Instant::now() + KV_POOL_WAIT;
+    let mut logged = false;
+    loop {
+        if let Some(lease) = state.sup.kv_try_lease(model, pool, need) {
+            return Ok(guard.holding_kv(lease));
+        }
+        if std::time::Instant::now() >= deadline {
+            let message = format!(
+                "the shared KV pool of {model} ({pool} tokens) is fully promised to running \
+                 requests and this one needs {need} tokens - retry when they finish"
+            );
+            return Err(Box::new(openai_error_code(
+                crate::error_codes::BlazarCode::AllSlotsBusy,
+                &message,
+            )));
+        }
+        if !logged {
+            tracing::info!(
+                target: "blazar::gateway",
+                model,
+                pool,
+                need,
+                "waiting for room in the shared KV pool"
+            );
+            logged = true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 

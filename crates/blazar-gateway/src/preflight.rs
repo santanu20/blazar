@@ -392,6 +392,42 @@ pub(crate) fn pin_outgrows_resident(want: i64, per_slot_ctx: u32, pool: Option<u
     i64::from(pool.unwrap_or(per_slot_ctx)) < want
 }
 
+/// Tokens a request may generate when it names no limit of its own: the
+/// share of a `--kv-unified` child's KV pool held for a request that
+/// asked to run until the model stops.
+pub(crate) const DEFAULT_OUTPUT_RESERVE: u64 = 2048;
+
+/// How many pool tokens a request's output may occupy. An explicit
+/// `num_predict` is its own bound; `None` or a negative value (generate
+/// until the model stops) takes the default reserve.
+pub(crate) fn output_reserve(num_predict: Option<i64>) -> u64 {
+    num_predict
+        .and_then(|n| u64::try_from(n).ok())
+        .unwrap_or(DEFAULT_OUTPUT_RESERVE)
+}
+
+/// Tokens of a `--kv-unified` child's shared KV pool one request needs:
+/// its exact prompt count plus the room for its output. `None` when the
+/// prompt cannot be counted exactly; the engine then stays the judge.
+pub(crate) async fn kv_pool_need(
+    state: &crate::state::AppState,
+    engine: &blazar_runtime::EngineRef,
+    body: &serde_json::Value,
+    num_predict: Option<i64>,
+) -> Option<u64> {
+    let (text, images) = prompt_text_and_images(body);
+    if text.trim().is_empty() && images == 0 {
+        return None;
+    }
+    let text_tokens = crate::tokenize::count_prompt(state, engine, &text)
+        .await
+        .ok()?;
+    let (tools_low, _) = body
+        .get("tools")
+        .map_or((0, 0), |tools| token_bounds(&tools.to_string()));
+    Some(text_tokens + tools_low + images * IMAGE_TOKEN_EST + output_reserve(num_predict))
+}
+
 /// Second half of prompt-fit admission for the cold path: `engine` is
 /// the child a request with a straddling estimate just saw started. The
 /// live tokenizer is available now, so a prompt over the limit is
@@ -696,6 +732,18 @@ mod tests {
         assert_eq!(super::effective_ctx(16384, None), 16384);
         assert_eq!(super::effective_ctx(16384, Some(0)), 16384);
         assert_eq!(super::effective_ctx(0, Some(8192)), 0);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__output_reserve__an_explicit_limit_is_its_own_bound() {
+        assert_eq!(super::output_reserve(Some(64)), 64);
+        assert_eq!(super::output_reserve(Some(0)), 0);
+        assert_eq!(super::output_reserve(None), super::DEFAULT_OUTPUT_RESERVE);
+        assert_eq!(
+            super::output_reserve(Some(-1)),
+            super::DEFAULT_OUTPUT_RESERVE
+        );
     }
 
     #[test]

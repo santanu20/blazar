@@ -80,7 +80,8 @@ pub use models::{instance_running, remove_model};
 pub use probe::parent_death_tie;
 pub use probe::probe_hardware;
 pub use supervisor::{
-    BurstClaim, DraftLane, DraftPick, EngineRef, PrefixKey, PsRow, ROUTER_KEY, SupervisionError,
-    Supervisor, lane_for, pick_draft, resolve_draft_path, resolve_draft_row, resolve_spec_mode,
+    BurstClaim, DraftLane, DraftPick, EngineRef, KvLease, PrefixKey, PsRow, ROUTER_KEY,
+    SupervisionError, Supervisor, lane_for, pick_draft, pool_admits, resolve_draft_path,
+    resolve_draft_row, resolve_spec_mode,
 };
 pub use verify::{VerifyReport, verify_model};

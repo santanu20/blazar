@@ -2099,6 +2099,20 @@ pub async fn chat(
     {
         return *resp;
     }
+    let guard = match crate::proxy::hold_kv_pool(
+        guard,
+        &state,
+        &row.name,
+        &engine,
+        Some(&req),
+        req.pointer("/options/num_predict")
+            .and_then(serde_json::Value::as_i64),
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(resp) => return *resp,
+    };
     // llama.cpp LoRA-variant ride (generation surface): a `base+adapter`
     // spelling resolved to the resident base child selects the adapter
     // per request through the completion-schema `lora` field. The
@@ -4831,6 +4845,20 @@ pub async fn generate(
     {
         return *resp;
     }
+    let guard = match crate::proxy::hold_kv_pool(
+        guard,
+        &state,
+        &row.name,
+        &engine,
+        Some(&req),
+        req.pointer("/options/num_predict")
+            .and_then(serde_json::Value::as_i64),
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(resp) => return *resp,
+    };
     // F12: keep_alive parity with /api/chat - pin window at admission,
     // explicit evict after the response on 0 (session pins still win).
     if let Some(secs) = keep_alive {

@@ -2740,6 +2740,31 @@ fn argv_flag_u32(argv: &[String], flag: &str) -> Option<u32> {
         .and_then(|w| w[1].parse::<u32>().ok())
 }
 
+/// Whether a request needing `need` tokens fits into a `--kv-unified`
+/// child's shared KV pool next to the `promised` tokens of the requests
+/// already running. A negative count is a bookkeeping fault: nothing fits.
+#[must_use]
+pub fn pool_admits(pool: u32, promised: i64, need: u64) -> bool {
+    u64::try_from(promised)
+        .ok()
+        .and_then(|promised| u64::from(pool).checked_sub(promised))
+        .is_some_and(|free| need <= free)
+}
+
+/// One request's share of a `--kv-unified` child's shared KV pool. The
+/// share returns to the pool when the request ends and the lease drops.
+#[must_use = "dropping the lease is what returns the pool share"]
+pub struct KvLease {
+    counter: Arc<AtomicI64>,
+    need: i64,
+}
+
+impl Drop for KvLease {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.need, Ordering::SeqCst);
+    }
+}
+
 /// Largest prompt, in tokens, one request may hand a child compiled with
 /// `argv`. A child with per-slot KV buffers bounds every request by
 /// `per_slot_ctx` (its ctx split over `-np`). A `--kv-unified` child
@@ -3051,6 +3076,10 @@ pub struct Supervisor {
     /// One-shot ctx override for the NEXT spawn of a model (per-request
     /// `options.num_ctx` - complaint #13). Consumed on use.
     pending_ctx: DashMap<String, u32>,
+    /// Tokens of a `--kv-unified` child's shared KV pool already promised
+    /// to running requests, per model. A prompt wider than what is left
+    /// makes the engine cancel tasks for lack of cache cells.
+    kv_promised: DashMap<String, Arc<AtomicI64>>,
     /// One-shot spec-mode override for the NEXT spawn of a model
     /// (per-request `options.spec` / `X-Blazar-Spec`, e.g. the REPL's
     /// `--no-draft`). Consumed on use; re-queued by every carrying
@@ -3479,6 +3508,7 @@ impl Supervisor {
             unclean_dead: DashMap::new(),
             triage: DashMap::new(),
             pending_ctx: DashMap::new(),
+            kv_promised: DashMap::new(),
             pending_spec: DashMap::new(),
             heat: std::sync::Mutex::new(std::collections::HashMap::new()),
             prefix_affinity: DashMap::new(),
@@ -13304,6 +13334,58 @@ drop them from rpc_servers in config.toml",
         })
     }
 
+    /// `true` while a resident of `model` was compiled with `--kv-unified`,
+    /// the layout whose KV cache is one pool shared by every slot.
+    #[must_use]
+    pub fn kv_unified(&self, model: &str) -> bool {
+        self.instances.iter().any(|entry| {
+            let instance = entry.value();
+            display_name_of_key(&instance.name) == model
+                && instance.argv.iter().any(|a| a == "--kv-unified")
+        })
+    }
+
+    /// Tokens of `model`'s shared KV pool promised to running requests.
+    #[must_use]
+    pub fn kv_promised_tokens(&self, model: &str) -> i64 {
+        self.kv_promised
+            .get(model)
+            .map_or(0, |counter| counter.load(Ordering::SeqCst))
+    }
+
+    /// Promise `need` tokens of `model`'s shared KV pool to one request if
+    /// they fit next to everything already promised; `None` leaves the
+    /// caller waiting. The promise ends when the lease drops.
+    pub fn kv_try_lease(&self, model: &str, pool: u32, need: u64) -> Option<KvLease> {
+        let reserved = i64::try_from(need).ok()?;
+        let counter = Arc::clone(
+            &self
+                .kv_promised
+                .entry(model.to_string())
+                .or_insert_with(|| Arc::new(AtomicI64::new(0))),
+        );
+        loop {
+            let promised = counter.load(Ordering::SeqCst);
+            if !pool_admits(pool, promised, need) {
+                return None;
+            }
+            if counter
+                .compare_exchange(
+                    promised,
+                    promised + reserved,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                return Some(KvLease {
+                    counter,
+                    need: reserved,
+                });
+            }
+        }
+    }
+
     /// ps rows for CLI/API.
     #[must_use]
     pub fn ps(&self) -> Vec<PsRow> {
@@ -18962,6 +19044,83 @@ mod routing_tests {
                 "nothing was held, so nothing is announced"
             );
         }
+        kill_all(&[ph]);
+    }
+
+    /// A need is admitted only while it still fits next to everything the
+    /// pool has already promised; a count below zero is a bookkeeping
+    /// fault and admits nothing.
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__pool_admits__only_a_need_that_fits_next_to_the_promises() {
+        assert!(
+            pool_admits(16_384, 0, 16_384),
+            "an empty pool takes a full share"
+        );
+        assert!(
+            pool_admits(16_384, 10_625, 5_759),
+            "the exact remainder of the pool is room"
+        );
+        assert!(
+            !pool_admits(16_384, 10_625, 5_760),
+            "one token over is refused"
+        );
+        assert!(!pool_admits(16_384, -1, 1), "a broken count never admits");
+    }
+
+    /// A lease promises pool tokens to one request and gives them back
+    /// when the request ends, so two prompts that cannot share the pool
+    /// are never running at once.
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__kv_try_lease__reserves_the_pool_and_frees_it_on_drop() {
+        let sup = routing_sup(1);
+        let first = sup
+            .kv_try_lease("m", 16_384, 10_000)
+            .expect("the pool is empty");
+        assert_eq!(sup.kv_promised_tokens("m"), 10_000);
+        assert!(
+            sup.kv_try_lease("m", 16_384, 8_000).is_none(),
+            "two prompts this wide never share one pool"
+        );
+        let second = sup
+            .kv_try_lease("m", 16_384, 6_000)
+            .expect("it fits next to the first");
+        assert_eq!(sup.kv_promised_tokens("m"), 16_000);
+        drop(first);
+        assert_eq!(
+            sup.kv_promised_tokens("m"),
+            6_000,
+            "a finished request returns its share"
+        );
+        drop(second);
+        assert_eq!(sup.kv_promised_tokens("m"), 0);
+    }
+
+    /// A prompt wider than the whole pool would wait forever; the engine
+    /// stays the judge of it.
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__kv_try_lease__a_need_above_the_pool_is_never_promised() {
+        let sup = routing_sup(1);
+        assert!(sup.kv_try_lease("m", 8_192, 8_193).is_none());
+        assert_eq!(sup.kv_promised_tokens("m"), 0);
+    }
+
+    /// The shared-pool accounting applies only to a child compiled with
+    /// `--kv-unified`; isolated per-slot buffers are bounded by design.
+    #[tokio::test]
+    async fn unit__kv_unified__reads_the_flag_off_the_resident_argv() {
+        let sup = routing_sup(1);
+        assert!(
+            !sup.kv_unified("m"),
+            "no resident, no shared pool to account"
+        );
+        let (mut inst, ph) = fake_instance("m", InstanceState::Ready, 0);
+        Arc::get_mut(&mut inst).expect("sole owner").argv =
+            vec!["llama-server".into(), "--kv-unified".into()];
+        sup.instances.insert("m".to_string(), inst);
+        assert!(sup.kv_unified("m"));
         kill_all(&[ph]);
     }
 
