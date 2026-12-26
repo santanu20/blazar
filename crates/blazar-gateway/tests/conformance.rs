@@ -33,6 +33,19 @@ const CASES: &[Case] = &[
     },
 ];
 
+/// The JSON body of an answer that must have succeeded. A status other
+/// than 200 is reported together with the whole answer text, so a
+/// refusal or a gateway error names what the server actually said.
+async fn ok_json(resp: reqwest::Response, what: &str) -> Value {
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .unwrap_or_else(|error| panic!("{what} body: {error}"));
+    assert_eq!(status, 200, "{what} status {status}: {text}");
+    serde_json::from_str(&text).unwrap_or_else(|error| panic!("{what} json: {error}: {text}"))
+}
+
 /// `OpenAI` spelling: returns (text, `prompt_tokens`, `completion_tokens`).
 async fn openai_chat(base: &str, user_text: &str) -> (String, u64, u64) {
     let resp = client()
@@ -45,8 +58,7 @@ async fn openai_chat(base: &str, user_text: &str) -> (String, u64, u64) {
         .send()
         .await
         .expect("openai chat request");
-    assert_eq!(resp.status(), 200, "openai chat status");
-    let body: Value = resp.json().await.expect("openai chat json");
+    let body: Value = ok_json(resp, "openai chat").await;
     let text = body["choices"][0]["message"]["content"]
         .as_str()
         .unwrap_or_else(|| panic!("openai content missing: {body}"))
@@ -68,8 +80,7 @@ async fn anthropic_messages(base: &str, user_text: &str) -> (String, u64, u64) {
         .send()
         .await
         .expect("anthropic messages request");
-    assert_eq!(resp.status(), 200, "anthropic messages status");
-    let body: Value = resp.json().await.expect("anthropic messages json");
+    let body: Value = ok_json(resp, "anthropic messages").await;
     let text = body["content"][0]["text"]
         .as_str()
         .unwrap_or_else(|| panic!("anthropic text missing: {body}"))
@@ -92,8 +103,7 @@ async fn ollama_chat(base: &str, user_text: &str) -> (String, u64, u64) {
         .send()
         .await
         .expect("ollama chat request");
-    assert_eq!(resp.status(), 200, "ollama chat status");
-    let body: Value = resp.json().await.expect("ollama chat json");
+    let body: Value = ok_json(resp, "ollama chat").await;
     let text = body["message"]["content"]
         .as_str()
         .unwrap_or_else(|| panic!("ollama chat content missing: {body}"))
@@ -116,8 +126,7 @@ async fn ollama_generate(base: &str, user_text: &str) -> (String, u64, u64) {
         .send()
         .await
         .expect("ollama generate request");
-    assert_eq!(resp.status(), 200, "ollama generate status");
-    let body: Value = resp.json().await.expect("ollama generate json");
+    let body: Value = ok_json(resp, "ollama generate").await;
     let text = body["response"]
         .as_str()
         .unwrap_or_else(|| panic!("ollama generate response missing: {body}"))
@@ -317,8 +326,7 @@ async fn e2e__conformance__responses_surface_shape_smoke() {
         .send()
         .await
         .expect("responses request");
-    assert_eq!(resp.status(), 200, "responses status");
-    let body: Value = resp.json().await.expect("responses json");
+    let body: Value = ok_json(resp, "responses").await;
     assert!(
         body["id"].as_str().is_some_and(|s| !s.is_empty()),
         "responses id missing: {body}"
