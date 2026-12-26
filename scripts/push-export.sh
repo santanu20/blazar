@@ -38,7 +38,8 @@ fi
 
 # The gates validate HEAD; uncommitted tracked changes would publish
 # something other than what the gates validated. Untracked files
-# never enter the push and are fine to exist.
+# never enter the push and are fine to exist; the hygiene gate is told
+# so below and checks the commits being pushed, the scope CI checks.
 dirty=$(git status --porcelain | { grep -v '^??' || true; })
 if [ -n "$dirty" ]; then
     printf '%s\n' "$dirty" >&2
@@ -48,7 +49,10 @@ fi
 
 # Gates, in fail-fast order (cheapest first). The Rust gates are the
 # same commands CI runs, so a green run here means a green run there.
-sh scripts/check_hygiene.sh
+# The glyph gate scopes its new-lines tier to the commits on top of
+# the branch being pushed to (what CI diffs against origin/main), so
+# another actor's untracked files in a shared checkout cannot block it.
+GLYPH_GATE_BASE="$remote/$dst_branch" sh scripts/check_hygiene.sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --quiet -- -D warnings
 if [ "${BLAZAR_PUSH_FAST:-0}" != "1" ]; then

@@ -13,10 +13,12 @@ Tier 2 (added lines only): the punctuation render class - dashes,
 ellipsis, arrows, math operators, middle dot, smart quotes, micro,
 multiplication/division signs. These render via CJK fallback fonts and
 are banned from NEW lines everywhere (docs/research historical text is
-grandfathered; new authoring is not). Sources of "added lines":
-staged diff, else working-tree diff, plus untracked files. In CI
-(GITHUB_SHA set), the diff is taken against the merge-base with
-origin/main when available, else tier 2 is skipped with a notice.
+grandfathered; new authoring is not). Sources of "added lines": a
+committed scope when one is named - the publish script sets
+GLYPH_GATE_BASE to the branch it pushes to and CI uses origin/main -
+which is the commits on top of that ref (tier 2 is skipped when the
+ref is missing); a plain local run takes the staged diff, else the
+working-tree diff, plus untracked files.
 
 Exempt classes everywhere: box drawing U+2500-257F and the check/cross
 marks U+2713/U+2717/U+2705 (native terminal glyphs, render fine).
@@ -160,6 +162,33 @@ def added_lines_from_diff(diff_text: str) -> dict[str, list[str]]:
     return result
 
 
+def committed_diff(base_ref: str) -> str:
+    """Diff of the commits on top of `base_ref` (its merge-base with
+    HEAD); empty when the ref or the merge-base is missing."""
+    base = subprocess.run(
+        check=False,
+        args=["git", "rev-parse", "--verify", "-q", base_ref],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    if not base:
+        return ""
+    merge_base = subprocess.run(
+        check=False,
+        args=["git", "merge-base", base, "HEAD"],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    if not merge_base:
+        return ""
+    return subprocess.run(
+        check=False,
+        args=["git", "diff", f"{merge_base}..HEAD"],
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
 def main() -> int:
     findings: list[str] = []
     explicit = sys.argv[1:]
@@ -187,37 +216,19 @@ def main() -> int:
                     )
             except OSError:
                 continue
-        # Tier 2: new lines only. CI diffs against origin/main when
-        # that ref exists; locally prefers staged, else working tree,
-        # and always includes untracked files wholesale.
+        # Tier 2: new lines only. A committed scope (the publish
+        # script names the branch it pushes to, CI uses origin/main)
+        # covers the commits on top of that ref: the gate then sees
+        # exactly the lines the push or CI carries, and untracked
+        # files stay out of scope because they never enter a push. A
+        # plain local run prefers staged, else working tree, and
+        # always includes untracked files wholesale.
+        committed_scope = os.environ.get("GLYPH_GATE_BASE") or (
+            "origin/main" if os.environ.get("GITHUB_SHA") else ""
+        )
         diff_text = ""
-        if os.environ.get("GITHUB_SHA"):
-            base = subprocess.run(
-                check=False,
-                args=[
-                    "git",
-                    "rev-parse",
-                    "--verify",
-                    "-q",
-                    "origin/main",
-                ],
-                capture_output=True,
-                text=True,
-            ).stdout.strip()
-            if base:
-                merge_base = subprocess.run(
-                    check=False,
-                    args=["git", "merge-base", base, "HEAD"],
-                    capture_output=True,
-                    text=True,
-                ).stdout.strip()
-                if merge_base:
-                    diff_text = subprocess.run(
-                        check=False,
-                        args=["git", "diff", f"{merge_base}..HEAD"],
-                        capture_output=True,
-                        text=True,
-                    ).stdout
+        if committed_scope:
+            diff_text = committed_diff(committed_scope)
         else:
             staged = subprocess.run(
                 ["git", "diff", "--cached"], capture_output=True, text=True, check=False
@@ -232,25 +243,28 @@ def main() -> int:
             if looks_binary(path):
                 continue
             findings.extend(scan_text_lines(path, lines, True))
-        untracked = subprocess.run(
-            check=False,
-            args=[
-                "git",
-                "ls-files",
-                "--others",
-                "--exclude-standard",
-            ],
-            capture_output=True,
-            text=True,
-        ).stdout.splitlines()
-        for path in untracked:
-            if looks_binary(path):
-                continue
-            try:
-                with open(path, encoding="utf-8", errors="replace") as fh:
-                    findings.extend(scan_text_lines(path, fh.read().splitlines(), True))
-            except OSError:
-                continue
+        if not committed_scope:
+            untracked = subprocess.run(
+                check=False,
+                args=[
+                    "git",
+                    "ls-files",
+                    "--others",
+                    "--exclude-standard",
+                ],
+                capture_output=True,
+                text=True,
+            ).stdout.splitlines()
+            for path in untracked:
+                if looks_binary(path):
+                    continue
+                try:
+                    with open(path, encoding="utf-8", errors="replace") as fh:
+                        findings.extend(
+                            scan_text_lines(path, fh.read().splitlines(), True)
+                        )
+                except OSError:
+                    continue
 
     if findings:
         for f in findings[:200]:
