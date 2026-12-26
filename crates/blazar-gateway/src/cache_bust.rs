@@ -230,8 +230,9 @@ mod tests {
 
     #[test]
     fn unit__first_user_fp__multi_byte_char_across_the_cap_does_not_panic() {
-        // U+2013 EN DASH occupies bytes 1023..1026: byte 1024 is inside it.
-        let text = format!("{}–tail", "a".repeat(1023));
+        // U+2013 EN DASH occupies bytes 1023..1026: byte 1024 is inside it
+        // (escaped, so this source stays plain ASCII).
+        let text = format!("{}\u{2013}tail", "a".repeat(1023));
         assert!(first_user_fp_of(&text).is_some());
         // A 4-byte character across the cap (bytes 1021..1025) as well.
         let text = format!("{}🙂tail", "a".repeat(1021));
@@ -240,7 +241,7 @@ mod tests {
 
     #[test]
     fn unit__first_user_fp__cap_floors_to_the_char_boundary() {
-        let straddling = format!("{}–tail", "a".repeat(1023));
+        let straddling = format!("{}\u{2013}tail", "a".repeat(1023));
         assert_eq!(
             first_user_fp_of(&straddling),
             first_user_fp_of(&"a".repeat(1023))

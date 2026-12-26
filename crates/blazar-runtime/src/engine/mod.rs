@@ -6568,8 +6568,8 @@ mod verify_tests {
                 "an empty UV_CACHE_DIR falls through to uv's answer"
             );
             assert_eq!(
-                cache_dir_from(None, Some("/home/u/.cache/uv\n")),
-                Some(PathBuf::from("/home/u/.cache/uv"))
+                cache_dir_from(None, Some("/var/cache/uv\n")),
+                Some(PathBuf::from("/var/cache/uv"))
             );
             assert_eq!(
                 cache_dir_from(None, Some(" \n")),
