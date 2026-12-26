@@ -190,6 +190,13 @@ pub struct Profile {
     /// Feeds the co-residency planner (A15); None when GGUF geometry is
     /// missing.
     pub kv_est_bytes: Option<u64>,
+    /// Card bytes the planner holds back on top of weights + KV for the
+    /// lane's own dynamic side (activations, CUDA graphs, the speculative
+    /// chain). Consumers that compare a measured card take against the
+    /// plan add this to weights + `kv_est_bytes` - without it the
+    /// planner's own reserve reads as an over-take. 0 on lanes whose
+    /// engine sizes that side itself.
+    pub vram_overhead_bytes: u64,
     /// `Some((per_slot_ctx, slots))` when auto-fit divided the default ctx
     /// to earn parallel slots (see `AUTOFIT_CTX_FLOOR`): the emitted
     /// `--ctx-size` total buys `-np slots` at `per_slot_ctx` each.
@@ -3134,6 +3141,7 @@ pub fn compile(input: &ProfileInput<'_>, tuning: &TuningOverrides) -> Result<Pro
         gpu: gpu_label,
         vram_mib: input.hardware.total_vram_mib(),
         kv_est_bytes,
+        vram_overhead_bytes: 0,
         // Some((per_slot_ctx, slots)) when auto-fit divided the default
         // ctx to earn parallel slots; telemetry (`ps`, events) uses this
         // to surface the trade instead of silently shrinking ctx.
@@ -4863,6 +4871,7 @@ fn compile_mistralrs(
         ctx,
         gpu: "auto",
         kv_est_bytes: None,
+        vram_overhead_bytes: 0,
         vram_mib: input.hardware.total_vram_mib(),
         ctx_autofit: None,
         capacity: CapacityStatus::Compiled,
@@ -4987,6 +4996,7 @@ fn compile_sdcpp(input: &ProfileInput<'_>, tuning: &TuningOverrides) -> Result<P
         vram_mib: input.hardware.total_vram_mib(),
         gpu: offload.gpu,
         kv_est_bytes: None,
+        vram_overhead_bytes: 0,
         ctx_autofit: None,
         capacity: CapacityStatus::Compiled,
     })
@@ -5756,6 +5766,7 @@ fn compile_mlx(input: &ProfileInput<'_>) -> Result<Profile, String> {
         gpu: "auto",
         vram_mib: input.hardware.total_vram_mib(),
         kv_est_bytes: None,
+        vram_overhead_bytes: 0,
         ctx_autofit: None,
         capacity: CapacityStatus::RuntimeManaged,
     })
@@ -5889,6 +5900,7 @@ fn compile_openaihost(input: &ProfileInput<'_>) -> Result<Profile, String> {
         gpu: "auto",
         vram_mib: input.hardware.total_vram_mib(),
         kv_est_bytes: None,
+        vram_overhead_bytes: 0,
         ctx_autofit: None,
         capacity: CapacityStatus::RuntimeManaged,
     })
@@ -6170,6 +6182,7 @@ fn compile_vllm(input: &ProfileInput<'_>) -> Result<Profile, String> {
         gpu: "auto",
         vram_mib: input.hardware.total_vram_mib(),
         kv_est_bytes,
+        vram_overhead_bytes: 0,
         ctx_autofit: None,
         capacity: CapacityStatus::Compiled,
     })
@@ -6252,7 +6265,7 @@ fn compile_sglang(input: &ProfileInput<'_>, tuning: &TuningOverrides) -> Result<
     // --- llama-vocabulary knobs that do NOT translate: teach here.
     push_sglang_vocab_teaching(input, &mut warnings);
     // --- the fit ladder: tier selection + mem-fraction derive.
-    let (gpu_label, kv_est_bytes) =
+    let (gpu_label, kv_est_bytes, vram_overhead_bytes) =
         sglang_run_fit_ladder(input, &tun, hf, ctx, slots, &spec, &mut argv, &mut warnings)?;
 
     // HiCache viability gates refuse impossible host-RAM tiers.
@@ -6297,6 +6310,7 @@ fn compile_sglang(input: &ProfileInput<'_>, tuning: &TuningOverrides) -> Result<
         gpu: gpu_label,
         vram_mib: input.hardware.total_vram_mib(),
         kv_est_bytes,
+        vram_overhead_bytes,
         ctx_autofit: None,
         capacity: CapacityStatus::Compiled,
     })
@@ -8182,7 +8196,7 @@ fn sglang_run_fit_ladder(
     spec: &SpecEngagement<'_>,
     argv: &mut Vec<String>,
     warnings: &mut Vec<String>,
-) -> Result<(&'static str, Option<u64>), String> {
+) -> Result<(&'static str, Option<u64>, u64), String> {
     // --- the fit ladder
     let kv_dtype_effective = tun
         .kv_cache_dtype
@@ -8193,6 +8207,10 @@ fn sglang_run_fit_ladder(
         // - shared with the mistral.rs pa-fraction derive (one formula).
         hf_kv_bytes(&hf.kv, u64::from(ctx), elem)
     };
+    // Dynamic-side reserve the ladder's ceiling withholds from the
+    // static pool, reported on the Profile for the spawn-settle
+    // comparison. 0 until a GPU branch prices it.
+    let mut vram_overhead_bytes = 0_u64;
     let gpu_label: &'static str;
     let kv_est_bytes: Option<u64>;
     if input.hardware.has_gpu() {
@@ -8237,20 +8255,12 @@ fn sglang_run_fit_ladder(
                 // where derived full residency runs 47). The
                 // slots-scaled dynamic reserve inside the ceiling is
                 // the one headroom charge, receipt-calibrated.
-                let spec_dynamic_reserve_mib = if spec.engaged {
-                    SGLANG_SPEC_DYNAMIC_RESERVE_MIB
-                } else {
-                    0
-                };
-                // Self-drafting spec lanes (NGRAM) price verify through
-                // graph headroom and pay the dense capture reserve, not
-                // the trained-drafter base - see the receipt on
-                // `sglang_dynamic_reserve_mib`.
-                let spec_trained_drafter = spec.engaged && spec.draft_dir.is_some();
+                let reserve = sglang_dynamic_reserve(spec, slots);
+                vram_overhead_bytes = reserve.overhead_bytes;
                 let ceiling = sglang_static_ceiling_frac(
                     vram,
-                    spec_dynamic_reserve_mib,
-                    spec_trained_drafter,
+                    reserve.ceiling_mib,
+                    reserve.trained_drafter,
                     slots,
                 );
                 #[allow(
@@ -8274,7 +8284,7 @@ fn sglang_run_fit_ladder(
                     slots,
                     ctx,
                     spec_engaged: spec.engaged,
-                    spec_trained_drafter,
+                    spec_trained_drafter: reserve.trained_drafter,
                 };
                 let fit = sglang_gpu_fit(input, tun, argv, warnings, &geom)?;
                 gpu_label = fit.gpu_label;
@@ -8287,7 +8297,7 @@ fn sglang_run_fit_ladder(
                     &geom,
                     fit.kv_est_bytes,
                     fit.offload_gb,
-                    spec_dynamic_reserve_mib,
+                    reserve.ceiling_mib,
                 )?;
             }
         }
@@ -8308,7 +8318,40 @@ fn sglang_run_fit_ladder(
                 .into(),
         );
     }
-    Ok((gpu_label, kv_est_bytes))
+    Ok((gpu_label, kv_est_bytes, vram_overhead_bytes))
+}
+
+/// What the fit ladder's ceiling withholds from the static pool for the
+/// engine's dynamic side, in both units the planner needs: ceiling
+/// headroom in MiB (read by the mem-fraction derive) and whole card bytes
+/// (reported on the Profile, so the spawn-settle comparison measures the
+/// take against the full plan rather than weights + KV alone).
+struct SglangDynamicReserve {
+    ceiling_mib: u64,
+    trained_drafter: bool,
+    overhead_bytes: u64,
+}
+
+fn sglang_dynamic_reserve(spec: &SpecEngagement<'_>, slots: u32) -> SglangDynamicReserve {
+    let ceiling_mib = if spec.engaged {
+        SGLANG_SPEC_DYNAMIC_RESERVE_MIB
+    } else {
+        0
+    };
+    // Self-drafting spec lanes (NGRAM) price verify through graph headroom
+    // and pay the dense capture reserve, not the trained-drafter base -
+    // see the receipt on `sglang_dynamic_reserve_mib`.
+    let trained_drafter = spec.engaged && spec.draft_dir.is_some();
+    let overhead_bytes = Hardware::bytes(ceiling_mib.saturating_add(sglang_dynamic_reserve_mib(
+        ceiling_mib > 0,
+        trained_drafter,
+        slots,
+    )));
+    SglangDynamicReserve {
+        ceiling_mib,
+        trained_drafter,
+        overhead_bytes,
+    }
 }
 
 /// The fit ladder's derived geometry: the shard math outputs the tiers
@@ -24144,6 +24187,45 @@ mod tests {
             p.warnings
                 .iter()
                 .any(|w| w.contains("overrides the resolved EAGLE3 draft pair"))
+        );
+    }
+
+    #[test]
+    fn unit__sglang__profile_carries_the_planner_s_compute_reserve() {
+        // The spawn-settle comparison once flagged every sglang load as
+        // exceeding the planner's estimate: it compared the measured card
+        // take against weights + KV, while the ladder's own budget also
+        // withholds a dynamic reserve. The profile reports that reserve
+        // so the comparison runs against the planner's real number.
+        let cfg = Config::default();
+        let hw = gpu_hw(12_000, 32_000, 8);
+        let hf = hf_meta();
+        let inp = sglang_input(&hf, &hw, &cfg, 6_000 * MIB);
+        let dense = compile(&inp, &TuningOverrides::default()).unwrap();
+        assert_eq!(
+            dense.vram_overhead_bytes,
+            Hardware::bytes(sglang_dynamic_reserve_mib(false, false, 1)),
+            "a dense spawn carries the slots-scaled dynamic reserve"
+        );
+        let overlay = ModelOverride {
+            ctx: Some(32_768),
+            slots: Some(4),
+            sglang: Some(crate::config::SglangTuning {
+                spec_algorithm: Some("ngram".into()),
+                ..crate::config::SglangTuning::default()
+            }),
+            ..DEFAULT_OVERLAY.clone()
+        };
+        let mut inp = sglang_input(&hf, &hw, &cfg, 6_000 * MIB);
+        inp.overlay = &overlay;
+        let engaged = compile(&inp, &TuningOverrides::default()).unwrap();
+        assert_eq!(
+            engaged.vram_overhead_bytes,
+            Hardware::bytes(
+                sglang_dynamic_reserve_mib(true, false, 4)
+                    .saturating_add(SGLANG_SPEC_DYNAMIC_RESERVE_MIB)
+            ),
+            "a self-drafting spec spawn adds the verify-chain share to the dense reserve"
         );
     }
 

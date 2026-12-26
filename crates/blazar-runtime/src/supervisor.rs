@@ -6768,6 +6768,7 @@ impl Supervisor {
             gpu: "auto",
             vram_mib: self.hardware.total_vram_mib(),
             kv_est_bytes: None,
+            vram_overhead_bytes: 0,
             ctx_autofit: None,
             capacity: blazar_core::profile::CapacityStatus::RuntimeManaged,
         };
@@ -9368,8 +9369,15 @@ impl Supervisor {
                         let settled_mib = Arc::clone(&inst.value().settled_mib);
                         let picked = picked_device.clone();
                         let model_name = name.to_string();
-                        let predicted_mib = model_bytes / (1024 * 1024)
-                            + profile.kv_est_bytes.map_or(0, |b| b / (1024 * 1024));
+                        // The planner's number, all three parts of it: a
+                        // lane that withholds a dynamic reserve (sglang)
+                        // takes that much more card than weights + KV, and
+                        // comparing against weights + KV alone flagged
+                        // every such load as an over-take.
+                        let to_mib = |bytes: u64| bytes / (1024 * 1024);
+                        let predicted_mib = to_mib(model_bytes)
+                            + profile.kv_est_bytes.map_or(0, to_mib)
+                            + to_mib(profile.vram_overhead_bytes);
                         tokio::spawn(async move {
                             let post = Supervisor::live_hardware_with(&engine);
                             if let Some((card, taken_mib, used_pct)) =
@@ -9382,7 +9390,7 @@ impl Supervisor {
                                     measured_mib = taken_mib,
                                     predicted_mib,
                                     used_pct,
-                                    "spawn settle: card free-VRAM delta after load (predicted = weights+KV estimate)"
+                                    "spawn settle: card free-VRAM delta after load (predicted = weights + KV estimate + the lane's compute reserve)"
                                 );
                                 if taken_mib > predicted_mib.saturating_add(predicted_mib / 10) {
                                     tracing::warn!(
@@ -9390,7 +9398,7 @@ impl Supervisor {
                                         card = %card,
                                         measured_mib = taken_mib,
                                         predicted_mib,
-                                        "spawn settle: the card take exceeds the planner's estimate by more than the ladder's 10% reserve - admission charges the measured take from here; the gap is non-KV compute buffers the GGUF header does not size"
+                                        "spawn settle: the card take exceeds the planner's estimate by more than the ladder's 10% reserve - admission charges the measured take from here; the gap is compute buffers neither the weights+KV estimate nor the lane's reserve sizes"
                                     );
                                 }
                                 if used_pct > 95 {

@@ -52,6 +52,7 @@ fn profile(ctx: u32, argv: &[&str]) -> Profile {
         gpu: "auto",
         vram_mib: 0,
         kv_est_bytes: None,
+        vram_overhead_bytes: 0,
         ctx_autofit: None,
         capacity: CapacityStatus::default(),
     }
