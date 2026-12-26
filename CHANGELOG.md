@@ -8,6 +8,7 @@ tracked here.
 
 ### Added
 
+- **A lane whose server cannot start is reported and skipped.** Every daemon boot asks the loader (`ldd`) what each lane's server cannot resolve. A lane missing libraries is marked broken: `blazar engine list` shows what it needs, routing and the rescue path skip it, and the boot log says it once instead of a reprobe warning on every start. Found live: two fork lanes built against CUDA 12 died with exit 127 after the host moved to CUDA 13, while `engine list` still showed them as installed.
 - **A model's own lane tuning now picks its lane, so no `engine` pin is needed.** In auto mode a model with a nested `sglang` / `vllm` / `mistralrs` / `mlx` tuning table, or `extra_args` that an installed lane's probed flags all accept, runs on that lane's newest installed build ahead of the routing policy. It only chooses among lanes that can decode the model's format, an explicit `engine` pin still wins, and a model with no lane tuning routes exactly as before. A tag pin used to die on the next `engine update` (and without one the model landed on a lane its tuning was not written for: `MODEL_UNSUPPORTED_ENGINE`); `blazar plan` and `/api/explain` name the tuning as the reason (`source: routed_tuning`).
 
 ### Fixed

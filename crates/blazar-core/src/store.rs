@@ -310,6 +310,26 @@ pub struct BenchHistoryLaneRow {
     pub tg_tokens_per_sec: f64,
 }
 
+/// Why a lane cannot start, recorded by the lane health sweep: the
+/// dynamic loader cannot resolve these shared libraries on this host.
+/// Stored inside the lane's manifest JSON (`"broken"`), so no schema
+/// change is involved and every older manifest reads as startable.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BrokenLane {
+    /// Sonames the loader reported as `not found`, sorted.
+    pub missing_libs: Vec<String>,
+    /// Unix epoch seconds of the sweep that first recorded it.
+    pub since_epoch: i64,
+}
+
+/// The one manifest field the routing filters need; decoding nothing
+/// else keeps the check cheap on paths that read every lane row.
+#[derive(serde::Deserialize)]
+struct BrokenProbe {
+    #[serde(default)]
+    broken: Option<BrokenLane>,
+}
+
 /// Row shapes shared across crates.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EngineRow {
@@ -360,6 +380,29 @@ impl EngineRow {
             crate::engine_kind::LaneClass::Mainstream
         }
     }
+
+    /// Recorded start failure: the lane health sweep found the loader
+    /// cannot resolve this lane's shared libraries. `None` = startable
+    /// or never checked.
+    #[must_use]
+    pub fn broken(&self) -> Option<BrokenLane> {
+        serde_json::from_str::<BrokenProbe>(&self.manifest)
+            .ok()
+            .and_then(|probe| probe.broken)
+    }
+
+    /// Whether a recorded start failure stands on this lane.
+    #[must_use]
+    pub fn is_broken(&self) -> bool {
+        self.broken().is_some()
+    }
+}
+
+/// The rows a router may pick: lanes that cannot start are left out.
+/// Applied where the `(tag, kind, lane class)` lists are built, so every
+/// lane decision - spawn, predictions, `blazar plan` - skips them alike.
+pub fn startable_rows(rows: &[EngineRow]) -> impl Iterator<Item = &EngineRow> {
+    rows.iter().filter(|row| !row.is_broken())
 }
 
 /// UTC calendar date (`YYYY-MM-DD`) for an epoch-seconds stamp.
@@ -3508,6 +3551,70 @@ mod tests {
         };
         let store = Store::open(&dirs).unwrap();
         (tmp, store)
+    }
+
+    fn manifest_row(tag: &str, manifest: &str) -> EngineRow {
+        EngineRow {
+            tag: tag.into(),
+            asset: "built-fork".into(),
+            sha256: String::new(),
+            installed_at: 0,
+            active: false,
+            manifest: manifest.into(),
+            kind: EngineKind::LlamaCpp,
+        }
+    }
+
+    /// A lane the health sweep recorded as unstartable reads back its
+    /// missing libraries; every older manifest (no `broken` field, or a
+    /// field that is not an object) reads as startable.
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__engine_row_broken__reads_the_recorded_libraries_only() {
+        let broken = manifest_row(
+            "fork-a",
+            r#"{"tag":"fork-a","broken":{"missing_libs":["libcublas.so.12","libcudart.so.12"],"since_epoch":42}}"#,
+        );
+        assert_eq!(
+            broken.broken().map(|b| (b.missing_libs, b.since_epoch)),
+            Some((
+                vec!["libcublas.so.12".to_string(), "libcudart.so.12".to_string()],
+                42
+            ))
+        );
+        assert!(broken.is_broken());
+        for legacy in [
+            r#"{"tag":"x"}"#,
+            "{}",
+            "not json",
+            r#"{"broken":null}"#,
+            r#"{"broken":"nope"}"#,
+        ] {
+            let row = manifest_row("x", legacy);
+            assert_eq!(
+                row.broken(),
+                None,
+                "manifest {legacy} must read as startable"
+            );
+            assert!(!row.is_broken());
+        }
+    }
+
+    /// Routers see startable lanes only: a lane that cannot start drops
+    /// out of the row list whatever its kind, and an all-healthy list is
+    /// unchanged.
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__startable_rows__leave_out_lanes_that_cannot_start() {
+        let healthy = manifest_row("b1", r#"{"tag":"b1"}"#);
+        let broken = manifest_row(
+            "fork-a",
+            r#"{"broken":{"missing_libs":["libcudart.so.12"],"since_epoch":1}}"#,
+        );
+        let rows = vec![healthy, broken, manifest_row("sglang-1", "{}")];
+        let tags: Vec<&str> = startable_rows(&rows).map(|r| r.tag.as_str()).collect();
+        assert_eq!(tags, ["b1", "sglang-1"]);
+        assert_eq!(startable_rows(&[]).count(), 0);
     }
 
     /// The per-model read returns one model's rows inside the window

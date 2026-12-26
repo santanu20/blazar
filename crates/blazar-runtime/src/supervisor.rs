@@ -7221,10 +7221,10 @@ impl Supervisor {
         // protocol quirks, so supervisor and gateway can never disagree.
         // Lane class carries fork provenance so a capability shim never
         // shadows a mainstream build for overlapping architectures.
-        let installed: Vec<(String, EngineKind, blazar_core::engine_kind::LaneClass)> = rows
-            .iter()
-            .map(|r| (r.tag.clone(), r.kind, r.lane_class()))
-            .collect();
+        let installed: Vec<(String, EngineKind, blazar_core::engine_kind::LaneClass)> =
+            blazar_core::store::startable_rows(&rows)
+                .map(|r| (r.tag.clone(), r.kind, r.lane_class()))
+                .collect();
         let safetensors = std::path::Path::new(&model.path).is_dir();
         let shape = blazar_core::engine_kind::FormatShape {
             diffusion: model.has_component_set(),
@@ -9619,6 +9619,8 @@ impl Supervisor {
         let decoded: Vec<(&blazar_core::EngineRow, crate::engine::manifest::Manifest)> = rows
             .iter()
             .filter(|r| r.kind == blazar_core::engine_kind::EngineKind::LlamaCpp)
+            // A lane the loader cannot start is no rescue candidate.
+            .filter(|r| !r.is_broken())
             .filter_map(|r| {
                 serde_json::from_str::<crate::engine::manifest::Manifest>(&r.manifest)
                     .ok()
@@ -9649,6 +9651,7 @@ impl Supervisor {
         let decoded: Vec<(&blazar_core::EngineRow, crate::engine::manifest::Manifest)> = rows
             .iter()
             .filter(|r| r.kind == blazar_core::engine_kind::EngineKind::LlamaCpp)
+            .filter(|r| !r.is_broken())
             .filter(|r| r.lane_class() == blazar_core::engine_kind::LaneClass::Fork)
             .filter_map(|r| {
                 serde_json::from_str::<crate::engine::manifest::Manifest>(&r.manifest)

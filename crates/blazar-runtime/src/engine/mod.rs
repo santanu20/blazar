@@ -6,6 +6,7 @@ pub mod arch_miner;
 pub mod build;
 pub mod capability_registry;
 pub mod gh;
+pub mod health;
 pub mod kokoro_install;
 pub mod litert_install;
 pub mod manifest;
@@ -807,6 +808,16 @@ pub fn backfill_stale_probe_vocab(dirs: &BlazarDirs) -> Vec<String> {
         if !stale.contains(&row.tag) {
             continue;
         }
+        // A lane the loader cannot start cannot be probed either: the
+        // health sweep recorded it, `blazar engine update` repairs it,
+        // and its vocabulary refreshes once it runs again.
+        if row.is_broken() {
+            tracing::debug!(
+                "reprobe {}: skipped - the lane cannot start on this host",
+                row.tag
+            );
+            continue;
+        }
         if refresh_row_vocab(&store, &row, &dirs.data_dir).is_some() {
             healed.push(row.tag.clone());
         }
@@ -815,13 +826,18 @@ pub fn backfill_stale_probe_vocab(dirs: &BlazarDirs) -> Vec<String> {
 }
 
 /// Detached boot wrapper: each re-probe spawns the engine binary's
-/// `--help` (seconds on a cold cache), so `serve` fires this and
-/// never waits on it.
+/// `--help` (seconds on a cold cache), so `serve` fires this and never
+/// waits on it. The lane health sweep runs first: a lane the loader
+/// cannot start is recorded before the probe meets it, so the probe
+/// skips it instead of failing on every boot.
 pub fn spawn_stale_probe_vocab_backfill(dirs: BlazarDirs) {
     tokio::spawn(async move {
-        let healed = tokio::task::spawn_blocking(move || backfill_stale_probe_vocab(&dirs))
-            .await
-            .unwrap_or_default();
+        let healed = tokio::task::spawn_blocking(move || {
+            health::sweep_lane_health(&dirs);
+            backfill_stale_probe_vocab(&dirs)
+        })
+        .await
+        .unwrap_or_default();
         if !healed.is_empty() {
             tracing::info!(
                 tags = healed.join(", "),
@@ -865,6 +881,55 @@ mod vocab_tests {
             row("broken", "{not json"),
         ]);
         assert_eq!(tags, vec!["b1".to_string()]);
+    }
+
+    /// A lane recorded as unable to start is left out of the boot
+    /// re-probe: its binary cannot run, so the probe would only fail on
+    /// every boot. A healthy stale lane beside it is still healed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unit__backfill_stale_probe_vocab__skips_a_lane_that_cannot_start() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = blazar_core::BlazarDirs {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+        };
+        let lane = dirs.data_dir.join("engines/lane-ok");
+        std::fs::create_dir_all(&lane).unwrap();
+        let server = lane.join("llama-server");
+        std::fs::write(
+            &server,
+            b"#!/bin/sh\ncase \"$1\" in --version) echo 'version: 4242 (stub)';; --help) echo '  --ctx-size N';; esac; exit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let store = Store::open(&dirs).unwrap();
+        for (tag, extra) in [
+            ("lane-ok", ""),
+            (
+                "lane-dead",
+                r#","broken":{"missing_libs":["libcudart.so.12"],"since_epoch":1}"#,
+            ),
+        ] {
+            let manifest = format!(
+                r#"{{"tag":"{tag}","build_number":1,"version_raw":"stub","devices":[],"flags":["--ctx-size"],"spec_types":[],"server_path":"engines/lane-ok/llama-server"{extra}}}"#
+            );
+            store.upsert_engine(&row(tag, &manifest)).unwrap();
+        }
+
+        let healed = backfill_stale_probe_vocab(&dirs);
+
+        assert_eq!(healed, ["lane-ok"]);
+        let rows = store.list_engines().unwrap();
+        let dead = rows.iter().find(|r| r.tag == "lane-dead").unwrap();
+        let dead: Manifest = serde_json::from_str(&dead.manifest).unwrap();
+        assert_eq!(
+            dead.probe_version, 0,
+            "the lane that cannot start keeps its stored vocabulary until it runs again"
+        );
+        assert!(dead.broken.is_some(), "the record stands");
     }
 
     #[test]

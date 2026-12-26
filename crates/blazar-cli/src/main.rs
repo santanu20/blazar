@@ -6037,8 +6037,7 @@ fn routed_engine_lane(
         String,
         blazar_core::engine_kind::EngineKind,
         blazar_core::engine_kind::LaneClass,
-    )> = engine_rows
-        .iter()
+    )> = blazar_core::store::startable_rows(engine_rows)
         .map(|r| (r.tag.clone(), r.kind, r.lane_class()))
         .collect();
     let shape = blazar_core::engine_kind::FormatShape {
@@ -6347,8 +6346,7 @@ fn lane_state_for(d: &BlazarDirs, row: &blazar_core::store::ModelRow) -> LaneSta
         String,
         blazar_core::engine_kind::EngineKind,
         blazar_core::engine_kind::LaneClass,
-    )> = engine_rows
-        .iter()
+    )> = blazar_core::store::startable_rows(&engine_rows)
         .map(|r| (r.tag.clone(), r.kind, r.lane_class()))
         .collect();
     let cfg = match blazar_core::Config::load(d) {
@@ -14711,10 +14709,10 @@ fn canonical_plan_for(
 
     let cfg = config().map_err(|e| e.to_string())?;
     let engine_rows = store.list_engines().map_err(|e| e.to_string())?;
-    let installed: Vec<(String, blazar_core::engine_kind::EngineKind, LaneClass)> = engine_rows
-        .iter()
-        .map(|r| (r.tag.clone(), r.kind, r.lane_class()))
-        .collect();
+    let installed: Vec<(String, blazar_core::engine_kind::EngineKind, LaneClass)> =
+        blazar_core::store::startable_rows(&engine_rows)
+            .map(|r| (r.tag.clone(), r.kind, r.lane_class()))
+            .collect();
     let global_row =
         blazar_core::store::row_or_warn("engines.active", store.active_engine()).flatten();
     let global = global_row
@@ -24165,6 +24163,12 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                     if let Some(by) = m.as_ref().and_then(|m| m.superseded_by.clone()) {
                         obj["superseded_by"] = serde_json::Value::String(by);
                     }
+                    if let Some(lane) = e.broken() {
+                        obj["broken"] = serde_json::json!({
+                            "missing_libs": lane.missing_libs,
+                            "since_epoch": lane.since_epoch,
+                        });
+                    }
                     println!("{obj}");
                     continue;
                 }
@@ -24177,18 +24181,30 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                     Some(by) => format!("superseded by {by}"),
                     None => String::new(),
                 };
-                // Missing files outrank the active mark in STATE (the
-                // row is unusable either way); the NOTES cell carries
-                // the reinstall teaching.
-                let notes = if files_present {
-                    superseded
-                } else {
-                    let teach = format!("FILES MISSING - blazar engine install --kind {}", e.kind);
+                // Missing files outrank a start failure, which
+                // outranks the active mark in STATE (the row is unusable
+                // in every one of them); the NOTES cell carries the
+                // repair teaching.
+                let broken = if files_present { e.broken() } else { None };
+                let with_superseded = |teach: String| {
                     if superseded.is_empty() {
                         teach
                     } else {
                         format!("{superseded}; {teach}")
                     }
+                };
+                let notes = if !files_present {
+                    with_superseded(format!(
+                        "FILES MISSING - blazar engine install --kind {}",
+                        e.kind
+                    ))
+                } else if let Some(lane) = broken.as_ref() {
+                    with_superseded(format!(
+                        "CANNOT START: needs {} - blazar engine update repairs it",
+                        lane.missing_libs.join(", ")
+                    ))
+                } else {
+                    superseded
                 };
                 table.push(vec![
                     e.tag.clone(),
@@ -24196,6 +24212,8 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                     asset,
                     if !files_present {
                         "missing".to_string()
+                    } else if broken.is_some() {
+                        "broken".to_string()
                     } else if e.active {
                         "active".to_string()
                     } else {

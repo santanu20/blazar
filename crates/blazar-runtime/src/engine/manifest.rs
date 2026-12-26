@@ -260,6 +260,12 @@ pub struct Manifest {
     /// until then.
     #[serde(default)]
     pub probe_version: u32,
+    /// Recorded start failure: the lane health sweep found the loader
+    /// cannot resolve this lane's shared libraries on this host. `None`
+    /// = startable or never checked. Routing skips a lane while this is
+    /// set; `blazar engine update` restores what it can and clears it.
+    #[serde(default)]
+    pub broken: Option<blazar_core::store::BrokenLane>,
 }
 
 /// Generation of the manifest vocabulary probe. v1 (implicit - all
@@ -324,18 +330,20 @@ impl EngineView {
         active: Option<&blazar_core::EngineRow>,
     ) -> Self {
         let mut lanes = Vec::new();
-        let installed: Vec<(String, EngineKind, LaneClass)> = engine_rows
-            .iter()
-            .map(|row| {
-                let class = row.lane_class();
-                if row.kind == EngineKind::LlamaCpp
-                    && let Ok(manifest) = serde_json::from_str::<Manifest>(&row.manifest)
-                {
-                    lanes.push((row.tag.clone(), class, manifest.advertised_archs().cloned()));
-                }
-                (row.tag.clone(), row.kind, class)
-            })
-            .collect();
+        // A lane the loader cannot start is no candidate for any route;
+        // the active row stays the global engine whatever its state.
+        let installed: Vec<(String, EngineKind, LaneClass)> =
+            blazar_core::store::startable_rows(engine_rows)
+                .map(|row| {
+                    let class = row.lane_class();
+                    if row.kind == EngineKind::LlamaCpp
+                        && let Ok(manifest) = serde_json::from_str::<Manifest>(&row.manifest)
+                    {
+                        lanes.push((row.tag.clone(), class, manifest.advertised_archs().cloned()));
+                    }
+                    (row.tag.clone(), row.kind, class)
+                })
+                .collect();
         Self {
             installed,
             lanes,
@@ -411,7 +419,8 @@ impl EngineView {
 pub fn lane_flag_sets(
     engine_rows: &[blazar_core::EngineRow],
 ) -> Vec<(EngineKind, BTreeSet<String>)> {
-    let installed: Vec<(String, EngineKind, LaneClass)> = engine_rows
+    let startable = blazar_core::store::startable_rows(engine_rows).collect::<Vec<_>>();
+    let installed: Vec<(String, EngineKind, LaneClass)> = startable
         .iter()
         .map(|row| (row.tag.clone(), row.kind, row.lane_class()))
         .collect();
@@ -425,7 +434,7 @@ pub fn lane_flag_sets(
         .into_iter()
         .filter_map(|kind| {
             let tag = blazar_core::engine_kind::lane_row(&installed, kind)?.0;
-            let manifest = engine_rows
+            let manifest = startable
                 .iter()
                 .find(|row| row.tag == tag)
                 .map(|row| serde_json::from_str::<Manifest>(&row.manifest))
@@ -856,6 +865,7 @@ pub fn probe_with_env(
         floor_release: None,
         quant_methods: None,
         tool_call_parsers: None,
+        broken: None,
         probe_version: MANIFEST_PROBE_VERSION,
     })
 }
@@ -3368,6 +3378,78 @@ options:
             ]
         );
         assert_eq!(lane_flag_sets(&[]), vec![]);
+    }
+
+    fn unstartable(mut row: blazar_core::EngineRow, libs: &[&str]) -> blazar_core::EngineRow {
+        let mut manifest: Manifest = serde_json::from_str(&row.manifest).unwrap();
+        manifest.broken = Some(blazar_core::store::BrokenLane {
+            missing_libs: libs.iter().map(|lib| (*lib).to_string()).collect(),
+            since_epoch: 1,
+        });
+        row.manifest = serde_json::to_string(&manifest).unwrap();
+        row
+    }
+
+    /// A lane the loader cannot start is no candidate for anything: the
+    /// router's row lists leave it out and a kind's flags come from the
+    /// next row that can start. The active lane stays the global engine
+    /// whatever its state - its failure at spawn is loud.
+    #[test]
+    fn unit__engine_view__a_lane_that_cannot_start_is_left_out_of_routing() {
+        let rows = vec![
+            unstartable(
+                flag_row("sglang-new", EngineKind::Sglang, &["--port"], false),
+                &["libcublas.so.12"],
+            ),
+            flag_row(
+                "sglang-old",
+                EngineKind::Sglang,
+                &["--max-running-requests"],
+                false,
+            ),
+            unstartable(
+                flag_row("b-fork", EngineKind::LlamaCpp, &["--cache-type-k"], true),
+                &["libcudart.so.12"],
+            ),
+            flag_row("b-main", EngineKind::LlamaCpp, &["--mlock"], false),
+        ];
+        let set = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().copied().map(str::to_string).collect()
+        };
+
+        let view = EngineView::build(&rows, Some(&rows[0]));
+
+        assert_eq!(
+            view.installed(),
+            [
+                (
+                    "sglang-old".to_string(),
+                    EngineKind::Sglang,
+                    LaneClass::Mainstream
+                ),
+                (
+                    "b-main".to_string(),
+                    EngineKind::LlamaCpp,
+                    LaneClass::Mainstream
+                )
+            ]
+        );
+        assert!(
+            view.lanes.iter().all(|(tag, ..)| tag != "b-fork"),
+            "a lane that cannot start is no rescue candidate"
+        );
+        assert_eq!(
+            view.global().map(|(tag, _)| tag),
+            Some("sglang-new"),
+            "the active lane stays the global engine"
+        );
+        assert_eq!(
+            lane_flag_sets(&rows),
+            vec![
+                (EngineKind::Sglang, set(&["--max-running-requests"])),
+                (EngineKind::LlamaCpp, set(&["--mlock"])),
+            ]
+        );
     }
 
     #[test]

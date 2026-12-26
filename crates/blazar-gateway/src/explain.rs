@@ -242,8 +242,7 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
             String,
             blazar_core::engine_kind::EngineKind,
             blazar_core::engine_kind::LaneClass,
-        )> = engine_rows
-            .iter()
+        )> = blazar_core::store::startable_rows(&engine_rows)
             .map(|r| (r.tag.clone(), r.kind, r.lane_class()))
             .collect();
         let manifests: Vec<(String, String)> = engine_rows
