@@ -1582,10 +1582,10 @@ impl EngineManager {
         let sm = cc.map(|(maj, min)| maj * 10 + min);
         let Some(driver_cuda) = driver_cuda else {
             tracing::warn!(
-                "NVIDIA GPU present but no CUDA driver capability probed \
-                 (driver installed but not rebooted?); staying on the Vulkan \
-                 lane - after a driver install, reboot then run: blazar \
-                 engine update"
+                "NVIDIA GPU present but nvidia-smi printed no CUDA driver level \
+                 (neither `CUDA UMD Version:` nor `CUDA Version:` - most often a \
+                 driver install awaiting a reboot); staying on the Vulkan lane - \
+                 after a driver install, reboot then run: blazar engine update"
             );
             return Ok(None);
         };

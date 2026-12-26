@@ -1064,12 +1064,30 @@ pub(crate) fn parse_version_pair(s: &str) -> Option<(u32, u32)> {
     Some((digits(it.next()?)?, digits(it.next()?)?))
 }
 
+/// Driver CUDA ceiling read from `nvidia-smi` output - `None` when the
+/// output carries no CUDA level at all. Drivers from 620 on print it as
+/// `CUDA UMD Version:` (the user-mode driver is what bounds a CUDA
+/// binary); older drivers print `CUDA Version:`. The newer field wins
+/// when a banner carries both. `KMD Version:` is the kernel driver
+/// build, not a CUDA level, and is never read as one.
+#[must_use]
+pub(crate) fn driver_cuda_from_smi(text: &str) -> Option<(u32, u32)> {
+    ["CUDA UMD Version:", "CUDA Version:"]
+        .into_iter()
+        .find_map(|label| {
+            text.lines().find_map(|line| {
+                let (_, fragment) = line.split_once(label)?;
+                parse_version_pair(fragment)
+            })
+        })
+}
+
 /// Live NVIDIA facts for asset selection (mistralrs CUDA lane):
 /// `(driver_cuda, first_gpu_compute_cap)` - `(None, None)` on any
 /// probe failure (caller then falls back to CPU assets). Driver CUDA
-/// comes from the `nvidia-smi` banner (`CUDA Version: 13.0`), which
-/// reflects the driver's runtime capability - exactly the ceiling a
-/// prebuilt CUDA binary must not exceed.
+/// comes from the `nvidia-smi` banner (see [`driver_cuda_from_smi`]),
+/// which reflects the driver's runtime capability - exactly the ceiling
+/// a prebuilt CUDA binary must not exceed.
 ///
 /// Latency contract: with driver persistence mode OFF (laptop default)
 /// the GPU drops to P3 after ~45 s idle and the FIRST nvidia-smi of a
@@ -1088,11 +1106,7 @@ pub async fn nvidia_gpu_facts() -> (Option<(u32, u32)>, Option<(u32, u32)>) {
     .await
     .ok()
     .and_then(std::result::Result::ok)
-    .and_then(|out| {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let line = text.lines().find(|l| l.contains("CUDA Version:"))?;
-        parse_version_pair(line.split("CUDA Version:").nth(1)?)
-    });
+    .and_then(|out| driver_cuda_from_smi(&String::from_utf8_lossy(&out.stdout)));
     let compute_cap = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         tokio::process::Command::new(&smi)
@@ -1558,6 +1572,48 @@ mod tests {
         assert_eq!(parse_version_pair(""), None);
         assert_eq!(parse_version_pair("x.y"), None);
         assert_eq!(parse_version_pair("13"), None);
+    }
+
+    #[test]
+    fn unit__driver_cuda_from_smi__reads_both_banner_generations() {
+        // Driver 620 split the banner: the CUDA level moved to
+        // `CUDA UMD Version:` and the kernel build is `KMD Version:`.
+        // Reading only the old label made such a driver look like it had
+        // no CUDA capability at all (the Vulkan-lane fallback on a
+        // healthy CUDA box).
+        let new_banner = concat!(
+            "| NVIDIA-SMI 620.73.04              ",
+            "KMD Version: 620.73.04     CUDA UMD Version: 13.5     |"
+        );
+        let old_banner =
+            "| NVIDIA-SMI: 580.173.02    Driver Version: 580.173.02    CUDA Version: 13.0     |";
+        assert_eq!(driver_cuda_from_smi(new_banner), Some((13, 5)));
+        assert_eq!(driver_cuda_from_smi(old_banner), Some((13, 0)));
+
+        // The default output puts the banner on its second line.
+        let default_output = format!(
+            "Sat Dec 26 10:39:37 2026        \n{new_banner}\n+-----+-----+\n| 0  NVIDIA GeForce RTX 4070 |"
+        );
+        assert_eq!(driver_cuda_from_smi(&default_output), Some((13, 5)));
+
+        // The user-mode version is the CUDA level; the kernel build is
+        // not, and must never be read as one.
+        assert_eq!(
+            driver_cuda_from_smi("| NVIDIA-SMI 620.73.04    KMD Version: 620.73.04 |"),
+            None
+        );
+        assert_eq!(driver_cuda_from_smi(""), None);
+
+        // A driver printing both fields agrees with itself; the newer
+        // field wins whichever line order the banner uses.
+        assert_eq!(
+            driver_cuda_from_smi("CUDA Version: 12.9   CUDA UMD Version: 13.5"),
+            Some((13, 5))
+        );
+        assert_eq!(
+            driver_cuda_from_smi("CUDA UMD Version: 13.5\nCUDA Version: 13.5"),
+            Some((13, 5))
+        );
     }
 
     #[test]
