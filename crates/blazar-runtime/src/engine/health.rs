@@ -12,6 +12,7 @@
 //! such lanes.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -38,6 +39,20 @@ pub(crate) fn parse_ldd_missing(output: &str) -> Vec<String> {
         })
         .collect::<BTreeSet<_>>()
         .into_iter()
+        .collect()
+}
+
+/// Sonames `ldd` resolved, paired with the file the loader would open.
+/// Only lines carrying a load address count: the unresolvable ones say
+/// `not found` instead and belong to [`parse_ldd_missing`].
+pub(crate) fn parse_ldd_resolved(output: &str) -> Vec<(String, PathBuf)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (soname, verdict) = line.trim().split_once(" => ")?;
+            let (path, _address) = verdict.trim().rsplit_once(" (0x")?;
+            Some((soname.trim().to_string(), PathBuf::from(path.trim())))
+        })
         .collect()
 }
 
@@ -107,29 +122,52 @@ pub fn missing_shared_libs(server: &Path) -> Vec<String> {
     if !cfg!(target_os = "linux") {
         return Vec::new();
     }
-    missing_shared_libs_in(server).unwrap_or_default()
+    missing_shared_libs_in(server, None).unwrap_or_default()
 }
 
 /// [`missing_shared_libs`] with the question answered: `Err` when the
-/// host offers no way to ask.
-pub(crate) fn missing_shared_libs_in(server: &Path) -> Result<Vec<String>> {
+/// host offers no way to ask. A `search` directory goes in front of the
+/// loader's path, so the answer reflects a lane that carries its own
+/// libraries.
+pub(crate) fn missing_shared_libs_in(server: &Path, search: Option<&OsStr>) -> Result<Vec<String>> {
     let ldd = loader_report_tool().context("this host offers no `ldd` to ask the loader with")?;
     let mut missing = BTreeSet::new();
     for file in loader_inputs(server) {
-        missing.extend(parse_ldd_missing(&loader_listing(&ldd, &file)?));
+        missing.extend(parse_ldd_missing(&loader_listing(&ldd, &file, search)?));
     }
     Ok(missing.into_iter().collect())
 }
 
+/// Sonames the loader resolves for one file, paired with the file it
+/// would open.
+pub(crate) fn resolved_shared_libs(
+    file: &Path,
+    search: Option<&OsStr>,
+) -> Result<Vec<(String, PathBuf)>> {
+    let ldd = loader_report_tool().context("this host offers no `ldd` to ask the loader with")?;
+    Ok(parse_ldd_resolved(&loader_listing(&ldd, file, search)?))
+}
+
 /// `ldd`'s listing for one file. `ldd` exits non-zero precisely when a
 /// library is missing, so the exit status is no signal here - the
-/// listing is.
-fn loader_listing(ldd: &Path, file: &Path) -> Result<String> {
+/// listing is. A `search` directory is prepended to `LD_LIBRARY_PATH`,
+/// keeping whatever the host already has there (a toolkit the build
+/// found only through that variable stays visible).
+fn loader_listing(ldd: &Path, file: &Path, search: Option<&OsStr>) -> Result<String> {
     if !cfg!(target_os = "linux") {
         bail!("the loader report is only read on Linux");
     }
     let mut command = std::process::Command::new(ldd);
     command.arg(file);
+    if let Some(search) = search {
+        let mut dirs = vec![PathBuf::from(search)];
+        dirs.extend(
+            std::env::var_os("LD_LIBRARY_PATH")
+                .map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        );
+        command.env("LD_LIBRARY_PATH", std::env::join_paths(dirs)?);
+    }
     let output = command
         .output()
         .with_context(|| format!("`{} {}` did not run", ldd.display(), file.display()))?;
@@ -234,6 +272,21 @@ mod tests {
             Vec::<String>::new()
         );
         assert_eq!(parse_ldd_missing(""), Vec::<String>::new());
+    }
+
+    /// Resolved lines pair the soname with the file the loader opens;
+    /// load address and `not found` lines are dropped.
+    #[test]
+    fn unit__parse_ldd_resolved__pairs_soname_with_loaded_file() {
+        let report = "\tlinux-vdso.so.1 (0x00007ffd)\n\tlibcudart.so.12 => not found\n\
+                      \tlibcublas.so.12 => /usr/local/cuda/lib64/libcublas.so.12 (0x00007f1234)\n";
+        assert_eq!(
+            parse_ldd_resolved(report),
+            [(
+                "libcublas.so.12".to_string(),
+                PathBuf::from("/usr/local/cuda/lib64/libcublas.so.12")
+            )]
+        );
     }
 
     /// End to end through the loader report: a lane whose server misses

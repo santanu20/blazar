@@ -10,7 +10,7 @@
 //! Blazar only passes the GPU's compute capability (from `nvidia-smi`)
 //! through and surfaces the compiler's own errors verbatim (tail).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ use super::gh;
 use super::gh::LLAMA_CPP_REPO;
 use super::manifest::{EngineSource, LaneProvenance};
 use super::{
-    CancelledInstallGuard, EngineManager, discard_retired_engine, restore_retired_engine,
+    CancelledInstallGuard, EngineManager, discard_retired_engine, health, restore_retired_engine,
     retire_engine_dir,
 };
 
@@ -1428,6 +1428,10 @@ where
         BUILD_TARGETS.len(),
         files + links - BUILD_TARGETS.len()
     ));
+    // The build linked whatever CUDA toolkit this host carries. Carry
+    // that runtime inside the lane so it still starts after the host's
+    // toolkit changes (a CUDA major upgrade removes the old libraries).
+    bundle_linked_runtime(&inner, &inner.join(server_name), on_line)?;
     // sha256 of the built server for the engine row (self-computed:
     // source builds carry no upstream digest).
     let digest = {
@@ -1437,6 +1441,103 @@ where
         hex::encode(Sha256::digest(bytes))
     };
     Ok((dir, digest))
+}
+
+/// CUDA runtime libraries a built lane carries with it. The build links
+/// whatever toolkit the host has; without these files beside the
+/// binaries the lane dies with exit 127 at the first loader run after
+/// that toolkit goes away (a CUDA major upgrade removes the old
+/// `libcudart.so.N`).
+const BUNDLED_RUNTIME_STEMS: [&str; 4] = ["libcudart", "libcublas", "libcublasLt", "libnvJitLink"];
+
+/// Passes of "copy what the loader resolves outside the lane": each
+/// runtime library can pull in the next (`libcublasLt` needs
+/// `libnvJitLink`), and that need only shows once its dependent is
+/// inside the lane.
+const BUNDLE_PASSES: usize = 6;
+
+fn is_cuda_runtime_lib(soname: &str) -> bool {
+    let stem = soname.split(".so").next().unwrap_or(soname);
+    BUNDLED_RUNTIME_STEMS.contains(&stem)
+}
+
+/// Copy the CUDA runtime the freshly built lane links into the lane
+/// directory, so the lane starts on a host without that toolkit (the
+/// lane's `$ORIGIN` runpath already looks there first). Returns the
+/// bundled sonames. A CUDA library this host cannot provide at all is a
+/// build error: the lane would fail to start everywhere. Other host
+/// libraries stay unbundled and are named in a note.
+fn bundle_linked_runtime<F>(inner: &Path, server: &Path, on_line: &mut F) -> Result<Vec<String>>
+where
+    F: FnMut(&str) + ?Sized,
+{
+    if !cfg!(target_os = "linux") {
+        return Ok(Vec::new());
+    }
+    if health::loader_report_tool().is_none() {
+        on_line("runtime bundling skipped: this host has no `ldd` to ask the loader with");
+        return Ok(Vec::new());
+    }
+    let inner = inner.canonicalize().unwrap_or_else(|_| inner.to_path_buf());
+    let search = inner.as_os_str();
+    let mut bundled = Vec::new();
+    for _ in 0..BUNDLE_PASSES {
+        let mut additions = BTreeMap::<PathBuf, String>::new();
+        for file in health::loader_inputs(server) {
+            for (soname, resolved) in health::resolved_shared_libs(&file, Some(search))? {
+                let source = resolved.canonicalize().unwrap_or(resolved);
+                if !is_cuda_runtime_lib(&soname) || source.starts_with(&inner) {
+                    continue;
+                }
+                additions.entry(source).or_insert(soname);
+            }
+        }
+        if additions.is_empty() {
+            break;
+        }
+        for (source, soname) in additions {
+            let dest = inner.join(&soname);
+            if dest.exists() {
+                continue;
+            }
+            std::fs::copy(&source, &dest)
+                .with_context(|| format!("bundle {} into the lane", source.display()))?;
+            bundled.push(soname);
+        }
+    }
+    bundled.sort();
+    let missing = health::missing_shared_libs_in(server, Some(search))?;
+    let cuda_missing: Vec<&str> = missing
+        .iter()
+        .filter(|soname| is_cuda_runtime_lib(soname))
+        .map(String::as_str)
+        .collect();
+    if !cuda_missing.is_empty() {
+        anyhow::bail!(
+            "the build links {} but this host offers no provider - the lane would fail to start everywhere",
+            cuda_missing.join(", ")
+        );
+    }
+    let host_only: Vec<&str> = missing
+        .iter()
+        .filter(|soname| !is_cuda_runtime_lib(soname))
+        .map(String::as_str)
+        .collect();
+    if !host_only.is_empty() {
+        on_line(&format!(
+            "the lane also loads {} from this host (not CUDA runtime, left unbundled)",
+            host_only.join(", ")
+        ));
+    }
+    if !bundled.is_empty() {
+        on_line(&format!(
+            "bundled {} CUDA runtime librar{} inside the lane: {}",
+            bundled.len(),
+            if bundled.len() == 1 { "y" } else { "ies" },
+            bundled.join(", ")
+        ));
+    }
+    Ok(bundled)
 }
 
 /// Copy `build/bin` contents: regular files verbatim, symlinks recreated
@@ -1613,6 +1714,190 @@ mod tests {
         assert_eq!(
             driver_cuda_from_smi("CUDA UMD Version: 13.5\nCUDA Version: 13.5"),
             Some((13, 5))
+        );
+    }
+
+    /// A stub `ldd` first on `PATH` that answers one report for the
+    /// server while the lane lacks `libcudart.so.12` and another once
+    /// the lane carries it; every other file gets a plain resolved line.
+    #[cfg(target_os = "linux")]
+    struct BundleFixture {
+        tmp: tempfile::TempDir,
+        inner: PathBuf,
+        toolkit: PathBuf,
+        stub_dir: PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn bundle_fixture(
+        unbundled_report: &str,
+        bundled_report: &str,
+        with_lane_dir: bool,
+    ) -> BundleFixture {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let inner = tmp.path().join("data/engines/lane-x/llama-lane-x");
+        if with_lane_dir {
+            std::fs::create_dir_all(&inner).unwrap();
+        }
+        let toolkit = tmp.path().join("toolkit/lib/libcudart.so.12");
+        std::fs::create_dir_all(toolkit.parent().unwrap()).unwrap();
+        std::fs::write(&toolkit, b"\x7fELF toolkit cudart").unwrap();
+        let stub_dir = tmp.path().join("stub-bin");
+        std::fs::create_dir_all(&stub_dir).unwrap();
+        let script = stub_dir.join("ldd");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n  */llama-server)\n    if [ -f \"{lane}/libcudart.so.12\" ]; then\n      cat <<'BUNDLED'\n{bundled}\nBUNDLED\n    else\n      cat <<'UNBUNDLED'\n{unbundled}\nUNBUNDLED\n    fi ;;\n  *)\n    cat <<'LIB'\n\t\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000002000)\n\nLIB\n    ;;\nesac\n",
+                lane = inner.display(),
+                bundled = bundled_report.replace("__LANE__", &inner.display().to_string()),
+                unbundled = unbundled_report.replace("__TOOLKIT__", &toolkit.display().to_string()),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        BundleFixture {
+            tmp,
+            inner,
+            toolkit,
+            stub_dir,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn put_stub_first_on_path(stub_dir: &Path) -> String {
+        let original = std::env::var("PATH").unwrap_or_default();
+        crate::test_env::set_env("PATH", format!("{}:{original}", stub_dir.display()));
+        original
+    }
+
+    #[cfg(target_os = "linux")]
+    fn restore_path(original: &str) {
+        crate::test_env::remove_env("PATH");
+        if !original.is_empty() {
+            crate::test_env::set_env("PATH", original);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    const RESOLVED_OUTSIDE: &str = "\tlibstdc++.so.6 => /usr/lib/x86_64-linux-gnu/libstdc++.so.6 (0x00007f0000000000)\n\tlibcudart.so.12 => __TOOLKIT__ (0x00007f0000001000)\n";
+
+    #[cfg(target_os = "linux")]
+    const RESOLVED_INSIDE: &str = "\tlibstdc++.so.6 => /usr/lib/x86_64-linux-gnu/libstdc++.so.6 (0x00007f0000000000)\n\tlibcudart.so.12 => __LANE__/libcudart.so.12 (0x00007f0000001000)\n";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unit__bundle_linked_runtime__copies_only_the_cuda_runtime_the_lane_links() {
+        let fixture = bundle_fixture(RESOLVED_OUTSIDE, RESOLVED_INSIDE, true);
+        let original_path = put_stub_first_on_path(&fixture.stub_dir);
+        let server = fixture.inner.join("llama-server");
+        std::fs::write(&server, b"\x7fELF server").unwrap();
+        let mut lines = Vec::new();
+        let bundled = bundle_linked_runtime(&fixture.inner, &server, &mut |line: &str| {
+            lines.push(line.to_string());
+        })
+        .unwrap();
+        restore_path(&original_path);
+
+        // The toolkit file travels into the lane under its soname; the
+        // host's C++ runtime does not.
+        let bundled: Vec<&str> = bundled.iter().map(String::as_str).collect();
+        assert_eq!(bundled, ["libcudart.so.12"]);
+        assert_eq!(
+            std::fs::read(fixture.inner.join("libcudart.so.12")).unwrap(),
+            b"\x7fELF toolkit cudart"
+        );
+        assert!(!fixture.inner.join("libstdc++.so.6").exists());
+        assert_eq!(
+            lines,
+            ["bundled 1 CUDA runtime library inside the lane: libcudart.so.12"]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unit__bundle_linked_runtime__a_cuda_library_without_a_provider_fails_the_build() {
+        let fixture = bundle_fixture("\tlibcudart.so.12 => not found\n", "", true);
+        let original_path = put_stub_first_on_path(&fixture.stub_dir);
+        let server = fixture.inner.join("llama-server");
+        std::fs::write(&server, b"\x7fELF server").unwrap();
+        let mut lines = Vec::new();
+        let error = bundle_linked_runtime(&fixture.inner, &server, &mut |line: &str| {
+            lines.push(line.to_string());
+        })
+        .unwrap_err();
+        restore_path(&original_path);
+
+        // Nothing was copied, and the error names the library.
+        assert!(
+            fixture.toolkit.is_file(),
+            "the toolkit copy stays untouched"
+        );
+        assert!(!fixture.inner.join("libcudart.so.12").exists());
+        assert!(
+            error
+                .to_string()
+                .contains("the build links libcudart.so.12"),
+            "{error:#}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unit__bundle_linked_runtime__other_host_libraries_are_named_not_bundled() {
+        let fixture = bundle_fixture("\tlibweird.so.1 => not found\n", "", true);
+        let original_path = put_stub_first_on_path(&fixture.stub_dir);
+        let server = fixture.inner.join("llama-server");
+        std::fs::write(&server, b"\x7fELF server").unwrap();
+        let mut lines = Vec::new();
+        let bundled = bundle_linked_runtime(&fixture.inner, &server, &mut |line: &str| {
+            lines.push(line.to_string());
+        })
+        .unwrap();
+        restore_path(&original_path);
+
+        assert_eq!(bundled.len(), 0, "nothing but CUDA runtime is bundled");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("libweird.so.1"), "{}", lines[0]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unit__install_built_binaries__carries_the_cuda_runtime_it_links() {
+        // Wiring: every freshly built lane gets the bundling step.
+        let fixture = bundle_fixture(RESOLVED_OUTSIDE, RESOLVED_INSIDE, false);
+        let original_path = put_stub_first_on_path(&fixture.stub_dir);
+        let dirs = BlazarDirs {
+            config_dir: fixture.tmp.path().join("cfg"),
+            data_dir: fixture.tmp.path().join("data"),
+        };
+        dirs.ensure().unwrap();
+        let bld = fixture.tmp.path().join("build");
+        std::fs::create_dir_all(bld.join("bin")).unwrap();
+        for target in BUILD_TARGETS {
+            let bytes: &[u8] = if target == "llama-server" {
+                b"\x7fELF server"
+            } else {
+                b""
+            };
+            std::fs::write(bld.join("bin").join(target), bytes).unwrap();
+        }
+        let mut lines = Vec::new();
+        let (dir, digest) =
+            install_built_binaries(&dirs, &bld, "lane-x", true, &mut |line: &str| {
+                lines.push(line.to_string());
+            })
+            .unwrap();
+        restore_path(&original_path);
+
+        assert!(dir.join("llama-lane-x/libcudart.so.12").is_file());
+        assert_eq!(digest.len(), 64);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("bundled 1 CUDA runtime library")),
+            "{lines:?}"
         );
     }
 

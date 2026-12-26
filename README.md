@@ -197,7 +197,7 @@ Routing follows model format and engine capability. The default preserves single
 
 For newly released GGUF architectures, Blazar can build a matching active curated registry lane. Automatic capability-lane installation is configurable and uses reviewed, immutable, signature-verified registry entries; arbitrary GitHub forks are not discovered or compiled automatically. See [automatic capability-lane installation](https://github.com/santanu20/blazar/blob/main/docs/9.USAGE.md).
 
-A lane that cannot start on the host (most often a CUDA runtime it was built against is gone) is reported by `blazar engine list`, skipped by routing.
+A lane that cannot start on the host (most often a CUDA runtime it was built against is gone) is reported by `blazar engine list`, skipped by routing; a lane built from source carries the CUDA runtime it links.
 
 ---
 
