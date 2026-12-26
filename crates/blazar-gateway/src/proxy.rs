@@ -3186,13 +3186,19 @@ pub(crate) fn resolve_serving_with(
                 ),
             };
             let global = view.global().map_or(EngineKind::LlamaCpp, |(_, kind)| kind);
-            let lane = engine_kind::serving_lane(
-                state.cfg().engine_routing.mode,
-                state.cfg().engine_routing.policy,
+            // Under the policy the spawn would apply for this model
+            // (its own workload derives it when engine_routing.
+            // workload_aware is on), so the predicted lane is the lane
+            // that really spawns.
+            let lane = engine_kind::serving_lane_for(
+                s,
+                &state.cfg().engine_routing,
+                canonical,
                 overlay.engine.as_deref(),
                 shape,
                 global,
                 view.installed(),
+                &view.tuning_affinity(overlay),
             );
             match lane {
                 // Routed lane, its row is the answer, unless the

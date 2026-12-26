@@ -193,7 +193,7 @@ Blazar ships these 11 engine lanes:
 
 Full lane inventory and channel policy: [`docs/engines.md`](https://github.com/santanu20/blazar/blob/main/docs/engines.md). The same doc lists, per lane and GPU backend, which hardware class has a live receipt; a lane without one on your hardware class is experimental there, and `blazar doctor` flags it.
 
-Routing follows model format and engine capability. The default preserves single-active-engine behavior; per-model engine pins provide deterministic placement. Curated capability lanes cover GGUF architectures not yet supported by the mainstream llama.cpp lane.
+Routing follows model format and engine capability. The default preserves single-active-engine behavior; per-model engine pins provide deterministic placement. A model tuned for a lane (its `sglang` / `vllm` / `mistralrs` / `mlx` table, or the flags its `extra_args` use) runs on that lane's newest installed build with no pin. Curated capability lanes cover GGUF architectures not yet supported by the mainstream llama.cpp lane.
 
 For newly released GGUF architectures, Blazar can build a matching active curated registry lane. Automatic capability-lane installation is configurable and uses reviewed, immutable, signature-verified registry entries; arbitrary GitHub forks are not discovered or compiled automatically. See [automatic capability-lane installation](https://github.com/santanu20/blazar/blob/main/docs/9.USAGE.md).
 

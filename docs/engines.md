@@ -49,8 +49,11 @@ Neural TTS (kokoro)       -> kokoro
 ```
 
 The default preserves single-active-engine behavior; per-model engine pins
-give deterministic placement. Curated capability lanes cover GGUF
-architectures the mainstream llama.cpp lane does not yet support.
+give deterministic placement. A model with lane tuning of its own (a nested
+`sglang` / `vllm` / `mistralrs` / `mlx` table, or the flags its `extra_args`
+use) follows that lane's newest installed build with no pin. Curated
+capability lanes cover GGUF architectures the mainstream llama.cpp lane does
+not yet support.
 
 ## Engine lifecycle
 

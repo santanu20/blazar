@@ -7050,10 +7050,13 @@ impl Supervisor {
     /// Resolve the engine that should serve THIS spawn (routing v1).
     ///
     /// Precedence: per-model pin (`[model_overrides."<name>"] engine =
-    /// "<tag-or-kind>"`) > format route in auto mode > `None` (keep the
-    /// daemon's global engine; manual mode is byte-identical to a Blazar
-    /// built without routing). An `Err` carries teaching for pins that
-    /// name nothing installed, or formats nothing installed can serve.
+    /// "<tag-or-kind>"`) > the model's own lane tuning in auto mode
+    /// (`TuningAffinity`: a nested lane table, or `extra_args` only some
+    /// lanes accept) > format route under the routing policy in auto
+    /// mode > `None` (keep the daemon's global engine; manual mode is
+    /// byte-identical to a Blazar built without routing). An `Err`
+    /// carries teaching for pins that name nothing installed, or formats
+    /// nothing installed can serve.
     fn resolve_routed_engine(
         &self,
         store: &Store,
@@ -7233,6 +7236,12 @@ impl Supervisor {
                 "workload-aware routing derived a policy from measured usage"
             );
         }
+        // What the model's own override was tuned for, judged against
+        // the flags of the rows the router would spawn.
+        let tuning = blazar_core::engine_kind::TuningAffinity::derive(
+            overlay,
+            &crate::engine::manifest::lane_flag_sets(&rows),
+        );
         let Some((tag, _kind)) = blazar_core::engine_kind::serving_lane(
             self.cfg().engine_routing.mode,
             policy_decision.policy,
@@ -7240,6 +7249,7 @@ impl Supervisor {
             shape,
             self.engine.kind(),
             &installed,
+            &tuning,
         )?
         else {
             // Manual mode, or auto picked the already-active lane.
@@ -7251,6 +7261,14 @@ impl Supervisor {
                 roster()
             )
         })?;
+        if overlay.engine.is_none() && tuning.mentions(row.kind) {
+            tracing::info!(
+                model = %model.name,
+                engine = %row.tag,
+                tuned_for = ?tuning.candidates(),
+                "routing followed the model's own lane tuning, ahead of the routing policy"
+            );
+        }
         adapter_for(row)
             .map(|a| Some((a, row.tag.clone())))
             .ok_or_else(|| {
@@ -18597,6 +18615,106 @@ mod routing_tests {
             !sup.capability_pins.lock().unwrap().contains_key("m"),
             "superseded pin must be dropped"
         );
+    }
+
+    /// A pip-venv lane row for tuning-routing tests: `lane_row` only
+    /// builds llama.cpp rows, and only with the flags its manifest names.
+    fn tuned_lane_row(
+        tag: &str,
+        kind: blazar_core::engine_kind::EngineKind,
+        flags: &[&str],
+        at: i64,
+    ) -> blazar_core::EngineRow {
+        blazar_core::EngineRow {
+            kind,
+            manifest: serde_json::to_string(&crate::engine::manifest::Manifest {
+                tag: tag.into(),
+                flags: flags.iter().map(|flag| (*flag).to_string()).collect(),
+                ..Default::default()
+            })
+            .unwrap(),
+            ..lane_row(tag, &[], at)
+        }
+    }
+
+    #[tokio::test]
+    async fn unit__resolve_routed_engine__model_tuning_outranks_the_policy_order() {
+        let sup = routing_sup(1);
+        let store = Store::open(&sup.dirs).unwrap();
+        // Unique tags: routing tests share one store.
+        for (tag, kind, at) in [
+            (
+                "tune-mistralrs-1",
+                blazar_core::engine_kind::EngineKind::MistralRs,
+                1000,
+            ),
+            (
+                "tune-sglang-1",
+                blazar_core::engine_kind::EngineKind::Sglang,
+                2000,
+            ),
+            (
+                "tune-vllm-1",
+                blazar_core::engine_kind::EngineKind::Vllm,
+                3000,
+            ),
+        ] {
+            store
+                .upsert_engine(&tuned_lane_row(tag, kind, &["--port"], at))
+                .unwrap();
+        }
+        let shards = tempfile::tempdir().unwrap();
+        let model = blazar_core::ModelRow {
+            name: "tuned-m".into(),
+            repo: "tuned-m".into(),
+            quant: "BF16".into(),
+            path: shards.path().to_string_lossy().into_owned(),
+            bytes: 1,
+            sha256: None,
+            mmproj_path: None,
+            components: vec![],
+            shards: 1,
+            arch: None,
+            params: None,
+            ctx_train: None,
+            pulled_at: 0,
+            last_used_at: 0,
+
+            license: None,
+        };
+        let route = |overlay: &ModelOverride| {
+            sup.resolve_routed_engine(&store, overlay, &model)
+                .unwrap()
+                .map(|(_, tag)| tag)
+        };
+
+        // routing_sup runs the default quality policy, which ranks
+        // sglang first: a model with no lane tuning goes there.
+        assert_eq!(
+            route(&ModelOverride::default()),
+            Some("tune-sglang-1".into())
+        );
+        // A vllm tuning table and no pin: vllm serves, although the
+        // policy ranks it last of the three.
+        let tuned = ModelOverride {
+            vllm: Some(blazar_core::config::VllmTuning::default()),
+            ..Default::default()
+        };
+        assert_eq!(route(&tuned), Some("tune-vllm-1".into()));
+        // An explicit pin still outranks the tuning.
+        let pinned = ModelOverride {
+            vllm: Some(blazar_core::config::VllmTuning::default()),
+            engine: Some("mistralrs".into()),
+            ..Default::default()
+        };
+        assert_eq!(route(&pinned), Some("tune-mistralrs-1".into()));
+        // Tuning for a kind that is not installed falls back to the
+        // policy order instead of failing the spawn.
+        let absent = ModelOverride {
+            mlx: Some(blazar_core::config::MlxTuning::default()),
+            ..Default::default()
+        };
+        assert_eq!(route(&absent), Some("tune-sglang-1".into()));
     }
 
     #[test]

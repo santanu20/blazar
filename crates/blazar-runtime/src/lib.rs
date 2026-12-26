@@ -64,7 +64,7 @@ pub use daemon::{
 };
 pub use engine::gh::GhClient;
 pub use engine::manifest::{
-    EngineView, Manifest, Vendor, lane_only_capability_card, predicted_rescue_lane,
+    EngineView, Manifest, Vendor, lane_flag_sets, lane_only_capability_card, predicted_rescue_lane,
     probe as probe_manifest,
 };
 pub use engine::{EngineManager, EngineVerifyReport, LOCAL_TAG, system_vendor_hint};

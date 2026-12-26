@@ -26,19 +26,30 @@ use blazar_core::engine_kind::ShardFormat;
 
 /// Reason the routing lane resolved the way it did, stated as facts about
 /// the inputs (never invented internals of `serving_lane`). Pure so the
-/// wording is pinnable without a daemon.
+/// wording is pinnable without a daemon. `tuned` is the resolved lane's
+/// kind when the model's own tuning selected it (no pin, auto mode).
+/// `derived` says the policy came from the model's own workload rather
+/// than from `engine_routing.policy`, so the wording never credits the
+/// configured value for a decision it did not make.
 #[must_use]
 pub fn lane_reason(
     mode: RoutingMode,
     pin: Option<&str>,
     shape: blazar_core::engine_kind::FormatShape,
     policy: RoutingPolicy,
+    derived: bool,
+    tuned: Option<blazar_core::engine_kind::EngineKind>,
 ) -> String {
     if matches!(mode, RoutingMode::Manual) {
         return "engine_routing.mode = manual - the active engine serves every model".into();
     }
     if pin.is_some() {
         return "model_overrides.<model>.engine pins the lane".into();
+    }
+    if let Some(kind) = tuned {
+        return format!(
+            "the model's own {kind:?} tuning selects the lane, ahead of engine_routing.policy"
+        );
     }
     if shape.diffusion {
         return "diffusion component set routes to the sdcpp lane".into();
@@ -52,15 +63,27 @@ pub fn lane_reason(
     }
     if shape.shards == ShardFormat::QuantizedSafetensors {
         return format!(
-            "quantized safetensors dir under engine_routing.policy = {policy:?} picks the lane"
+            "quantized safetensors dir under {} picks the lane",
+            policy_label(policy, derived)
         );
     }
     if shape.shards.is_dir() {
         return format!(
-            "HF safetensors dir under engine_routing.policy = {policy:?} picks the lane"
+            "HF safetensors dir under {} picks the lane",
+            policy_label(policy, derived)
         );
     }
     "GGUF file with no overlay pin - the global active lane serves it".into()
+}
+
+/// The policy as the card names it: the configured one, or the one the
+/// model's own workload derived.
+fn policy_label(policy: RoutingPolicy, derived: bool) -> String {
+    if derived {
+        format!("the workload-derived {policy:?} policy (engine_routing.workload_aware)")
+    } else {
+        format!("engine_routing.policy = {policy:?}")
+    }
 }
 
 /// Where the REQUESTED ctx number came from (overlay pin vs config
@@ -109,13 +132,16 @@ pub fn mlx_quant_display(path: &str) -> String {
 /// `GET /api/explain/{model}` - the effective-config card.
 /// Store lookup for the routing lane: (global active row as
 /// tag/kind/manifest JSON, lane resolution, every installed row's
-/// tag/manifest JSON). The manifests ride along so the admission
+/// tag/manifest JSON, what the model's tuning fits, the policy the
+/// verdict ran under). The manifests ride along so the admission
 /// preview below reads the lane's probed facts, not a hardcoded
 /// snapshot.
 type LaneLookup = (
     Option<(String, blazar_core::engine_kind::EngineKind, String)>,
     Result<Option<(String, blazar_core::engine_kind::EngineKind)>, String>,
     Vec<(String, String)>,
+    blazar_core::engine_kind::TuningAffinity,
+    blazar_core::routing_policy::PolicyDecision,
 );
 
 #[allow(clippy::too_many_lines)] // the card IS one document: model facts, lane, context, slots, speculation, cache, residents
@@ -177,6 +203,16 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
     // serving_lane. The global tag rides along so the no-lane case can
     // still name the engine that WOULD serve (mirrors routed_engine_lane).
     let lane: Option<LaneLookup> = state.with_store(|s| {
+        // The policy the spawn would apply for this model: derived from
+        // its own workload when engine_routing.workload_aware is on,
+        // else the configured one. Decided first so the early returns
+        // below can carry it too.
+        let decision = blazar_core::routing_policy::derive_policy_from_store(
+            s,
+            state.cfg().engine_routing.policy,
+            state.cfg().engine_routing.workload_aware,
+            &resolved,
+        );
         let engine_rows = match s.list_engines() {
             Ok(rows) => rows,
             Err(message) => {
@@ -184,6 +220,8 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
                     None,
                     Err(format!("engine rows unreadable: {message}")),
                     Vec::new(),
+                    blazar_core::engine_kind::TuningAffinity::default(),
+                    decision,
                 );
             }
         };
@@ -196,6 +234,8 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
                 None,
                 Err("no engine installed - blazar engine install --kind <kind>".into()),
                 Vec::new(),
+                blazar_core::engine_kind::TuningAffinity::default(),
+                decision,
             );
         };
         let installed: Vec<(
@@ -210,15 +250,28 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
             .iter()
             .map(|r| (r.tag.clone(), r.manifest.clone()))
             .collect();
+        // The model's own tuning, judged against the same rows the
+        // verdict reads, so the card's reason states the real decision.
+        let tuning = blazar_core::engine_kind::TuningAffinity::derive(
+            &overlay,
+            &blazar_runtime::lane_flag_sets(&engine_rows),
+        );
         let verdict = blazar_core::engine_kind::serving_lane(
             state.cfg().engine_routing.mode,
-            state.cfg().engine_routing.policy,
+            decision.policy,
             overlay.engine.as_deref(),
             shape,
             g_kind,
             &installed,
+            &tuning,
         );
-        (Some((g_tag, g_kind, g_manifest)), verdict, manifests)
+        (
+            Some((g_tag, g_kind, g_manifest)),
+            verdict,
+            manifests,
+            tuning,
+            decision,
+        )
     });
     // The static spec tier (overlay > config) and the catalog draft it
     // resolves to. The speculation card and the device-capacity preview
@@ -233,10 +286,10 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
     // The resolved lane's kind + manifest: the spawn gate reads its
     // draft and projector predicates off them, so the preview does too.
     let capacity_lane = match &lane {
-        Some((_, Ok(Some((tag, kind))), manifests)) => {
+        Some((_, Ok(Some((tag, kind))), manifests, _, _)) => {
             Some((*kind, manifest_json_for(manifests, tag), tag.clone()))
         }
-        Some((Some((g_tag, g_kind, g_manifest)), Ok(None), _)) => {
+        Some((Some((g_tag, g_kind, g_manifest)), Ok(None), _, _, _)) => {
             Some((*g_kind, Some(g_manifest.clone()), g_tag.clone()))
         }
         _ => None,
@@ -247,13 +300,13 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
     // (CLI) instead of as the first turn's 400. Computed before the
     // engine match below consumes `lane`.
     let mut admission_load: Value = match &lane {
-        Some((_, Ok(Some((tag, kind))), manifests)) => admission_for_lane(
+        Some((_, Ok(Some((tag, kind))), manifests, _, _)) => admission_for_lane(
             *kind,
             manifest_json_for(manifests, tag).as_deref(),
             &state,
             &row.path,
         ),
-        Some((Some((_, g_kind, g_manifest)), Ok(None), _)) => admission_for_lane(
+        Some((Some((_, g_kind, g_manifest)), Ok(None), _, _, _)) => admission_for_lane(
             *g_kind,
             Some(g_manifest.clone()).as_deref(),
             &state,
@@ -261,11 +314,11 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
         ),
         // the global row vanished between reads (or no lane was read
         // at all): honest no-lane
-        Some((None, Ok(None), _)) | None => json!({
+        Some((None, Ok(None), _, _, _)) | None => json!({
             "verdict": "no-lane",
             "reason": "store unavailable - engine rows unreadable"
         }),
-        Some((_, Err(teach), _)) => {
+        Some((_, Err(teach), _, _, _)) => {
             json!({ "verdict": "no-lane", "reason": teach })
         }
     };
@@ -302,23 +355,23 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
     // guard applies, stated per resolved lane so a RAM refusal is
     // visible BEFORE a turn pays for it.
     let host_admission = match &lane {
-        Some((_, Ok(Some((_, kind))), _)) => {
+        Some((_, Ok(Some((_, kind))), _, _, _)) => {
             host_admission_for_lane(*kind, &state, row.bytes, row.mmproj_path.as_deref())
         }
-        Some((Some((_, g_kind, _)), Ok(None), _)) => {
+        Some((Some((_, g_kind, _)), Ok(None), _, _, _)) => {
             host_admission_for_lane(*g_kind, &state, row.bytes, row.mmproj_path.as_deref())
         }
-        Some((None, Ok(None), _)) | None => json!({
+        Some((None, Ok(None), _, _, _)) | None => json!({
             "verdict": "no-lane",
             "reason": "store unavailable - engine rows unreadable"
         }),
-        Some((_, Err(teach), _)) => {
+        Some((_, Err(teach), _, _, _)) => {
             json!({ "verdict": "no-lane", "reason": teach })
         }
     };
 
     let engine = match lane {
-        Some((_, Ok(Some((tag, kind))), _)) => json!({
+        Some((_, Ok(Some((tag, kind))), _, tuning, decision)) => json!({
             "tag": tag,
             "kind": format!("{kind:?}").to_lowercase(),
             "source": if overlay.engine.is_some() { "pin" } else { "auto" },
@@ -326,16 +379,24 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
                 state.cfg().engine_routing.mode,
                 overlay.engine.as_deref(),
                 shape,
-                state.cfg().engine_routing.policy,
+                decision.policy,
+                decision.derived,
+                (overlay.engine.is_none() && tuning.mentions(kind)).then_some(kind),
             ),
+            "policy": {
+                "configured": format!("{:?}", state.cfg().engine_routing.policy).to_lowercase(),
+                "effective": format!("{:?}", decision.policy).to_lowercase(),
+                "source": if decision.derived { "workload" } else { "config" },
+                "reason": decision.reason,
+            },
         }),
-        Some((g, Ok(None), _)) => json!({
+        Some((g, Ok(None), _, _, _)) => json!({
             "tag": g.map(|(t, _, _)| t),
             "kind": Value::Null,
             "source": "global",
             "reason": "no per-model lane resolved - the global active engine serves it",
         }),
-        Some((_, Err(teach), _)) => json!({
+        Some((_, Err(teach), _, _, _)) => json!({
             "tag": Value::Null,
             "kind": Value::Null,
             "source": "error",
@@ -1553,7 +1614,9 @@ mod tests {
                 RoutingMode::Auto,
                 None,
                 fs(false, ShardFormat::MlxLayout),
-                P::Quality
+                P::Quality,
+                false,
+                None,
             ),
             "MLX quant dir - the mlx lane is the only decoder, format-forced ahead of policy"
         );
@@ -1562,7 +1625,7 @@ mod tests {
     #[test]
     fn unit__lane_reason__states_input_facts_per_branch() {
         use blazar_core::config::{RoutingMode, RoutingPolicy as P};
-        let r = |mode, pin, d, f, p| lane_reason(mode, pin, fs(d, f), p);
+        let r = |mode, pin, d, f, p| lane_reason(mode, pin, fs(d, f), p, false, None);
         assert_eq!(
             r(
                 RoutingMode::Manual,
@@ -1618,6 +1681,72 @@ mod tests {
                 P::Quality
             ),
             "GGUF file with no overlay pin - the global active lane serves it"
+        );
+        // The model's own tuning outranks the policy, and the card says
+        // so for exactly the kind the tuning selected.
+        assert_eq!(
+            lane_reason(
+                RoutingMode::Auto,
+                None,
+                fs(false, ShardFormat::SafetensorsDir),
+                P::Quality,
+                false,
+                Some(blazar_core::engine_kind::EngineKind::Vllm),
+            ),
+            "the model's own Vllm tuning selects the lane, ahead of engine_routing.policy"
+        );
+        // A pin explains itself as a pin even when the model is tuned.
+        assert_eq!(
+            lane_reason(
+                RoutingMode::Auto,
+                Some("x"),
+                fs(false, ShardFormat::SafetensorsDir),
+                P::Quality,
+                false,
+                Some(blazar_core::engine_kind::EngineKind::Vllm),
+            ),
+            "model_overrides.<model>.engine pins the lane"
+        );
+    }
+
+    #[test]
+    fn unit__lane_reason__names_the_policy_the_workload_derived() {
+        use blazar_core::config::{RoutingMode, RoutingPolicy as P};
+        // A policy derived from the model's own workload must not be
+        // credited to engine_routing.policy: the card names its source.
+        assert_eq!(
+            lane_reason(
+                RoutingMode::Auto,
+                None,
+                fs(false, ShardFormat::SafetensorsDir),
+                P::Latency,
+                true,
+                None,
+            ),
+            "HF safetensors dir under the workload-derived Latency policy (engine_routing.workload_aware) picks the lane"
+        );
+        assert_eq!(
+            lane_reason(
+                RoutingMode::Auto,
+                None,
+                fs(false, ShardFormat::QuantizedSafetensors),
+                P::Throughput,
+                true,
+                None,
+            ),
+            "quantized safetensors dir under the workload-derived Throughput policy (engine_routing.workload_aware) picks the lane"
+        );
+        // Not derived: the wording stays the historical one.
+        assert_eq!(
+            lane_reason(
+                RoutingMode::Auto,
+                None,
+                fs(false, ShardFormat::SafetensorsDir),
+                P::Latency,
+                false,
+                None,
+            ),
+            "HF safetensors dir under engine_routing.policy = Latency picks the lane"
         );
     }
 

@@ -5932,7 +5932,9 @@ fn dim_line(text: &str) -> String {
 /// routing rows (the gateway has its own mirror for /v1/models +
 /// /api/tags; both call `serving_lane`). `Ok(None)`-lanes (manual mode,
 /// pin-to-global) resolve to the global tag; unservable models return
-/// the teaching error verbatim.
+/// the teaching error verbatim. `policy` is the policy the spawn would
+/// apply for the model (`predicted_routing_policy`), so a listed lane
+/// is the lane that really serves.
 /// Model facts the lane router consumes: identity (name/repo), the
 /// parsed GGUF arch (paradigm guard + rescue prediction), the diffusion
 /// component-set flag, and the on-disk path (safetensors/mlx signals).
@@ -5944,11 +5946,29 @@ struct LaneRouteQuery<'a> {
     path: &'a str,
 }
 
+/// The routing policy a lane prediction runs under for `model`: the one
+/// the spawn applies, which `engine_routing.workload_aware` derives
+/// from the model's own workload when the feature is on.
+fn predicted_routing_policy(
+    store: &blazar_core::store::Store,
+    cfg: &blazar_core::Config,
+    model: &str,
+) -> blazar_core::config::RoutingPolicy {
+    blazar_core::routing_policy::derive_policy_from_store(
+        store,
+        cfg.engine_routing.policy,
+        cfg.engine_routing.workload_aware,
+        model,
+    )
+    .policy
+}
+
 fn routed_engine_lane(
     cfg: &blazar_core::Config,
     global: Option<&(String, blazar_core::engine_kind::EngineKind)>,
     engine_rows: &[blazar_core::EngineRow],
     model: &LaneRouteQuery<'_>,
+    policy: blazar_core::config::RoutingPolicy,
 ) -> Result<String, String> {
     let LaneRouteQuery {
         name,
@@ -6007,6 +6027,10 @@ fn routed_engine_lane(
     }
     let overlay = cfg.overlay_for(name);
     let pin = overlay.engine.as_deref();
+    let tuning = blazar_core::engine_kind::TuningAffinity::derive(
+        &overlay,
+        &blazar_runtime::lane_flag_sets(engine_rows),
+    );
     let safetensors = std::path::Path::new(path).is_dir();
     let quantized = blazar_core::store::quantized_safetensors_signal(name, repo, path);
     let installed: Vec<(
@@ -6028,11 +6052,12 @@ fn routed_engine_lane(
     };
     match blazar_core::engine_kind::serving_lane(
         cfg.engine_routing.mode,
-        cfg.engine_routing.policy,
+        policy,
         pin,
         shape,
         *g_kind,
         &installed,
+        &tuning,
     ) {
         Ok(Some((tag, kind))) => {
             Ok(
@@ -6349,6 +6374,10 @@ fn lane_state_for(d: &BlazarDirs, row: &blazar_core::store::ModelRow) -> LaneSta
         Some(active) => {
             let overlay = cfg.overlay_for(&row.name);
             let pin = overlay.engine.as_deref();
+            let tuning = blazar_core::engine_kind::TuningAffinity::derive(
+                &overlay,
+                &blazar_runtime::lane_flag_sets(&engine_rows),
+            );
             let safetensors = std::path::Path::new(&row.path).is_dir();
             let shape = blazar_core::engine_kind::FormatShape {
                 diffusion: row.has_component_set(),
@@ -6359,20 +6388,26 @@ fn lane_state_for(d: &BlazarDirs, row: &blazar_core::store::ModelRow) -> LaneSta
                     row.is_litert_bundle(),
                 ),
             };
+            // The policy the spawn would apply for this model (its own
+            // workload derives it when engine_routing.workload_aware is
+            // on), so the advice and the install kinds it teaches match
+            // the lane that really serves.
+            let policy = predicted_routing_policy(&store, &cfg, &row.name);
             match blazar_core::engine_kind::serving_lane_typed(
                 cfg.engine_routing.mode,
-                cfg.engine_routing.policy,
+                policy,
                 pin,
                 shape,
                 active.kind,
                 &installed,
+                &tuning,
             ) {
                 Ok(_) => LaneState::Served,
                 Err(
                     e @ (LaneError::PinKindMissing { .. }
                     | LaneError::FormatUnserved { .. }
                     | LaneError::DiffusionUnserved { .. }),
-                ) => LaneState::Missing(e.missing_kinds(cfg.engine_routing.policy), e.to_string()),
+                ) => LaneState::Missing(e.missing_kinds(policy), e.to_string()),
                 Err(e) => LaneState::Missing(Vec::new(), e.to_string()),
             }
         }
@@ -6934,6 +6969,7 @@ fn doctor_routing(d: &blazar_core::dirs::BlazarDirs) -> Vec<Check> {
                 diffusion: m.has_component_set(),
                 path: &m.path,
             },
+            predicted_routing_policy(&store, &cfg, &m.name),
         ) {
             unservable += 1;
             checks.push(Check::warn("routing", format!("{}: {teach}", m.name)));
@@ -9561,17 +9597,29 @@ mod doctor_tests {
         .expect("model row with serde defaults");
         // Routed lane names kind + tag exactly like `blazar list`.
         assert_eq!(
-            repl_lane_suffix_for(&cfg, &engines, global.as_ref(), Some(&model)),
+            repl_lane_suffix_for(
+                &cfg,
+                &engines,
+                global.as_ref(),
+                Some(&model),
+                cfg.engine_routing.policy
+            ),
             "via llamacpp (b11349-cuda)"
         );
         // Unpulled model: the daemon stays the teacher - banner says so.
         assert_eq!(
-            repl_lane_suffix_for(&cfg, &engines, global.as_ref(), None),
+            repl_lane_suffix_for(
+                &cfg,
+                &engines,
+                global.as_ref(),
+                None,
+                cfg.engine_routing.policy
+            ),
             "(not pulled - engine lane resolves on first send)"
         );
         // Nothing installed: the routing lesson is carried verbatim.
         assert_eq!(
-            repl_lane_suffix_for(&cfg, &[], None, Some(&model)),
+            repl_lane_suffix_for(&cfg, &[], None, Some(&model), cfg.engine_routing.policy),
             "(engine lane: no engine installed - blazar engine install --kind <kind>)"
         );
     }
@@ -13591,6 +13639,7 @@ fn list_json_row(
     m: &blazar_core::store::ModelRow,
     speed_tps: Option<f64>,
     alias_of: Option<&str>,
+    policy: blazar_core::config::RoutingPolicy,
 ) -> serde_json::Value {
     let mmproj_bytes = m
         .mmproj_path
@@ -13607,6 +13656,7 @@ fn list_json_row(
             diffusion: m.has_component_set(),
             path: &m.path,
         },
+        policy,
     );
     let unservable = match &lane {
         Err(teach) if teach.starts_with("block-diffusion LLM") => Some(teach.clone()),
@@ -13699,6 +13749,7 @@ fn list(json: bool) -> Result<()> {
                     m,
                     speed_tps,
                     inv.aliases.get(&m.name).map(String::as_str),
+                    predicted_routing_policy(&store, &cfg, &m.name),
                 )
             );
         }
@@ -13748,6 +13799,7 @@ fn list(json: bool) -> Result<()> {
                     diffusion: m.has_component_set(),
                     path: &m.path,
                 },
+                predicted_routing_policy(&store, &cfg, &m.name),
             ) {
                 Ok(lane) => lane,
                 Err(teach) => {
@@ -14670,6 +14722,11 @@ fn canonical_plan_for(
         .map_or(blazar_core::engine_kind::EngineKind::LlamaCpp, |r| r.kind);
     let overlay = cfg.overlay_for(&row.name);
     let pin = overlay.engine.as_deref();
+    // The model's own tuning, off the same rows the planner routes on.
+    let tuning = blazar_core::engine_kind::TuningAffinity::derive(
+        &overlay,
+        &blazar_runtime::lane_flag_sets(&engine_rows),
+    );
     let shape = blazar_core::engine_kind::FormatShape {
         diffusion: row.has_component_set(),
         shards: blazar_core::engine_kind::ShardFormat::detect(
@@ -14700,6 +14757,7 @@ fn canonical_plan_for(
         shape,
         global,
         &installed,
+        &tuning,
     )
     .ok()
     .flatten()
@@ -14741,6 +14799,7 @@ fn canonical_plan_for(
         mode: cfg.engine_routing.mode,
         policy: policy_decision.policy,
         pin,
+        tuning: &tuning,
         shape,
         hardware,
         config_ctx: overlay.ctx.unwrap_or(cfg.default_ctx),
@@ -20643,6 +20702,7 @@ fn repl_lane_suffix_for(
     engine_rows: &[blazar_core::EngineRow],
     global: Option<&(String, blazar_core::engine_kind::EngineKind)>,
     row: Option<&blazar_core::store::ModelRow>,
+    policy: blazar_core::config::RoutingPolicy,
 ) -> String {
     let Some(row) = row else {
         return "(not pulled - engine lane resolves on first send)".to_string();
@@ -20658,6 +20718,7 @@ fn repl_lane_suffix_for(
             diffusion: row.has_component_set(),
             path: &row.path,
         },
+        policy,
     ) {
         Ok(tag) => {
             let kind = engine_rows
@@ -20686,6 +20747,11 @@ fn repl_lane_suffix(model: &str) -> Result<String> {
         &engine_rows,
         global.as_ref(),
         row.as_ref(),
+        predicted_routing_policy(
+            &store,
+            &cfg,
+            row.as_ref().map_or(model, |r| r.name.as_str()),
+        ),
     ))
 }
 
@@ -35514,6 +35580,7 @@ mod tests {
                     diffusion: false,
                     path: "/x/m.gguf"
                 },
+                cfg.engine_routing.policy,
             ),
             Ok("b-new".to_string())
         );
@@ -35529,6 +35596,7 @@ mod tests {
                 diffusion: false,
                 path: "/x/m.gguf",
             },
+            cfg.engine_routing.policy,
         )
         .unwrap_err();
         assert!(err.contains("blazar engine install"), "{err}");
@@ -35547,6 +35615,7 @@ mod tests {
                 diffusion: false,
                 path: "/x/m.gguf",
             },
+            pinned.engine_routing.policy,
         )
         .unwrap_err();
         assert!(err.contains("no mistralrs engine installed"), "{err}");
@@ -35566,6 +35635,7 @@ mod tests {
                     diffusion: false,
                     path: &dir.to_string_lossy()
                 },
+                auto.engine_routing.policy,
             ),
             Ok("sg-1".to_string())
         );
@@ -35594,6 +35664,7 @@ mod tests {
                     diffusion: false,
                     path: "/x/m.gguf"
                 },
+                cfg.engine_routing.policy,
             ),
             Ok("b-adv".to_string())
         );
@@ -35610,6 +35681,7 @@ mod tests {
                     diffusion: false,
                     path: "/x/m.gguf"
                 },
+                cfg.engine_routing.policy,
             ),
             Ok("b-main".to_string())
         );
@@ -35629,6 +35701,7 @@ mod tests {
                     diffusion: false,
                     path: "/x/m.gguf"
                 },
+                pinned.engine_routing.policy,
             ),
             Ok("b-main".to_string())
         );
@@ -35646,6 +35719,7 @@ mod tests {
                     diffusion: false,
                     path: "/x/m.gguf"
                 },
+                cfg.engine_routing.policy,
             ),
             Ok("b-main".to_string())
         );
@@ -35672,6 +35746,7 @@ mod tests {
                 diffusion: false,
                 path: "/x/m.gguf",
             },
+            cfg.engine_routing.policy,
         )
         .unwrap_err();
         assert!(err.contains("block-diffusion LLM"), "{err}");
@@ -35697,6 +35772,7 @@ mod tests {
                 diffusion: false,
                 path: "/x/m.gguf",
             },
+            cfg.engine_routing.policy,
         )
         .unwrap_err();
         assert!(err.contains("block-diffusion LLM"), "{err}");
@@ -35722,6 +35798,7 @@ mod tests {
                     diffusion: false,
                     path: "/x/m.gguf"
                 },
+                cfg.engine_routing.policy,
             ),
             Ok("b-diff-fork".to_string())
         );
@@ -35739,6 +35816,7 @@ mod tests {
                     diffusion: false,
                     path: "/x/m.gguf"
                 },
+                cfg.engine_routing.policy,
             ),
             Ok("b-new".to_string())
         );

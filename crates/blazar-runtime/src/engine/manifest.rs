@@ -11,7 +11,7 @@ use std::process::Command;
 use std::process::Output;
 
 use anyhow::{Context, Result, anyhow};
-use blazar_core::engine_kind::{EngineKind, LaneClass};
+use blazar_core::engine_kind::{EngineKind, LaneClass, TuningAffinity};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -300,6 +300,9 @@ pub struct EngineView {
         Option<BTreeSet<String>>,
     )>,
     global: Option<(String, blazar_core::engine_kind::EngineKind)>,
+    /// Probed flags of the row the router spawns for each installed
+    /// kind (see [`lane_flag_sets`]).
+    flag_sets: Vec<(EngineKind, BTreeSet<String>)>,
 }
 
 impl EngineView {
@@ -326,7 +329,15 @@ impl EngineView {
             installed,
             lanes,
             global: active.map(|row| (row.tag.clone(), row.kind)),
+            flag_sets: lane_flag_sets(engine_rows),
         }
+    }
+
+    /// What `overlay` was tuned for, judged against the flags of the rows
+    /// this view decoded.
+    #[must_use]
+    pub fn tuning_affinity(&self, overlay: &blazar_core::config::ModelOverride) -> TuningAffinity {
+        TuningAffinity::derive(overlay, &self.flag_sets)
     }
 
     /// `(tag, kind, lane class)` of every installed row, store order.
@@ -374,6 +385,43 @@ impl EngineView {
             .first()
             .map(|tag| (*tag).to_string())
     }
+}
+
+/// Probed flags of the row the router would spawn for each installed
+/// engine kind, in first-seen store order (newest first).
+///
+/// [`TuningAffinity`] reads these to tell which lanes a model's
+/// `extra_args` were written for. The set is the same `Manifest::flags`
+/// the spawn-time compile validates against, so the router's "this lane
+/// accepts these flags" is the compile's own rule. A kind whose
+/// spawnable row has no decodable manifest is left out: nothing can
+/// vouch for its flags.
+#[must_use]
+pub fn lane_flag_sets(
+    engine_rows: &[blazar_core::EngineRow],
+) -> Vec<(EngineKind, BTreeSet<String>)> {
+    let installed: Vec<(String, EngineKind, LaneClass)> = engine_rows
+        .iter()
+        .map(|row| (row.tag.clone(), row.kind, row.lane_class()))
+        .collect();
+    let mut kinds: Vec<EngineKind> = Vec::new();
+    for (_, kind, _) in &installed {
+        if !kinds.contains(kind) {
+            kinds.push(*kind);
+        }
+    }
+    kinds
+        .into_iter()
+        .filter_map(|kind| {
+            let tag = blazar_core::engine_kind::lane_row(&installed, kind)?.0;
+            let manifest = engine_rows
+                .iter()
+                .find(|row| row.tag == tag)
+                .map(|row| serde_json::from_str::<Manifest>(&row.manifest))
+                .and_then(Result::ok)?;
+            Some((kind, manifest.flags))
+        })
+        .collect()
 }
 
 #[must_use]
@@ -3142,6 +3190,104 @@ options:
             "a picked lane whose manifest no longer decodes cannot be proven to lack the arch"
         );
         assert_ne!(rebuilt, view);
+    }
+
+    fn flag_row(tag: &str, kind: EngineKind, flags: &[&str], fork: bool) -> blazar_core::EngineRow {
+        blazar_core::EngineRow {
+            kind,
+            manifest: serde_json::to_string(&Manifest {
+                tag: tag.into(),
+                source: if fork {
+                    EngineSource::Fork
+                } else {
+                    EngineSource::Upstream
+                },
+                flags: flags.iter().map(|flag| (*flag).to_string()).collect(),
+                ..Default::default()
+            })
+            .unwrap(),
+            ..rescue_row(tag, &[])
+        }
+    }
+
+    #[test]
+    fn unit__lane_flag_sets__one_decodable_spawnable_row_per_kind() {
+        let mut broken = flag_row("vllm-x", EngineKind::Vllm, &["--port"], false);
+        broken.manifest = "not json".to_string();
+        let rows = vec![
+            flag_row(
+                "sglang-new",
+                EngineKind::Sglang,
+                &["--max-running-requests"],
+                false,
+            ),
+            flag_row(
+                "sglang-old",
+                EngineKind::Sglang,
+                &["--max-running-requests", "--since-removed"],
+                false,
+            ),
+            flag_row("b-fork", EngineKind::LlamaCpp, &["--cache-type-k"], true),
+            flag_row("b-main", EngineKind::LlamaCpp, &["--mlock"], false),
+            broken,
+        ];
+        let set = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().copied().map(str::to_string).collect()
+        };
+        // Exactly the row the router spawns for each kind, in first-seen
+        // order: the first mainstream row, never an older or a fork one.
+        // A kind whose spawnable row has no decodable manifest has no set.
+        assert_eq!(
+            lane_flag_sets(&rows),
+            vec![
+                (EngineKind::Sglang, set(&["--max-running-requests"])),
+                (EngineKind::LlamaCpp, set(&["--mlock"])),
+            ]
+        );
+        assert_eq!(lane_flag_sets(&[]), vec![]);
+    }
+
+    #[test]
+    fn unit__engine_view__tuning_affinity_follows_the_decoded_rows() {
+        let rows = vec![
+            flag_row(
+                "sglang-t",
+                EngineKind::Sglang,
+                &["--max-running-requests"],
+                false,
+            ),
+            flag_row(
+                "vllm-t",
+                EngineKind::Vllm,
+                &["--max-running-requests", "--port"],
+                false,
+            ),
+        ];
+        let view = EngineView::build(&rows, None);
+        let overlay = blazar_core::config::ModelOverride {
+            sglang: Some(blazar_core::config::SglangTuning::default()),
+            extra_args: Some(vec!["--max-running-requests".to_string(), "2".to_string()]),
+            ..Default::default()
+        };
+        let affinity = view.tuning_affinity(&overlay);
+        assert_eq!(affinity.tables, vec![EngineKind::Sglang]);
+        assert_eq!(
+            affinity.args_fit,
+            vec![EngineKind::Sglang, EngineKind::Vllm]
+        );
+        assert_eq!(
+            affinity,
+            TuningAffinity::derive(&overlay, &lane_flag_sets(&rows))
+        );
+        // A rebuilt view from rows whose spawnable manifest no longer
+        // decodes loses that lane's fit: the old decode is not reused.
+        let mut changed = rows.clone();
+        changed[1].manifest = "not json".to_string();
+        let rebuilt = EngineView::build(&changed, None);
+        assert_eq!(
+            rebuilt.tuning_affinity(&overlay).args_fit,
+            vec![EngineKind::Sglang]
+        );
     }
 }
 

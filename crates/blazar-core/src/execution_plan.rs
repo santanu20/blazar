@@ -22,7 +22,7 @@
 
 use crate::capability_matrix::{CapabilityEvidence, lane_capabilities};
 use crate::config::{RoutingMode, RoutingPolicy};
-use crate::engine_kind::{EngineKind, FormatShape, LaneClass, serving_lane_typed};
+use crate::engine_kind::{EngineKind, FormatShape, LaneClass, TuningAffinity, serving_lane_typed};
 use crate::store::ModelRow;
 use serde::Serialize;
 
@@ -57,6 +57,9 @@ pub struct ExecutionPlanInputs<'a> {
     pub policy: RoutingPolicy,
     /// `model_overrides.<model>.engine` pin, when set.
     pub pin: Option<&'a str>,
+    /// What the model's own override was tuned for - the routing tier
+    /// between the pin and the policy order.
+    pub tuning: &'a TuningAffinity,
     pub shape: FormatShape,
     pub hardware: HardwareBudget,
     /// Effective `resources.default_ctx` from config (or a tuned
@@ -87,6 +90,9 @@ pub enum PlanSource {
     UserPin,
     /// Auto mode routed on format shape + routing policy.
     RoutedPolicy,
+    /// Auto mode routed on the model's own lane tuning (a nested table,
+    /// or `extra_args` only that lane accepts), ahead of the policy.
+    RoutedTuning,
     /// Manual mode (or policy fell back) - the global engine serves.
     GlobalEngine,
 }
@@ -207,6 +213,7 @@ pub fn plan_execution(input: &ExecutionPlanInputs<'_>) -> Result<ExecutionPlan, 
         input.shape,
         input.global_kind,
         input.installed,
+        input.tuning,
     )
     .map_err(|e| e.to_string())?;
 
@@ -216,6 +223,12 @@ pub fn plan_execution(input: &ExecutionPlanInputs<'_>) -> Result<ExecutionPlan, 
                 "engine pin '{pin}' resolved to lane {tag} ({kind:?})"
             ));
             (Some(tag.clone()), *kind, PlanSource::UserPin)
+        } else if input.tuning.mentions(*kind) {
+            reasons.push(format!(
+                "auto routing on {:?} followed the model's {:?} tuning and selected lane {tag} ({kind:?})",
+                input.shape.shards, kind
+            ));
+            (Some(tag.clone()), *kind, PlanSource::RoutedTuning)
         } else {
             reasons.push(format!(
                 "auto routing on {:?} under policy {:?} selected lane {tag} ({kind:?})",
@@ -260,6 +273,8 @@ pub fn plan_execution(input: &ExecutionPlanInputs<'_>) -> Result<ExecutionPlan, 
             "could serve this shape, but the engine pin wins".to_string()
         } else if source == PlanSource::GlobalEngine {
             "could serve this shape, but manual mode keeps the global engine".to_string()
+        } else if source == PlanSource::RoutedTuning {
+            "could serve this shape; the model's tuning targets the selected lane".to_string()
         } else {
             format!(
                 "could serve this shape; policy {:?} prefers the selected lane",
@@ -406,10 +421,12 @@ pub fn plan_execution(input: &ExecutionPlanInputs<'_>) -> Result<ExecutionPlan, 
     // (`route_format` returned the global kind); manual mode is not.
     let routed_to_global = lane.is_none() && input.mode == RoutingMode::Auto;
     let confidence = match (source, routed_to_global, input.has_bench_receipt) {
-        (PlanSource::UserPin, _, _) | (_, true, true) | (PlanSource::RoutedPolicy, _, true) => {
-            PlanConfidence::High
+        (PlanSource::UserPin, _, _)
+        | (_, true, true)
+        | (PlanSource::RoutedPolicy | PlanSource::RoutedTuning, _, true) => PlanConfidence::High,
+        (_, true, false) | (PlanSource::RoutedPolicy | PlanSource::RoutedTuning, _, false) => {
+            PlanConfidence::Medium
         }
-        (_, true, false) | (PlanSource::RoutedPolicy, _, false) => PlanConfidence::Medium,
         (PlanSource::GlobalEngine, false, _) => PlanConfidence::Low,
     };
     match confidence {
@@ -500,6 +517,7 @@ mod tests {
             mode: RoutingMode::Auto,
             policy: RoutingPolicy::Quality,
             pin: None,
+            tuning: &crate::engine_kind::NO_TUNING,
             shape: FormatShape {
                 diffusion: false,
                 shards: ShardFormat::GgufFile,
@@ -513,6 +531,62 @@ mod tests {
             has_bench_receipt: false,
             now: 0,
         }
+    }
+
+    /// A model tuned for a lane its shape can use reports that lane as
+    /// the reason it was picked, names the tuning as the source, and
+    /// tells every other lane why it lost.
+    #[test]
+    fn unit__plan_execution__tuned_lane_is_the_plan_source() {
+        let mut r = row("m");
+        r.path = "/models/m".into();
+        let lanes = vec![
+            (
+                "mistralrs-v0.9.5".into(),
+                EngineKind::MistralRs,
+                LaneClass::Mainstream,
+            ),
+            (
+                "sglang-1.0.1".into(),
+                EngineKind::Sglang,
+                LaneClass::Mainstream,
+            ),
+        ];
+        let tuning = TuningAffinity {
+            tables: vec![EngineKind::Sglang],
+            args_fit: vec![],
+        };
+        let plan = plan_execution(&ExecutionPlanInputs {
+            global_kind: EngineKind::LlamaCpp,
+            global_tag: None,
+            policy: RoutingPolicy::Latency,
+            tuning: &tuning,
+            shape: FormatShape {
+                diffusion: false,
+                shards: ShardFormat::SafetensorsDir,
+            },
+            ..inputs_for(&r, &lanes)
+        })
+        .unwrap();
+        assert_eq!(plan.source, PlanSource::RoutedTuning);
+        assert_eq!(plan.tag.as_deref(), Some("sglang-1.0.1"));
+        assert_eq!(plan.engine, EngineKind::Sglang);
+        assert_eq!(plan.confidence, PlanConfidence::Medium);
+        assert!(
+            plan.reasons.iter().any(|s| s
+                == "auto routing on SafetensorsDir followed the model's Sglang tuning and selected lane sglang-1.0.1 (Sglang)"),
+            "{:?}",
+            plan.reasons
+        );
+        let other = plan
+            .alternatives
+            .iter()
+            .find(|lane| lane.tag == "mistralrs-v0.9.5")
+            .expect("the other lane is listed as an alternative");
+        assert_eq!(
+            other.why,
+            "could serve this shape; the model's tuning targets the selected lane"
+        );
     }
 
     #[test]

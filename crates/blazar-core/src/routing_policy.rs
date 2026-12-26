@@ -216,10 +216,12 @@ pub fn derive_policy(configured: RoutingPolicy, aware: bool, mix: &WorkloadMix) 
     }
 }
 
-/// Read-side convenience: open the store, pull the window, fold the
-/// mix for one model, derive. Store-unreadable degrades to the
-/// configured policy with the failure named in the reason - routing
-/// must never hard-fail on a telemetry read.
+/// Read-side convenience: pull this model's own window from the store,
+/// fold its mix, derive. With workload-aware routing off the configured
+/// policy is the whole decision and the store is never read.
+/// Store-unreadable degrades to the configured policy with the failure
+/// named in the reason - routing must never hard-fail on a telemetry
+/// read.
 #[must_use]
 pub fn derive_policy_from_store(
     store: &Store,
@@ -227,7 +229,10 @@ pub fn derive_policy_from_store(
     aware: bool,
     model: &str,
 ) -> PolicyDecision {
-    match store.list_usage_workload(WORKLOAD_POLICY_WINDOW_DAYS) {
+    if !aware {
+        return derive_policy(configured, aware, &WorkloadMix::default());
+    }
+    match store.usage_workload_for(model, WORKLOAD_POLICY_WINDOW_DAYS) {
         Ok(rows) => derive_policy(configured, aware, &WorkloadMix::from_rows(&rows, model)),
         Err(e) => PolicyDecision {
             policy: configured,
@@ -395,5 +400,37 @@ mod tests {
         let d2 = derive_policy_from_store(&store, RoutingPolicy::Quality, true, "other");
         assert_eq!(d2.policy, RoutingPolicy::Quality);
         assert!(!d2.derived);
+    }
+
+    /// Routing switched off ignores the evidence: the decision is the
+    /// configured policy with the off reason, however dominant the rows.
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__derive_policy_from_store__off_keeps_the_configured_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = crate::dirs::BlazarDirs {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+        };
+        let store = Store::open(&dirs).unwrap();
+        let day: i64 = store
+            .conn()
+            .query_row(
+                "SELECT CAST(strftime('%Y%m%d','now') AS INTEGER)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let traffic: Vec<(i64, String, String, i64)> = (0..WORKLOAD_POLICY_MIN_REQUESTS)
+            .map(|_| (day, "m".into(), "interactive_chat".into(), 1))
+            .collect();
+        store.add_usage_workload_deltas(&traffic).unwrap();
+        let d = derive_policy_from_store(&store, RoutingPolicy::Quality, false, "m");
+        assert_eq!(d.policy, RoutingPolicy::Quality);
+        assert!(!d.derived);
+        assert_eq!(
+            d.reason,
+            "workload-aware routing off (engine_routing.workload_aware = false)"
+        );
     }
 }

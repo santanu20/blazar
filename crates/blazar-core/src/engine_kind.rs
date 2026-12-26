@@ -4,6 +4,7 @@
 //! column (string-backed, default `llamacpp`) - the single source of
 //! truth; the manifest JSON never duplicates it.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -384,7 +385,9 @@ impl fmt::Display for LaneError {
 ///
 /// `pin` = the per-model `engine = "..."` override (exact tag first, then
 /// kind), `global` = the daemon's active engine kind, `installed` =
-/// (tag, kind) rows newest-first. `Ok(None)` = serve on the global lane,
+/// (tag, kind) rows newest-first, `tuning` = what the model's own
+/// override was tuned for (the tier between the pin and the policy
+/// order). `Ok(None)` = serve on the global lane,
 /// Provenance class of an installed lane, used as the tiebreak when
 /// several lanes of the same [`EngineKind`] could serve a model: a
 /// `Fork` lane (llama.cpp fork built for an architecture mainline
@@ -474,6 +477,153 @@ pub struct FormatShape {
     pub shards: ShardFormat,
 }
 
+/// What a model's own tuning says about the lane it should run on - the
+/// routing tier between an explicit pin and the policy order. A model
+/// tuned for a lane (a nested `[model_overrides.<model>.sglang]` table,
+/// or `extra_args` that only one lane's flags accept) runs on that
+/// lane's newest installed build, so an `engine update` never strands
+/// it and no config has to name an engine version.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TuningAffinity {
+    /// Kinds with a nested tuning table in the override.
+    pub tables: Vec<EngineKind>,
+    /// Installed kinds whose probed flags accept every `extra_args` flag
+    /// token of the override (empty when it carries none).
+    pub args_fit: Vec<EngineKind>,
+}
+
+/// The affinity of a model with no lane tuning: the policy order alone
+/// decides its lane.
+pub static NO_TUNING: TuningAffinity = TuningAffinity {
+    tables: Vec::new(),
+    args_fit: Vec::new(),
+};
+
+impl TuningAffinity {
+    /// Read the affinity of one model's override against the installed
+    /// lanes and the flags each one probed.
+    #[must_use]
+    pub fn derive(
+        overlay: &crate::config::ModelOverride,
+        lanes: &[(EngineKind, BTreeSet<String>)],
+    ) -> Self {
+        let extra_args = overlay.extra_args.as_deref().unwrap_or(&[]);
+        Self {
+            tables: overlay.tuned_kinds(),
+            args_fit: lanes
+                .iter()
+                .filter(|(kind, flags)| {
+                    let required = required_flags(*kind, extra_args);
+                    !required.is_empty() && required.iter().all(|flag| flags.contains(*flag))
+                })
+                .map(|(kind, _)| *kind)
+                .collect(),
+        }
+    }
+
+    /// The tuned kinds, best first: the nested tables, then the lanes
+    /// the `extra_args` fit. A kind named by both keeps its first place.
+    #[must_use]
+    pub fn candidates(&self) -> Vec<EngineKind> {
+        let mut kinds = self.tables.clone();
+        for kind in &self.args_fit {
+            if !kinds.contains(kind) {
+                kinds.push(*kind);
+            }
+        }
+        kinds
+    }
+
+    /// Whether the override was tuned for this kind.
+    #[must_use]
+    pub fn mentions(&self, kind: EngineKind) -> bool {
+        self.tables.contains(&kind) || self.args_fit.contains(&kind)
+    }
+}
+
+/// The `extra_args` flag names one lane's compile step looks up in its
+/// probed manifest: llama.cpp and sglang read long flags by the name
+/// before `=`; every other lane takes the whole token.
+fn required_flags(kind: EngineKind, extra_args: &[String]) -> Vec<&str> {
+    let reads_long_flags = matches!(kind, EngineKind::LlamaCpp | EngineKind::Sglang);
+    extra_args
+        .iter()
+        .filter(|token| token.starts_with(if reads_long_flags { "--" } else { "-" }))
+        .map(String::as_str)
+        .map(|token| {
+            if reads_long_flags {
+                token.split('=').next().unwrap_or(token)
+            } else {
+                token
+            }
+        })
+        .collect()
+}
+
+/// The installed row that serves `kind`. Among same-kind lanes a
+/// Mainstream build wins over a Fork shim - a fork exists to serve
+/// architectures mainline lacks, so overlaps (same arch in both) belong
+/// on the maintained build. Stable `min_by_key` keeps the caller's order
+/// (newest first) inside each class.
+#[must_use]
+pub fn lane_row(
+    installed: &[(String, EngineKind, LaneClass)],
+    kind: EngineKind,
+) -> Option<(String, EngineKind)> {
+    installed
+        .iter()
+        .filter(|(_, k, _)| *k == kind)
+        .min_by_key(|(_, _, class)| u8::from(*class == LaneClass::Fork))
+        .map(|(tag, _, _)| (tag.clone(), kind))
+}
+
+/// What the tuning tier decides for one model.
+enum TunedPick {
+    /// No tuned lane can serve the model: the policy order decides.
+    Unrouted,
+    /// The tuned lane is the global engine, which serves it directly.
+    GlobalEngine,
+    /// Route to this installed row.
+    Lane((String, EngineKind)),
+}
+
+/// The lane a model's own tuning selects, ahead of the policy order:
+/// among the tuned kinds that can decode this shape and are installed,
+/// the one the routing policy ranks first.
+fn tuned_lane(
+    shape: FormatShape,
+    policy: crate::config::RoutingPolicy,
+    global: EngineKind,
+    installed: &[(String, EngineKind, LaneClass)],
+    tuning: &TuningAffinity,
+) -> TunedPick {
+    let order = EngineKind::format_preference_order(shape.shards, policy);
+    let rank = |kind: EngineKind| {
+        order
+            .iter()
+            .position(|candidate| *candidate == kind)
+            .unwrap_or(usize::MAX)
+    };
+    // The stable sort keeps a nested table ahead of an `extra_args` fit
+    // when the policy ranks both kinds alike.
+    let mut candidates = tuning.candidates();
+    candidates.sort_by_key(|kind| rank(*kind));
+    let Some((row, kind)) = candidates
+        .into_iter()
+        .filter(|kind| {
+            EngineKind::route_format(shape, std::slice::from_ref(kind), policy) == Some(*kind)
+        })
+        .find_map(|kind| lane_row(installed, kind))
+    else {
+        return TunedPick::Unrouted;
+    };
+    if kind == global {
+        TunedPick::GlobalEngine
+    } else {
+        TunedPick::Lane((row, kind))
+    }
+}
+
 /// no routed adapter needed; `Ok(Some((tag, kind)))` = route this spawn
 /// to a local adapter of that row; `Err(teaching)` = nothing installed
 /// can serve the model (or the pin names something absent).
@@ -484,8 +634,43 @@ pub fn serving_lane(
     shape: FormatShape,
     global: EngineKind,
     installed: &[(String, EngineKind, LaneClass)],
+    tuning: &TuningAffinity,
 ) -> Result<Option<(String, EngineKind)>, String> {
-    serving_lane_typed(mode, policy, pin, shape, global, installed).map_err(|e| e.to_string())
+    serving_lane_typed(mode, policy, pin, shape, global, installed, tuning)
+        .map_err(|e| e.to_string())
+}
+
+/// [`serving_lane`] under the policy this model's own workload derives -
+/// the lane exactly as the daemon spawns it. Every caller that
+/// predicts a lane (gateway listings and gates, explain, the CLI) goes
+/// through here, so a prediction and the spawn can never disagree about
+/// the policy.
+#[allow(clippy::too_many_arguments)] // serving_lane's flat signature plus its evidence
+pub fn serving_lane_for(
+    store: &crate::store::Store,
+    routing: &crate::config::EngineRouting,
+    model: &str,
+    pin: Option<&str>,
+    shape: FormatShape,
+    global: EngineKind,
+    installed: &[(String, EngineKind, LaneClass)],
+    tuning: &TuningAffinity,
+) -> Result<Option<(String, EngineKind)>, LaneError> {
+    let policy = crate::routing_policy::derive_policy_from_store(
+        store,
+        routing.policy,
+        routing.workload_aware,
+        model,
+    );
+    serving_lane_typed(
+        routing.mode,
+        policy.policy,
+        pin,
+        shape,
+        global,
+        installed,
+        tuning,
+    )
 }
 
 /// [`serving_lane`] with the failure reason typed - callers that act on
@@ -498,6 +683,7 @@ pub fn serving_lane_typed(
     shape: FormatShape,
     global: EngineKind,
     installed: &[(String, EngineKind, LaneClass)],
+    tuning: &TuningAffinity,
 ) -> Result<Option<(String, EngineKind)>, LaneError> {
     use crate::config::RoutingMode;
     let roster = || {
@@ -528,21 +714,17 @@ pub fn serving_lane_typed(
     if mode == RoutingMode::Manual {
         return Ok(None);
     }
+    match tuned_lane(shape, policy, global, installed, tuning) {
+        TunedPick::Unrouted => {}
+        TunedPick::GlobalEngine => return Ok(None),
+        TunedPick::Lane(pick) => return Ok(Some(pick)),
+    }
     let kinds: Vec<EngineKind> = installed.iter().map(|(_, k, _)| *k).collect();
     match EngineKind::route_format(shape, &kinds, policy) {
         Some(kind) if kind == global => Ok(None),
-        // `kinds` is built from `installed`, so a matching lane always
-        // exists; the None arm is pure type-shape. Among same-kind
-        // lanes a Mainstream build wins over a Fork shim - a fork
-        // exists to serve architectures mainline lacks, so overlaps
-        // (same arch in both) belong on the maintained build. Stable
-        // min_by_key keeps the caller's order (newest first) inside
-        // each class.
-        Some(kind) => Ok(installed
-            .iter()
-            .filter(|(_, k, _)| *k == kind)
-            .min_by_key(|(_, _, class)| u8::from(*class == LaneClass::Fork))
-            .map(|(tag, _, _)| (tag.clone(), kind))),
+        // `kinds` is built from `installed`, so a matching row always
+        // exists; the None arm is pure type-shape.
+        Some(kind) => Ok(lane_row(installed, kind)),
         None if shape.diffusion => Err(LaneError::DiffusionUnserved { roster: roster() }),
         None if shape.shards == ShardFormat::MlxLayout => {
             Err(LaneError::MlxUnserved { roster: roster() })
@@ -1136,6 +1318,7 @@ mod tests {
             shape(false, LitertBundle),
             LlamaCpp,
             &installed,
+            &TuningAffinity::default(),
         )
         .unwrap_err();
         assert!(matches!(err, LaneError::LitertUnserved { .. }), "{err}");
@@ -1164,7 +1347,8 @@ mod tests {
                 Some("openaihost"),
                 shape(false, LitertBundle),
                 LlamaCpp,
-                &mixed
+                &mixed,
+                &TuningAffinity::default(),
             ),
             Ok(Some(("lit".into(), OpenAiHost)))
         );
@@ -1175,7 +1359,8 @@ mod tests {
                 Some("b1"),
                 shape(false, LitertBundle),
                 LlamaCpp,
-                &mixed
+                &mixed,
+                &TuningAffinity::default(),
             ),
             Ok(Some(("b1".into(), LlamaCpp)))
         );
@@ -1285,6 +1470,7 @@ mod tests {
                 shape(false, shards),
                 LlamaCpp,
                 &installed,
+                &TuningAffinity::default(),
             )
             .unwrap_err()
             .to_string();
@@ -1295,6 +1481,7 @@ mod tests {
                 shape(false, shards),
                 LlamaCpp,
                 &installed,
+                &TuningAffinity::default(),
             )
             .unwrap_err();
             assert_eq!(typed, historical, "pin {pin}");
@@ -1307,6 +1494,7 @@ mod tests {
             shape(false, SafetensorsDir),
             LlamaCpp,
             &installed,
+            &TuningAffinity::default(),
         )
         .unwrap_err()
         .to_string();
@@ -1343,6 +1531,7 @@ mod tests {
             shape(false, GgufFile),
             EngineKind::Sglang,
             &installed,
+            &TuningAffinity::default(),
         )
         .unwrap();
         assert_eq!(pick.map(|(t, _)| t), Some("b11026-cuda".to_string()));
@@ -1354,6 +1543,7 @@ mod tests {
             shape(false, GgufFile),
             EngineKind::Sglang,
             &installed,
+            &TuningAffinity::default(),
         )
         .unwrap();
         assert_eq!(
@@ -1374,6 +1564,7 @@ mod tests {
             shape(false, GgufFile),
             EngineKind::Sglang,
             &fork_only,
+            &TuningAffinity::default(),
         )
         .unwrap();
         assert_eq!(
@@ -1393,6 +1584,7 @@ mod tests {
             shape(false, GgufFile),
             EngineKind::Sglang,
             &two_mainstream,
+            &TuningAffinity::default(),
         )
         .unwrap();
         assert_eq!(pick.map(|(t, _)| t), Some("b11100-cuda".to_string()));
@@ -1428,6 +1620,403 @@ mod tests {
             };
             assert_eq!(card.lane_class, expected_class, "{kind}");
         }
+    }
+
+    /// A safetensors roster with every lane kind installed, newest-first
+    /// tags spelled like real store rows.
+    fn full_dir_roster() -> Vec<(String, EngineKind, LaneClass)> {
+        use EngineKind::{LlamaCpp, MistralRs, Sglang, Vllm};
+        vec![
+            ("b1".to_string(), LlamaCpp, LaneClass::Mainstream),
+            ("sglang-1.0.1".to_string(), Sglang, LaneClass::Mainstream),
+            ("vllm-0.36.0".to_string(), Vllm, LaneClass::Mainstream),
+            (
+                "mistralrs-v0.9.5".to_string(),
+                MistralRs,
+                LaneClass::Mainstream,
+            ),
+        ]
+    }
+
+    /// The stored-traffic form predicts under the workload-derived
+    /// policy, as the spawn does: latency-dominant traffic picks
+    /// mistral.rs although the configured policy says quality. With
+    /// workload-aware routing off the quality order stands.
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__serving_lane_for__predicts_under_the_model_s_derived_policy() {
+        use crate::config::RoutingMode::Auto;
+        use crate::config::RoutingPolicy::Quality;
+        use EngineKind::{LlamaCpp, MistralRs, Sglang};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = crate::dirs::BlazarDirs {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+        };
+        let store = crate::store::Store::open(&dirs).unwrap();
+        let day: i64 = store
+            .conn()
+            .query_row(
+                "SELECT CAST(strftime('%Y%m%d','now') AS INTEGER)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let traffic: Vec<(i64, String, String, i64)> = (0
+            ..crate::routing_policy::WORKLOAD_POLICY_MIN_REQUESTS)
+            .map(|_| (day, "m".into(), "interactive_chat".into(), 1))
+            .collect();
+        store.add_usage_workload_deltas(&traffic).unwrap();
+
+        let installed = full_dir_roster();
+        let dir = shape(false, SafetensorsDir);
+        let routing = crate::config::EngineRouting {
+            mode: Auto,
+            policy: Quality,
+            workload_aware: true,
+        };
+        let derived = serving_lane_for(
+            &store,
+            &routing,
+            "m",
+            None,
+            dir,
+            LlamaCpp,
+            &installed,
+            &TuningAffinity::default(),
+        )
+        .unwrap();
+        assert_eq!(derived, Some(("mistralrs-v0.9.5".to_string(), MistralRs)));
+        let off = crate::config::EngineRouting {
+            workload_aware: false,
+            ..routing
+        };
+        let configured = serving_lane_for(
+            &store,
+            &off,
+            "m",
+            None,
+            dir,
+            LlamaCpp,
+            &installed,
+            &TuningAffinity::default(),
+        )
+        .unwrap();
+        assert_eq!(configured, Some(("sglang-1.0.1".to_string(), Sglang)));
+    }
+
+    /// A model tuned for one lane (nested table) runs on that lane's
+    /// newest installed build even when the policy order prefers another
+    /// kind; an untuned model gets the policy verdict, unchanged.
+    #[test]
+    fn unit__serving_lane__tuned_kind_outranks_the_policy_order() {
+        use crate::config::RoutingMode::Auto;
+        use crate::config::RoutingPolicy::Latency;
+        use EngineKind::{LlamaCpp, MistralRs, Sglang};
+
+        let installed = full_dir_roster();
+        let dir = shape(false, SafetensorsDir);
+        let sglang_tuned = TuningAffinity {
+            tables: vec![Sglang],
+            args_fit: vec![],
+        };
+        // Latency ranks mistral.rs first; the sglang-tuned model still
+        // lands on sglang - and the tag comes from the roster, so an
+        // engine update moves it with no config change.
+        let tuned = serving_lane(
+            Auto,
+            Latency,
+            None,
+            dir,
+            LlamaCpp,
+            &installed,
+            &sglang_tuned,
+        )
+        .unwrap();
+        assert_eq!(tuned, Some(("sglang-1.0.1".to_string(), Sglang)));
+        let untuned = serving_lane(
+            Auto,
+            Latency,
+            None,
+            dir,
+            LlamaCpp,
+            &installed,
+            &TuningAffinity::default(),
+        )
+        .unwrap();
+        assert_eq!(untuned, Some(("mistralrs-v0.9.5".to_string(), MistralRs)));
+    }
+
+    /// A pin still outranks the tuning, and manual mode ignores it -
+    /// both keep their standing contract.
+    #[test]
+    fn unit__serving_lane__pin_outranks_tuning_and_manual_mode_ignores_it() {
+        use crate::config::RoutingMode::{Auto, Manual};
+        use crate::config::RoutingPolicy::Quality;
+        use EngineKind::{LlamaCpp, Sglang, Vllm};
+
+        let installed = full_dir_roster();
+        let dir = shape(false, SafetensorsDir);
+        let sglang_tuned = TuningAffinity {
+            tables: vec![Sglang],
+            args_fit: vec![],
+        };
+        let pinned = serving_lane(
+            Auto,
+            Quality,
+            Some("vllm-0.36.0"),
+            dir,
+            LlamaCpp,
+            &installed,
+            &sglang_tuned,
+        )
+        .unwrap();
+        assert_eq!(pinned, Some(("vllm-0.36.0".to_string(), Vllm)));
+        let manual = serving_lane(
+            Manual,
+            Quality,
+            None,
+            dir,
+            LlamaCpp,
+            &installed,
+            &sglang_tuned,
+        )
+        .unwrap();
+        assert_eq!(manual, None);
+    }
+
+    /// The tuned lane being the global engine means "the global lane
+    /// serves" - never a detour to a kind the policy prefers instead.
+    #[test]
+    fn unit__serving_lane__tuned_global_kind_serves_globally() {
+        use crate::config::RoutingMode::Auto;
+        use crate::config::RoutingPolicy::Latency;
+        use EngineKind::{MistralRs, Sglang};
+
+        let installed = vec![
+            (
+                "mistralrs-v0.9.5".to_string(),
+                MistralRs,
+                LaneClass::Mainstream,
+            ),
+            ("sglang-1.0.1".to_string(), Sglang, LaneClass::Mainstream),
+        ];
+        let sglang_tuned = TuningAffinity {
+            tables: vec![Sglang],
+            args_fit: vec![],
+        };
+        let pick = serving_lane(
+            Auto,
+            Latency,
+            None,
+            shape(false, SafetensorsDir),
+            Sglang,
+            &installed,
+            &sglang_tuned,
+        )
+        .unwrap();
+        assert_eq!(pick, None);
+    }
+
+    /// Tuning only chooses among lanes that can decode the model: a
+    /// table for a lane that cannot serve the shape (sglang on a GGUF
+    /// file, or under the diffusion domain gate) is ignored, and so is
+    /// a tuned lane that is not installed - the policy order decides.
+    #[test]
+    fn unit__serving_lane__unservable_or_absent_tuned_kind_falls_to_policy() {
+        use crate::config::RoutingMode::Auto;
+        use crate::config::RoutingPolicy::Quality;
+        use EngineKind::{LlamaCpp, MistralRs, SdCpp, Sglang};
+
+        let sglang_tuned = TuningAffinity {
+            tables: vec![Sglang],
+            args_fit: vec![],
+        };
+        let gguf_roster = vec![
+            ("b1".to_string(), LlamaCpp, LaneClass::Mainstream),
+            ("sglang-1.0.1".to_string(), Sglang, LaneClass::Mainstream),
+        ];
+        let gguf = serving_lane(
+            Auto,
+            Quality,
+            None,
+            shape(false, GgufFile),
+            MistralRs,
+            &gguf_roster,
+            &sglang_tuned,
+        )
+        .unwrap();
+        assert_eq!(gguf, Some(("b1".to_string(), LlamaCpp)));
+        let diffusion_roster = vec![
+            ("sd-master".to_string(), SdCpp, LaneClass::Mainstream),
+            ("sglang-1.0.1".to_string(), Sglang, LaneClass::Mainstream),
+        ];
+        let diffusion = serving_lane(
+            Auto,
+            Quality,
+            None,
+            shape(true, SafetensorsDir),
+            LlamaCpp,
+            &diffusion_roster,
+            &sglang_tuned,
+        )
+        .unwrap();
+        assert_eq!(diffusion, Some(("sd-master".to_string(), SdCpp)));
+        let no_sglang = vec![(
+            "mistralrs-v0.9.5".to_string(),
+            MistralRs,
+            LaneClass::Mainstream,
+        )];
+        let fallback = serving_lane(
+            Auto,
+            Quality,
+            None,
+            shape(false, SafetensorsDir),
+            LlamaCpp,
+            &no_sglang,
+            &sglang_tuned,
+        )
+        .unwrap();
+        assert_eq!(fallback, Some(("mistralrs-v0.9.5".to_string(), MistralRs)));
+    }
+
+    /// When several tuned lanes can serve the model, the routing policy
+    /// orders them.
+    #[test]
+    fn unit__serving_lane__policy_orders_the_tuned_kinds() {
+        use crate::config::RoutingMode::Auto;
+        use crate::config::RoutingPolicy::{Quality, Throughput};
+        use EngineKind::{LlamaCpp, Sglang, Vllm};
+
+        let installed = full_dir_roster();
+        let dir = shape(false, SafetensorsDir);
+        let both = TuningAffinity {
+            tables: vec![Sglang],
+            args_fit: vec![Vllm],
+        };
+        let throughput =
+            serving_lane(Auto, Throughput, None, dir, LlamaCpp, &installed, &both).unwrap();
+        assert_eq!(throughput, Some(("vllm-0.36.0".to_string(), Vllm)));
+        let quality = serving_lane(Auto, Quality, None, dir, LlamaCpp, &installed, &both).unwrap();
+        assert_eq!(quality, Some(("sglang-1.0.1".to_string(), Sglang)));
+    }
+
+    /// A kind's row is its newest mainstream build, a fork shim only
+    /// when it is the kind's sole row; an uninstalled kind has none.
+    #[test]
+    fn unit__lane_row__mainstream_ahead_of_fork_then_newest() {
+        use EngineKind::{Sglang, Vllm};
+
+        let rows = vec![
+            ("fork-x".to_string(), Sglang, LaneClass::Fork),
+            ("sglang-2.0.0".to_string(), Sglang, LaneClass::Mainstream),
+            ("sglang-1.0.1".to_string(), Sglang, LaneClass::Mainstream),
+        ];
+        assert_eq!(
+            lane_row(&rows, Sglang),
+            Some(("sglang-2.0.0".to_string(), Sglang))
+        );
+        assert_eq!(lane_row(&rows, Vllm), None);
+    }
+
+    /// Probed flag sets as the lanes store them.
+    fn flag_set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().copied().map(str::to_string).collect()
+    }
+
+    /// The affinity reads the nested tables and the lanes whose probed
+    /// flags accept every `extra_args` flag; nothing in the override
+    /// means no affinity at all.
+    #[test]
+    fn unit__tuning_affinity__derive_reads_tables_and_flag_fit() {
+        use crate::config::ModelOverride;
+        use crate::config::{SglangTuning, VllmTuning};
+        use EngineKind::{LlamaCpp, MistralRs, Sglang};
+
+        let lanes = vec![
+            (LlamaCpp, flag_set(&["--max-running-requests"])),
+            (
+                Sglang,
+                flag_set(&["--max-running-requests", "--mamba-full-memory-ratio"]),
+            ),
+            (MistralRs, flag_set(&["--max-running-requests"])),
+        ];
+        let mut overlay = ModelOverride {
+            sglang: Some(SglangTuning::default()),
+            extra_args: Some(vec![
+                "--max-running-requests".to_string(),
+                "2".to_string(),
+                "--mamba-full-memory-ratio=0.5".to_string(),
+            ]),
+            ..ModelOverride::default()
+        };
+        let affinity = TuningAffinity::derive(&overlay, &lanes);
+        assert_eq!(affinity.tables, vec![Sglang]);
+        assert_eq!(affinity.args_fit, vec![Sglang]);
+        assert_eq!(affinity.candidates(), vec![Sglang]);
+        assert!(affinity.mentions(Sglang));
+        assert!(!affinity.mentions(LlamaCpp));
+        // Two tables: declaration order, both tuned.
+        overlay.vllm = Some(VllmTuning::default());
+        assert_eq!(overlay.tuned_kinds(), vec![Sglang, EngineKind::Vllm]);
+
+        // No table, but flags every one of these lanes accepts: the
+        // model is tuned for all of them, and the policy orders them.
+        let flags_only = ModelOverride {
+            extra_args: Some(vec!["--max-running-requests".to_string(), "8".into()]),
+            ..ModelOverride::default()
+        };
+        assert_eq!(
+            TuningAffinity::derive(&flags_only, &lanes),
+            TuningAffinity {
+                tables: vec![],
+                args_fit: vec![LlamaCpp, Sglang, MistralRs],
+            }
+        );
+    }
+
+    /// An override with no usable flag token (absent, empty, a bare
+    /// value, or one no lane probed) claims no lane through
+    /// `extra_args`.
+    #[test]
+    fn unit__tuning_affinity__no_flag_token_fits_no_lane() {
+        use crate::config::ModelOverride;
+        use EngineKind::Sglang;
+
+        let lanes = vec![(Sglang, flag_set(&["--max-running-requests"]))];
+        for extra_args in [
+            None,
+            Some(vec![]),
+            Some(vec!["8".to_string()]),
+            Some(vec!["--unknown-flag".to_string()]),
+        ] {
+            let overlay = ModelOverride {
+                extra_args,
+                ..ModelOverride::default()
+            };
+            assert_eq!(
+                TuningAffinity::derive(&overlay, &lanes),
+                TuningAffinity::default()
+            );
+        }
+    }
+
+    /// `extra_args` are read the way each lane's compile step reads them:
+    /// llama.cpp and sglang look up the long-flag name before `=`, the
+    /// other lanes the whole dashed token.
+    #[test]
+    fn unit__required_flags__mirrors_each_lane_validator() {
+        use EngineKind::{LlamaCpp, Sglang, Vllm};
+
+        let args = vec![
+            "--ctx-size=4096".to_string(),
+            "8192".to_string(),
+            "-q".to_string(),
+        ];
+        assert_eq!(required_flags(LlamaCpp, &args), vec!["--ctx-size"]);
+        assert_eq!(required_flags(Sglang, &args), vec!["--ctx-size"]);
+        assert_eq!(required_flags(Vllm, &args), vec!["--ctx-size=4096", "-q"]);
     }
 
     /// The card's formats list cannot drift from the router: for every

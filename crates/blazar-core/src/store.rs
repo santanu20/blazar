@@ -2977,12 +2977,32 @@ impl Store {
     /// first. The routing derivation's evidence base (thin evidence =
     /// no derivation, never a guessed mix).
     pub fn list_usage_workload(&self, days: i64) -> CoreResult<Vec<UsageWorkloadRow>> {
+        self.usage_workload_where(None, days)
+    }
+
+    /// One model's workload-kind mix for the last `days` days. What the
+    /// per-model routing derivation reads: a lane prediction needs this
+    /// model's mix only, so it must not scan every model's rows to
+    /// learn it.
+    pub fn usage_workload_for(&self, model: &str, days: i64) -> CoreResult<Vec<UsageWorkloadRow>> {
+        self.usage_workload_where(Some(model), days)
+    }
+
+    /// `model = None` reads every model's rows (the autotune evidence
+    /// sweep); `Some` narrows the same window to one model.
+    fn usage_workload_where(
+        &self,
+        model: Option<&str>,
+        days: i64,
+    ) -> CoreResult<Vec<UsageWorkloadRow>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT day, model, kind, requests
-             FROM usage_workload WHERE day >= strftime('%Y%m%d', 'now', ?1)
+             FROM usage_workload
+             WHERE day >= strftime('%Y%m%d', 'now', ?1)
+               AND (?2 IS NULL OR model = ?2)
              ORDER BY day, model, kind",
         )?;
-        let rows = stmt.query_map(params![format!("-{days} days")], |r| {
+        let rows = stmt.query_map(params![format!("-{days} days"), model], |r| {
             Ok(UsageWorkloadRow {
                 day: r.get(0)?,
                 model: r.get(1)?,
@@ -3488,6 +3508,45 @@ mod tests {
         };
         let store = Store::open(&dirs).unwrap();
         (tmp, store)
+    }
+
+    /// The per-model read returns one model's rows inside the window
+    /// only: other models' rows and rows older than the window stay out,
+    /// while the every-model read still sees both models.
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__usage_workload_for__returns_one_model_inside_the_window() {
+        let (_t, s) = tmp_store();
+        let today: i64 = s
+            .conn()
+            .query_row(
+                "SELECT CAST(strftime('%Y%m%d','now') AS INTEGER)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let old: i64 = s
+            .conn()
+            .query_row(
+                "SELECT CAST(strftime('%Y%m%d','now','-40 days') AS INTEGER)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        s.add_usage_workload_deltas(&[
+            (today, "m".into(), "interactive_chat".into(), 4),
+            (today, "other".into(), "long_prefill".into(), 9),
+            (old, "m".into(), "batch".into(), 7),
+        ])
+        .unwrap();
+
+        let mine = s.usage_workload_for("m", 30).unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!((mine[0].model.as_str(), mine[0].requests), ("m", 4));
+
+        let everyone = s.list_usage_workload(30).unwrap();
+        let names: Vec<&str> = everyone.iter().map(|r| r.model.as_str()).collect();
+        assert_eq!(names, vec!["m", "other"]);
     }
 
     #[test]

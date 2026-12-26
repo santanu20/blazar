@@ -1693,8 +1693,10 @@ pub struct ModelOverride {
     /// Per-model on-demand tensor loading (None = inherit `lazy_mode`).
     pub lazy_mode: Option<String>,
     pub loras: Option<Vec<String>>,
-    /// Extra llama-server args, validated against the engine capability
-    /// manifest at profile-compile time (unknown flag = error).
+    /// Extra server args for whichever lane serves the model, validated
+    /// against that lane's probed flags at profile-compile time (unknown
+    /// flag = error). In auto mode a lane whose flags accept them all is
+    /// preferred for this model, ahead of the routing policy.
     pub extra_args: Option<Vec<String>>,
     /// Per-model KV cache type ("" or None = inherit the global ladder).
     pub cache_type: Option<String>,
@@ -1844,30 +1846,55 @@ pub struct ModelOverride {
     pub mmproj: Option<MmprojPolicy>,
     /// Per-model sglang tuning; replaces (not merges) the global
     /// `sglang` struct for this model. Only read when the model spawns on
-    /// a `sglang` engine.
+    /// a `sglang` engine - and in auto mode its presence makes the
+    /// sglang lane this model's route (no `engine` pin needed).
     #[serde(default)]
     pub sglang: Option<SglangTuning>,
     /// mistral.rs tuning override; replaces the global `[mistralrs]`
     /// struct for this model. Ignored unless the active engine is a
-    /// `mistralrs` engine.
+    /// `mistralrs` engine - and in auto mode its presence makes the
+    /// mistralrs lane this model's route (no `engine` pin needed).
     #[serde(default)]
     pub mistralrs: Option<MistralrsTuning>,
     /// mlx tuning override; replaces the global `[mlx]` struct for
     /// this model. Ignored unless the active engine is an `mlx`
-    /// engine.
+    /// engine - and in auto mode its presence makes the mlx lane this
+    /// model's route (no `engine` pin needed).
     #[serde(default)]
     pub mlx: Option<MlxTuning>,
     /// vllm tuning override; replaces the global `[vllm]` struct for
     /// this model. Ignored unless the active engine is a `vllm`
-    /// engine.
+    /// engine - and in auto mode its presence makes the vllm lane this
+    /// model's route (no `engine` pin needed).
     #[serde(default)]
     pub vllm: Option<VllmTuning>,
     /// Pin this model to one engine - an exact engine tag (`b10980-cuda`)
     /// or a kind (`llamacpp` / `sglang` / `mistralrs`). Wins over both
     /// `[engine_routing]` modes; a tag that is not installed fails loudly
-    /// at spawn with the roster.
+    /// at spawn with the roster. Optional: a model with lane tuning (a
+    /// nested `<lane>` table, or `extra_args` only one lane accepts)
+    /// already routes to that lane's newest installed build without a
+    /// pin, and keeps doing so across `engine update`.
     #[serde(default)]
     pub engine: Option<String>,
+}
+
+impl ModelOverride {
+    /// Kinds this override carries a nested tuning table for, in config
+    /// declaration order - the lanes the model was tuned for.
+    #[must_use]
+    pub fn tuned_kinds(&self) -> Vec<crate::engine_kind::EngineKind> {
+        use crate::engine_kind::EngineKind;
+        [
+            (EngineKind::Sglang, self.sglang.is_some()),
+            (EngineKind::MistralRs, self.mistralrs.is_some()),
+            (EngineKind::Mlx, self.mlx.is_some()),
+            (EngineKind::Vllm, self.vllm.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(kind, tuned)| tuned.then_some(kind))
+        .collect()
+    }
 }
 
 /// Projector attach policy. Accepts the bool spellings the suppress knob
