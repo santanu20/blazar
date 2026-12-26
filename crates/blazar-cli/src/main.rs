@@ -1161,6 +1161,11 @@ enum EngineCmd {
     /// restart the daemon so running spawns pick it up. The positional
     /// `all` (or `--all`) updates every installed lane instead.
     ///
+    /// Lanes whose server cannot start (the loader misses a CUDA
+    /// runtime library after a toolkit upgrade) are repaired first from
+    /// NVIDIA's package-index wheels; a lane that still cannot start
+    /// fails the command and names its way out.
+    ///
     /// Prebuilts are gated by host compatibility: when every newer
     /// upstream release is skipped (its prebuilts target a newer
     /// distro/libc than this host can load - sd.cpp moved its release
@@ -26517,6 +26522,7 @@ async fn engine_update_all(d: &BlazarDirs, no_gate: bool, check: bool) -> Result
     // Snapshot BEFORE any lane can flip the active tag: (tag, kind).
     let before = store.active_engine()?.map(|r| (r.tag, r.kind));
     drop(store);
+    let broken = broken_lanes_report(d, check).await?;
     let mut failed: Vec<&'static str> = Vec::new();
     for kind in &kinds {
         println!(
@@ -26525,7 +26531,7 @@ async fn engine_update_all(d: &BlazarDirs, no_gate: bool, check: bool) -> Result
             if check { "(dry-run) " } else { "" }
         );
         let result = match kind {
-            EngineKind::LlamaCpp => engine_update(d, None, no_gate, check).await,
+            EngineKind::LlamaCpp => update_llamacpp_lane(d, None, no_gate, check).await,
             EngineKind::Sglang => engine_update_sglang(d, None, check).await,
             EngineKind::Vllm => engine_update_vllm(d, None, check).await,
             EngineKind::Mlx => engine_update_mlx(d, None, check).await,
@@ -26582,16 +26588,82 @@ async fn engine_update_all(d: &BlazarDirs, no_gate: bool, check: bool) -> Result
     if !failed.is_empty() {
         anyhow::bail!("failed lanes: {}", failed.join(", "));
     }
-    Ok(())
+    bail_if_still_broken(&broken)
 }
 
-/// `blazar engine update [tag]` - update the active lane, or every
-/// installed lane with `--all` (fixed walk order, failures named in the
-/// summary while the walk continues).
+/// `blazar engine update [tag]`: repair lanes the loader cannot start,
+/// update the llama.cpp lane, then re-check which fork lanes the
+/// mainline now covers. A lane still unable to start after the repair
+/// attempt fails the command - the lines above name it and its way out.
+async fn engine_update(
+    d: &BlazarDirs,
+    tag: Option<String>,
+    no_gate: bool,
+    check: bool,
+) -> Result<()> {
+    let broken = broken_lanes_report(d, check).await?;
+    let result = Box::pin(update_llamacpp_lane(d, tag, no_gate, check)).await;
+    if !check {
+        refresh_after_lane_change(&local_engine_manager(d)?, &config()?).await;
+    }
+    result?;
+    bail_if_still_broken(&broken)
+}
+
+/// Lane health for an update run. A real run repairs every lane whose
+/// server cannot start and prints what it did; a dry run only reports
+/// them. Returns the lanes still broken.
+async fn broken_lanes_report(
+    d: &BlazarDirs,
+    check: bool,
+) -> Result<Vec<(String, blazar_core::store::BrokenLane)>> {
+    if !check {
+        let mgr = local_engine_manager(d)?;
+        let mut still = mgr
+            .repair_broken_lanes(&mut |line| println!("{line}"))
+            .await?;
+        still.sort_by(|a, b| a.0.cmp(&b.0));
+        return Ok(still);
+    }
+    let store = Store::open(d)?;
+    let mut broken: Vec<_> = store
+        .list_engines()?
+        .into_iter()
+        .filter_map(|row| row.broken().map(|lane| (row.tag, lane)))
+        .collect();
+    broken.sort_by(|a, b| a.0.cmp(&b.0));
+    for (tag, lane) in &broken {
+        println!(
+            "lane {tag}: cannot start (needs {}) - a real `blazar engine update` repairs it",
+            lane.missing_libs.join(", ")
+        );
+    }
+    Ok(broken)
+}
+
+/// A lane the repair could not fix makes the update fail: every line
+/// above already carries its libraries and its way out.
+fn bail_if_still_broken(broken: &[(String, blazar_core::store::BrokenLane)]) -> Result<()> {
+    if broken.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> = broken
+        .iter()
+        .map(|(tag, lane)| format!("{tag} (needs {})", lane.missing_libs.join(", ")))
+        .collect();
+    anyhow::bail!(
+        "{} lane(s) cannot start: {} - `blazar engine update` retries the repair, `blazar engine rm <tag>` removes the lane",
+        broken.len(),
+        names.join("; ")
+    );
+}
+
+/// The llama.cpp lane update alone (explicit tag, else the channel
+/// target): channel resolution, download, regression gate, activation.
 // One dispatcher per lane kind plus the --all walk; each arm is a flat
 // call into its lane's update fn and shares the same summary/report shape.
 #[allow(clippy::too_many_lines)]
-async fn engine_update(
+async fn update_llamacpp_lane(
     d: &BlazarDirs,
     tag: Option<String>,
     no_gate: bool,

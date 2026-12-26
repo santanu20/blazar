@@ -1449,6 +1449,230 @@ async fn integration__retire_sweep_deletes_only_eligible_curated_lanes() {
     }
 }
 
+/// Puts `dir` first on `PATH` for this test process (one test per
+/// process under nextest).
+fn put_first_on_path(dir: &Path) {
+    let path = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .expect("the test PATH holds no invalid separator");
+    #[expect(unsafe_code)]
+    unsafe {
+        std::env::set_var("PATH", path);
+    }
+}
+
+/// A stub `ldd` first on `PATH` running `script_text`. The temp dir must
+/// outlive the call under test.
+fn install_stub_ldd(script_text: &str) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tools = tempfile::tempdir().unwrap();
+    let script = tools.path().join("ldd");
+    std::fs::write(&script, script_text).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    put_first_on_path(tools.path());
+    tools
+}
+
+/// A stub loader that prints `report_text` for every file it is asked
+/// about.
+fn stub_loader(report_text: &str) -> tempfile::TempDir {
+    install_stub_ldd(&format!(
+        "#!/bin/sh\ncat <<'REPORT'\n{report_text}\nREPORT\n"
+    ))
+}
+
+/// A lane with an ELF-marked server and a stub loader whose report
+/// follows the lane directory: `libcudart.so.12` is missing until a
+/// repair puts it there. Returns the server path.
+fn cuda_lane_with_stub_loader(dirs: &BlazarDirs) -> (PathBuf, tempfile::TempDir) {
+    let lane = dirs.engines_dir().join("lane-cuda");
+    std::fs::create_dir_all(&lane).unwrap();
+    let server = lane.join("llama-server");
+    std::fs::write(&server, b"\x7fELFfake-server").unwrap();
+    let tools = install_stub_ldd(&format!(
+        "#!/bin/sh\nif [ -f '{lane}/libcudart.so.12' ]; then\n\techo '\tlibcudart.so.12 => {lane}/libcudart.so.12 (0x0000)'\nelse\n\techo '\tlibcudart.so.12 => not found'\nfi\n",
+        lane = lane.display()
+    ));
+    (server, tools)
+}
+
+/// The wheel NVIDIA publishes, in miniature: a Python shim, the runtime
+/// directory and a header. Only the runtime directory may land in a
+/// lane. Returns the bytes and their sha256.
+fn cudart_wheel() -> (Vec<u8>, String) {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("nvidia/__init__.py", stored).unwrap();
+    zip.write_all(b"# shim\n").unwrap();
+    zip.add_directory("nvidia/cuda_runtime/lib/", stored)
+        .unwrap();
+    zip.start_file("nvidia/cuda_runtime/lib/libcudart.so.12", stored)
+        .unwrap();
+    zip.write_all(b"runtime-bytes").unwrap();
+    zip.start_file("nvidia/cuda_runtime/include/cuda_runtime.h", stored)
+        .unwrap();
+    zip.write_all(b"#define FAKE 1\n").unwrap();
+    let bytes = zip.finish().unwrap().into_inner();
+    (bytes.clone(), hex::encode(sha2::Sha256::digest(&bytes)))
+}
+
+/// A lane that cannot start gets its CUDA runtime back from the package
+/// index: the wheel is the one the index lists for this CPU, it is
+/// verified against the index's sha256, only the runtime directory is
+/// installed, the lane's own directory receives it (its `$ORIGIN`
+/// runpath looks there first), and the loader resolves the lane again.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__repair_restores_a_cuda_runtime_from_the_package_index() {
+    let (_t, dirs) = tmp_dirs();
+    let (server, _tools) = cuda_lane_with_stub_loader(&dirs);
+    let (wheel_bytes, digest) = cudart_wheel();
+
+    let index = MockServer::start().await;
+    let filename = "nvidia_cuda_runtime_cu12-12.6.77-py3-none-manylinux2014_x86_64.whl";
+    let wrong_arch = "nvidia_cuda_runtime_cu12-12.6.77-py3-none-manylinux2014_aarch64.whl";
+    Mock::given(method("GET"))
+        .and(path("/pypi/nvidia-cuda-runtime-cu12/json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "info": { "name": "nvidia-cuda-runtime-cu12" },
+            "urls": [
+                {
+                    "filename": wrong_arch,
+                    "url": "http://127.0.0.1:9/never.whl",
+                    "packagetype": "bdist_wheel",
+                    "digests": { "sha256": "0".repeat(64) }
+                },
+                {
+                    "filename": filename,
+                    "url": format!("{}/wheels/{}", index.uri(), filename),
+                    "packagetype": "bdist_wheel",
+                    "digests": { "sha256": digest }
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&index)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/wheels/{filename}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(wheel_bytes.clone()))
+        .expect(1)
+        .mount(&index)
+        .await;
+
+    let cache = dirs.data_dir.join("downloads");
+    let mut lines = Vec::new();
+    let restored = blazar_runtime::engine::health::restore_runtime(
+        &server,
+        &["libcudart.so.12".to_string()],
+        Some(&cache),
+        &format!("{}/pypi", index.uri()),
+        &mut |line| lines.push(line.to_string()),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(restored, vec!["libcudart.so.12".to_string()]);
+    assert_eq!(
+        std::fs::read(server.parent().unwrap().join("libcudart.so.12")).unwrap(),
+        b"runtime-bytes",
+        "the library lands beside the server"
+    );
+    assert!(
+        !server.parent().unwrap().join("include").exists(),
+        "only the runtime directory is installed"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("restored libcudart.so.12 from")
+                && line.contains(filename)
+                && line.contains(&digest[..12])),
+        "the receipt names the wheel and its digest: {lines:?}"
+    );
+    let cached = cache.join("cuda-runtime").join(&digest).join(filename);
+    assert_eq!(
+        std::fs::read(&cached).unwrap(),
+        wheel_bytes,
+        "the wheel is cached by content hash for the next lane"
+    );
+    assert!(
+        !cached
+            .parent()
+            .unwrap()
+            .join(format!("{filename}.part"))
+            .exists(),
+        "no partial download is left behind"
+    );
+}
+
+/// A lane whose missing library no CUDA wheel ships stays broken and is
+/// reported with the commands that fix it by hand - nothing is deleted
+/// on the user's behalf, and the lane keeps its row with the reason.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__repair_reports_a_lane_it_cannot_fix() {
+    let (_t, dirs) = tmp_dirs();
+    let api = MockServer::start().await;
+    let mgr = manager(&dirs, &api.uri());
+    let store = Store::open(&dirs).unwrap();
+    let lane = dirs.engines_dir().join("lane-dead");
+    std::fs::create_dir_all(&lane).unwrap();
+    std::fs::write(lane.join("llama-server"), b"\x7fELFfake-server").unwrap();
+    store
+        .upsert_engine(&blazar_core::EngineRow {
+            tag: "lane-dead".into(),
+            asset: "built-cpu".into(),
+            sha256: "x".into(),
+            installed_at: 1000,
+            active: false,
+            manifest: serde_json::json!({
+                "tag": "lane-dead",
+                "build_number": 1,
+                "version_raw": "b1",
+                "devices": [],
+                "flags": [],
+                "spec_types": [],
+                "server_path": "engines/lane-dead/llama-server",
+            })
+            .to_string(),
+            kind: blazar_core::engine_kind::EngineKind::LlamaCpp,
+        })
+        .unwrap();
+    let _tools = stub_loader("\tlibweird.so.1 => not found");
+
+    let mut lines = Vec::new();
+    let still = mgr
+        .repair_broken_lanes(&mut |line| lines.push(line.to_string()))
+        .await
+        .unwrap();
+
+    assert_eq!(still.len(), 1, "one lane still cannot start: {still:?}");
+    assert_eq!(still[0].0, "lane-dead");
+    assert_eq!(still[0].1.missing_libs, vec!["libweird.so.1".to_string()]);
+    assert!(
+        lines.iter().any(|line| line
+            .contains("lane lane-dead: still cannot start (needs libweird.so.1)")
+            && line.contains("`blazar engine rm lane-dead`")),
+        "the report names the lane, the library and the way out: {lines:?}"
+    );
+    let manifest = manifest_of(&store, "lane-dead");
+    assert!(
+        manifest.broken.is_some(),
+        "the lane records why it cannot start"
+    );
+    assert!(
+        store
+            .list_engines()
+            .unwrap()
+            .iter()
+            .any(|e| e.tag == "lane-dead"),
+        "nothing is deleted on the user's behalf"
+    );
+}
+
 /// A lane whose directory cannot be reclaimed (here: no write
 /// permission inside it) must not block retirement of its siblings,
 /// and must still lose its row only once the dir is out of the way -

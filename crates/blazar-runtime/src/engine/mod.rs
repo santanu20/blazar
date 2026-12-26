@@ -848,6 +848,40 @@ pub fn spawn_stale_probe_vocab_backfill(dirs: BlazarDirs) {
 }
 
 #[cfg(test)]
+#[allow(non_snake_case)]
+mod fork_rebuild_hint_tests {
+    use super::EngineManager;
+    use crate::engine::manifest::{Manifest, TrustTier};
+
+    /// A retired lane's log line must say how to get it back: registry
+    /// lanes through the registry, hand-built ones through the build
+    /// command that made them (backend from the tag suffix).
+    #[test]
+    fn unit__fork_rebuild_hint__registry_for_curated_build_command_for_hand_built() {
+        let mut lane = Manifest {
+            trust: TrustTier::Curated,
+            repo: Some("acme/llama.cpp".into()),
+            ref_pin: Some("abc123".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            EngineManager::fork_rebuild_hint("fork-acme_llama.cpp-abc123-cuda", &lane),
+            "the registry"
+        );
+        lane.trust = TrustTier::User;
+        assert_eq!(
+            EngineManager::fork_rebuild_hint("fork-acme_llama.cpp-abc123-cuda", &lane),
+            "`blazar engine build cuda --fork acme/llama.cpp@abc123`"
+        );
+        lane.ref_pin = None;
+        assert_eq!(
+            EngineManager::fork_rebuild_hint("fork-acme", &lane),
+            "its source checkout"
+        );
+    }
+}
+
+#[cfg(test)]
 mod vocab_tests {
     #![allow(non_snake_case)] // suite convention: unit__scenario__expected
     use super::*;
@@ -3949,6 +3983,91 @@ impl EngineManager {
         Ok(())
     }
 
+    /// Repair lanes that cannot start, then report the ones that still
+    /// cannot. The health sweep first stamps every lane whose server the
+    /// loader cannot resolve; each stamped lane then gets its missing
+    /// CUDA runtime restored from NVIDIA's official redistributable
+    /// wheels (sha256-verified, the same trust class as the pip lanes) -
+    /// a lane built on this box links the toolkit that was installed
+    /// then and carries none of it. A repaired lane is re-probed so its
+    /// vocabulary is current again. `on_line` receives one
+    /// human-readable line per lane; nothing is deleted here.
+    pub async fn repair_broken_lanes(
+        &self,
+        on_line: &mut dyn FnMut(&str),
+    ) -> Result<Vec<(String, blazar_core::store::BrokenLane)>> {
+        health::sweep_lane_health(&self.dirs);
+        let store = Store::open(&self.dirs)?;
+        let cache_root = self.gh.downloads_cache_root();
+        let mut repaired = Vec::new();
+        for row in store.list_engines()? {
+            let Some(broken) = row.broken() else { continue };
+            let libs = broken.missing_libs.join(", ");
+            let Ok(mut manifest) = serde_json::from_str::<Manifest>(&row.manifest) else {
+                on_line(&format!(
+                    "lane {}: its manifest cannot be read - remove it with `blazar engine rm {}`",
+                    row.tag, row.tag
+                ));
+                continue;
+            };
+            manifest.anchor_server_path(&self.dirs.data_dir);
+            let server = std::path::PathBuf::from(&manifest.server_path);
+            let outcome = health::restore_runtime(
+                &server,
+                &broken.missing_libs,
+                cache_root.as_deref(),
+                health::PYPI_PROJECT_JSON,
+                &mut |line| on_line(&format!("lane {}: {line}", row.tag)),
+            )
+            .await;
+            match outcome {
+                Ok(restored) if !restored.is_empty() => {
+                    on_line(&format!(
+                        "lane {}: restored its CUDA runtime ({}) - it can start again",
+                        row.tag,
+                        restored.join(", ")
+                    ));
+                    repaired.push(row.tag.clone());
+                }
+                // The sweep found it healthy again on its own.
+                Ok(_) => {}
+                Err(e) => {
+                    let hint = if is_fork_lane(&row) {
+                        format!(
+                            "rebuild it with {}",
+                            Self::fork_rebuild_hint(&row.tag, &manifest)
+                        )
+                    } else {
+                        "reinstall it with `blazar engine install`".to_string()
+                    };
+                    on_line(&format!(
+                        "lane {}: still cannot start (needs {libs}) - {e:#}; {hint} or remove it with `blazar engine rm {}`",
+                        row.tag, row.tag
+                    ));
+                }
+            }
+        }
+        health::sweep_lane_health(&self.dirs);
+        // A repaired lane may carry an older probe than the current one.
+        let store = Store::open(&self.dirs)?;
+        for row in store.list_engines()? {
+            if !repaired.contains(&row.tag) || row.is_broken() {
+                continue;
+            }
+            if refresh_row_vocab(&store, &row, &self.dirs.data_dir).is_none() {
+                tracing::warn!(
+                    "reprobe {} after its repair failed - manifest unchanged",
+                    row.tag
+                );
+            }
+        }
+        Ok(store
+            .list_engines()?
+            .iter()
+            .filter_map(|row| row.broken().map(|broken| (row.tag.clone(), broken)))
+            .collect())
+    }
+
     /// Supersede step (a): heal relocated engine rows in place. The
     /// manifest's re-anchor logic only mutates the decoded copy, so a row
     /// whose recorded data dir is gone would re-warn on every boot;
@@ -4150,6 +4269,23 @@ impl EngineManager {
             );
         }
         Ok(())
+    }
+
+    /// How a retired fork lane comes back: registry lanes through the
+    /// registry, a hand-built lane through the build command that made
+    /// it (backend = the tag's suffix, source = the commit it pinned).
+    fn fork_rebuild_hint(tag: &str, manifest: &Manifest) -> String {
+        if manifest.trust == manifest::TrustTier::Curated {
+            return "the registry".to_string();
+        }
+        match (&manifest.repo, &manifest.ref_pin) {
+            (Some(repo), Some(pin)) => {
+                let backend = tag.rsplit('-').next().unwrap_or(tag);
+                let backend = if backend == tag { "cuda" } else { backend };
+                format!("`blazar engine build {backend} --fork {repo}@{pin}`")
+            }
+            _ => "its source checkout".to_string(),
+        }
     }
 
     /// Supersede step (d): retirement sweep - curated fork lanes past

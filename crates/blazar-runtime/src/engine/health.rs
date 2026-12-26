@@ -9,19 +9,37 @@
 //!
 //! [`sweep_lane_health`] asks the loader (`ldd`) what it cannot resolve
 //! and records the answer in the lane manifest (`broken`); routing skips
-//! such lanes.
+//! such lanes. [`restore_runtime`] then puts the official CUDA runtime
+//! redistributions (NVIDIA's `PyPI` wheels) back into the lane directory,
+//! where the lane's `$ORIGIN` runpath finds them ahead of any system
+//! copy.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use blazar_core::dirs::BlazarDirs;
 use blazar_core::store::BrokenLane;
+use sha2::{Digest, Sha256};
 
 use super::manifest::Manifest;
 
+/// Passes of "restore, then ask the loader again": a restored library
+/// can depend on another one (`libcublas` needs `libnvJitLink`), and
+/// that dependency only shows once its dependent resolves.
+const RESTORE_PASSES: usize = 4;
+/// Upper bound on one wheel; the largest CUDA runtime wheel is ~1 GiB.
+const WHEEL_BYTES_CAP: u64 = 4 * 1024 * 1024 * 1024;
+/// One stalled transfer must not hold an update open forever.
+const WHEEL_DOWNLOAD_TIMEOUT: Duration = Duration::from_hours(1);
+/// Project index URL of the package store the CUDA wheels come from
+/// (NVIDIA publishes its redistributable CUDA runtime wheels on `PyPI`).
+pub const PYPI_PROJECT_JSON: &str = "https://pypi.org/pypi";
+/// The project index is a few KB; anything larger is not an index.
+const PYPI_JSON_CAP: usize = 4 * 1024 * 1024;
 /// Directory levels below the server that hold its shared libraries
 /// (upstream lanes keep them beside the binary, mistral.rs in `lib/`).
 const LIBRARY_SEARCH_DEPTH: usize = 2;
@@ -251,6 +269,368 @@ pub fn sweep_lane_health(dirs: &BlazarDirs) -> Vec<String> {
     changed
 }
 
+/// The `PyPI` project that redistributes a CUDA runtime library, and the
+/// directory its wheel keeps the libraries in, from the soname
+/// (`libcublas.so.12`). `None` = not a library the CUDA wheels carry
+/// (the driver's `libcuda.so.1`, system libraries): those cannot be
+/// restored by Blazar.
+pub(crate) fn cuda_package_for(soname: &str) -> Option<(String, &'static str)> {
+    let (stem, version) = soname.rsplit_once(".so.")?;
+    let major = version.split('.').next()?;
+    if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (family, subdir) = match stem {
+        "libcudart" => ("cuda-runtime", "cuda_runtime"),
+        "libcublas" | "libcublasLt" => ("cublas", "cublas"),
+        "libnvJitLink" => ("nvjitlink", "nvjitlink"),
+        _ => return None,
+    };
+    Some((format!("nvidia-{family}-cu{major}"), subdir))
+}
+
+/// One wheel of the package store: where to fetch it, the digest the
+/// index states for it, and its file name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PypiWheel {
+    pub url: String,
+    pub sha256: String,
+    pub filename: String,
+}
+
+/// Keyword `PyPI` wheel file names carry for this CPU architecture.
+fn wheel_arch_keyword() -> Option<&'static str> {
+    match std::env::consts::ARCH {
+        "x86_64" => Some("x86_64"),
+        "aarch64" => Some("aarch64"),
+        _ => None,
+    }
+}
+
+/// The wheel the project index lists for the latest release that runs
+/// on `arch` (`x86_64`, `aarch64`): a `manylinux` wheel with a sha256.
+/// Source archives and wheels for other architectures are passed over.
+pub(crate) fn pick_pypi_wheel(json: &str, arch: &str) -> Option<PypiWheel> {
+    let index: serde_json::Value = serde_json::from_str(json).ok()?;
+    index.get("urls")?.as_array()?.iter().find_map(|file| {
+        let field = |name: &str| file.get(name)?.as_str();
+        let packagetype = field("packagetype")?;
+        let filename = field("filename")?;
+        let is_wheel = packagetype == "bdist_wheel"
+            && filename.contains("manylinux")
+            && filename.contains(arch);
+        if !is_wheel {
+            return None;
+        }
+        let sha256 = file.get("digests")?.get("sha256")?.as_str()?;
+        let url = field("url")?;
+        (!sha256.is_empty() && !url.is_empty()).then(|| PypiWheel {
+            url: url.to_string(),
+            sha256: sha256.to_string(),
+            filename: filename.to_string(),
+        })
+    })
+}
+
+async fn fetch_project_index(index_root: &str, project: &str) -> Result<String> {
+    let url = format!("{index_root}/{project}/json");
+    let client = super::capability_registry::http();
+    let mut resp = client
+        .get(&url)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .with_context(|| format!("fetch the package index of {project}"))?;
+    if !resp.status().is_success() {
+        bail!(
+            "the package index answered HTTP {} for {project}",
+            resp.status()
+        );
+    }
+    super::capability_registry::read_body_bounded_shared(
+        &mut resp,
+        &url,
+        PYPI_JSON_CAP,
+        "package index",
+    )
+    .await
+}
+
+fn file_sha256(path: &Path) -> Result<String> {
+    let mut file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .with_context(|| format!("read {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Where a wheel is kept once fetched: `<cache root>/cuda-runtime/<sha256>/`,
+/// so a later repair of the same library on another lane is a local copy.
+/// Without a cache root the wheel lives in a scratch directory for the
+/// length of the repair.
+struct WheelStore {
+    dir: PathBuf,
+    _scratch: Option<tempfile::TempDir>,
+}
+
+impl WheelStore {
+    fn open(cache_root: Option<&Path>) -> Result<Self> {
+        if let Some(root) = cache_root {
+            let dir = root.join("cuda-runtime");
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("create the CUDA runtime cache {}", dir.display()))?;
+            Ok(Self {
+                dir,
+                _scratch: None,
+            })
+        } else {
+            let scratch =
+                tempfile::tempdir().context("create a scratch directory for a CUDA wheel")?;
+            Ok(Self {
+                dir: scratch.path().to_path_buf(),
+                _scratch: Some(scratch),
+            })
+        }
+    }
+
+    /// Fetch the wheel, or take the cached copy when it still hashes to
+    /// the digest the index states. A copy that hashes differently is
+    /// replaced, never trusted.
+    async fn fetch(&self, wheel: &PypiWheel) -> Result<PathBuf> {
+        let dir = self.dir.join(&wheel.sha256);
+        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        let dest = dir.join(&wheel.filename);
+        if dest.is_file() {
+            match file_sha256(&dest) {
+                Ok(digest) if digest == wheel.sha256 => return Ok(dest),
+                Ok(digest) => {
+                    tracing::warn!(
+                        "cached CUDA wheel {} hashes to {digest}, not {} - fetching it again",
+                        wheel.filename,
+                        wheel.sha256
+                    );
+                    let _ = std::fs::remove_file(&dest);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "cached CUDA wheel {} is unreadable ({e:#}) - fetching it again",
+                        wheel.filename
+                    );
+                    let _ = std::fs::remove_file(&dest);
+                }
+            }
+        }
+        let part = dir.join(format!("{}.part", wheel.filename));
+        let client = super::capability_registry::http();
+        let mut resp = client
+            .get(&wheel.url)
+            .timeout(WHEEL_DOWNLOAD_TIMEOUT)
+            .send()
+            .await
+            .with_context(|| format!("download the CUDA wheel {}", wheel.filename))?;
+        if !resp.status().is_success() {
+            bail!(
+                "the CUDA wheel {} answered HTTP {}",
+                wheel.filename,
+                resp.status()
+            );
+        }
+        // The partial file is replaced only after the digest checks
+        // out, so a transfer cut short leaves no half library behind.
+        let mut file =
+            std::fs::File::create(&part).with_context(|| format!("create {}", part.display()))?;
+        let mut hasher = Sha256::new();
+        let mut written = 0_u64;
+        loop {
+            let Some(chunk) = resp
+                .chunk()
+                .await
+                .with_context(|| format!("read the CUDA wheel {}", wheel.filename))?
+            else {
+                break;
+            };
+            written += u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+            if written > WHEEL_BYTES_CAP {
+                let _ = std::fs::remove_file(&part);
+                bail!(
+                    "the CUDA wheel {} is over the 4 GiB cap - refusing it",
+                    wheel.filename
+                );
+            }
+            file.write_all(&chunk)
+                .with_context(|| format!("write {}", part.display()))?;
+            hasher.update(&chunk);
+        }
+        drop(file);
+        let digest = hex::encode(hasher.finalize());
+        if digest != wheel.sha256 {
+            let _ = std::fs::remove_file(&part);
+            bail!(
+                "the CUDA wheel {} failed its sha256 check: the index states {}, the download hashed to {digest}",
+                wheel.filename,
+                wheel.sha256
+            );
+        }
+        std::fs::rename(&part, &dest)
+            .with_context(|| format!("move {} to {}", part.display(), dest.display()))?;
+        Ok(dest)
+    }
+}
+
+/// Install the shared libraries a wheel carries under
+/// `nvidia/<subdir>/lib/` into `dest`, streaming each entry (the
+/// libraries run to hundreds of MiB). Everything else in the wheel -
+/// Python shims, headers - is left out. Returns the installed file
+/// names. Each library lands through a temp file and a rename, so the
+/// loader never meets a half-written one.
+pub(crate) fn extract_wheel_libs(wheel: &Path, subdir: &str, dest: &Path) -> Result<Vec<String>> {
+    let file = std::fs::File::open(wheel)
+        .with_context(|| format!("open the CUDA wheel {}", wheel.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("read the CUDA wheel {}", wheel.display()))?;
+    let prefix = format!("nvidia/{subdir}/lib/");
+    let mut installed = Vec::new();
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .with_context(|| format!("read entry {index} of {}", wheel.display()))?;
+        let name = entry
+            .name()
+            .with_context(|| format!("read the name of entry {index} in {}", wheel.display()))?
+            .into_owned();
+        let Some(relative) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        // Built from the entry's file name alone: a wheel entry can
+        // never name a path outside the lane directory.
+        if relative.is_empty() || relative.contains('/') {
+            continue;
+        }
+        let target = dest.join(relative);
+        #[cfg(unix)]
+        if entry.is_symlink() {
+            use std::os::unix::ffi::OsStrExt;
+            let mut link_to = Vec::new();
+            entry.read_to_end(&mut link_to)?;
+            let _ = std::fs::remove_file(&target);
+            std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&link_to), &target)
+                .with_context(|| format!("link {}", target.display()))?;
+            installed.push(relative.to_string());
+            continue;
+        }
+        if entry.is_dir() {
+            continue;
+        }
+        let part = dest.join(format!(".{relative}.part"));
+        let mut out =
+            std::fs::File::create(&part).with_context(|| format!("create {}", part.display()))?;
+        std::io::copy(&mut entry, &mut out)
+            .with_context(|| format!("extract {relative} from the CUDA wheel"))?;
+        drop(out);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = entry.unix_mode().unwrap_or(0o644) | 0o444;
+            let _ = std::fs::set_permissions(&part, std::fs::Permissions::from_mode(mode));
+        }
+        std::fs::rename(&part, &target)
+            .with_context(|| format!("move {} to {}", part.display(), target.display()))?;
+        installed.push(relative.to_string());
+    }
+    installed.sort();
+    Ok(installed)
+}
+
+/// Put the CUDA runtime a lane is missing back into its directory, from
+/// the official redistributions on `PyPI`, then ask the loader again until
+/// everything resolves. Returns the libraries it installed. A library no
+/// CUDA wheel carries stops the repair with an error naming it.
+/// `index_root` is the package index the wheels are looked up in
+/// ([`PYPI_PROJECT_JSON`] in production).
+pub async fn restore_runtime(
+    server: &Path,
+    missing: &[String],
+    cache_root: Option<&Path>,
+    index_root: &str,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<Vec<String>> {
+    let lane_dir = server
+        .parent()
+        .context("the lane's server has no directory to restore libraries into")?
+        .to_path_buf();
+    let store = WheelStore::open(cache_root)?;
+    let mut need: Vec<String> = missing.to_vec();
+    let mut installed: BTreeSet<String> = BTreeSet::new();
+    let mut fetched: BTreeSet<String> = BTreeSet::new();
+    for _ in 0..RESTORE_PASSES {
+        if need.is_empty() {
+            return Ok(installed.into_iter().collect());
+        }
+        let before = need.clone();
+        // One wheel per project and pass: both cublas libraries live in
+        // the same wheel and must not be fetched twice.
+        let mut projects: BTreeSet<(String, &'static str)> = BTreeSet::new();
+        for soname in &need {
+            let Some(package) = cuda_package_for(soname) else {
+                bail!(
+                    "the lane needs {soname}, which no CUDA redistribution ships - \
+                     rebuild the lane on this host or remove it"
+                );
+            };
+            projects.insert(package);
+        }
+        for (project, subdir) in projects {
+            let index = fetch_project_index(index_root, &project).await?;
+            let arch = wheel_arch_keyword()
+                .context("no CUDA wheels are published for this CPU architecture")?;
+            let wheel = pick_pypi_wheel(&index, arch).with_context(|| {
+                format!("the package index lists no {arch} wheel for {project}")
+            })?;
+            let path = store.fetch(&wheel).await?;
+            let lane_dir = lane_dir.clone();
+            let names =
+                tokio::task::spawn_blocking(move || extract_wheel_libs(&path, subdir, &lane_dir))
+                    .await
+                    .context("the CUDA runtime extraction task did not finish")??;
+            on_line(&format!(
+                "restored {} from {} (sha256 {})",
+                names.join(", "),
+                wheel.filename,
+                short_digest(&wheel.sha256)
+            ));
+            fetched.insert(format!("{} ({})", wheel.filename, wheel.sha256));
+            installed.extend(names);
+        }
+        need = missing_shared_libs(server);
+        if need == before {
+            // Nothing new resolved: another pass would fetch the same
+            // wheels again.
+            break;
+        }
+    }
+    if need.is_empty() {
+        Ok(installed.into_iter().collect())
+    } else {
+        bail!(
+            "the lane still cannot start after restoring {} - the loader still misses {}",
+            fetched.iter().cloned().collect::<Vec<_>>().join(", "),
+            need.join(", ")
+        )
+    }
+}
+
+fn short_digest(digest: &str) -> &str {
+    digest.get(..12).unwrap_or(digest)
+}
+
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod tests {
@@ -287,6 +667,140 @@ mod tests {
                 PathBuf::from("/usr/local/cuda/lib64/libcublas.so.12")
             )]
         );
+    }
+
+    /// Each CUDA runtime library maps to the wheel that carries it and
+    /// the directory inside; the driver stub and system libraries do not.
+    #[test]
+    fn unit__cuda_package_for__maps_each_cuda_library_to_its_wheel() {
+        let cases = [
+            (
+                "libcudart.so.12",
+                "nvidia-cuda-runtime-cu12",
+                "cuda_runtime",
+            ),
+            (
+                "libcudart.so.13",
+                "nvidia-cuda-runtime-cu13",
+                "cuda_runtime",
+            ),
+            ("libcublas.so.12", "nvidia-cublas-cu12", "cublas"),
+            ("libcublasLt.so.12", "nvidia-cublas-cu12", "cublas"),
+            ("libnvJitLink.so.12", "nvidia-nvjitlink-cu12", "nvjitlink"),
+        ];
+        for (soname, project, subdir) in cases {
+            assert_eq!(
+                cuda_package_for(soname),
+                Some((project.to_string(), subdir)),
+                "{soname}"
+            );
+        }
+        for other in [
+            "libcuda.so.1",
+            "libc.so.6",
+            "libcudart.so",
+            "libcudart.so.twelve",
+            "libstdc++.so.6",
+            "plain-file",
+        ] {
+            assert_eq!(
+                cuda_package_for(other),
+                None,
+                "{other} must not map to a wheel"
+            );
+        }
+    }
+
+    /// The index lists a source archive, wheels for two architectures
+    /// and a musl wheel: only the manylinux wheel of the asked-for
+    /// architecture is taken, with its digest and url.
+    #[test]
+    fn unit__pick_pypi_wheel__takes_the_manylinux_wheel_of_the_architecture() {
+        let index = serde_json::json!({
+            "urls": [
+                {"packagetype": "sdist", "filename": "nvidia_cublas_cu12-12.9.1.tar.gz",
+                 "url": "https://files.example/sdist", "digests": {"sha256": "aa"}},
+                {"packagetype": "bdist_wheel",
+                 "filename": "nvidia_cublas_cu12-12.9.1-py3-none-manylinux2014_aarch64.whl",
+                 "url": "https://files.example/arm", "digests": {"sha256": "bb"}},
+                {"packagetype": "bdist_wheel",
+                 "filename": "nvidia_cublas_cu12-12.9.1-py3-none-manylinux2014_x86_64.whl",
+                 "url": "https://files.example/x86", "digests": {"sha256": "cc"}}
+            ]
+        });
+        let wheel = pick_pypi_wheel(&index.to_string(), "x86_64").expect("an x86_64 wheel");
+        assert_eq!(
+            wheel,
+            PypiWheel {
+                url: "https://files.example/x86".to_string(),
+                sha256: "cc".to_string(),
+                filename: "nvidia_cublas_cu12-12.9.1-py3-none-manylinux2014_x86_64.whl".to_string(),
+            }
+        );
+        let arm = pick_pypi_wheel(&index.to_string(), "aarch64").expect("an arm wheel");
+        assert_eq!(arm.sha256, "bb");
+        assert!(pick_pypi_wheel(&index.to_string(), "riscv64").is_none());
+        assert!(pick_pypi_wheel("not json", "x86_64").is_none());
+        let digestless = serde_json::json!({"urls": [{"packagetype": "bdist_wheel",
+            "filename": "x-manylinux_x86_64.whl", "url": "https://f/x.whl", "digests": {}}]});
+        assert!(pick_pypi_wheel(&digestless.to_string(), "x86_64").is_none());
+    }
+
+    /// Only the runtime libraries of the asked-for directory land in the
+    /// lane: the Python shim one level up and other wheels' directories
+    /// stay out, and each file carries its bytes.
+    #[test]
+    fn unit__extract_wheel_libs__installs_only_the_runtime_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wheel_path = tmp.path().join("runtime.whl");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&wheel_path).unwrap());
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("nvidia/cublas/__init__.py", stored).unwrap();
+        zip.write_all(b"# shim\n").unwrap();
+        zip.add_directory("nvidia/cublas/lib/", stored).unwrap();
+        zip.start_file("nvidia/cublas/lib/libcublas.so.12", stored)
+            .unwrap();
+        zip.write_all(b"blas-bytes").unwrap();
+        zip.start_file("nvidia/cublas/lib/libcublasLt.so.12", stored)
+            .unwrap();
+        zip.write_all(b"lt-bytes").unwrap();
+        zip.start_file("nvidia/cublas/lib/nested/extra.so.1", stored)
+            .unwrap();
+        zip.write_all(b"nested").unwrap();
+        zip.start_file("nvidia/cuda_runtime/lib/libcudart.so.12", stored)
+            .unwrap();
+        zip.write_all(b"runtime-bytes").unwrap();
+        zip.finish().unwrap();
+        let lane = tmp.path().join("lane");
+        std::fs::create_dir(&lane).unwrap();
+
+        let installed = extract_wheel_libs(&wheel_path, "cublas", &lane).unwrap();
+
+        assert_eq!(installed, ["libcublas.so.12", "libcublasLt.so.12"]);
+        assert_eq!(
+            std::fs::read(lane.join("libcublas.so.12")).unwrap(),
+            b"blas-bytes"
+        );
+        assert_eq!(
+            std::fs::read(lane.join("libcublasLt.so.12")).unwrap(),
+            b"lt-bytes"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(&lane)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            sorted_names(&leftovers),
+            ["libcublas.so.12", "libcublasLt.so.12"]
+        );
+    }
+
+    fn sorted_names(names: &[String]) -> Vec<&str> {
+        let mut sorted: Vec<&str> = names.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        sorted
     }
 
     /// End to end through the loader report: a lane whose server misses
