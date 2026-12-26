@@ -6949,12 +6949,32 @@ impl Supervisor {
         drop(health);
         drop(liveness);
         let tail = child.tail_joined();
-        (
-            Err(anyhow::anyhow!(
-                "engine exited during load ({outcome}); last output: {tail}"
-            )),
-            true,
-        )
+        let message = match Self::engine_error_line(&tail) {
+            // The engine's own verdict leads; the raw tail still rides
+            // along because the ring buffer is the only copy of it.
+            Some(line) => format!(
+                "engine exited during load ({outcome}); engine error: {line}; last output: {tail}"
+            ),
+            None => format!("engine exited during load ({outcome}); last output: {tail}"),
+        };
+        (Err(anyhow::anyhow!(message)), true)
+    }
+
+    /// The line a dying engine said the failure on: the last output
+    /// line that names an error (argparse's `error: ...`, a traceback's
+    /// final `SomeError: ...`). A child that dies mid-load usually
+    /// prints a screen of usage or log lines first; the one line that
+    /// says why sits at the end and must lead the message instead of
+    /// hiding under it. Accepts the child log ring's ` | `-joined form
+    /// and multi-line text. `None` = no line names an error.
+    fn engine_error_line(tail: &str) -> Option<&str> {
+        let errors: Vec<&str> = tail
+            .lines()
+            .flat_map(|line| line.split(" | "))
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && line.to_lowercase().contains("error"))
+            .collect();
+        errors.last().copied()
     }
 
     /// Map `--device` names in argv from manifest-era (install-context)
@@ -22987,6 +23007,47 @@ mod spawn_failure_tests {
             matches!(e, SupervisionError::Internal(_)),
             "non-rpc spawn errors keep the Internal lane: {e:?}"
         );
+    }
+
+    #[test]
+    fn unit__engine_error_line__leads_with_the_engine_s_own_verdict() {
+        // A child dying at argparse prints its whole usage screen first;
+        // the one line that says why is the last (live finding
+        // 2026-12-26: `--tool-call-parser: qwen25 was removed in SGLang
+        // 1.0` sat under ~3 KB of options in the crash payload).
+        let argparse = "usage: sglang serve [-h] [--model-path MODEL_PATH]\n  --tool-call-parser TOOL_CALL_PARSER\nsglang serve: error: argument --tool-call-parser: qwen25 was removed in SGLang 1.0; use qwen";
+        assert_eq!(
+            Supervisor::engine_error_line(argparse),
+            Some(
+                "sglang serve: error: argument --tool-call-parser: qwen25 was removed in SGLang 1.0; use qwen"
+            )
+        );
+        // The child log ring joins lines with " | " - same verdict.
+        assert_eq!(
+            Supervisor::engine_error_line(&format!("loading weights | {argparse}")),
+            Some(
+                "sglang serve: error: argument --tool-call-parser: qwen25 was removed in SGLang 1.0; use qwen"
+            )
+        );
+        // A traceback: its final exception line is the verdict.
+        let traceback = "Traceback (most recent call last):\n  File \"x.py\", line 1, in <module>\ntorch.OutOfMemoryError: CUDA out of memory";
+        assert_eq!(
+            Supervisor::engine_error_line(traceback),
+            Some("torch.OutOfMemoryError: CUDA out of memory")
+        );
+        // The latest error-named line wins when several are printed.
+        assert_eq!(
+            Supervisor::engine_error_line(
+                "ERROR: shader compile failed | llamacpp: error: failed to create context"
+            ),
+            Some("llamacpp: error: failed to create context")
+        );
+        // Nothing names an error: the tail speaks for itself.
+        assert_eq!(
+            Supervisor::engine_error_line("loading model | 100% | "),
+            None
+        );
+        assert_eq!(Supervisor::engine_error_line(""), None);
     }
 
     #[test]
