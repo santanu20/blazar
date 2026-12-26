@@ -25245,8 +25245,9 @@ async fn engine_install_speech(d: &BlazarDirs, tag: Option<String>) -> Result<()
 }
 
 /// `blazar engine update --kind speech [tag]` - currency lane parity:
-/// a bare call resolves the newest speech.cpp release and installs it;
-/// an explicit tag force-installs; `--check` resolves and reports only.
+/// a bare call resolves the newest speech.cpp release and installs it, or
+/// reports it current when that release is already installed; an explicit
+/// tag force-installs; `--check` resolves and reports only.
 async fn engine_update_speech(d: &BlazarDirs, tag: Option<String>, check: bool) -> Result<()> {
     let store = Store::open(d)?;
     let installed = store
@@ -25294,7 +25295,19 @@ async fn engine_update_speech(d: &BlazarDirs, tag: Option<String>, check: bool) 
         }
         return Ok(());
     }
+    let installed_tag = installed.as_ref().map(|r| r.tag.as_str());
+    if !speech_update_needed(installed_tag, &target, tag.is_some()) {
+        println!("speech.cpp {target} is current (upstream latest: {target}).");
+        return Ok(());
+    }
     engine_install_speech(d, Some(target)).await
+}
+
+/// Whether `engine update --kind speech` has work to do: an explicit tag
+/// always force-installs; a bare call only installs a release that is not
+/// the one already on disk.
+fn speech_update_needed(installed: Option<&str>, target: &str, pinned: bool) -> bool {
+    pinned || installed != Some(target)
 }
 
 /// Live currency for the speech lane: newest release vs installed tag.
@@ -33942,6 +33955,14 @@ mod tests {
         assert_eq!(chosen("b1-cuda", Some("sglang-1.0.1")), "none");
         // keep_tags = 1 deleted the replaced engine too: nothing to gate against.
         assert_eq!(chosen("b1-cuda", None), "none");
+    }
+
+    #[test]
+    fn unit__speech_update_needed__bare_call_skips_the_installed_release() {
+        assert!(!speech_update_needed(Some("v0.20.1"), "v0.20.1", false));
+        assert!(speech_update_needed(Some("v0.20.1"), "v0.20.1", true));
+        assert!(speech_update_needed(Some("v0.20.0"), "v0.20.1", false));
+        assert!(speech_update_needed(None, "v0.20.1", false));
     }
 
     #[test]
