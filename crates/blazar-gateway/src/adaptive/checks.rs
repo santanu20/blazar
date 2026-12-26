@@ -292,6 +292,35 @@ pub fn is_non_answer(content: &str, finish: Option<&str>) -> bool {
     content.trim().is_empty() || matches!(finish, Some("length" | "content_filter"))
 }
 
+/// A re-ask for a cut-off answer can come back talking about the cutoff
+/// itself - "previous response cut off; the gateway reported a length
+/// finish reason" (live 2026-12-26, qwen2.5-1.5b-instruct at
+/// `max_tokens` 24) - which is a complete sentence, so the contract
+/// check alone would let it replace a correct cut-off answer. The
+/// markers name the conversation about the previous turn, not the
+/// bare technical senses ("a cut-off voltage") that an answer may
+/// legitimately use.
+const CUTOFF_TALK_MARKERS: [&str; 9] = [
+    "previous response",
+    "previous candidate",
+    "previous answer",
+    "was cut off",
+    "cut off by the token limit",
+    "token limit",
+    "finish_reason",
+    "finish reason",
+    "the gateway",
+];
+
+/// Whether a repair answer describes the cutoff instead of answering.
+#[must_use]
+pub fn describes_the_cutoff(content: &str) -> bool {
+    let content = content.to_lowercase();
+    CUTOFF_TALK_MARKERS
+        .iter()
+        .any(|marker| content.contains(marker))
+}
+
 /// The tool schemas a request offered, parsed once and consulted for
 /// every answer that replies with tool calls. Holds the `OpenAI`
 /// function shape the gateway forwards to the engine on every lane
@@ -1144,5 +1173,31 @@ mod tests {
         assert!(schemas.lookup("ping").is_some());
         assert!(schemas.lookup("echo").is_some());
         assert!(schemas.lookup("missing").is_none());
+    }
+
+    #[test]
+    fn unit__describes_the_cutoff__reads_the_live_meta_answers_only() {
+        let meta = [
+            "Previous response cut off; gateway reported \"length\" finish reason.",
+            "The previous candidate was cut off by the token limit.",
+            "I cannot continue: the gateway's check reported a finish_reason of length.",
+        ];
+        for answer in meta {
+            assert!(
+                describes_the_cutoff(answer),
+                "a repair that talks about the cutoff must not replace the first answer: {answer}"
+            );
+        }
+        let answers = [
+            "A binary search tree keeps its keys ordered, so each lookup halves the range.",
+            "A diode conducts only above its cut-off voltage of about 0.7 V.",
+            "HTTP status 404 means the requested resource was not found on the server.",
+        ];
+        for answer in answers {
+            assert!(
+                !describes_the_cutoff(answer),
+                "a real answer must stay eligible to replace the cut-off one: {answer}"
+            );
+        }
     }
 }

@@ -4307,6 +4307,106 @@ async fn e2e__a_cut_off_answer_still_stands_when_nothing_can_repair_it() {
     );
 }
 
+/// An answer the token limit cut short, and a re-ask that answers: the
+/// re-ask goes back to the original question. It must not carry the
+/// data-analysis checklist - a small model reads that as a new task and
+/// answers a definitional question with "no data was provided"
+/// (2026-12-26, qwen2.5-1.5b-instruct at `max_tokens` 40).
+#[tokio::test]
+async fn e2e__a_cut_off_answer_is_reasked_without_the_data_checklist() {
+    let remote = spawn_scripted(vec![
+        Reply::cut_off("A binary search tree is a rooted tree that"),
+        Reply::completion(
+            "A binary search tree keeps its keys ordered, so each lookup halves the search range.",
+        ),
+    ]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let mut request = plain_request("In one sentence, what is a binary search tree?");
+    request["max_tokens"] = json!(40);
+    let outcome = chat(&ts.base, &request, &[("x-blazar-adaptive", "auto")]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK, "{}", outcome.body);
+    assert_eq!(remote.calls(), 2, "one attempt plus one re-ask");
+    assert_eq!(
+        outcome.content(),
+        "A binary search tree keeps its keys ordered, so each lookup halves the search range.",
+        "the complete re-ask replaces the cut-off draft"
+    );
+    let repair_turn = last_user_message(&remote.request(1));
+    assert!(
+        repair_turn.contains("cut off by the token limit"),
+        "the re-ask names what went wrong: {repair_turn}"
+    );
+    assert!(
+        repair_turn.contains("in at most 20 words"),
+        "the re-ask carries a word budget of half the caller's cap in tokens: {repair_turn}"
+    );
+    assert!(
+        !repair_turn.contains("check reported"),
+        "the check's detail makes a small model answer about the check: {repair_turn}"
+    );
+    assert!(
+        !repair_turn.contains("Restate the given data as quantities"),
+        "the data-analysis checklist does not ride a cut-off re-ask: {repair_turn}"
+    );
+    assert!(
+        !repair_turn.contains("A binary search tree"),
+        "the re-ask itself never contains an answer: {repair_turn}"
+    );
+    for expected in [
+        "route=direct>repair",
+        "calls=2",
+        "selection=repair",
+        "stop=repaired",
+    ] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+}
+
+/// A re-ask that talks about the cutoff is a complete sentence, so the
+/// contract check passes it; it must still not replace the cut-off
+/// answer it was meant to improve (live 2026-12-26, qwen2.5-1.5b-instruct
+/// at `max_tokens` 24: `Previous response cut off; gateway reported
+/// "length" finish reason.`).
+#[tokio::test]
+async fn e2e__a_repair_that_describes_the_cutoff_never_replaces_the_first_answer() {
+    let first = "A binary search tree is a rooted tree that";
+    let remote = spawn_scripted(vec![
+        Reply::cut_off(first),
+        Reply::completion("Previous response cut off; gateway reported \"length\" finish reason."),
+    ]);
+    let cfg = with_remote(auto_config(), "far", &remote.base);
+    let ts = start(cfg).await;
+    let mut request = plain_request("In one sentence, what is a binary search tree?");
+    request["max_tokens"] = json!(24);
+    let outcome = chat(&ts.base, &request, &[("x-blazar-adaptive", "auto")]).await;
+    ts.state.sup.shutdown_all().await.unwrap();
+    assert_eq!(outcome.status, reqwest::StatusCode::OK, "{}", outcome.body);
+    assert_eq!(remote.calls(), 2, "one attempt plus one re-ask");
+    assert_eq!(
+        outcome.content(),
+        first,
+        "a repair that describes the cutoff is not an answer"
+    );
+    for expected in ["calls=2", "selection=first_attempt"] {
+        assert!(
+            outcome.receipt.contains(expected),
+            "receipt must contain {expected}: {}",
+            outcome.receipt
+        );
+    }
+    assert!(
+        !outcome.receipt.contains("selection=repair"),
+        "the cut-off first answer stays the baseline: {}",
+        outcome.receipt
+    );
+}
+
 /// 25. The mediated loop's schema repair is bounded to one attempt (the
 /// controller's own bound, built by the shared repair helper), even in
 /// deep mode where the PR's static table allowed three.

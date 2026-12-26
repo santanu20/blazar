@@ -1783,6 +1783,13 @@ pub(crate) async fn run(
                     .take(512)
                     .collect::<String>();
                 let mut repair_request = request.clone();
+                // Read the caller's own cap before `cap_reask` bounds an
+                // uncapped re-ask: the cut-off word budget follows what cut
+                // the first answer, not the allowance.
+                let caller_cap = request
+                    .get("max_tokens")
+                    .or_else(|| request.get("max_completion_tokens"))
+                    .and_then(Value::as_u64);
                 cap_reask(&mut repair_request, think_allowance);
                 let assistant = samples[winner]
                     .body
@@ -1816,38 +1823,36 @@ pub(crate) async fn run(
                     capabilities.thinking_toggles.len(),
                     thinking_explicitly_off(request, capabilities.thinking_toggles),
                 );
-                match class {
+                let built = match class {
                     RepairClass::StarvedThink => {
                         append_starvation_prompt(&mut repair_request, &assistant, &detail)
-                            .map_err(|error| {
-                                super::error(
-                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                                    "the adaptive repair turn could not be built",
-                                    &format!("stage=repair: {error}"),
-                                )
-                            })?;
+                    }
+                    RepairClass::CutOffDraft => {
+                        append_truncation_prompt(&mut repair_request, &assistant, caller_cap)
+                    }
+                    RepairClass::NonAnswer | RepairClass::Draft => {
+                        append_revision_prompt(&mut repair_request, &assistant, Some(&detail))
+                    }
+                };
+                built.map_err(|error| {
+                    super::error(
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "the adaptive repair turn could not be built",
+                        &format!("stage=repair: {error}"),
+                    )
+                })?;
+                match class {
+                    RepairClass::StarvedThink => {
                         enable_thinking_and_raise(&mut repair_request, think_allowance);
                     }
-                    class => {
-                        append_revision_prompt(&mut repair_request, &assistant, Some(&detail))
-                            .map_err(|error| {
-                                super::error(
-                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                                    "the adaptive repair turn could not be built",
-                                    &format!("stage=repair: {error}"),
-                                )
-                            })?;
-                        // An objective non-answer gets the retry with
-                        // the template's thinking mode off: the ramble
-                        // that caused it must not eat the second budget
-                        // too.
-                        if matches!(class, RepairClass::NonAnswer) {
-                            retry_without_thinking(
-                                &mut repair_request,
-                                capabilities.thinking_toggles,
-                            );
-                        }
+                    // A cut-off answer and an objective non-answer both get
+                    // the retry with the template's thinking mode off: a
+                    // think that ate the first budget would eat the second
+                    // too, and the cut-off re-ask wants only the answer.
+                    RepairClass::CutOffDraft | RepairClass::NonAnswer => {
+                        retry_without_thinking(&mut repair_request, capabilities.thinking_toggles);
                     }
+                    RepairClass::Draft => {}
                 }
                 let revised = match round_within(
                     transport,
@@ -1901,11 +1906,30 @@ pub(crate) async fn run(
                     break;
                 }
                 if samples[index].checks_passed {
-                    winner = index;
-                    repair_gained = true;
-                    stop = Stop::Repaired;
-                    selection = Selection::Repair;
-                    break;
+                    let talks_about_cutoff = class == RepairClass::CutOffDraft
+                        && checks::describes_the_cutoff(
+                            samples[index]
+                                .body
+                                .pointer("/choices/0/message/content")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default(),
+                        );
+                    if talks_about_cutoff {
+                        // A re-ask that talks about the cutoff instead of
+                        // answering is a complete sentence: the contract
+                        // check alone would let it replace a correct
+                        // cut-off answer.
+                        tracing::warn!(
+                            model,
+                            "adaptive repair for a cut-off answer describes the cutoff instead of answering; retaining the first response"
+                        );
+                    } else {
+                        winner = index;
+                        repair_gained = true;
+                        stop = Stop::Repaired;
+                        selection = Selection::Repair;
+                        break;
+                    }
                 }
                 // Still failing: the first response stays the baseline
                 // (v2 §6); the repair answer joins the vote pool.
@@ -3240,7 +3264,12 @@ enum RepairClass {
     /// retry keeps thinking, raises the cap by the governed allowance
     /// and steers toward the conclusion.
     StarvedThink,
-    /// An objective non-answer (empty, truncated or withheld). The
+    /// The token limit stopped a present answer mid-sentence. The retry
+    /// re-asks the original question for the same answer, complete and
+    /// more concise, within the caller's cap - it is not a draft to
+    /// correct, so no defect is quoted into the re-ask.
+    CutOffDraft,
+    /// An objective non-answer (empty, or withheld by the engine). The
     /// retry re-asks with the template's thinking mode off, so the
     /// ramble that caused it cannot eat the second budget too.
     NonAnswer,
@@ -3259,6 +3288,11 @@ enum RepairClass {
 /// answered - so a clip this short retries with thinking off instead
 /// and answers immediately.
 const STARVED_THINK_MIN_REASONING_CHARS: usize = 256;
+
+/// Floor for the word budget a cut-off re-ask names: half the caller's
+/// cap in tokens, never fewer than this, so a ping-sized cap still
+/// leaves room for one short sentence.
+const TRUNCATION_REPAIR_MIN_WORDS: u64 = 6;
 
 /// Classify a failed attempt for the repair re-ask. A starved think is
 /// the finish cut (`length`) on an attempt that really reasoned - enough
@@ -3279,6 +3313,9 @@ fn repair_class(
         && !thinking_explicitly_off
     {
         return RepairClass::StarvedThink;
+    }
+    if finish == Some("length") && !content.trim().is_empty() {
+        return RepairClass::CutOffDraft;
     }
     if checks::is_non_answer(content, finish) {
         return RepairClass::NonAnswer;
@@ -3317,9 +3354,10 @@ pub(crate) fn append_revision_prompt(
     assistant["role"] = Value::String("assistant".into());
     messages.push(assistant);
     let prompt = if let Some(detail) = detail {
-        // The derivation checklist rides every repair: data-analysis
+        // The derivation checklist rides every revision: data-analysis
         // failures are usually transcription slips, and restating the
-        // quantities catches them before they reach the answer.
+        // quantities catches them before they reach the answer. A cut-off
+        // re-ask is not a revision (see `append_truncation_prompt`).
         let checklist = super::recurse::DATA_CHECKLIST;
         format!(
             "The previous candidate failed an objective response-contract check. \
@@ -3367,6 +3405,56 @@ fn append_starvation_prompt(
          state the final answer well within the token budget. Return only the final \
          answer."
     );
+    messages.push(serde_json::json!({"role": "user", "content": prompt}));
+    Ok(())
+}
+
+/// Append the cut-off attempt and one user turn that asks for the whole
+/// answer again: the caller's token limit stopped a present answer
+/// mid-sentence, so the re-ask wants the same answer, complete, under
+/// that same limit. It goes back to the original question on purpose.
+/// The wording is empirical (2026-12-26, qwen2.5-1.5b-instruct at
+/// `max_tokens` 24 and 40): quoting the check's detail into the turn
+/// made the model answer ABOUT the check ("previous response cut off;
+/// gateway reported ..."), and a data-analysis checklist made it answer
+/// a definitional question with "no data was provided" - both complete
+/// sentences, so the repair replaced a correct cut-off answer. Asking
+/// for "more concise" changed nothing (the re-ask was cut again); an
+/// explicit word budget did. Half the cap in words finished the answer
+/// in 26 of 28 sampled re-asks at caps 24 and 40; two words per five
+/// tokens managed 25 of 26, three per five only 22 of 26. A sampled run
+/// that still talks about the cutoff is refused below. The turn itself
+/// never contains an answer (v2 §6).
+fn append_truncation_prompt(
+    request: &mut Value,
+    assistant_message: &Value,
+    caller_cap: Option<u64>,
+) -> Result<(), String> {
+    let messages = request
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "adaptive chat request lost its messages array".to_string())?;
+    let mut assistant = assistant_message.clone();
+    assistant["role"] = Value::String("assistant".into());
+    messages.push(assistant);
+    let prompt = match caller_cap {
+        Some(cap) => {
+            let words = (cap / 2).max(TRUNCATION_REPAIR_MIN_WORDS);
+            format!(
+                "The previous candidate was cut off by the token limit before it was \
+                 complete. Answer the original request again, in at most {words} words, so \
+                 the complete answer fits the token limit. Preserve the correct information \
+                 from the previous candidate and do not add unsupported claims. Return only \
+                 the final answer."
+            )
+        }
+        None => "The previous candidate was cut off by the token limit before it was \
+                 complete. Answer the original request again, complete and more concise \
+                 than the previous candidate, so it fits the token limit. Preserve the \
+                 correct information and do not add unsupported claims. Return only the \
+                 final answer."
+            .to_string(),
+    };
     messages.push(serde_json::json!({"role": "user", "content": prompt}));
     Ok(())
 }
@@ -4299,6 +4387,103 @@ pub(crate) mod tests {
             repair_class("a draft", Some("stop"), &long_thought, 1, false),
             Draft
         );
+    }
+
+    #[test]
+    fn unit__repair_class__a_cut_off_draft_is_its_own_class() {
+        use super::RepairClass::*;
+        // The live shape (2026-12-26, qwen2.5-1.5b-instruct at
+        // max_tokens 40): a correct answer the caller's cap stopped
+        // mid-sentence - with or without a thinking switch on the
+        // template.
+        let cut = "A binary search tree is a rooted tree that";
+        assert_eq!(repair_class(cut, Some("length"), "", 0, false), CutOffDraft);
+        assert_eq!(repair_class(cut, Some("length"), "", 1, false), CutOffDraft);
+        // Nothing was said: the empty class keeps its plain re-ask.
+        assert_eq!(repair_class("", Some("length"), "", 1, false), NonAnswer);
+        assert_eq!(repair_class("   ", Some("length"), "", 1, false), NonAnswer);
+        // Withheld by the engine, not stopped by the cap.
+        assert_eq!(
+            repair_class("partial", Some("content_filter"), "", 1, false),
+            NonAnswer
+        );
+        // A real reasoning run the cap stopped stays a starved think.
+        let long_thought = "the derivation so far ".repeat(20);
+        assert_eq!(
+            repair_class(cut, Some("length"), &long_thought, 1, false),
+            StarvedThink
+        );
+    }
+
+    #[test]
+    fn unit__append_truncation_prompt__asks_for_the_whole_answer_within_the_same_limit() {
+        let mut working = json!({
+            "messages": [
+                {"role": "user", "content": "In one sentence, what is a binary search tree?"}
+            ],
+            "max_tokens": 40
+        });
+        let assistant =
+            json!({"role": "assistant", "content": "A binary search tree is a rooted tree that"});
+        append_truncation_prompt(&mut working, &assistant, Some(40))
+            .expect("working context should accept a repair turn");
+        let messages = working["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(
+            messages[1]["content"], "A binary search tree is a rooted tree that",
+            "the cut draft rides along: what it got right is kept"
+        );
+        assert_eq!(messages[2]["role"], "user");
+        let turn = messages[2]["content"].as_str().unwrap();
+        assert!(turn.contains("cut off by the token limit"), "{turn}");
+        assert!(
+            turn.contains("in at most 20 words"),
+            "the word budget is half the cap in tokens: {turn}"
+        );
+        assert!(
+            !turn.contains("check reported"),
+            "the check's detail makes a small model answer about the check: {turn}"
+        );
+        assert!(
+            !turn.contains(super::super::recurse::DATA_CHECKLIST),
+            "a data-analysis checklist reads as a new task: {turn}"
+        );
+        assert!(
+            !turn.contains("response-contract"),
+            "contract jargon is not a repair instruction: {turn}"
+        );
+        assert!(
+            !turn.contains("A binary search tree"),
+            "the turn itself never contains an answer: {turn}"
+        );
+        assert_eq!(
+            working["max_tokens"], 40,
+            "the caller's cap is the request's, not the prompt's"
+        );
+        // A ping-sized cap still leaves room for one short sentence.
+        let mut tiny = json!({"messages": [{"role": "user", "content": "hi"}]});
+        append_truncation_prompt(&mut tiny, &assistant, Some(4))
+            .expect("working context should accept a repair turn");
+        assert!(
+            tiny["messages"][2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("in at most 6 words"),
+            "{}",
+            tiny["messages"][2]["content"]
+        );
+        // An uncapped request was cut by the lane, not by the caller: no
+        // number to derive, so the re-ask asks for a shorter whole.
+        let mut uncapped = json!({"messages": [{"role": "user", "content": "hi"}]});
+        append_truncation_prompt(&mut uncapped, &assistant, None)
+            .expect("working context should accept a repair turn");
+        let uncapped_turn = uncapped["messages"][2]["content"].as_str().unwrap();
+        assert!(
+            uncapped_turn.contains("more concise than the previous candidate"),
+            "{uncapped_turn}"
+        );
+        assert!(!uncapped_turn.contains("at most"), "{uncapped_turn}");
     }
 
     #[test]
