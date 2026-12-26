@@ -23889,66 +23889,127 @@ fn quick_tg(
     }
 }
 
+/// The engine the decode-regression gate benches a candidate against:
+/// the tune record's engine while it is still installed, else the engine
+/// the update replaced - the rollback anchor retention keeps for exactly
+/// this case.
+enum BaselineChoice<'a> {
+    Recorded(&'a blazar_core::EngineRow),
+    Replaced(&'a blazar_core::EngineRow),
+    None,
+}
+
+/// A baseline only counts when it is a different engine of the
+/// candidate's kind: benching a build against itself proves nothing, and
+/// an engine of another lane is not what this update replaced.
+fn gate_baseline_engine<'a>(
+    recorded: &str,
+    replaced: Option<&str>,
+    engines: &'a [blazar_core::EngineRow],
+    candidate: &blazar_core::EngineRow,
+) -> BaselineChoice<'a> {
+    let usable = |tag: &str| {
+        engines
+            .iter()
+            .find(|e| e.tag == tag && e.kind == candidate.kind && e.tag != candidate.tag)
+    };
+    if let Some(prev_row) = usable(recorded) {
+        return BaselineChoice::Recorded(prev_row);
+    }
+    match replaced.and_then(usable) {
+        Some(prev_row) => BaselineChoice::Replaced(prev_row),
+        None => BaselineChoice::None,
+    }
+}
+
 /// F7 regression gate: DEFAULT-config tg128 on the freshly installed
-/// engine vs the recorded baseline engine. Skips when no tune baseline
-/// exists OR its references went stale (baseline model un-pulled /
-/// baseline engine pruned by retention - nothing to gate against, the
-/// same skip-no-baseline contract as having no record at all). On a
-/// decode drop over 10% it rolls the previous engine back to active
-/// and errors.
+/// engine vs the baseline engine - the one the tune record names, or,
+/// when retention already pruned that one, the engine this update
+/// replaced (`replaced`: the tag that was active before the update).
+/// Skips when neither is installed OR the baseline model is un-pulled
+/// (nothing to gate against, the same skip-no-baseline contract as
+/// having no record at all). On a decode drop over 10% it rolls the
+/// baseline engine back to active and errors.
 fn engine_regression_gate(
     mgr: &EngineManager,
     d: &BlazarDirs,
     row: &blazar_core::EngineRow,
+    replaced: Option<&str>,
 ) -> Result<()> {
     let store = Store::open(d)?;
-    if let Some((prev_tag, _recorded_tg, model)) = gate_baseline(&store)? {
-        let Some(mrow) = store.get_model(&model)? else {
-            println!(
-                "{}",
-                dim_line(&format!(
-                    "gate: baseline model {model:?} no longer pulled - skipping the comparison \
-                     (nothing to gate against)"
-                ))
-            );
-            return Ok(());
-        };
-        let Some(prev_row) = store
-            .list_engines()?
-            .into_iter()
-            .find(|e| e.tag == prev_tag)
-        else {
-            println!(
-                "{}",
-                dim_line(&format!(
-                    "gate: baseline engine {prev_tag} pruned - skipping the comparison \
-                     (nothing to gate against)"
-                ))
-            );
-            return Ok(());
-        };
-        let prev_tg = quick_tg(d, &prev_row, &mrow.path, "current engine")?;
-        let new_tg = quick_tg(d, row, &mrow.path, &format!("candidate {}", row.tag))?;
+    let Some((recorded_tag, _recorded_tg, model)) = gate_baseline(&store)? else {
         println!(
-            "gate: {model} tg128 (default cfg) {prev_tg:.1} -> {new_tg:.1} t/s ({prev_tag} -> {})",
-            row.tag
+            "{}",
+            dim_line(
+                "gate: no tune baseline on record - skipping the comparison \
+                 (`blazar tune --search <model>` records one)",
+            )
         );
-        if new_tg < prev_tg * 0.9 {
-            mgr.use_tag(&prev_tag)?;
-            anyhow::bail!(
-                "REGRESSION GATE TRIPPED: {:.0}% decode drop on {model} - \
-                 rolled back to {prev_tag} (now active). {row_tag} stays \
-                 installed for `blazar engine use {row_tag}` to force.",
-                (1.0 - new_tg / prev_tg) * 100.0,
-                row_tag = row.tag,
-            );
-        }
-        if let Err(e) = store.record_bench(&row.tag, &model, new_tg, 0.0, 0) {
-            eprintln!(
+        return Ok(());
+    };
+    let Some(mrow) = store.get_model(&model)? else {
+        println!(
+            "{}",
+            dim_line(&format!(
+                "gate: baseline model {model:?} no longer pulled - skipping the comparison \
+                 (nothing to gate against)"
+            ))
+        );
+        return Ok(());
+    };
+    let engines = store.list_engines()?;
+    let (prev_row, replaced_tag) = match gate_baseline_engine(
+        &recorded_tag,
+        replaced,
+        &engines,
+        row,
+    ) {
+        BaselineChoice::Recorded(prev_row) => (prev_row, None),
+        BaselineChoice::Replaced(prev_row) => (prev_row, Some(prev_row.tag.clone())),
+        BaselineChoice::None => {
+            println!(
                 "{}",
-                warn_line(&format!("warning: engine-gate bench row not recorded: {e}"))
+                dim_line(&format!(
+                    "gate: nothing to compare against - recorded baseline engine {recorded_tag} \
+                     is gone and the engine this update replaced was deleted too (keep_tags = 1 \
+                     removes it at registration; keep_tags = 2 keeps one rollback anchor) - \
+                     skipping the comparison"
+                ))
             );
+            return Ok(());
         }
+    };
+    if let Some(tag) = replaced_tag {
+        println!(
+            "{}",
+            dim_line(&format!(
+                "gate: recorded baseline engine {recorded_tag} is not installed - comparing \
+                 against the engine this update replaces ({tag})"
+            ))
+        );
+    }
+    let baseline_tag = prev_row.tag.as_str();
+    let before_tps = quick_tg(d, prev_row, &mrow.path, "current engine")?;
+    let after_tps = quick_tg(d, row, &mrow.path, &format!("candidate {}", row.tag))?;
+    println!(
+        "gate: {model} tg128 (default cfg) {before_tps:.1} -> {after_tps:.1} t/s ({baseline_tag} -> {})",
+        row.tag
+    );
+    if after_tps < before_tps * 0.9 {
+        mgr.use_tag(baseline_tag)?;
+        anyhow::bail!(
+            "REGRESSION GATE TRIPPED: {:.0}% decode drop on {model} - \
+             rolled back to {baseline_tag} (now active). {row_tag} stays \
+             installed for `blazar engine use {row_tag}` to force.",
+            (1.0 - after_tps / before_tps) * 100.0,
+            row_tag = row.tag,
+        );
+    }
+    if let Err(e) = store.record_bench(&row.tag, &model, after_tps, 0.0, 0) {
+        eprintln!(
+            "{}",
+            warn_line(&format!("warning: engine-gate bench row not recorded: {e}"))
+        );
     }
     Ok(())
 }
@@ -26686,7 +26747,7 @@ async fn engine_update(
             }
         );
     } else if gate_on {
-        engine_regression_gate(&mgr, d, &row)?;
+        engine_regression_gate(&mgr, d, &row, active.as_ref().map(|e| e.tag.as_str()))?;
     } else if downgrade {
         println!("channel switch: downgrade to {target_tag} - regression gate skipped");
     } else {
@@ -26792,13 +26853,15 @@ fn fork_lane_source(a: &BackendArg) -> Result<Option<BuildSource>> {
 /// The F7 decode-regression gate applies to mainstream b-tag builds
 /// only: fork lanes are opt-in capability additions outside the upstream
 /// currency, and downgrade builds skip by existing policy. Returns
-/// (`gate_on`, `downgrade`) so the caller can keep the historical messages.
+/// (`gate_on`, `downgrade`, `active_tag`) - the last one is the tag that
+/// was active before the build, the engine the gate falls back to when
+/// retention already pruned the tune baseline.
 fn engine_gate_on(
     fork: bool,
     a: &BackendArg,
     d: &BlazarDirs,
     resolved: &str,
-) -> Result<(bool, bool)> {
+) -> Result<(bool, bool, Option<String>)> {
     let active_tag = Store::open(d)?.active_engine()?.map(|e| e.tag);
     let downgrade = match &active_tag {
         Some(act) => matches!(
@@ -26808,9 +26871,9 @@ fn engine_gate_on(
         None => false,
     };
     if fork || a.no_gate || std::env::var("BLAZAR_ENGINE_GATE").as_deref() == Ok("0") {
-        return Ok((false, downgrade));
+        return Ok((false, downgrade, active_tag));
     }
-    Ok((!downgrade, downgrade))
+    Ok((!downgrade, downgrade, active_tag))
 }
 
 /// Post-install fork-lane summary: provenance, advertised architecture
@@ -26900,9 +26963,9 @@ async fn engine_build(d: &BlazarDirs, a: BackendArg) -> Result<()> {
     // currency: the F7 gate compares a build against the tune baseline
     // of the ACTIVE engine line, which a fork lane is not part of.
     // Skipping is a policy statement, not a shortcut.
-    let (gate_on, downgrade) = engine_gate_on(fork, &a, d, &resolved)?;
+    let (gate_on, downgrade, replaced_tag) = engine_gate_on(fork, &a, d, &resolved)?;
     if gate_on {
-        engine_regression_gate(&mgr, d, &row)?;
+        engine_regression_gate(&mgr, d, &row, replaced_tag.as_deref())?;
     } else if fork {
         println!(
             "engine {} installed; regression gate skipped (fork lane - outside the \
@@ -33824,7 +33887,7 @@ mod tests {
         let candidate = gap_engine_row("b2-cuda", EngineKind::LlamaCpp, &[]);
         // Old behavior: hard Err ("baseline engine pruned") turned a
         // successful install into a reported failure. Skip is Ok.
-        engine_regression_gate(&mgr, &d, &candidate).unwrap();
+        engine_regression_gate(&mgr, &d, &candidate, None).unwrap();
     }
 
     #[test]
@@ -33852,7 +33915,33 @@ mod tests {
             asset_override: String::new(),
         };
         let candidate = gap_engine_row("b2-cuda", EngineKind::LlamaCpp, &[]);
-        engine_regression_gate(&mgr, &d, &candidate).unwrap();
+        engine_regression_gate(&mgr, &d, &candidate, None).unwrap();
+    }
+
+    #[test]
+    fn unit__gate_baseline_engine__recorded_then_replaced_else_none() {
+        let candidate = gap_engine_row("b3-cuda", EngineKind::LlamaCpp, &[]);
+        let engines = vec![
+            gap_engine_row("b3-cuda", EngineKind::LlamaCpp, &[]),
+            gap_engine_row("b2-cuda", EngineKind::LlamaCpp, &[]),
+            gap_engine_row("sglang-1.0.1", EngineKind::Sglang, &[]),
+        ];
+        let chosen = |recorded: &str, replaced: Option<&str>| match gate_baseline_engine(
+            recorded, replaced, &engines, &candidate,
+        ) {
+            BaselineChoice::Recorded(row) => format!("recorded {}", row.tag),
+            BaselineChoice::Replaced(row) => format!("replaced {}", row.tag),
+            BaselineChoice::None => "none".to_string(),
+        };
+        // The tune record's engine is still installed: it wins.
+        assert_eq!(chosen("b2-cuda", Some("b2-cuda")), "recorded b2-cuda");
+        // Retention pruned the recorded engine: the replaced one stands in.
+        assert_eq!(chosen("b1-cuda", Some("b2-cuda")), "replaced b2-cuda");
+        // A build is never benched against itself, nor against another lane.
+        assert_eq!(chosen("b1-cuda", Some("b3-cuda")), "none");
+        assert_eq!(chosen("b1-cuda", Some("sglang-1.0.1")), "none");
+        // keep_tags = 1 deleted the replaced engine too: nothing to gate against.
+        assert_eq!(chosen("b1-cuda", None), "none");
     }
 
     #[test]
