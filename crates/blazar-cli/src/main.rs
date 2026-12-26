@@ -20564,11 +20564,24 @@ async fn stop_cmd(model: Option<String>) -> Result<()> {
         Err(e) => return Err(e.into()),
     };
     if resp.status().is_success() {
-        println!("{}", ok_line(&format!("unloaded {model}")));
+        let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+        println!("{}", ok_line(&stop_report(&model, &body)));
         Ok(())
     } else {
         let text = resp.text().await.unwrap_or_default();
         Err(anyhow!("{text}"))
+    }
+}
+
+/// What `blazar stop MODEL` reports for a successful unload. The daemon
+/// counts the instances it took down; a model that was not resident is
+/// said so instead of "unloaded" (live: a fresh daemon answered "unloaded
+/// <model>" for a model it had never held). Lanes and router children
+/// that answer without the count keep the plain wording.
+fn stop_report(model: &str, body: &serde_json::Value) -> String {
+    match body.get("unloaded").and_then(serde_json::Value::as_u64) {
+        Some(0) => format!("{model} is not loaded"),
+        _ => format!("unloaded {model}"),
     }
 }
 
@@ -33985,6 +33998,17 @@ mod tests {
         assert!(speech_update_needed(Some("v0.20.1"), "v0.20.1", true));
         assert!(speech_update_needed(Some("v0.20.0"), "v0.20.1", false));
         assert!(speech_update_needed(None, "v0.20.1", false));
+    }
+
+    #[test]
+    fn unit__stop_report__names_a_model_that_was_not_loaded() {
+        let taken_down = serde_json::json!({"status": "ok", "unloaded": 2});
+        let absent = serde_json::json!({"status": "ok", "unloaded": 0});
+        let lane_answer = serde_json::json!({"status": "ok", "lane": "whisper"});
+        assert_eq!(stop_report("m", &taken_down), "unloaded m");
+        assert_eq!(stop_report("m", &absent), "m is not loaded");
+        assert_eq!(stop_report("m", &lane_answer), "unloaded m");
+        assert_eq!(stop_report("m", &serde_json::Value::Null), "unloaded m");
     }
 
     #[test]

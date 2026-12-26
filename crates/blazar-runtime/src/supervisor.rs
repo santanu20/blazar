@@ -10319,6 +10319,21 @@ drop them from rpc_servers in config.toml",
         Ok(())
     }
 
+    /// Instance keys of one model that are resident right now, in every
+    /// key grammar [`Self::evict_model`] takes down: plain, `#replica`,
+    /// `@vision` and combined forms.
+    pub fn resident_instances(&self, model: &str) -> usize {
+        self.model_instance_keys(model).len()
+    }
+
+    fn model_instance_keys(&self, model: &str) -> Vec<String> {
+        self.instances
+            .iter()
+            .map(|e| e.key().clone())
+            .filter(|k| model_of_key(k) == model)
+            .collect()
+    }
+
     /// Model-level evict (B1): stop the model AND all its replicas
     /// (`qwen`, `qwen#1`, `qwen#2`, ...). This is the user-facing stop
     /// (gateway /api/stop, CLI); internal paths (reaper, capacity)
@@ -10335,12 +10350,7 @@ drop them from rpc_servers in config.toml",
         // before (live-repro'd: the vision bench lane respawned under the
         // suffixed key, the unload ping evicted only the text slot, and
         // the server still "held a live slot" minutes later).
-        let keys: Vec<String> = self
-            .instances
-            .iter()
-            .map(|e| e.key().clone())
-            .filter(|k| model_of_key(k) == model)
-            .collect();
+        let keys = self.model_instance_keys(model);
         for k in keys {
             self.evict(&k).await?;
         }
@@ -17739,6 +17749,20 @@ mod routing_tests {
         drop(live);
         sup.instances.remove("m");
         kill_all(&[po, pf]);
+    }
+
+    #[tokio::test]
+    async fn unit__resident_instances__counts_every_key_form_of_the_model() {
+        let sup = routing_sup(1);
+        let mut pids = Vec::new();
+        for key in ["m", "m#1", "m@vision", "other", "mm"] {
+            let (inst, pid) = fake_instance(key, InstanceState::Ready, 0);
+            sup.instances.insert(key.to_string(), inst);
+            pids.push(pid);
+        }
+        assert_eq!(sup.resident_instances("m"), 3);
+        assert_eq!(sup.resident_instances("none"), 0);
+        kill_all(&pids);
     }
 
     #[tokio::test]

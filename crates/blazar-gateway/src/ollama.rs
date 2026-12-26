@@ -5048,15 +5048,18 @@ pub async fn evict(State(state): State<Arc<AppState>>, body: Bytes) -> Response 
     // model then deferred every later spawn until the daemon restarted.
     // A spawned task keeps the teardown running to its end whatever the
     // caller does; this handler only reports its outcome.
-    let unloaded = {
+    // Sampled before the teardown runs: the count is what the caller is
+    // told it took down, and the teardown removes the entries.
+    let unloaded = state.sup.resident_instances(&key);
+    let unload = {
         let supervisor = std::sync::Arc::clone(&state.sup);
         let key = key.clone();
         tokio::spawn(async move { supervisor.evict_model(&key).await })
     };
-    match unloaded.await {
+    match unload.await {
         Ok(Ok(())) => {
             crate::pools::on_model_evicted(&state, &key);
-            axum::Json(json!({"status": "ok"})).into_response()
+            axum::Json(json!({"status": "ok", "unloaded": unloaded})).into_response()
         }
         Ok(Err(e)) => api_error(404, &e.to_string()),
         Err(e) => api_error(503, &format!("unload task did not finish: {e}")),
