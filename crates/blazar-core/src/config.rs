@@ -703,11 +703,12 @@ pub struct Config {
     /// never silently skipped for a configured key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_registry_pubkey: Option<String>,
-    /// Curated fork lanes this many days past supersede are deleted
-    /// automatically (mainline covers their architectures; the source
-    /// artifacts can always be rebuilt via the registry). 0 = never
-    /// auto-delete. User-pinned fork lanes (`engine build --fork`) are
-    /// NEVER auto-deleted regardless of this setting.
+    /// Fork lanes (curated or hand-built) this many days past supersede
+    /// are deleted automatically. Superseded means one mainline lane
+    /// covers every architecture AND KV cache grade the fork adds. 0 =
+    /// never auto-delete. The active lane and lanes a model pin names
+    /// are never deleted; the log line names how to rebuild a retired
+    /// lane.
     #[serde(default = "default_fork_retire_days")]
     pub fork_retire_days: u64,
     /// Engine builds retained per kind after an install: the newest N

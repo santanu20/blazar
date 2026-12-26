@@ -171,9 +171,9 @@ pub struct BuildOpts {
     /// or an immutable `owner/repo@sha` fork pin.
     pub source: BuildSource,
     /// Trust tier baked into the lane manifest: `Curated` marks a
-    /// registry-installed lane (`engine install --lane`), eligible for
-    /// auto-retirement once mainline covers it; the default `User`
-    /// tier never auto-deletes.
+    /// registry-installed lane (`engine install --lane`), `User` a
+    /// hand-built one. Both retire once mainline covers them; the tier
+    /// decides how a retired lane comes back.
     pub trust: super::manifest::TrustTier,
     /// Pre-fetched source tree (skips the clone entirely).
     pub source_dir: Option<PathBuf>,

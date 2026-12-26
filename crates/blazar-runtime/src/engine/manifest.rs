@@ -106,10 +106,10 @@ impl EngineSource {
 }
 
 /// Who vouched for a fork lane's code. Curated lanes come from the
-/// Blazar capability registry (pinned commit, recorded provenance) and
-/// may be auto-retired once upstream covers their architectures; user
-/// lanes were built explicitly with `engine build --fork` and are never
-/// touched by lifecycle automation.
+/// Blazar capability registry (pinned commit, recorded provenance); user
+/// lanes were built explicitly with `engine build --fork`. Both follow
+/// the same retirement rule (`fork_retire_days`); the tier only decides
+/// how a retired lane comes back (the registry or the build command).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TrustTier {
@@ -236,21 +236,24 @@ pub struct Manifest {
     /// lane is never picked by architecture-based re-routing.
     #[serde(default)]
     pub architectures: BTreeSet<String>,
-    /// Who vouched for a fork lane (v2.1): user-built lanes are never
-    /// auto-retired; curated registry lanes may be, after a grace
-    /// period. Defaults to `user` for all pre-existing manifests.
+    /// Who vouched for a fork lane (v2.1): curated lanes return through
+    /// the registry, user-built lanes through their build command. Both
+    /// retire by the same rule. Defaults to `user` for all pre-existing
+    /// manifests.
     #[serde(default)]
     pub trust: TrustTier,
     /// Tag of the upstream lane whose architecture coverage superseded
     /// every architecture this fork lane was built for (v2.1). `None`
-    /// = live lane. Set once by the supersede check; routing keeps the
-    /// lane eligible as a rescue fallback (the runtime load is the
+    /// = live lane. Kept current by the supersede check (moved to a
+    /// newer covering lane, cleared when none is left); routing keeps
+    /// the lane eligible as a rescue fallback (the runtime load is the
     /// truth - if upstream support turns out partial, the rescue path
     /// re-pins this lane).
     #[serde(default)]
     pub superseded_by: Option<String>,
-    /// Unix epoch seconds when the lane was marked superseded (v2.1);
-    /// starts the auto-retire grace clock for curated lanes.
+    /// Unix epoch seconds when the lane was FIRST marked superseded
+    /// (v2.1); starts the auto-retire grace clock. A newer covering
+    /// lane does not restart it.
     #[serde(default)]
     pub superseded_at_epoch: Option<i64>,
     /// Vocabulary-probe generation this manifest was captured with

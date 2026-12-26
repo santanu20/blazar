@@ -1361,9 +1361,13 @@ async fn integration__supersede_skips_partially_covered_fork_lanes() {
     );
 }
 
+/// Every fork lane retires on the same clock once a mainline lane covers
+/// it, curated or hand-built alike: `fork_retire_days` past the stamp the
+/// directory is reclaimed. The active lane, a lane a model pin names and a
+/// lane inside its grace stay.
 #[tokio::test]
 #[allow(non_snake_case)]
-async fn integration__retire_sweep_deletes_only_eligible_curated_lanes() {
+async fn integration__retire_sweep_deletes_every_superseded_lane_past_the_grace() {
     let (_t, dirs) = tmp_dirs();
     let api = MockServer::start().await;
     let mgr = manager(&dirs, &api.uri());
@@ -1376,58 +1380,37 @@ async fn integration__retire_sweep_deletes_only_eligible_curated_lanes() {
     let old = now - 10 * 86_400; // 10 days stale, 7-day grace
 
     let doomed = "fork-curated_llama.cpp-11111111-cpu";
-    stage_lane(
-        &store,
-        &dirs,
-        doomed,
-        1000,
-        TrustTier::Curated,
-        &["x-arch"],
-        Some(old),
-    );
     let user_old = "fork-acme_llama.cpp-7c81a9f0-cpu";
-    stage_lane(
-        &store,
-        &dirs,
-        user_old,
-        1001,
-        TrustTier::User,
-        &["x-arch"],
-        Some(old),
-    );
+    // A hand-built fork obeys the same clock: superseded long enough is
+    // retired, unless a pin or its own freshness keeps it.
+    let user_pinned = "fork-acme_llama.cpp-8d935078-cpu";
+    let user_fresh = "fork-acme_llama.cpp-9e046189-cpu";
     let active_curated = "fork-curated_llama.cpp-22222222-cpu";
-    stage_lane(
-        &store,
-        &dirs,
-        active_curated,
-        1002,
-        TrustTier::Curated,
-        &["x-arch"],
-        Some(old),
-    );
     let pinned_curated = "fork-curated_llama.cpp-33333333-cpu";
-    stage_lane(
-        &store,
-        &dirs,
-        pinned_curated,
-        1003,
-        TrustTier::Curated,
-        &["x-arch"],
-        Some(old),
-    );
     let fresh_curated = "fork-curated_llama.cpp-44444444-cpu";
-    stage_lane(
-        &store,
-        &dirs,
-        fresh_curated,
-        1004,
-        TrustTier::Curated,
-        &["x-arch"],
-        Some(now),
-    );
+    let lanes: [(&str, i64, TrustTier, i64); 7] = [
+        (doomed, 1000, TrustTier::Curated, old),
+        (user_old, 1001, TrustTier::User, old),
+        (user_pinned, 1005, TrustTier::User, old),
+        (user_fresh, 1006, TrustTier::User, now),
+        (active_curated, 1002, TrustTier::Curated, old),
+        (pinned_curated, 1003, TrustTier::Curated, old),
+        (fresh_curated, 1004, TrustTier::Curated, now),
+    ];
+    for (tag, at, trust, superseded_at) in lanes {
+        stage_lane(
+            &store,
+            &dirs,
+            tag,
+            at,
+            trust,
+            &["x-arch"],
+            Some(superseded_at),
+        );
+    }
     store.set_active_engine(active_curated).unwrap();
 
-    let pinned = vec![pinned_curated.to_string()];
+    let pinned = vec![pinned_curated.to_string(), user_pinned.to_string()];
     mgr.refresh_supersede_state(7, &pinned).await.unwrap();
 
     let tags: Vec<String> = store
@@ -1436,17 +1419,167 @@ async fn integration__retire_sweep_deletes_only_eligible_curated_lanes() {
         .into_iter()
         .map(|e| e.tag)
         .collect();
-    assert!(
-        !tags.contains(&doomed.to_string()),
-        "eligible curated lane retired"
-    );
-    assert!(
-        !dirs.engines_dir().join(doomed).exists(),
-        "retired lane's directory is reclaimed"
-    );
-    for kept in [user_old, active_curated, pinned_curated, fresh_curated] {
+    for retired in [doomed, user_old] {
+        assert!(
+            !tags.contains(&retired.to_string()),
+            "{retired}: a superseded lane past the grace is retired"
+        );
+        assert!(
+            !dirs.engines_dir().join(retired).exists(),
+            "{retired}: retired lane's directory is reclaimed"
+        );
+    }
+    for kept in [
+        active_curated,
+        pinned_curated,
+        fresh_curated,
+        user_pinned,
+        user_fresh,
+    ] {
         assert!(tags.contains(&kept.to_string()), "{kept} must survive");
     }
+}
+
+fn set_cache_types(store: &Store, tag: &str, cache: &[&str]) {
+    let mut manifest = manifest_of(store, tag);
+    manifest.cache_types = cache.iter().map(|s| (*s).to_string()).collect();
+    store
+        .update_engine_manifest(tag, &serde_json::to_string(&manifest).unwrap())
+        .unwrap();
+}
+
+/// A fork's KV cache grades are part of what it adds. A mainline that
+/// covers the architectures but lists none of the fork's cache grades
+/// has not absorbed the fork, so the stamp waits; a mainline whose
+/// probed vocabulary lists every grade graduates it.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__supersede_requires_cache_type_coverage_too() {
+    let (_t, dirs) = tmp_dirs();
+    let api = MockServer::start().await;
+    let mgr = manager(&dirs, &api.uri());
+    let store = Store::open(&dirs).unwrap();
+    let fork = "fork-acme_llama.cpp-11111111-cpu";
+
+    // Mainline vocabulary not probed (no cache grades listed): proves
+    // nothing about the fork's turbo grades.
+    stage_mainstream_row(&store, &dirs, "b-silent", 3000, &["laya"]);
+    stage_lane(&store, &dirs, fork, 1000, TrustTier::User, &["laya"], None);
+    set_cache_types(&store, fork, &["q8_0", "turbo3", "turbo4"]);
+    mgr.refresh_supersede_state(0, &[]).await.unwrap();
+    assert_eq!(
+        manifest_of(&store, fork).superseded_by,
+        None,
+        "a mainline that lists no cache grade proves no coverage"
+    );
+
+    // A mainline listing most of the grades still lacks turbo4.
+    stage_mainstream_row(&store, &dirs, "b-partial", 3100, &["laya"]);
+    set_cache_types(&store, "b-partial", &["q8_0", "turbo3"]);
+    mgr.refresh_supersede_state(0, &[]).await.unwrap();
+    assert_eq!(
+        manifest_of(&store, fork).superseded_by,
+        None,
+        "one uncovered grade keeps the fork"
+    );
+
+    // One lane listing every grade graduates it; the stamp names it.
+    stage_mainstream_row(&store, &dirs, "b-full", 3200, &["laya"]);
+    set_cache_types(&store, "b-full", &["q8_0", "turbo3", "turbo4"]);
+    mgr.refresh_supersede_state(0, &[]).await.unwrap();
+    assert_eq!(
+        manifest_of(&store, fork).superseded_by.as_deref(),
+        Some("b-full")
+    );
+}
+
+/// The grace clock starts when a fork is first covered. A newer mainline
+/// lane taking over the coverage moves the stamp but must not restart
+/// that clock, or a fork could live forever under weekly releases.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__supersede_stamp_keeps_its_first_clock_when_the_coverer_moves() {
+    let (_t, dirs) = tmp_dirs();
+    let api = MockServer::start().await;
+    let mgr = manager(&dirs, &api.uri());
+    let store = Store::open(&dirs).unwrap();
+    let fork = "fork-acme_llama.cpp-7c81a9f0-cpu";
+
+    stage_mainstream_row(&store, &dirs, "b-old", 2000, &["laya"]);
+    stage_lane(&store, &dirs, fork, 1000, TrustTier::User, &["laya"], None);
+    mgr.refresh_supersede_state(0, &[]).await.unwrap();
+    let first = manifest_of(&store, fork);
+    assert_eq!(first.superseded_by.as_deref(), Some("b-old"));
+    // Backdate the first stamp: both passes run inside one test, so
+    // an equal epoch would otherwise prove nothing.
+    let five_days_ago = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .cast_signed()
+        - 5 * 86_400;
+    let mut backdated = first.clone();
+    backdated.superseded_at_epoch = Some(five_days_ago);
+    store
+        .update_engine_manifest(fork, &serde_json::to_string(&backdated).unwrap())
+        .unwrap();
+
+    // A newer mainline lane lands and takes over the coverage.
+    stage_mainstream_row(&store, &dirs, "b-new", 3000, &["laya"]);
+    mgr.refresh_supersede_state(0, &[]).await.unwrap();
+    let moved = manifest_of(&store, fork);
+    assert_eq!(moved.superseded_by.as_deref(), Some("b-new"));
+    assert_eq!(
+        moved.superseded_at_epoch,
+        Some(five_days_ago),
+        "the grace clock keeps its first start"
+    );
+}
+
+/// The stamp is a live fact, not a one-way mark: when no mainline lane
+/// covers the fork any more, the stamp clears and the fork is an
+/// ordinary lane again that the retire sweep leaves alone.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__supersede_stamp_clears_when_mainline_no_longer_covers() {
+    let (_t, dirs) = tmp_dirs();
+    let api = MockServer::start().await;
+    let mgr = manager(&dirs, &api.uri());
+    let store = Store::open(&dirs).unwrap();
+    let fork = "fork-acme_llama.cpp-9e046189-cpu";
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .cast_signed();
+    let old = now - 30 * 86_400;
+
+    // Stamped long ago by a mainline lane that has since been removed.
+    stage_lane(
+        &store,
+        &dirs,
+        fork,
+        1000,
+        TrustTier::User,
+        &["laya"],
+        Some(old),
+    );
+    let mut stale = manifest_of(&store, fork);
+    stale.superseded_by = Some("b-gone-cuda".into());
+    store
+        .update_engine_manifest(fork, &serde_json::to_string(&stale).unwrap())
+        .unwrap();
+
+    mgr.refresh_supersede_state(7, &[]).await.unwrap();
+
+    let cleared = manifest_of(&store, fork);
+    assert_eq!(cleared.superseded_by, None, "no coverer, no stamp");
+    assert_eq!(cleared.superseded_at_epoch, None);
+    // Uncovered means not superseded: the 7-day sweep must keep it.
+    assert!(
+        store.list_engines().unwrap().iter().any(|e| e.tag == fork),
+        "an uncovered fork lane survives the retire sweep"
+    );
 }
 
 /// Puts `dir` first on `PATH` for this test process (one test per

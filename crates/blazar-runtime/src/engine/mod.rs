@@ -1178,8 +1178,10 @@ pub fn is_cuda_engine(tag: &str, asset_label: &str) -> bool {
 /// classification honest for lanes registered by older/other tooling).
 /// Fork lanes are user-installed escape hatches for capabilities
 /// upstream has not merged: they never count against mainstream
-/// retention budgets and are never auto-pruned - removal is explicit
-/// (`blazar engine rm <tag>`).
+/// retention budgets and are never pruned by them - removal is the
+/// supersede lifecycle (one mainline lane covers everything the fork
+/// adds, then `fork_retire_days`) or explicit (`blazar engine rm
+/// <tag>`).
 #[must_use]
 pub fn is_fork_lane(row: &EngineRow) -> bool {
     row.tag.starts_with("fork-")
@@ -3191,8 +3193,9 @@ impl EngineManager {
     /// b-tags and fork pins) bake their source repo, commit SHA, and
     /// mined architecture set into the row's manifest - the capability
     /// currency the supervisor's unknown-architecture re-route consumes.
-    /// `trust` marks registry-installed curated lanes (auto-retirable
-    /// once mainline covers them); user builds pass the default.
+    /// `trust` marks registry-installed curated lanes, so a retired
+    /// lane can point back at the registry; user builds pass the
+    /// default.
     // Mirrors register_engine_inner's surface 1:1.
     #[allow(clippy::too_many_arguments)]
     pub fn register_engine_provenanced(
@@ -3336,7 +3339,8 @@ impl EngineManager {
             m.merge_provenance(p);
         }
         // Trust tier distinguishes registry-installed curated lanes
-        // (auto-retirable) from user-pinned forks (never auto-deleted).
+        // (rebuilt through the registry) from hand-built forks (rebuilt
+        // through their build command).
         if trust == manifest::TrustTier::Curated {
             m.trust = trust;
         }
@@ -3954,15 +3958,18 @@ impl EngineManager {
     ///     lanes (release assets ship no manifest architectures; the
     ///     raw `src/llama-arch.cpp` at the lane's tag is fetched once
     ///     and the mined set persisted - never refetched);
-    /// (c) supersede marking - a fork lane whose advertised architecture
-    ///     set is fully covered by mainstream lanes gets
-    ///     `superseded_by`/`superseded_at` stamped, so `engine list` can
-    ///     show the graduation and the supervisor can drop learned pins;
-    /// (d) retirement sweep - curated fork lanes past
-    ///     `fork_retire_days` (0 = never) are deleted, EXCEPT rows that
-    ///     are active or referenced by `pinned_tags` (user pins and
-    ///     in-flight rescue pins override the lifecycle; user-built
-    ///     forks are never auto-deleted at all).
+    /// (c) supersede marking - a fork lane whose advertised
+    ///     architectures AND KV cache grades are fully covered by
+    ///     mainstream lanes gets `superseded_by`/`superseded_at`
+    ///     stamped, so `engine list` can show the graduation and the
+    ///     supervisor can drop learned pins. The stamp is a live fact:
+    ///     it clears again when no mainline lane covers the fork, and
+    ///     its clock keeps the FIRST time mainline covered it;
+    /// (d) retirement sweep - fork lanes past `fork_retire_days`
+    ///     (0 = never) are deleted, curated or hand-built alike,
+    ///     EXCEPT rows that are active or referenced by `pinned_tags`
+    ///     (user pins and in-flight rescue pins override the
+    ///     lifecycle). The log line names how to rebuild the lane.
     ///
     /// Every step fails open: supersede bookkeeping must never break
     /// engine registration or serving.
@@ -4199,9 +4206,15 @@ impl EngineManager {
             .collect();
         // Mainstream coverage set, newest-first (list_engines is
         // installed_at DESC): upstream + local llamacpp lanes that
-        // advertise architectures. Owned (tag, arch set) pairs so the
-        // fork rows below can be mutated while mainstream stays alive.
-        let mainstream: Vec<(String, std::collections::BTreeSet<String>, u64)> = decoded
+        // advertise architectures. Owned (tag, arch set, build, cache
+        // grades) tuples so the fork rows below can be mutated while
+        // mainstream stays alive.
+        let mainstream: Vec<(
+            String,
+            std::collections::BTreeSet<String>,
+            u64,
+            std::collections::BTreeSet<String>,
+        )> = decoded
             .iter()
             .filter(|(row, manifest)| {
                 row.kind == EngineKind::LlamaCpp
@@ -4213,6 +4226,7 @@ impl EngineManager {
                     row.tag.clone(),
                     manifest.architectures.clone(),
                     manifest.build_number,
+                    manifest.cache_types.iter().cloned().collect(),
                 )
             })
             .collect();
@@ -4225,10 +4239,29 @@ impl EngineManager {
         // false supersede. Unstamped floors (offline builds, legacy
         // rows) keep the plain arch-coverage rule.
         let recency_allows = Self::supersede_recency_allows;
-        let covers = |arch: &str, floor: Option<u64>| {
-            mainstream
-                .iter()
-                .any(|(_, archs, build)| archs.contains(arch) && recency_allows(*build, floor))
+        // A model loads on ONE lane: it needs its architecture and its
+        // KV cache grade there. So a fork is covered only by a SINGLE
+        // mainstream lane that covers every architecture AND lists
+        // every cache grade the fork advertises - a lane that merely
+        // ships the architectures leaves a turbo-cache fork needed, and
+        // a lane that lists no grade at all (vocabulary not probed)
+        // proves nothing. Mainstream is newest-first, so the first
+        // coverer found is the newest one.
+        let coverer = |manifest: &Manifest| {
+            let floor = manifest.floor_release;
+            mainstream.iter().find(|(_, archs, build, cache)| {
+                recency_allows(*build, floor)
+                    && manifest
+                        .architectures
+                        .iter()
+                        .all(|arch| archs.contains(arch))
+                    && (manifest.cache_types.is_empty()
+                        || (!cache.is_empty()
+                            && manifest
+                                .cache_types
+                                .iter()
+                                .all(|grade| cache.contains(grade))))
+            })
         };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -4237,36 +4270,49 @@ impl EngineManager {
             if !is_fork_lane(row) || manifest.architectures.is_empty() {
                 continue;
             }
-            let floor = manifest.floor_release;
-            if !manifest
-                .architectures
-                .iter()
-                .all(|arch| covers(arch, floor))
-            {
-                continue;
-            }
-            // Graduation target: the newest mainstream lane covering
-            // any of the fork's archs (mainstream is newest-first).
-            let Some(newest_coverer) = mainstream
-                .iter()
-                .filter(|(_, _, build)| recency_allows(*build, floor))
-                .find(|(_, archs, _)| manifest.architectures.iter().any(|a| archs.contains(a)))
-                .map(|(tag, _, _)| tag.clone())
-            else {
+            // The newest mainstream lane covering the fork, if any.
+            let newest_coverer = coverer(manifest).map(|(tag, _, _, _)| tag.clone());
+            let Some(newest_coverer) = newest_coverer else {
+                // Nothing covers the fork any more (rollback,
+                // `engine rm`): the stamp described a state that is
+                // gone, and the retirement sweep must not act on it.
+                if manifest.superseded_by.take().is_some() {
+                    manifest.superseded_at_epoch = None;
+                    let encoded =
+                        serde_json::to_string(manifest).context("encode superseded manifest")?;
+                    store.update_engine_manifest(&row.tag, &encoded)?;
+                    tracing::info!(
+                        "fork lane {} is no longer covered by a mainline lane - supersede stamp cleared",
+                        row.tag
+                    );
+                }
                 continue;
             };
             if manifest.superseded_by.as_deref() == Some(newest_coverer.as_str()) {
                 continue; // already stamped for this coverer
             }
+            let first_stamp = manifest.superseded_at_epoch.is_none();
+            // The grace clock starts when mainline FIRST covered the
+            // fork. A newer release taking over the coverage keeps that
+            // start: restarting it would let a weekly update cadence
+            // hold the fork forever.
             manifest.superseded_by = Some(newest_coverer.clone());
-            manifest.superseded_at_epoch = Some(now);
+            manifest.superseded_at_epoch = Some(manifest.superseded_at_epoch.unwrap_or(now));
             let encoded = serde_json::to_string(manifest).context("encode superseded manifest")?;
             store.update_engine_manifest(&row.tag, &encoded)?;
-            tracing::warn!(
-                "fork lane {} superseded by {} - mainline now covers its architectures; model pins clear on next resolve",
-                row.tag,
-                newest_coverer
-            );
+            if first_stamp {
+                tracing::warn!(
+                    "fork lane {} superseded by {} - mainline now covers its architectures and cache types; model pins clear on next resolve",
+                    row.tag,
+                    newest_coverer
+                );
+            } else {
+                tracing::info!(
+                    "superseded fork lane {} is now covered by {} - its grace clock keeps its first start",
+                    row.tag,
+                    newest_coverer
+                );
+            }
         }
         Ok(())
     }
@@ -4288,11 +4334,13 @@ impl EngineManager {
         }
     }
 
-    /// Supersede step (d): retirement sweep - curated fork lanes past
-    /// the grace period are deleted, EXCEPT rows that are active or
-    /// referenced by `pinned_tags` (user pins and in-flight rescue pins
-    /// override the lifecycle). User-built forks (trust User) outlive
-    /// everything but an explicit `engine rm`.
+    /// Supersede step (d): retirement sweep - fork lanes past the
+    /// grace period are deleted, curated or hand-built alike, EXCEPT
+    /// rows that are active or referenced by `pinned_tags` (user pins
+    /// and in-flight rescue pins override the lifecycle). The marking
+    /// step runs first and clears stamps no mainline lane backs any
+    /// more, so only a lane mainline really covers is retired. The log
+    /// line names how to rebuild the lane.
     fn sweep_retired_lanes(
         &self,
         store: &Store,
@@ -4315,10 +4363,7 @@ impl EngineManager {
             if manifest.superseded_at_epoch.is_none_or(|at| at >= cutoff) {
                 continue;
             }
-            if manifest.trust != manifest::TrustTier::Curated
-                || row.active
-                || pinned_tags.contains(&row.tag)
-            {
+            if row.active || pinned_tags.contains(&row.tag) {
                 continue;
             }
             let dir = self.dirs.engines_dir().join(&row.tag);
@@ -4332,9 +4377,10 @@ impl EngineManager {
             match remove_engine_row_and_tree(store, &row.tag, &dir, &self.dirs.data_dir) {
                 Ok(bytes) => {
                     tracing::warn!(
-                        "retired curated fork lane {} ({} bytes) - rebuild any time via the registry",
+                        "retired fork lane {} ({} bytes) - rebuild any time via {}",
                         row.tag,
-                        bytes
+                        bytes,
+                        Self::fork_rebuild_hint(&row.tag, &manifest)
                     );
                     self.bus.publish(BlazarEvent::EngineRemoved {
                         tag: row.tag.clone(),
@@ -4342,7 +4388,7 @@ impl EngineManager {
                 }
                 Err(e) => {
                     tracing::warn!(
-                        "cannot retire curated fork lane {} dir {} ({e:#}) - skipped this pass",
+                        "cannot retire fork lane {} dir {} ({e:#}) - skipped this pass",
                         row.tag,
                         dir.display()
                     );

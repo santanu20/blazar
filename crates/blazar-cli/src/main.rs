@@ -26579,6 +26579,9 @@ async fn engine_update_all(d: &BlazarDirs, no_gate: bool, check: bool) -> Result
             println!("active lane restored: {}", row.tag);
             restart_daemon_if_active_changed(prior, Some(row.tag.clone())).await;
         }
+        // The walk may have replaced the mainline lane: re-check which
+        // fork lanes it now covers before reporting.
+        refresh_after_lane_change(&local_engine_manager(d)?, &config()?).await;
     }
     println!(
         "engine update --all: {} lane(s) walked, {} failed",
@@ -27165,7 +27168,8 @@ async fn engine_build(d: &BlazarDirs, a: BackendArg) -> Result<()> {
 
 /// Shared post-install/startup supersede pass: mine mainstream lanes
 /// that arrived as binaries (empty architecture sets), re-check fork
-/// coverage, and sweep retired curated lanes past their grace window.
+/// coverage, and sweep retired fork lanes (hand-built or registry)
+/// past their grace window.
 /// Failures are maintenance noise - the triggering action already
 /// succeeded, so this never fails the caller.
 async fn refresh_after_lane_change(mgr: &EngineManager, cfg: &blazar_core::Config) {
@@ -27828,8 +27832,8 @@ async fn engine_install_lane(d: &BlazarDirs, lane_id: &str, backend: Option<&str
     );
     print_fork_lane_howto(&row, &m);
     println!(
-        "auto-retire: curated lanes are removed {} days after every architecture they serve \
-         ships upstream (fork_retire_days; 0 disables) - a model_overrides pin protects a lane",
+        "auto-retire: lanes are removed {} days after one mainline lane covers every \
+         architecture and cache grade they add (fork_retire_days; 0 disables) - a model_overrides pin protects a lane",
         cfg.fork_retire_days
     );
     refresh_after_lane_change(&mgr, &cfg).await;
