@@ -3047,7 +3047,7 @@ pub struct Supervisor {
     /// run ~12s worst-case) - a std Mutex held across those awaits
     /// pins every worker that touches the set (spawn deferral check,
     /// idle ladder) and panics cascade on poisoning.
-    evicting: tokio::sync::Mutex<std::collections::HashSet<String>>,
+    evicting: std::sync::Mutex<std::collections::HashSet<String>>,
     /// In-flight spawns: waiters subscribe to the Notify for completion.
     loading: DashMap<String, Arc<Notify>>,
     /// Completed load results for waiters. The error rides behind an
@@ -3500,7 +3500,7 @@ impl Supervisor {
             engine,
             lmcache: std::sync::Arc::new(crate::lmcache::LmcacheRuntime::new()),
             instances: DashMap::new(),
-            evicting: tokio::sync::Mutex::new(std::collections::HashSet::new()),
+            evicting: std::sync::Mutex::new(std::collections::HashSet::new()),
             fleet: crate::fleet::FleetRegistry::default(),
             loading: DashMap::new(),
             load_results: DashMap::new(),
@@ -9031,7 +9031,7 @@ impl Supervisor {
                     // the spawn loop retry; the winner inserts after the
                     // evict completes. Checked BEFORE the child moves
                     // into the Instance so it can still be signalled.
-                    if self.evicting.lock().await.contains(key) {
+                    if self.evicting.lock().expect("evicting lock").contains(key) {
                         tracing::info!(
                             model = name,
                             "spawn deferred: evict in progress for this name"
@@ -10132,8 +10132,8 @@ drop them from rpc_servers in config.toml",
 
     /// True when no name is mid-teardown - leaked marks would defer
     /// every future spawn of that name (starvation class).
-    pub async fn evicting_is_empty(&self) -> bool {
-        self.evicting.lock().await.is_empty()
+    pub fn evicting_is_empty(&self) -> bool {
+        self.evicting.lock().expect("evicting lock").is_empty()
     }
 
     /// Idempotent; publishes
@@ -10153,11 +10153,12 @@ drop them from rpc_servers in config.toml",
         // F1: mark the name as being torn down for the whole evict; a
         // concurrent spawn retries instead of inserting a fresh child
         // that our cleanup would then race (map remove + pidfile/apikey
-        // deletion under it). Cleared explicitly on every exit path -
-        // see EvictingName (no Drop: it cannot await).
-        let evicting = EvictingName::guard(self, name).await;
+        // deletion under it). The guard clears the mark in its Drop, so
+        // the mark cannot outlive this future - not even when the future
+        // is dropped unfinished (see EvictingName).
+        let evicting = EvictingName::guard(self, name);
         let result = self.evict_teardown(name, &inst).await;
-        evicting.release().await;
+        drop(evicting);
         self.park_adopted_shape(name);
         result
     }
@@ -13768,20 +13769,33 @@ drop them from rpc_servers in config.toml",
 
 /// F1: clears the evict-in-progress mark when the evict lane ends, on
 /// every path (success, error, early return).
-/// F1: in-flight eviction marks. NOT RAII - Drop cannot await, and a
-/// best-effort sync clear could leak the mark (permanently deferring
-/// spawns). `evict` clears explicitly on every path; the set is
-/// advisory (spawn deferral), so a same-name re-evict race at worst
-/// lets a spawn through mid-teardown, which the F1 ptr-identity check
-/// in the teardown itself already handles.
+/// F1: in-flight eviction marks. The set sits behind a std mutex so the
+/// mark can be cleared from `Drop`: every eviction path is a future, and
+/// a future can be dropped unfinished (a client disconnects from
+/// `/api/evict`, the requester behind an admission evict times out).
+/// A leaked mark deferred every later spawn of that name until the
+/// daemon restarted (live-repro'd: `blazar stop` timed out at the CLI's
+/// 10 s budget while the child took its grace to exit). The set is
+/// advisory (spawn deferral), so a same-name re-evict race at worst lets
+/// a spawn through mid-teardown, which the F1 ptr-identity check in the
+/// teardown itself already handles.
 struct EvictingName<'a>(&'a Supervisor, String);
 impl<'a> EvictingName<'a> {
-    async fn guard(s: &'a Supervisor, name: &str) -> Self {
-        s.evicting.lock().await.insert(name.to_string());
+    fn guard(s: &'a Supervisor, name: &str) -> Self {
+        s.evicting
+            .lock()
+            .expect("evicting lock")
+            .insert(name.to_string());
         Self(s, name.to_string())
     }
-    async fn release(&self) {
-        self.0.evicting.lock().await.remove(&self.1);
+}
+impl Drop for EvictingName<'_> {
+    fn drop(&mut self) {
+        self.0
+            .evicting
+            .lock()
+            .expect("evicting lock")
+            .remove(&self.1);
     }
 }
 
@@ -17704,12 +17718,46 @@ mod routing_tests {
             "pidfile of the fresh generation must not be shredded"
         );
         assert!(
-            sup.evicting.lock().await.is_empty(),
+            sup.evicting_is_empty(),
             "evicting mark cleared on completion"
         );
         drop(live);
         sup.instances.remove("m");
         kill_all(&[po, pf]);
+    }
+
+    #[tokio::test]
+    async fn unit__evict__a_cancelled_evict_releases_its_mark() {
+        // A dropped evict future must not leave the name marked: the
+        // caller that vanished (client disconnect, requester timeout)
+        // never gets to run anything after the drop, so the mark has to
+        // die with the future itself. Pre-fix the mark stayed set and
+        // every later spawn of the name deferred until daemon restart.
+        let sup = std::sync::Arc::new(routing_sup(1));
+        let (old, po) = fake_instance("m", InstanceState::Ready, 0);
+        sup.instances.insert("m".to_string(), old.clone());
+        std::fs::create_dir_all(sup.dirs.run_dir()).unwrap();
+        // Park the evict inside its teardown by holding the child lock,
+        // then cancel it exactly where a vanished caller would.
+        let held = old.child.lock().await;
+        let task = tokio::spawn({
+            let sup = std::sync::Arc::clone(&sup);
+            async move { sup.evict("m").await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !sup.evicting_is_empty(),
+            "the evict must be in flight for this pin to mean anything"
+        );
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        drop(held);
+        assert!(
+            sup.evicting_is_empty(),
+            "a cancelled evict must not leak the mark - the model could never spawn again"
+        );
+        sup.instances.remove("m");
+        kill_all(&[po]);
     }
 
     #[tokio::test]

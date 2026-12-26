@@ -5040,12 +5040,24 @@ pub async fn evict(State(state): State<Arc<AppState>>, body: Bytes) -> Response 
             Err(e) => api_error(502, &format!("router unload: {e}")),
         };
     }
-    match state.sup.evict_model(&key).await {
-        Ok(()) => {
+    // The teardown outlives the connection. A client that hangs up (the
+    // CLI's bounded request, a proxy timeout) used to cancel it
+    // half-way, and with it the code that cleared the evict mark - the
+    // model then deferred every later spawn until the daemon restarted.
+    // A spawned task keeps the teardown running to its end whatever the
+    // caller does; this handler only reports its outcome.
+    let unloaded = {
+        let supervisor = std::sync::Arc::clone(&state.sup);
+        let key = key.clone();
+        tokio::spawn(async move { supervisor.evict_model(&key).await })
+    };
+    match unloaded.await {
+        Ok(Ok(())) => {
             crate::pools::on_model_evicted(&state, &key);
             axum::Json(json!({"status": "ok"})).into_response()
         }
-        Err(e) => api_error(404, &e.to_string()),
+        Ok(Err(e)) => api_error(404, &e.to_string()),
+        Err(e) => api_error(503, &format!("unload task did not finish: {e}")),
     }
 }
 

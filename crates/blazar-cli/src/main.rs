@@ -20546,7 +20546,7 @@ async fn stop_cmd(model: Option<String>) -> Result<()> {
         return stop().await;
     };
     let base = ensure_daemon().await?;
-    let mut req = cli_http()
+    let mut req = unload_http()
         .post(format!("{base}/api/evict"))
         .json(&serde_json::json!({"model": model}));
     // Keys-mode daemons gate /api/evict; attach the configured admin key
@@ -20554,7 +20554,15 @@ async fn stop_cmd(model: Option<String>) -> Result<()> {
     if let Some(b) = admin_bearer() {
         req = req.bearer_auth(b);
     }
-    let resp = req.send().await?;
+    let resp = match req.send().await {
+        Ok(resp) => resp,
+        Err(e) if e.is_timeout() => {
+            return Err(anyhow!(
+                "the daemon is still unloading {model} (a child takes its shutdown grace to exit) - `blazar ps` shows when it is gone"
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
     if resp.status().is_success() {
         println!("{}", ok_line(&format!("unloaded {model}")));
         Ok(())
@@ -20562,6 +20570,19 @@ async fn stop_cmd(model: Option<String>) -> Result<()> {
         let text = resp.text().await.unwrap_or_default();
         Err(anyhow!("{text}"))
     }
+}
+
+/// Unload roundtrip (`blazar stop MODEL`): the daemon tears the child
+/// down - drain, then shutdown grace - before it answers, which outlasts
+/// the 10 s ops budget of `cli_http` (a venv lane exits only after its
+/// scheduler and detokenizer do). The daemon finishes the unload
+/// whatever this client does, so the bound only decides how long the CLI
+/// waits to report the outcome.
+fn unload_http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .build()
+        .unwrap_or_default()
 }
 
 /// Ctrl+C during a REPL generation. tokio's async signal listener can

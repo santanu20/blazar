@@ -982,7 +982,7 @@ async fn integration__evict__concurrent_marks_clear_without_starving() {
     ra.unwrap();
     rb.unwrap();
     assert!(
-        sup.evicting_is_empty().await,
+        sup.evicting_is_empty(),
         "evict marks must clear under concurrency"
     );
     // And the name is immediately spawnable again.
