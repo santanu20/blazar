@@ -2737,11 +2737,8 @@ pub(crate) async fn apply_num_ctx(
         // pin against one slot's share evicted and respawned a resident that
         // already served it on every idle request.
         let pool = state.sup.prompt_ctx(&model);
-        if crate::preflight::pin_outgrows_resident(want, p.ctx, pool) {
-            reshape_resident_to_pin(state, &model, want, p.ctx, p.in_flight == 0).await
-        } else {
-            false
-        }
+        crate::preflight::pin_outgrows_resident(want, p.ctx, pool)
+            && reshape_resident_to_pin(state, &model, want, p.ctx, p.in_flight == 0).await
     } else {
         state
             .sup
@@ -5594,7 +5591,7 @@ fn sum_child_counter(text: &str, name: &str) -> u64 {
 #[allow(clippy::cast_precision_loss)] // integer counters -> ratio
 fn cache_hit_ratio(cached: u64, prompt_processed: u64) -> Option<f64> {
     let seen = cached + prompt_processed;
-    (seen > 0).then(|| cached as f64 / seen as f64)
+    (seen > 0).then_some(cached as f64 / seen as f64)
 }
 
 /// Prompt-cache economics block (R6/R7-lite): scrape-summed child

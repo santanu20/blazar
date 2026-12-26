@@ -1575,7 +1575,7 @@ fn build_record(
         ctx: ctx.ctx,
         degraded,
         ms: request_ms(&ctx.trace, started),
-        logprob_mean: (acc.lp_tokens > 0).then(|| acc.lp_sum / acc.lp_tokens as f64),
+        logprob_mean: (acc.lp_tokens > 0).then_some(acc.lp_sum / acc.lp_tokens as f64),
         logprob_min: acc.lp_min,
         logprob_tokens: (acc.lp_tokens > 0).then_some(acc.lp_tokens),
     }

@@ -100,7 +100,7 @@ impl CacheObs {
         let e = self.per_model.get(model)?;
         let prompt = e.prompt_tokens.load(Ordering::Relaxed);
         let cached = e.cached_tokens.load(Ordering::Relaxed);
-        (prompt > 0).then(|| cached as f64 / prompt as f64)
+        (prompt > 0).then_some(cached as f64 / prompt as f64)
     }
 
     /// Render the per-model gateway-observed counters (sorted by model
