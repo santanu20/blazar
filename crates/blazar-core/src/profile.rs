@@ -4179,25 +4179,48 @@ fn mistralrs_pa_mb_pin(input: &ProfileInput<'_>) -> Option<u64> {
 ///   (live-proven: instant ~60ms empties on long prompts, real replies
 ///   on short ones - the worst failure mode, serving while broken).
 ///
+/// The base of every fraction follows the flag the build advertises:
+/// `--gpu-memory-utilization` (v0.9.5 on) is a share of the memory other
+/// processes leave free, with the weights and a ~1 GiB load footprint paid
+/// from it first; `--pa-memory-fraction` (older builds) is a share of the
+/// card total, as every message below spelled it before the rename.
+///
 /// No-op when the operator pinned `mistralrs_pa_memory_fraction`,
 /// the engine lacks the flag, or (no geometry AND single-tenant -
-/// nothing to correct). `forced_on`: `mistralrs_paged_attn = true` was
+/// nothing to correct). `forced_on`: `mistralrs_paged_at = true` was
 /// pinned - never emit a conflicting `--paged-attn off`, warn instead.
+///
+/// Returns the MiB the engine takes beyond the weights when it emitted
+/// a share, for the profile's lane reserve: the utilization flag makes
+/// the engine fill its KV pool up to the limit it was handed, the
+/// legacy flag adds the share on top of the weights. The settle check
+/// compares the measured card take against this number (live
+/// 2026-12-26: 3998 MiB taken against a weights-only 2944 MiB
+/// prediction raised a false over-take warning).
 #[allow(clippy::too_many_lines)] // one derivation, two documented candidates; splitting scatters the math
 #[allow(clippy::cast_precision_loss)] // MiB-scale integers: 52-bit f64 mantissa is exact here
+#[allow(clippy::cast_possible_truncation)] // the share is card-sized MiB, far inside i64
 fn derive_pa_fraction(
     input: &ProfileInput<'_>,
     argv: &mut Vec<String>,
     warnings: &mut Vec<String>,
     forced_on: bool,
-) {
+) -> Option<i64> {
     const COTENANT_SLACK_MIB: u64 = 256;
     const HEADROOM_MIB: i64 = 512;
     const MIN_KV_MIB: i64 = 256;
     const MISTRALRS_RUNTIME_FLOOR_MIB: i64 = 512;
+    const FREE_BASE_NOTE: &str = "mistral.rs applies the fraction to that share, not to the card \
+     total; pin mistralrs_pa_memory_fraction to override";
+    /// Memory the load needs beyond weights + KV before the first token on
+    /// the utilization flag: CUDA context and loader staging measured at
+    /// 674 MiB plus a 287 MiB activation reservation (live 2026-12-26,
+    /// mistral.rs v0.9.5, RTX 4070 Laptop). A load dies at "runtime
+    /// reservations need N MiB" once weights + this exceed the limit.
+    const MISTRALRS_LOAD_FOOTPRINT_MIB: i64 = 1024;
     const MIB: u64 = 1024 * 1024;
     if input.config.mistralrs_pa_memory_fraction.is_some() {
-        return;
+        return None;
     }
     // Absolute-MiB pin wins over any derived fraction (upstream clap
     // conflict - see the pa-memory-fraction emission site above).
@@ -4207,14 +4230,12 @@ fn derive_pa_fraction(
              refuses both on one command line)"
                 .into(),
         );
-        return;
+        return None;
     }
-    let Some(pa_flag) = pa_fraction_flag(input) else {
-        return;
-    };
+    let pa_flag = pa_fraction_flag(input)?;
     let total = input.hardware.total_vram_mib();
     if total == 0 {
-        return;
+        return None;
     }
     let free = input.hardware.free_vram_mib();
     let mmproj = input
@@ -4224,6 +4245,29 @@ fn derive_pa_fraction(
     // Probe values are MiB from real hardware/files - always inside i64.
     let resident_mib: i64 =
         i64::try_from(input.model_bytes.saturating_add(mmproj) / MIB).expect("MiB fits i64");
+    let free_mib = i64::try_from(free).expect("MiB fits i64");
+
+    // mistral.rs v0.9.5 renamed the flag and moved its base: the
+    // `--gpu-memory-utilization` share counts against the memory OTHER
+    // processes leave free, not against the card (live 2026-12-26: engine
+    // limit 3771 MiB = 0.48 x 7856 MiB free on an 8188 MiB card), and the
+    // weights plus a ~1 GiB load footprint are paid from that limit before
+    // any KV. The older `--pa-memory-fraction` keeps its share-of-total
+    // reading: no build that advertises it was seen using the other base.
+    let utilization = pa_flag == "--gpu-memory-utilization";
+    let base = if utilization && free > 0 {
+        free.saturating_sub(COTENANT_SLACK_MIB)
+    } else {
+        total
+    };
+    if base == 0 {
+        return None;
+    }
+    let load_floor_mib = if utilization {
+        MISTRALRS_LOAD_FOOTPRINT_MIB
+    } else {
+        MISTRALRS_RUNTIME_FLOOR_MIB
+    };
 
     // Candidate 1: geometry - only for safetensors dirs (HfMeta). The
     // GGUF-on-mistralrs lane keeps the co-tenant guard only; GGUF KV
@@ -4235,61 +4279,127 @@ fn derive_pa_fraction(
         }
         crate::hfmeta::ModelMeta::Gguf(_) => None,
     };
-    let geometry_frac = geometry_mib
-        .map(|kv| (resident_mib + kv + MISTRALRS_RUNTIME_FLOOR_MIB) as f64 / total as f64);
+    let geometry_frac =
+        geometry_mib.map(|kv| (resident_mib + kv + load_floor_mib) as f64 / base as f64);
 
-    // Candidate 2: free-VRAM budget under a co-tenant.
+    // Candidate 2: the free-VRAM budget under a co-tenant. For the
+    // utilization flag it is the whole limit the engine may take (weights
+    // included); for the legacy flag it is the KV room alone.
     let cotenant = free > 0 && free + COTENANT_SLACK_MIB < total;
-    let budget_mib: Option<i64> = cotenant
-        .then_some(i64::try_from(free).expect("MiB fits i64") - resident_mib - HEADROOM_MIB);
+    let budget_mib: Option<i64> = cotenant.then_some(if utilization {
+        free_mib - HEADROOM_MIB
+    } else {
+        free_mib - resident_mib - HEADROOM_MIB
+    });
+    // KV room the budget leaves once weights and the load floor are paid.
+    let kv_room_mib = budget_mib.map_or(0, |budget| {
+        if utilization {
+            budget - resident_mib - load_floor_mib
+        } else {
+            budget
+        }
+    });
 
+    let mut emitted: Option<(f64, u64)> = None;
     let mut emit = |frac: f64, warn: String| {
-        let frac = frac.clamp(0.05, 0.90);
+        // A share rounded down undershoots a need computed to the MiB on
+        // the free-memory base: round it up instead.
+        let frac = if utilization {
+            (frac * 100.0).ceil() / 100.0
+        } else {
+            frac
+        }
+        .clamp(0.05, 0.90);
+        // The engine reads the printed two-decimal share; reserve what
+        // that text says, not the unrounded derivation.
+        let frac_text = format!("{frac:.2}");
+        emitted = Some((frac_text.parse().unwrap_or(frac), base));
         argv.push(pa_flag.into());
-        argv.push(format!("{frac:.2}"));
+        argv.push(frac_text);
         warnings.push(warn);
     };
 
     match (geometry_frac, budget_mib) {
         // Both apply: the need must fit the free pool - min wins.
-        (Some(g), Some(b)) if b >= MIN_KV_MIB => {
-            emit(
-                g.min(b as f64 / total as f64),
-                format!(
-                    "pa-memory-fraction {g:.2}->min(geometry, free) applied: a GPU co-tenant holds \
-                 part of the card (total {total} MiB, free {free} MiB, weights+projector \
-                 {resident_mib} MiB); pin mistralrs_pa_memory_fraction to override"
-                ),
-            );
+        (Some(g), Some(b)) if kv_room_mib >= MIN_KV_MIB => {
+            if utilization {
+                emit(
+                    g.min(b as f64 / base as f64),
+                    format!(
+                        "gpu-memory-utilization sized from model geometry (weights+projector \
+                         {resident_mib} MiB + f16 KV {} MiB at ctx {ctx} + load footprint \
+                         {load_floor_mib} MiB, of the {base} MiB other processes leave free - \
+                         card total {total} MiB, free {free} MiB); {FREE_BASE_NOTE}",
+                        geometry_mib.unwrap_or(0)
+                    ),
+                );
+            } else {
+                emit(
+                    g.min(b as f64 / total as f64),
+                    format!(
+                        "pa-memory-fraction {g:.2}->min(geometry, free) applied: a GPU co-tenant holds \
+                         part of the card (total {total} MiB, free {free} MiB, weights+projector \
+                         {resident_mib} MiB); pin mistralrs_pa_memory_fraction to override"
+                    ),
+                );
+            }
         }
         // Geometry alone (single tenant): the idle-GPU grab fix - KV
         // sized to ctxxgeometry, the rest of the card stays free for
         // co-resident lanes.
         (Some(g), None) => {
-            emit(
-                g,
-                format!(
-                    "pa-memory-fraction {g:.2} sized from model geometry (weights+projector \
-                 {resident_mib} MiB + f16 KV {} MiB at ctx {ctx} + floor {MISTRALRS_RUNTIME_FLOOR_MIB} MiB, \
-                 of {total} MiB total) - upstream's 0.90-of-total default would grab the \
-                 whole card and starve co-resident lanes; pin mistralrs_pa_memory_fraction \
-                 to override",
-                    geometry_mib.unwrap_or(0)
-                ),
-            );
+            if utilization {
+                emit(
+                    g,
+                    format!(
+                        "gpu-memory-utilization sized from model geometry (weights+projector \
+                         {resident_mib} MiB + f16 KV {} MiB at ctx {ctx} + load footprint \
+                         {load_floor_mib} MiB, of the {base} MiB other processes leave free - \
+                         card total {total} MiB, free {free} MiB); {FREE_BASE_NOTE}",
+                        geometry_mib.unwrap_or(0)
+                    ),
+                );
+            } else {
+                emit(
+                    g,
+                    format!(
+                        "pa-memory-fraction {g:.2} sized from model geometry (weights+projector \
+                         {resident_mib} MiB + f16 KV {} MiB at ctx {ctx} + floor {MISTRALRS_RUNTIME_FLOOR_MIB} MiB, \
+                         of {total} MiB total) - upstream's 0.90-of-total default would grab the \
+                         whole card and starve co-resident lanes; pin mistralrs_pa_memory_fraction \
+                         to override",
+                        geometry_mib.unwrap_or(0)
+                    ),
+                );
+            }
         }
         // Co-tenant guard only (no geometry): the historical behavior.
-        (None, Some(b)) if b >= MIN_KV_MIB => {
-            let frac = b as f64 / total as f64;
-            emit(
-                frac,
-                format!(
-                    "pa-memory-fraction {frac:.2} derived from free VRAM: a GPU co-tenant holds \
-                 most of the card (total {total} MiB, free {free} MiB, weights+projector \
-                 {resident_mib} MiB) - upstream's 0.90-of-total default would silently truncate \
-                 the KV pool into empty responses; pin mistralrs_pa_memory_fraction to override"
-                ),
-            );
+        (None, Some(b)) if kv_room_mib >= MIN_KV_MIB => {
+            let frac = if utilization {
+                b as f64 / base as f64
+            } else {
+                b as f64 / total as f64
+            };
+            if utilization {
+                emit(
+                    frac,
+                    format!(
+                        "gpu-memory-utilization takes the free VRAM minus headroom ({b} MiB of the \
+                         {base} MiB other processes leave free - card total {total} MiB, free {free} \
+                         MiB, weights+projector {resident_mib} MiB); {FREE_BASE_NOTE}"
+                    ),
+                );
+            } else {
+                emit(
+                    frac,
+                    format!(
+                        "pa-memory-fraction {frac:.2} derived from free VRAM: a GPU co-tenant holds \
+                         most of the card (total {total} MiB, free {free} MiB, weights+projector \
+                         {resident_mib} MiB) - upstream's 0.90-of-total default would silently truncate \
+                         the KV pool into empty responses; pin mistralrs_pa_memory_fraction to override"
+                    ),
+                );
+            }
         }
         // No viable paged pool next to the tenant (geometry can't
         // rescue it: the need includes weights, which already exceed
@@ -4308,12 +4418,22 @@ fn derive_pa_fraction(
                 "GPU co-tenant leaves ~{} MiB for paged KV (total {total} MiB, free {free} MiB, \
                  weights+projector {resident_mib} MiB) - expect a loud load failure; set \
                  mistralrs_paged_attn = false for classic KV or free the GPU",
-                budget_mib.map_or(0, |b| b.max(0))
+                kv_room_mib.max(0)
             ));
         }
         // No geometry, single tenant: nothing to correct.
         (None, None) => {}
     }
+    emitted.map(|(frac, base)| {
+        let share_mib = (frac * base as f64).floor() as i64;
+        if utilization {
+            share_mib
+                .saturating_sub(resident_mib)
+                .max(geometry_mib.unwrap_or(0))
+        } else {
+            share_mib
+        }
+    })
 }
 
 #[allow(clippy::too_many_lines)] // one flat flag inventory, not logic
@@ -4383,8 +4503,10 @@ fn compile_mistralrs(
     // (sized by VRAM fraction) - the only fit for big vision models on
     // 8 GB cards, live-proven with qwen3.5-9b + projector.
     //
-    // Co-tenancy: upstream's --pa-memory-fraction is a fraction of
-    // TOTAL VRAM, and its 0.90 default silently truncates the KV pool
+    // Co-tenancy: upstream's KV fraction (`--gpu-memory-utilization`
+    // since v0.9.5, a share of what other processes leave free;
+    // `--pa-memory-fraction` before, a share of TOTAL VRAM) and its 0.90
+    // default silently truncate the KV pool
     // when another GPU tenant (a desktop ollama, a second model server)
     // already holds most of the card - the engine then serves
     // instant-empty responses instead of failing (live-proven: 0.5B
@@ -4393,13 +4515,15 @@ fn compile_mistralrs(
     // When a co-tenant is detected we therefore DERIVE a fraction from
     // what is actually free, mirroring the sglang fit ladder:
     // derive -> classic-KV fallback -> refuse with numbers.
+    let mut take_beyond_weights_mib: Option<i64> = None;
     match input.config.mistralrs_paged_attn {
         Some(pa) => {
             if input.supported_flags.contains("--paged-attn") {
                 argv.push("--paged-attn".into());
                 argv.push(if pa { "on".into() } else { "off".into() });
                 if pa {
-                    derive_pa_fraction(input, &mut argv, &mut warnings, true);
+                    take_beyond_weights_mib =
+                        derive_pa_fraction(input, &mut argv, &mut warnings, true);
                 }
             } else {
                 warnings.push(
@@ -4436,7 +4560,8 @@ fn compile_mistralrs(
                     // PA stays on (weights fit): under a co-tenant the
                     // upstream 0.90-of-total fraction still points at
                     // absent memory - derive from free instead.
-                    derive_pa_fraction(input, &mut argv, &mut warnings, false);
+                    take_beyond_weights_mib =
+                        derive_pa_fraction(input, &mut argv, &mut warnings, false);
                 }
             }
         }
@@ -4871,7 +4996,9 @@ fn compile_mistralrs(
         ctx,
         gpu: "auto",
         kv_est_bytes: None,
-        vram_overhead_bytes: 0,
+        vram_overhead_bytes: take_beyond_weights_mib.map_or(0, |mib| {
+            Hardware::bytes(u64::try_from(mib.max(0)).unwrap_or(0))
+        }),
         vram_mib: input.hardware.total_vram_mib(),
         ctx_autofit: None,
         capacity: CapacityStatus::Compiled,
@@ -17187,6 +17314,173 @@ mod tests {
             p.argv
         );
         assert!(!p.warnings.iter().any(|w| w.contains("co-tenant")));
+    }
+
+    /// Flags of a mistral.rs build from v0.9.5 on: the memory share rides
+    /// `--gpu-memory-utilization`, whose base differs from the old flag.
+    fn mistralrs_utilization_flags() -> BTreeSet<String> {
+        ["--paged-attn", "--gpu-memory-utilization"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    }
+
+    /// The live failure (2026-12-26, qwen2.5-1.5b-instruct on an RTX 4070
+    /// Laptop): the share was sized against the card total and landed at
+    /// 0.48, but mistral.rs multiplies the fraction by the memory other
+    /// processes leave free (7856 of 8188 MiB - the desktop holds the
+    /// rest), so the engine limit came to 3771 MiB while weights + load
+    /// footprint alone need 3905 MiB: every spawn died with "runtime
+    /// reservations need 287 MiB ... only 153 MiB remains usable".
+    /// Weights 2944 + f16 KV 448 (ctx 16384) + footprint 1024 = 4416 of the
+    /// 7456 MiB free after the drift slack (7712 - 256) = 0.5922 -> 0.60
+    /// (rounded up: a rounded-down share undershoots the need).
+    /// The engine fills its KV pool up to that limit, so the profile's
+    /// lane reserve is the limit minus the weights (0.60 x 7456 = 4473,
+    /// minus 2944 = 1529 MiB). The settle check needs it: live, a load
+    /// took 3998 MiB against a weights-only 2944 prediction and warned.
+    #[test]
+    fn unit__mistralrs_utilization__sizes_against_the_memory_left_free() {
+        let hf = hf_meta();
+        let flags = mistralrs_utilization_flags();
+        let cfg = Config::default();
+        let hw = cotenant_hw(8_188, 7_712, 16_000);
+        let overlay = ModelOverride {
+            ctx: Some(16_384),
+            ..DEFAULT_OVERLAY.clone()
+        };
+        let inp = mistralrs_hf_input(&hf, &hw, &cfg, &flags, 2_944 * MIB, &overlay);
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        assert!(
+            p.argv
+                .windows(2)
+                .any(|w| w == ["--gpu-memory-utilization", "0.60"]),
+            "the share must cover weights + KV + load footprint of the free memory, got {:?}",
+            p.argv
+        );
+        assert!(
+            p.warnings
+                .iter()
+                .any(|w| w.contains("other processes leave free")),
+            "the warning must name the base it was sized against: {:?}",
+            p.warnings
+        );
+        assert_eq!(
+            p.vram_overhead_bytes,
+            Hardware::bytes(1_529),
+            "the reserve is the limit handed to the engine minus the weights"
+        );
+    }
+
+    /// A card where only the desktop's ~340 MiB is held still counts:
+    /// weights 2944 + KV 896 (ctx 32768) + footprint 1024 = 4864 of 7591
+    /// (7847 - 256) = 0.6408 -> 0.65. The card-total math gives 0.53 here,
+    /// 1.2 GiB short of what the load needs.
+    #[test]
+    fn unit__mistralrs_utilization__counts_the_share_the_desktop_holds() {
+        let hf = hf_meta();
+        let cfg = Config::default();
+        let hw = cotenant_hw(8_188, 7_847, 16_000);
+        let flags = mistralrs_utilization_flags();
+        let overlay = ModelOverride {
+            ctx: Some(32_768),
+            ..DEFAULT_OVERLAY.clone()
+        };
+        let inp = mistralrs_hf_input(&hf, &hw, &cfg, &flags, 2_944 * MIB, &overlay);
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        assert!(
+            p.argv
+                .windows(2)
+                .any(|w| w == ["--gpu-memory-utilization", "0.65"]),
+            "desktop-only occupancy still shrinks the base: {:?}",
+            p.argv
+        );
+    }
+
+    /// The pre-rename `--pa-memory-fraction` keeps its card-total math on
+    /// the same hardware: no build that advertises the old flag was ever
+    /// observed to use the free-memory base, so its pins must not move.
+    /// Its share is KV on top of the weights: 0.53 x 8188 = 4339 MiB.
+    #[test]
+    fn unit__mistralrs_utilization__legacy_flag_keeps_the_card_total_math() {
+        let hf = hf_meta();
+        let cfg = Config::default();
+        let hw = cotenant_hw(8_188, 7_847, 16_000);
+        let overlay = ModelOverride {
+            ctx: Some(32_768),
+            ..DEFAULT_OVERLAY.clone()
+        };
+        let flags = mistralrs_pa_flags();
+        let inp = mistralrs_hf_input(&hf, &hw, &cfg, &flags, 2_944 * MIB, &overlay);
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        assert!(
+            p.argv
+                .windows(2)
+                .any(|w| w == ["--pa-memory-fraction", "0.53"]),
+            "legacy flag math is unchanged: {:?}",
+            p.argv
+        );
+        assert_eq!(
+            p.vram_overhead_bytes,
+            Hardware::bytes(4_339),
+            "the legacy share is the KV pool the engine adds on top of the weights"
+        );
+    }
+
+    /// Without KV geometry the share takes the free room minus headroom:
+    /// (6144 - 512) / (6144 - 256) = 0.9565 -> clamped to the 0.90 ceiling.
+    #[test]
+    fn unit__mistralrs_utilization__without_geometry_takes_the_free_room() {
+        let g = meta();
+        let cfg = Config::default();
+        let hw = cotenant_hw(8_192, 6_144, 16_000);
+        let flags = mistralrs_utilization_flags();
+        let mut inp = input(&g, &hw, &cfg, &flags);
+        inp.engine_kind = crate::engine_kind::EngineKind::MistralRs;
+        inp.model_bytes = 942 * MIB;
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        assert!(
+            p.argv
+                .windows(2)
+                .any(|w| w == ["--gpu-memory-utilization", "0.90"]),
+            "no geometry: share from free VRAM, got {:?}",
+            p.argv
+        );
+    }
+
+    /// A tenant that leaves less than weights + load footprint + a minimal
+    /// KV pool (free 1843 - headroom 512 - weights 942 - footprint 1024 =
+    /// -635 MiB): the auto lane drops to classic ctx-sized KV with the loud
+    /// numbers warning instead of a spawn that would die at load.
+    #[test]
+    fn unit__mistralrs_utilization__no_room_next_to_a_tenant_falls_back_to_classic_kv() {
+        let g = meta();
+        let cfg = Config::default();
+        let hw = cotenant_hw(8_192, 1_843, 16_000);
+        let flags = mistralrs_utilization_flags();
+        let mut inp = input(&g, &hw, &cfg, &flags);
+        inp.engine_kind = crate::engine_kind::EngineKind::MistralRs;
+        inp.model_bytes = 942 * MIB;
+        let p = compile(&inp, &TuningOverrides::default()).unwrap();
+        assert!(p.argv.windows(2).any(|w| w == ["--paged-attn", "off"]));
+        assert!(
+            !p.argv
+                .windows(2)
+                .any(|w| w[0] == "--gpu-memory-utilization"),
+            "no share can make this load fit: {:?}",
+            p.argv
+        );
+        assert_eq!(
+            p.vram_overhead_bytes, 0,
+            "classic KV is sized by the context, not by a handed limit"
+        );
+        assert!(
+            p.warnings
+                .iter()
+                .any(|w| w.contains("classic ctx-sized KV")),
+            "{:?}",
+            p.warnings
+        );
     }
 
     fn llama_server_knobs_flags() -> BTreeSet<String> {

@@ -741,10 +741,14 @@ pub struct Config {
     #[serde(default = "default_engine_check_secs")]
     pub engine_check_secs: u64,
     /// mistral.rs paged-attention KV budget as a fraction of GPU memory
-    /// (`--pa-memory-fraction`): the upstream default (0.90) claims ~90%
+    /// (`--gpu-memory-utilization` on v0.9.5+, a share of the memory other
+    /// processes leave free; `--pa-memory-fraction` before, a share of the
+    /// card): the upstream default (0.90) claims ~90%
     /// of VRAM for KV and hard-fails at load ("Num GPU blocks is 0")
     /// when weights + projector crowd an 8 GB card - lower it for big
-    /// vision models. None (default) = upstream default; 0.05..=0.95.
+    /// vision models. None (default) = derived from the model's KV
+    /// geometry and the free VRAM (upstream default only when neither is
+    /// known). 0.05..=0.95.
     #[serde(default)]
     pub mistralrs_pa_memory_fraction: Option<f32>,
     /// mistral.rs attention backend override (`--paged-attn on|off`):
