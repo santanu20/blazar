@@ -197,7 +197,7 @@ Routing follows model format and engine capability. The default preserves single
 
 For newly released GGUF architectures, Blazar can build a matching active curated registry lane. Automatic capability-lane installation is configurable and uses reviewed, immutable, signature-verified registry entries; arbitrary GitHub forks are not discovered or compiled automatically. See [automatic capability-lane installation](https://github.com/santanu20/blazar/blob/main/docs/9.USAGE.md).
 
-A lane that cannot start on the host (most often a CUDA runtime it was built against is gone) is reported by `blazar engine list`, skipped by routing, and repaired by `blazar engine update` from NVIDIA's package-index wheels; a lane built from source carries the CUDA runtime it links. Fork lanes retire on their own once one mainline lane covers every architecture and cache grade they add (`fork_retire_days`).
+A lane that cannot start on the host (most often a CUDA runtime it was built against is gone) is reported by `blazar engine list`, skipped by routing, and repaired by `blazar engine repair` from NVIDIA's package-index wheels; a lane built from source carries the CUDA runtime it links. Fork lanes retire on their own once one mainline lane covers every architecture and cache grade they add (`fork_retire_days`).
 
 ---
 
@@ -349,7 +349,7 @@ blazar config unset <key>
 | Distributed inference worker | `blazar rpc` |
 | Health / diagnostics | `blazar doctor`, `blazar doctor --fix`, `blazar why`, `blazar watch` |
 | Preview fit / co-residency | `blazar fit <target>`, `blazar coreside` |
-| Manage engines and inspect capabilities | `blazar engine update / list / use / rollback / install / build / prune / delta / verify`; `blazar engine card [tag|--kind]` |
+| Manage engines and inspect capabilities | `blazar engine update / list / use / rollback / install / build / repair / prune / delta / verify`; `blazar engine card [tag|--kind]` |
 | Federation and fleets | `blazar warm`, `blazar replicate`, `blazar route`, `blazar rpc status`, `blazar init`, `blazar join`, `blazar agent run`, `blazar adopt` |
 | Sessions / KV / LoRA | `blazar session save/restore`, `blazar kv status/inspect/gc/import`, `blazar lora add/rm/list` |
 | Pools / operations | `blazar pool status/watch/drain/undrain/pin/unpin` |

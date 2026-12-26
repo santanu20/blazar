@@ -809,7 +809,7 @@ pub fn backfill_stale_probe_vocab(dirs: &BlazarDirs) -> Vec<String> {
             continue;
         }
         // A lane the loader cannot start cannot be probed either: the
-        // health sweep recorded it, `blazar engine update` repairs it,
+        // health sweep recorded it, `blazar engine repair` repairs it,
         // and its vocabulary refreshes once it runs again.
         if row.is_broken() {
             tracing::debug!(
@@ -4001,16 +4001,36 @@ impl EngineManager {
     /// then and carries none of it. A repaired lane is re-probed so its
     /// vocabulary is current again. `on_line` receives one
     /// human-readable line per lane; nothing is deleted here.
+    ///
+    /// `only` narrows the repair to one lane: its siblings are neither
+    /// attempted nor reported, broken or not. A named lane that is not
+    /// installed is an error; one that can start has nothing to repair
+    /// and says so.
     pub async fn repair_broken_lanes(
         &self,
+        only: Option<&str>,
         on_line: &mut dyn FnMut(&str),
     ) -> Result<Vec<(String, blazar_core::store::BrokenLane)>> {
+        let store = Store::open(&self.dirs)?;
+        if let Some(tag) = only
+            && !store.list_engines()?.iter().any(|row| row.tag == tag)
+        {
+            bail!("no lane named {tag} is installed - `blazar engine list` names the lanes");
+        }
         health::sweep_lane_health(&self.dirs);
         let store = Store::open(&self.dirs)?;
         let cache_root = self.gh.downloads_cache_root();
         let mut repaired = Vec::new();
         for row in store.list_engines()? {
-            let Some(broken) = row.broken() else { continue };
+            if only.is_some_and(|tag| tag != row.tag) {
+                continue;
+            }
+            let Some(broken) = row.broken() else {
+                if let Some(tag) = only {
+                    on_line(&format!("lane {tag}: can start - nothing to repair"));
+                }
+                continue;
+            };
             let libs = broken.missing_libs.join(", ");
             let Ok(mut manifest) = serde_json::from_str::<Manifest>(&row.manifest) else {
                 on_line(&format!(
@@ -4073,6 +4093,7 @@ impl EngineManager {
         Ok(store
             .list_engines()?
             .iter()
+            .filter(|row| only.is_none_or(|tag| tag == row.tag))
             .filter_map(|row| row.broken().map(|broken| (row.tag.clone(), broken)))
             .collect())
     }
@@ -4322,7 +4343,8 @@ impl EngineManager {
     /// How a retired fork lane comes back: registry lanes through the
     /// registry, a hand-built lane through the build command that made
     /// it (backend = the tag's suffix, source = the commit it pinned).
-    fn fork_rebuild_hint(tag: &str, manifest: &Manifest) -> String {
+    #[must_use]
+    pub fn fork_rebuild_hint(tag: &str, manifest: &Manifest) -> String {
         if manifest.trust == manifest::TrustTier::Curated {
             return "the registry".to_string();
         }

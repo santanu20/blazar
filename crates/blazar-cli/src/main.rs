@@ -28,7 +28,7 @@ use blazar_runtime::engine::build::{
     parse_fork_spec, path_dirs, require_toolchain, validate_commit_sha, validate_repo_slug,
 };
 use blazar_runtime::engine::gh::{GhClient, StableMarker, btag_number, same_build};
-use blazar_runtime::engine::{EngineManager, STALLED_INSTALL_GRACE};
+use blazar_runtime::engine::{EngineManager, STALLED_INSTALL_GRACE, is_fork_lane};
 use blazar_runtime::engine_impl::Engine;
 use blazar_runtime::{LlamaCppEngine, MistralRsEngine, Supervisor};
 
@@ -1162,8 +1162,8 @@ enum EngineCmd {
     /// `all` (or `--all`) updates every installed lane instead.
     ///
     /// Lanes whose server cannot start (the loader misses a CUDA
-    /// runtime library after a toolkit upgrade) are repaired first from
-    /// NVIDIA's package-index wheels; a lane that still cannot start
+    /// runtime library after a toolkit upgrade) are repaired first, as
+    /// `engine repair` does on its own; a lane that still cannot start
     /// fails the command and names its way out (`--check` only reports).
     ///
     /// Prebuilts are gated by host compatibility: when every newer
@@ -1196,6 +1196,22 @@ enum EngineCmd {
         /// --no-gate.
         #[arg(long)]
         all: bool,
+    },
+    /// Repair lanes whose server cannot start, nothing else
+    ///
+    /// A lane built against a CUDA toolkit this host no longer carries
+    /// cannot start: the loader misses a runtime library. `repair`
+    /// restores what it can from NVIDIA's package-index wheels
+    /// (sha256-verified) and re-checks with the loader. With a tag only
+    /// that lane is looked at, without one every installed lane.
+    /// Nothing is installed, updated or restarted: the daemon reads the
+    /// lane table when it routes, so a repaired lane serves the next
+    /// request. A lane that still cannot start fails the command and
+    /// names its way out (`engine update` runs this same repair first).
+    Repair {
+        /// Only this lane (see `blazar engine list`); every lane when
+        /// omitted
+        tag: Option<String>,
     },
     /// List installed engines with capability summaries
     List {
@@ -24106,6 +24122,7 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                 }
             }
         }
+        EngineCmd::Repair { tag } => engine_repair(&d, tag).await?,
         EngineCmd::List { json } => {
             if !json {
                 upstream_update_hint(&d).await;
@@ -24205,7 +24222,7 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                     ))
                 } else if let Some(lane) = broken.as_ref() {
                     with_superseded(format!(
-                        "CANNOT START: needs {} - blazar engine update repairs it",
+                        "CANNOT START: needs {} - blazar engine repair repairs it",
                         lane.missing_libs.join(", ")
                     ))
                 } else {
@@ -26604,6 +26621,9 @@ async fn engine_update(
     no_gate: bool,
     check: bool,
 ) -> Result<()> {
+    if let Some(tag) = tag.as_deref() {
+        fork_tag_update_advice(d, tag)?;
+    }
     let broken = broken_lanes_report(d, check).await?;
     let result = Box::pin(update_llamacpp_lane(d, tag, no_gate, check)).await;
     if !check {
@@ -26611,6 +26631,47 @@ async fn engine_update(
     }
     result?;
     bail_if_still_broken(&broken, check)
+}
+
+/// `engine update <tag>` on a fork lane stops before it starts: a fork
+/// lane is rebuilt through the registry or its own build command, never
+/// updated through the release channel, and its repair has its own
+/// command. The error names both, so the tag is not mistaken for a
+/// release that merely failed to resolve.
+fn fork_tag_update_advice(d: &BlazarDirs, tag: &str) -> Result<()> {
+    let Some(row) = Store::open(d)?
+        .list_engines()?
+        .into_iter()
+        .find(|row| row.tag == tag && is_fork_lane(row))
+    else {
+        return Ok(());
+    };
+    let rebuild = serde_json::from_str::<blazar_runtime::Manifest>(&row.manifest).map_or_else(
+        |_| "its source checkout".to_string(),
+        |manifest| EngineManager::fork_rebuild_hint(tag, &manifest),
+    );
+    anyhow::bail!(
+        "{tag} is a fork lane - it is rebuilt, not updated. Rebuild it with {rebuild}; a lane that cannot start is repaired with `blazar engine repair {tag}`"
+    );
+}
+
+/// `blazar engine repair [tag]`: restore what the loader misses in the
+/// lanes that cannot start, nothing else. Every lane looked at gets its
+/// line; a lane still unable to start fails the command.
+async fn engine_repair(d: &BlazarDirs, tag: Option<String>) -> Result<()> {
+    let mgr = local_engine_manager(d)?;
+    let mut looked_at = 0usize;
+    let mut still = mgr
+        .repair_broken_lanes(tag.as_deref(), &mut |line| {
+            looked_at += 1;
+            println!("{line}");
+        })
+        .await?;
+    if looked_at == 0 {
+        println!("every installed lane can start - nothing to repair");
+    }
+    still.sort_by(|a, b| a.0.cmp(&b.0));
+    bail_if_still_broken(&still, false)
 }
 
 /// Lane health for an update run. A real run repairs every lane whose
@@ -26623,7 +26684,7 @@ async fn broken_lanes_report(
     if !check {
         let mgr = local_engine_manager(d)?;
         let mut still = mgr
-            .repair_broken_lanes(&mut |line| println!("{line}"))
+            .repair_broken_lanes(None, &mut |line| println!("{line}"))
             .await?;
         still.sort_by(|a, b| a.0.cmp(&b.0));
         return Ok(still);
@@ -26637,14 +26698,14 @@ async fn broken_lanes_report(
     broken.sort_by(|a, b| a.0.cmp(&b.0));
     for (tag, lane) in &broken {
         println!(
-            "lane {tag}: cannot start (needs {}) - a real `blazar engine update` repairs it",
+            "lane {tag}: cannot start (needs {}) - `blazar engine repair` restores it",
             lane.missing_libs.join(", ")
         );
     }
     Ok(broken)
 }
 
-/// A lane the repair could not fix makes the update fail: every line
+/// A lane the repair could not fix makes the command fail: every line
 /// above already carries its libraries and its way out. A dry run cannot
 /// repair anything, so it only reports the lanes and exits cleanly.
 fn bail_if_still_broken(
@@ -26659,7 +26720,7 @@ fn bail_if_still_broken(
         .map(|(tag, lane)| format!("{tag} (needs {})", lane.missing_libs.join(", ")))
         .collect();
     anyhow::bail!(
-        "{} lane(s) cannot start: {} - `blazar engine update` retries the repair, `blazar engine rm <tag>` removes the lane",
+        "{} lane(s) cannot start: {} - `blazar engine repair` retries the repair, `blazar engine rm <tag>` removes the lane",
         broken.len(),
         names.join("; ")
     );
@@ -26674,6 +26735,22 @@ mod lane_repair_report_tests {
             missing_libs: libs.iter().map(std::string::ToString::to_string).collect(),
             since_epoch: 1,
         }
+    }
+
+    fn recorded_lane(tag: &str, manifest: &serde_json::Value) -> blazar_core::EngineRow {
+        blazar_core::EngineRow {
+            tag: tag.into(),
+            asset: "built-cpu".into(),
+            sha256: "x".into(),
+            installed_at: 1000,
+            active: false,
+            manifest: manifest.to_string(),
+            kind: blazar_core::engine_kind::EngineKind::LlamaCpp,
+        }
+    }
+
+    fn fork_tag() -> String {
+        "fork-acme_llama.cpp-11111111-cpu".to_string()
     }
 
     #[test]
@@ -26693,6 +26770,104 @@ mod lane_repair_report_tests {
             "a real run fails naming the lane and its library: {err}"
         );
         assert!(bail_if_still_broken(&[], false).is_ok());
+    }
+
+    #[test]
+    #[allow(non_snake_case)] // unit__<x>__<y> double-underscore convention
+    fn unit__fork_tag_update_advice__a_fork_tag_is_refused_with_its_rebuild_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = BlazarDirs {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+        };
+        let tag = fork_tag();
+        Store::open(&d)
+            .unwrap()
+            .upsert_engine(&recorded_lane(
+                &tag,
+                &serde_json::json!({
+                    "tag": tag,
+                    "trust": "user",
+                    "repo": "acme/llama.cpp",
+                    "ref_pin": "abc123",
+                    "build_number": 1,
+                    "version_raw": "b1",
+                    "devices": [],
+                    "flags": [],
+                    "spec_types": [],
+                    "server_path": format!("engines/{tag}/llama-server"),
+                }),
+            ))
+            .unwrap();
+
+        let err = fork_tag_update_advice(&d, &tag).unwrap_err().to_string();
+
+        assert!(
+            err.contains(&format!("{tag} is a fork lane")),
+            "the tag is named as the fork it is: {err}"
+        );
+        assert!(
+            err.contains("`blazar engine build cpu --fork acme/llama.cpp@abc123`"),
+            "the way back is the build command that made it: {err}"
+        );
+        assert!(
+            err.contains(&format!("`blazar engine repair {tag}`")),
+            "the repair gets its own command: {err}"
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)] // unit__<x>__<y> double-underscore convention
+    fn unit__fork_tag_update_advice__a_mainline_or_unknown_tag_passes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = BlazarDirs {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+        };
+        let mainline = "b13718-cuda";
+        Store::open(&d)
+            .unwrap()
+            .upsert_engine(&recorded_lane(
+                mainline,
+                &serde_json::json!({ "tag": mainline, "trust": "curated" }),
+            ))
+            .unwrap();
+
+        assert!(
+            fork_tag_update_advice(&d, mainline).is_ok(),
+            "a mainline lane is what update is for"
+        );
+        assert!(
+            fork_tag_update_advice(&d, "b13721-cuda").is_ok(),
+            "a tag that is not installed yet resolves through the channel"
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)] // unit__<x>__<y> double-underscore convention
+    fn unit__cli__engine_repair_takes_one_optional_lane_tag() {
+        let cli = Cli::try_parse_from(["blazar", "engine", "repair"]).unwrap();
+        let Cmd::Engine { cmd } = cli.cmd else {
+            panic!("not an engine command");
+        };
+        let EngineCmd::Repair { tag } = cmd else {
+            panic!("not the repair command");
+        };
+        assert!(tag.is_none(), "no tag means every lane");
+
+        let cli = Cli::try_parse_from(["blazar", "engine", "repair", "lane-x"]).unwrap();
+        let Cmd::Engine { cmd } = cli.cmd else {
+            panic!("not an engine command");
+        };
+        let EngineCmd::Repair { tag } = cmd else {
+            panic!("not the repair command");
+        };
+        assert_eq!(tag.as_deref(), Some("lane-x"));
+
+        assert!(
+            Cli::try_parse_from(["blazar", "engine", "repair", "lane-x", "lane-y"]).is_err(),
+            "one lane or every lane, never a list"
+        );
     }
 }
 

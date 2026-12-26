@@ -266,7 +266,7 @@ pub struct Manifest {
     /// Recorded start failure: the lane health sweep found the loader
     /// cannot resolve this lane's shared libraries on this host. `None`
     /// = startable or never checked. Routing skips a lane while this is
-    /// set; `blazar engine update` restores what it can and clears it.
+    /// set; `blazar engine repair` restores what it can and clears it.
     #[serde(default)]
     pub broken: Option<blazar_core::store::BrokenLane>,
 }

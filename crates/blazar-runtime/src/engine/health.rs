@@ -231,7 +231,7 @@ pub fn sweep_lane_health(dirs: &BlazarDirs) -> Vec<String> {
             (None, false) => {
                 tracing::warn!(
                     tag = %row.tag,
-                    "lane cannot start: the loader cannot find {libs} - `blazar engine update` restores them",
+                    "lane cannot start: the loader cannot find {libs} - `blazar engine repair` restores them",
                     libs = missing.join(", ")
                 );
                 manifest.broken = Some(BrokenLane {
@@ -249,7 +249,7 @@ pub fn sweep_lane_health(dirs: &BlazarDirs) -> Vec<String> {
             (Some(broken), false) => {
                 tracing::info!(
                     tag = %row.tag,
-                    "lane still cannot start (needs {libs}) - `blazar engine update` repairs it",
+                    "lane still cannot start (needs {libs}) - `blazar engine repair` repairs it",
                     libs = broken.missing_libs.join(", ")
                 );
                 continue;

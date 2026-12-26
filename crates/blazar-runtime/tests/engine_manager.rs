@@ -1741,6 +1741,34 @@ async fn integration__repair_restores_a_cuda_runtime_from_the_package_index() {
     );
 }
 
+/// A recorded lane with an ELF-marked server. What the loader reports
+/// for it is decided by the stub `ldd` the test installs.
+fn stage_server_lane(store: &Store, dirs: &BlazarDirs, tag: &str) {
+    let lane = dirs.engines_dir().join(tag);
+    std::fs::create_dir_all(&lane).unwrap();
+    std::fs::write(lane.join("llama-server"), b"\x7fELFfake-server").unwrap();
+    store
+        .upsert_engine(&blazar_core::EngineRow {
+            tag: tag.into(),
+            asset: "built-cpu".into(),
+            sha256: "x".into(),
+            installed_at: 1000,
+            active: false,
+            manifest: serde_json::json!({
+                "tag": tag,
+                "build_number": 1,
+                "version_raw": "b1",
+                "devices": [],
+                "flags": [],
+                "spec_types": [],
+                "server_path": format!("engines/{tag}/llama-server"),
+            })
+            .to_string(),
+            kind: blazar_core::engine_kind::EngineKind::LlamaCpp,
+        })
+        .unwrap();
+}
+
 /// A lane whose missing library no CUDA wheel ships stays broken and is
 /// reported with the commands that fix it by hand - nothing is deleted
 /// on the user's behalf, and the lane keeps its row with the reason.
@@ -1751,34 +1779,12 @@ async fn integration__repair_reports_a_lane_it_cannot_fix() {
     let api = MockServer::start().await;
     let mgr = manager(&dirs, &api.uri());
     let store = Store::open(&dirs).unwrap();
-    let lane = dirs.engines_dir().join("lane-dead");
-    std::fs::create_dir_all(&lane).unwrap();
-    std::fs::write(lane.join("llama-server"), b"\x7fELFfake-server").unwrap();
-    store
-        .upsert_engine(&blazar_core::EngineRow {
-            tag: "lane-dead".into(),
-            asset: "built-cpu".into(),
-            sha256: "x".into(),
-            installed_at: 1000,
-            active: false,
-            manifest: serde_json::json!({
-                "tag": "lane-dead",
-                "build_number": 1,
-                "version_raw": "b1",
-                "devices": [],
-                "flags": [],
-                "spec_types": [],
-                "server_path": "engines/lane-dead/llama-server",
-            })
-            .to_string(),
-            kind: blazar_core::engine_kind::EngineKind::LlamaCpp,
-        })
-        .unwrap();
+    stage_server_lane(&store, &dirs, "lane-dead");
     let _tools = stub_loader("\tlibweird.so.1 => not found");
 
     let mut lines = Vec::new();
     let still = mgr
-        .repair_broken_lanes(&mut |line| lines.push(line.to_string()))
+        .repair_broken_lanes(None, &mut |line| lines.push(line.to_string()))
         .await
         .unwrap();
 
@@ -1803,6 +1809,118 @@ async fn integration__repair_reports_a_lane_it_cannot_fix() {
             .iter()
             .any(|e| e.tag == "lane-dead"),
         "nothing is deleted on the user's behalf"
+    );
+}
+
+/// Naming a lane that is not installed is a mistake to report, not an
+/// empty success: the repair says so before it touches anything.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__repair_of_an_unknown_lane_names_the_mistake() {
+    let (_t, dirs) = tmp_dirs();
+    let api = MockServer::start().await;
+    let mgr = manager(&dirs, &api.uri());
+    let store = Store::open(&dirs).unwrap();
+    stage_server_lane(&store, &dirs, "lane-dead");
+    let _tools = stub_loader("\tlibweird.so.1 => not found");
+
+    let mut lines = Vec::new();
+    let err = mgr
+        .repair_broken_lanes(Some("lane-missing"), &mut |line| {
+            lines.push(line.to_string());
+        })
+        .await
+        .unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("no lane named lane-missing is installed"),
+        "the error names the unknown lane: {err:#}"
+    );
+    assert!(
+        lines.is_empty(),
+        "a mistaken name repairs nothing: {lines:?}"
+    );
+}
+
+/// A named lane that can start has nothing to repair, and asking for it
+/// must not drag in a broken sibling: the repair says so, reports
+/// nothing and leaves the sibling to the all-lanes form.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__repair_of_a_healthy_lane_leaves_a_broken_sibling_alone() {
+    let (_t, dirs) = tmp_dirs();
+    let api = MockServer::start().await;
+    let mgr = manager(&dirs, &api.uri());
+    let store = Store::open(&dirs).unwrap();
+    stage_server_lane(&store, &dirs, "lane-dead");
+    stage_server_lane(&store, &dirs, "lane-ok");
+    let _tools = install_stub_ldd(
+        "#!/bin/sh
+case \"$1\" in
+*lane-dead/llama-server) echo '\tlibweird.so.1 => not found' ;;
+*) echo '\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0000)' ;;
+esac
+",
+    );
+
+    let mut lines = Vec::new();
+    let still = mgr
+        .repair_broken_lanes(Some("lane-ok"), &mut |line| lines.push(line.to_string()))
+        .await
+        .unwrap();
+
+    assert!(
+        still.is_empty(),
+        "a lane that can start has nothing to report: {still:?}"
+    );
+    assert_eq!(
+        lines,
+        vec!["lane lane-ok: can start - nothing to repair".to_string()],
+        "one line for the named lane, none for the sibling"
+    );
+}
+
+/// Naming a broken lane repairs that lane alone: its broken siblings are
+/// neither attempted nor reported, so the result lists the named lane.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__repair_of_a_named_lane_leaves_its_broken_siblings_alone() {
+    let (_t, dirs) = tmp_dirs();
+    let api = MockServer::start().await;
+    let mgr = manager(&dirs, &api.uri());
+    let store = Store::open(&dirs).unwrap();
+    stage_server_lane(&store, &dirs, "lane-a");
+    stage_server_lane(&store, &dirs, "lane-b");
+    let _tools = stub_loader("\tlibweird.so.1 => not found");
+
+    let mut lines = Vec::new();
+    let still = mgr
+        .repair_broken_lanes(Some("lane-b"), &mut |line| lines.push(line.to_string()))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        still
+            .iter()
+            .map(|(tag, _)| tag.as_str())
+            .collect::<Vec<_>>(),
+        vec!["lane-b"],
+        "only the named lane is reported"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("lane lane-b: still cannot start (needs libweird.so.1)")),
+        "the named lane gets its report: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.contains("lane lane-a")),
+        "the sibling is not attempted: {lines:?}"
+    );
+    assert!(
+        manifest_of(&store, "lane-a").broken.is_some(),
+        "the sibling is still recorded as broken for the all-lanes repair"
     );
 }
 
