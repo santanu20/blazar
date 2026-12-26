@@ -1164,7 +1164,7 @@ enum EngineCmd {
     /// Lanes whose server cannot start (the loader misses a CUDA
     /// runtime library after a toolkit upgrade) are repaired first from
     /// NVIDIA's package-index wheels; a lane that still cannot start
-    /// fails the command and names its way out.
+    /// fails the command and names its way out (`--check` only reports).
     ///
     /// Prebuilts are gated by host compatibility: when every newer
     /// upstream release is skipped (its prebuilts target a newer
@@ -26591,7 +26591,7 @@ async fn engine_update_all(d: &BlazarDirs, no_gate: bool, check: bool) -> Result
     if !failed.is_empty() {
         anyhow::bail!("failed lanes: {}", failed.join(", "));
     }
-    bail_if_still_broken(&broken)
+    bail_if_still_broken(&broken, check)
 }
 
 /// `blazar engine update [tag]`: repair lanes the loader cannot start,
@@ -26610,7 +26610,7 @@ async fn engine_update(
         refresh_after_lane_change(&local_engine_manager(d)?, &config()?).await;
     }
     result?;
-    bail_if_still_broken(&broken)
+    bail_if_still_broken(&broken, check)
 }
 
 /// Lane health for an update run. A real run repairs every lane whose
@@ -26645,9 +26645,13 @@ async fn broken_lanes_report(
 }
 
 /// A lane the repair could not fix makes the update fail: every line
-/// above already carries its libraries and its way out.
-fn bail_if_still_broken(broken: &[(String, blazar_core::store::BrokenLane)]) -> Result<()> {
-    if broken.is_empty() {
+/// above already carries its libraries and its way out. A dry run cannot
+/// repair anything, so it only reports the lanes and exits cleanly.
+fn bail_if_still_broken(
+    broken: &[(String, blazar_core::store::BrokenLane)],
+    check: bool,
+) -> Result<()> {
+    if check || broken.is_empty() {
         return Ok(());
     }
     let names: Vec<String> = broken
@@ -26659,6 +26663,37 @@ fn bail_if_still_broken(broken: &[(String, blazar_core::store::BrokenLane)]) -> 
         broken.len(),
         names.join("; ")
     );
+}
+
+#[cfg(test)]
+mod lane_repair_report_tests {
+    use super::*;
+
+    fn broken_lane(libs: &[&str]) -> blazar_core::store::BrokenLane {
+        blazar_core::store::BrokenLane {
+            missing_libs: libs.iter().map(std::string::ToString::to_string).collect(),
+            since_epoch: 1,
+        }
+    }
+
+    #[test]
+    #[allow(non_snake_case)] // unit__<x>__<y> double-underscore convention
+    fn unit__bail_if_still_broken__a_dry_run_reports_a_broken_lane_without_failing() {
+        let broken = vec![("lane-dead".to_string(), broken_lane(&["libweird.so.1"]))];
+        assert!(
+            bail_if_still_broken(&broken, true).is_ok(),
+            "a dry run cannot repair, so a broken lane must not fail it"
+        );
+
+        let err = bail_if_still_broken(&broken, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("1 lane(s) cannot start: lane-dead (needs libweird.so.1)"),
+            "a real run fails naming the lane and its library: {err}"
+        );
+        assert!(bail_if_still_broken(&[], false).is_ok());
+    }
 }
 
 /// The llama.cpp lane update alone (explicit tag, else the channel
