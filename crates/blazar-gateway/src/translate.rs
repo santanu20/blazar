@@ -3041,7 +3041,7 @@ mod tests {
 
     proptest::proptest! {
         /// Client-supplied base64 is untrusted input: on arbitrary strings
-        /// image_data_url must stay total (never panic) and every Ok path
+        /// `image_data_url` must stay total (never panic) and every Ok path
         /// must be a well-formed data: URL - known mime, no whitespace in
         /// the payload (the forwarded engine URL would break on it).
         #[test]
