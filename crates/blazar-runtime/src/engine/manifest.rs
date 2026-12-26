@@ -573,9 +573,12 @@ impl Manifest {
     /// `engines/<tag>/...` tail exists under the live engines dir, adopt
     /// it. Anything else stays untouched so a genuinely missing binary
     /// still fails loudly at spawn.
+    ///
+    /// A relative row is never re-anchored here: it is stored against the
+    /// data dir and resolves there on decode, wherever the process runs.
     pub fn re_root_server_path(&mut self, engines_dir: &Path) -> bool {
         let recorded = Path::new(&self.server_path);
-        if recorded.exists() {
+        if recorded.is_relative() || recorded.exists() {
             return false;
         }
         let components: Vec<_> = recorded.components().collect();
@@ -2556,6 +2559,35 @@ mod tests {
         };
         assert!(!m.re_root_server_path(&engines));
         assert_eq!(m.server_path, present.display().to_string());
+    }
+
+    #[test]
+    fn unit__re_root_server_path__a_relative_row_is_not_a_relocation() {
+        // Rows are stored relative to the data dir (`engines/<tag>/...`)
+        // and resolve there, whatever directory the process runs in. A
+        // relative row is never "recorded under a different data dir":
+        // checking it against the working directory would re-anchor every
+        // healthy row on each CLI run and log a relocation that never
+        // happened.
+        let tmp = tempfile::tempdir().unwrap();
+        let engines = tmp.path().join("engines");
+        let live_bin = engines.join("b10970-cuda/llama-server");
+        std::fs::create_dir_all(live_bin.parent().unwrap()).unwrap();
+        std::fs::write(&live_bin, b"#!/bin/sh\n").unwrap();
+
+        let mut m = Manifest {
+            tag: "b10970-cuda".into(),
+            build_number: 10970,
+            version_raw: "version: b10970".into(),
+            devices: Vec::new(),
+            flags: BTreeSet::new(),
+            spec_types: Vec::new(),
+            cache_types: Vec::new(),
+            server_path: "engines/b10970-cuda/llama-server".into(),
+            ..Default::default()
+        };
+        assert!(!m.re_root_server_path(&engines));
+        assert_eq!(m.server_path, "engines/b10970-cuda/llama-server");
     }
 
     #[test]
