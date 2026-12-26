@@ -3408,7 +3408,9 @@ impl EngineManager {
     /// `pip:<hex>` over the normalized RECORD set instead of
     /// "unverified". A mismatch is a hard failure inside the rollback
     /// envelope - a corrupted install never replaces a working engine
-    /// and never registers.
+    /// and never registers. One mismatch is repaired rather than
+    /// failed: a wheel whose own RECORD mis-states a file it ships
+    /// (see `verify_pip_venv`).
     async fn install_pip_with_rollback<B, F>(
         &self,
         tag: &str,
@@ -3422,7 +3424,7 @@ impl EngineManager {
     {
         self.install_verified_with_rollback(tag, asset_label, kind, |dir| async move {
             install(dir.clone()).await?;
-            pip_verify::verify_venv_record(&dir)
+            verify_pip_venv(&dir).await
         })
         .await
     }
@@ -5096,6 +5098,63 @@ pub fn rollback_candidate(engines: &[EngineRow]) -> Option<&EngineRow> {
         .nth(1)
 }
 
+/// The install-time check of a freshly built pip venv.
+///
+/// A RECORD mismatch that the installer's cache can explain is repaired
+/// first: when the wheel's own unpacked copy carries exactly the bytes
+/// that landed in the venv, the publisher's RECORD is what is wrong and
+/// its line is corrected (then logged). Every other mismatch - and any
+/// left over after a repair - fails the install with the verifier's
+/// drift error. `engine verify` stays strict; it never needs the cache,
+/// because the row digest is taken after the repair.
+async fn verify_pip_venv(engine_dir: &Path) -> Result<String> {
+    let drift = match pip_verify::verify_venv_record(engine_dir) {
+        Ok(digest) => return Ok(digest),
+        Err(drift) => drift,
+    };
+    let Some(cache_dir) = installer_cache_dir().await else {
+        return Err(drift);
+    };
+    // The strict verdict stands; a repair attempt cannot add fault.
+    let Ok(corrected) = pip_verify::correct_stale_publisher_digests(engine_dir, &cache_dir) else {
+        return Err(drift);
+    };
+    if corrected.is_empty() {
+        return Err(drift);
+    }
+    pip_verify::verify_venv_record(engine_dir)
+}
+
+/// Where the installer unpacks wheels: `UV_CACHE_DIR` when set, else
+/// what `uv` reports for its cache directory.
+async fn installer_cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = cache_dir_from(std::env::var_os("UV_CACHE_DIR").as_deref(), None) {
+        return Some(dir);
+    }
+    let reported = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::process::Command::new("uv")
+            .arg("cache")
+            .arg("dir")
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    cache_dir_from(None, Some(&String::from_utf8_lossy(&reported.stdout)))
+}
+
+/// `env`: the `UV_CACHE_DIR` value; `uv_output`: what `uv cache dir`
+/// printed. A blank value counts as unset.
+fn cache_dir_from(env: Option<&std::ffi::OsStr>, uv_output: Option<&str>) -> Option<PathBuf> {
+    if let Some(dir) = env.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    uv_output
+        .and_then(|out| out.lines().map(str::trim).find(|line| !line.is_empty()))
+        .map(PathBuf::from)
+}
+
 #[cfg(test)]
 mod rollback_tests {
     #![allow(non_snake_case)] // suite convention: unit__scenario__expected
@@ -6022,11 +6081,63 @@ mod verify_tests {
         }
 
         #[tokio::test]
+        async fn unit__install_pip_with_rollback__file_two_distributions_ship_registers() {
+            use base64::Engine as _;
+            use sha2::Digest as _;
+            let tmp = tempfile::tempdir().unwrap();
+            let mgr = manager_in(&tmp);
+            let dir = tmp.path().join("data/engines/sglang-9.9.9");
+            let row = mgr
+                .install_pip_with_rollback("sglang-9.9.9", "lbl", EngineKind::LlamaCpp, |dir| {
+                    async move {
+                        std::fs::create_dir_all(&dir).unwrap();
+                        healthy_server(&dir);
+                        fake_venv(&dir);
+                        // A second distribution ships a file the first one
+                        // already owns, with its own bytes. One path holds
+                        // one copy, so its RECORD can never match: the
+                        // overlap real wheels leave behind, not a corrupt
+                        // install.
+                        let site = dir.join("venv/lib/python3.12/site-packages");
+                        let other = site.join("otherpkg-2.0.dist-info");
+                        std::fs::create_dir_all(&other).unwrap();
+                        let theirs = b"# theirs\n";
+                        let digest = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                            .encode(sha2::Sha256::digest(theirs));
+                        std::fs::write(
+                            other.join("RECORD"),
+                            format!("stubpkg/__init__.py,sha256={digest},{}\n", theirs.len()),
+                        )
+                        .unwrap();
+                        Ok(())
+                    }
+                })
+                .await
+                .expect("a path two distributions ship is an upstream overlap, not a corrupt venv");
+            assert!(
+                row.sha256.starts_with("pip:"),
+                "row carries the venv digest, got {:?}",
+                row.sha256
+            );
+            assert_eq!(
+                row.sha256,
+                crate::engine::pip_verify::verify_venv_record(&dir).unwrap(),
+                "row digest is the reproducible RECORD digest"
+            );
+            let store = Store::open(&mgr.dirs).unwrap();
+            assert_eq!(store.list_engines().unwrap().len(), 1, "row lands");
+            assert!(aside_leftovers(&mgr).is_empty(), "no aside lingered");
+        }
+
+        #[tokio::test]
         async fn unit__install_pip_with_rollback__record_mismatch_rolls_back_existing_engine() {
             let tmp = tempfile::tempdir().unwrap();
             let mgr = manager_in(&tmp);
             let dir = tmp.path().join("data/engines/sglang-9.9.9");
             seed_installed_engine(&mgr, &dir, "sglang-9.9.9");
+            // No installer cache vouches for the tampered bytes, so the
+            // drift has to stand as a hard failure.
+            crate::test_env::set_env("UV_CACHE_DIR", tmp.path().join("no-cache"));
             let err = mgr
                 .install_pip_with_rollback("sglang-9.9.9", "lbl", EngineKind::LlamaCpp, |dir| {
                     async move {
@@ -6046,6 +6157,7 @@ mod verify_tests {
                 })
                 .await
                 .expect_err("tampered venv must fail the install");
+            crate::test_env::remove_env("UV_CACHE_DIR");
             assert!(
                 format!("{err:#}").contains("stubpkg/__init__.py"),
                 "error names the drifted file: {err:#}"
@@ -6055,6 +6167,153 @@ mod verify_tests {
             let store = Store::open(&mgr.dirs).unwrap();
             assert_eq!(store.list_engines().unwrap().len(), 1, "old row survives");
             assert!(aside_leftovers(&mgr).is_empty(), "no aside lingered");
+        }
+
+        /// Re-point the RECORD line of `stubpkg/__init__.py` at a digest
+        /// of bytes the wheel never shipped - the publisher-stale RECORD
+        /// some real wheels carry.
+        fn stale_record(dir: &std::path::Path, claimed: &[u8]) -> std::path::PathBuf {
+            use base64::Engine as _;
+            use sha2::Digest as _;
+            let record = dir.join("venv/lib/python3.12/site-packages/stubpkg-1.0.dist-info/RECORD");
+            let stale = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(sha2::Sha256::digest(claimed));
+            let stale_line = format!("stubpkg/__init__.py,sha256={stale},{}\n", claimed.len());
+            let text = std::fs::read_to_string(&record).unwrap();
+            let rewritten: String = text
+                .lines()
+                .map(|line| {
+                    if line.starts_with("stubpkg/__init__.py,sha256=") {
+                        stale_line.clone()
+                    } else {
+                        format!("{line}\n")
+                    }
+                })
+                .collect();
+            std::fs::write(&record, rewritten).unwrap();
+            record
+        }
+
+        /// The installer's cache as uv leaves it: the wheel unpacked
+        /// under `archive-v0/<id>/`, its RECORD included.
+        fn cached_wheel(
+            tmp: &std::path::Path,
+            record: &std::path::Path,
+            wheel_bytes: &[u8],
+        ) -> std::path::PathBuf {
+            let archive = tmp.join("cache/archive-v0/abc123");
+            let dist = archive.join("stubpkg-1.0.dist-info");
+            std::fs::create_dir_all(&dist).unwrap();
+            std::fs::create_dir_all(archive.join("stubpkg")).unwrap();
+            std::fs::copy(record, dist.join("RECORD")).unwrap();
+            std::fs::write(archive.join("stubpkg/__init__.py"), wheel_bytes).unwrap();
+            tmp.join("cache")
+        }
+
+        #[tokio::test]
+        async fn unit__install_pip_with_rollback__stale_publisher_record_with_cached_wheel_registers()
+         {
+            let tmp = tempfile::tempdir().unwrap();
+            let mgr = manager_in(&tmp);
+            let dir = tmp.path().join("data/engines/sglang-9.9.9");
+            let tmp_path = tmp.path().to_path_buf();
+            crate::test_env::set_env("UV_CACHE_DIR", tmp.path().join("cache"));
+            let outcome = mgr
+                .install_pip_with_rollback("sglang-9.9.9", "lbl", EngineKind::LlamaCpp, |dir| {
+                    async move {
+                        std::fs::create_dir_all(&dir).unwrap();
+                        healthy_server(&dir);
+                        fake_venv(&dir);
+                        let record = stale_record(&dir, b"digest of bytes the wheel never shipped");
+                        // The venv is byte-faithful to its wheel, and the
+                        // installer's cache still holds that wheel as it
+                        // was unpacked.
+                        cached_wheel(&tmp_path, &record, b"# lane stub\n");
+                        Ok(())
+                    }
+                })
+                .await;
+            crate::test_env::remove_env("UV_CACHE_DIR");
+            let row = outcome.expect("a venv faithful to its wheel registers");
+            assert!(
+                row.sha256.starts_with("pip:"),
+                "row carries the venv digest, got {:?}",
+                row.sha256
+            );
+            assert_eq!(
+                row.sha256,
+                crate::engine::pip_verify::verify_venv_record(&dir).unwrap(),
+                "row digest is the reproducible RECORD digest"
+            );
+            let store = Store::open(&mgr.dirs).unwrap();
+            assert_eq!(store.list_engines().unwrap().len(), 1, "row lands");
+            assert!(aside_leftovers(&mgr).is_empty(), "no aside lingered");
+        }
+
+        #[tokio::test]
+        async fn unit__install_pip_with_rollback__stale_publisher_record_without_cached_wheel_rolls_back()
+         {
+            let tmp = tempfile::tempdir().unwrap();
+            let mgr = manager_in(&tmp);
+            // An installer cache with nothing in it: nothing proves the
+            // venv faithful to its wheel, so the mismatch stands.
+            let cache = tmp.path().join("cache");
+            std::fs::create_dir_all(cache.join("archive-v0")).unwrap();
+            crate::test_env::set_env("UV_CACHE_DIR", &cache);
+            let outcome = mgr
+                .install_pip_with_rollback(
+                    "sglang-9.9.9",
+                    "lbl",
+                    EngineKind::LlamaCpp,
+                    |dir| async move {
+                        std::fs::create_dir_all(&dir).unwrap();
+                        healthy_server(&dir);
+                        fake_venv(&dir);
+                        stale_record(&dir, b"digest of bytes the wheel never shipped");
+                        Ok(())
+                    },
+                )
+                .await;
+            crate::test_env::remove_env("UV_CACHE_DIR");
+            let err = outcome.expect_err("an unproven RECORD mismatch must fail the install");
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("stubpkg/__init__.py") && text.contains("drifted from its RECORD"),
+                "the verifier's drift error, unchanged: {text}"
+            );
+            let store = Store::open(&mgr.dirs).unwrap();
+            assert!(
+                store.list_engines().unwrap().is_empty(),
+                "nothing registers"
+            );
+            assert!(aside_leftovers(&mgr).is_empty(), "no aside lingered");
+        }
+
+        #[test]
+        fn unit__cache_dir_from__env_then_uv_output() {
+            fn env(value: &str) -> &std::ffi::OsStr {
+                std::ffi::OsStr::new(value)
+            }
+            assert_eq!(
+                cache_dir_from(Some(env("/c/uv")), Some("/elsewhere")),
+                Some(PathBuf::from("/c/uv")),
+                "UV_CACHE_DIR wins over what uv reports"
+            );
+            assert_eq!(
+                cache_dir_from(Some(env("")), Some(" /elsewhere \n")),
+                Some(PathBuf::from("/elsewhere")),
+                "an empty UV_CACHE_DIR falls through to uv's answer"
+            );
+            assert_eq!(
+                cache_dir_from(None, Some("/home/u/.cache/uv\n")),
+                Some(PathBuf::from("/home/u/.cache/uv"))
+            );
+            assert_eq!(
+                cache_dir_from(None, Some(" \n")),
+                None,
+                "uv printed nothing usable"
+            );
+            assert_eq!(cache_dir_from(None, None), None);
         }
     }
 
