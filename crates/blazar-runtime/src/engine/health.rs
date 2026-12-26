@@ -952,6 +952,7 @@ mod tests {
         names
     }
 
+    #[cfg(unix)]
     fn inode(path: &Path) -> u64 {
         use std::os::unix::fs::MetadataExt as _;
         std::fs::symlink_metadata(path).unwrap().ino()

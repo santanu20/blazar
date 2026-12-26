@@ -1584,6 +1584,7 @@ async fn integration__supersede_stamp_clears_when_mainline_no_longer_covers() {
 
 /// Puts `dir` first on `PATH` for this test process (one test per
 /// process under nextest).
+#[cfg(target_os = "linux")]
 fn put_first_on_path(dir: &Path) {
     let path = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
@@ -1597,6 +1598,7 @@ fn put_first_on_path(dir: &Path) {
 
 /// A stub `ldd` first on `PATH` running `script_text`. The temp dir must
 /// outlive the call under test.
+#[cfg(target_os = "linux")]
 fn install_stub_ldd(script_text: &str) -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt as _;
     let tools = tempfile::tempdir().unwrap();
@@ -1609,6 +1611,7 @@ fn install_stub_ldd(script_text: &str) -> tempfile::TempDir {
 
 /// A stub loader that prints `report_text` for every file it is asked
 /// about.
+#[cfg(target_os = "linux")]
 fn stub_loader(report_text: &str) -> tempfile::TempDir {
     install_stub_ldd(&format!(
         "#!/bin/sh\ncat <<'REPORT'\n{report_text}\nREPORT\n"
@@ -1618,6 +1621,7 @@ fn stub_loader(report_text: &str) -> tempfile::TempDir {
 /// A lane with an ELF-marked server and a stub loader whose report
 /// follows the lane directory: `libcudart.so.12` is missing until a
 /// repair puts it there. Returns the server path.
+#[cfg(target_os = "linux")]
 fn cuda_lane_with_stub_loader(dirs: &BlazarDirs) -> (PathBuf, tempfile::TempDir) {
     let lane = dirs.engines_dir().join("lane-cuda");
     std::fs::create_dir_all(&lane).unwrap();
@@ -1633,6 +1637,7 @@ fn cuda_lane_with_stub_loader(dirs: &BlazarDirs) -> (PathBuf, tempfile::TempDir)
 /// The wheel NVIDIA publishes, in miniature: a Python shim, the runtime
 /// directory and a header. Only the runtime directory may land in a
 /// lane. Returns the bytes and their sha256.
+#[cfg(target_os = "linux")]
 fn cudart_wheel() -> (Vec<u8>, String) {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let stored =
@@ -1656,6 +1661,7 @@ fn cudart_wheel() -> (Vec<u8>, String) {
 /// verified against the index's sha256, only the runtime directory is
 /// installed, the lane's own directory receives it (its `$ORIGIN`
 /// runpath looks there first), and the loader resolves the lane again.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[allow(non_snake_case)]
 async fn integration__repair_restores_a_cuda_runtime_from_the_package_index() {
@@ -1743,6 +1749,7 @@ async fn integration__repair_restores_a_cuda_runtime_from_the_package_index() {
 
 /// A recorded lane with an ELF-marked server. What the loader reports
 /// for it is decided by the stub `ldd` the test installs.
+#[cfg(target_os = "linux")]
 fn stage_server_lane(store: &Store, dirs: &BlazarDirs, tag: &str) {
     let lane = dirs.engines_dir().join(tag);
     std::fs::create_dir_all(&lane).unwrap();
@@ -1772,6 +1779,7 @@ fn stage_server_lane(store: &Store, dirs: &BlazarDirs, tag: &str) {
 /// Two lanes missing the same runtime share one extracted copy of it:
 /// the wheel is fetched once, and each lane holds hard links to the
 /// libraries kept beside the wheel.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[allow(non_snake_case)]
 async fn integration__repair_of_two_lanes_shares_one_extracted_copy_of_the_runtime() {
@@ -1864,6 +1872,7 @@ async fn integration__repair_of_two_lanes_shares_one_extracted_copy_of_the_runti
 /// A lane whose missing library no CUDA wheel ships stays broken and is
 /// reported with the commands that fix it by hand - nothing is deleted
 /// on the user's behalf, and the lane keeps its row with the reason.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[allow(non_snake_case)]
 async fn integration__repair_reports_a_lane_it_cannot_fix() {
@@ -1906,6 +1915,7 @@ async fn integration__repair_reports_a_lane_it_cannot_fix() {
 
 /// Naming a lane that is not installed is a mistake to report, not an
 /// empty success: the repair says so before it touches anything.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[allow(non_snake_case)]
 async fn integration__repair_of_an_unknown_lane_names_the_mistake() {
@@ -1938,6 +1948,7 @@ async fn integration__repair_of_an_unknown_lane_names_the_mistake() {
 /// A named lane that can start has nothing to repair, and asking for it
 /// must not drag in a broken sibling: the repair says so, reports
 /// nothing and leaves the sibling to the all-lanes form.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[allow(non_snake_case)]
 async fn integration__repair_of_a_healthy_lane_leaves_a_broken_sibling_alone() {
@@ -1975,6 +1986,7 @@ esac
 
 /// Naming a broken lane repairs that lane alone: its broken siblings are
 /// neither attempted nor reported, so the result lists the named lane.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[allow(non_snake_case)]
 async fn integration__repair_of_a_named_lane_leaves_its_broken_siblings_alone() {
