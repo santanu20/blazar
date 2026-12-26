@@ -1944,7 +1944,10 @@ pub struct SglangTuning {
     pub attention_backend: Option<String>,
     /// `--sampling-backend` (pytorch, flashinfer, ascend).
     pub sampling_backend: Option<String>,
-    /// `--tool-call-parser` (qwen25, mistral, llama4...).
+    /// `--tool-call-parser` - a name the installed build admits (`qwen`,
+    /// `qwen3_coder`, `mistral`, `llama3`...; sglang 1.0 replaced `qwen25`
+    /// with `qwen`). Replaces the detector Blazar derives from the
+    /// model's architecture.
     pub tool_call_parser: Option<String>,
     /// `--reasoning-parser` (deepseek-r1, qwen3...).
     pub reasoning_parser: Option<String>,

@@ -205,6 +205,13 @@ K=8, 63.9 at K=16, 124.5 at K=32 and 254.0 unpaged, with TTFT moving the other w
 the unpaged baseline cannot even start at the auto memory fraction while the paged build
 loads (bench-artifacts/2026-11-23-sota-roadmap/sglang-paged-experts-receipt.md).
 
+Tool calls: the lane passes `--tool-call-parser` with the detector the
+model's architecture calls for, spelled with a name the installed build
+admits (the install probe records that list on the engine manifest -
+sglang 1.0 renamed `qwen25` to `qwen` and rejects the old name at
+startup). No admitted name for the family falls back to `auto`, which
+every build accepts.
+
 ### vLLM
 
 The throughput-first lane for plain HF safetensors directories - it wins the

@@ -65,12 +65,15 @@ pub fn lane_flags() -> BTreeMap<&'static str, Vec<String>> {
     }
     lanes.insert("mistralrs", union.into_iter().collect());
 
-    // SGLang: builder pins transport + tool-call parser + served name.
+    // SGLang: builder pins transport + tool-call parser + served name
+    // (only the flag tokens are inventoried, so the parser value -
+    // which depends on the installed build's admitted list - is the
+    // unrecorded-list fallback here).
     let sglang_row = model_row("/models/qwen3.5-9b.d", Some("qwen3"), None);
     let mut union: BTreeSet<String> = lanes["sglang"].iter().cloned().collect();
     for profile in &profiles["sglang"] {
         union.extend(
-            sglang_argv(&sglang_row, profile, &endpoint)
+            sglang_argv(&sglang_row, profile, &endpoint, None)
                 .into_iter()
                 .filter(|t| is_flag_token(t)),
         );

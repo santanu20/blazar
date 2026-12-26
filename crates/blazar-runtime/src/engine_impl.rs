@@ -1221,21 +1221,41 @@ impl SglangEngine {
 /// marker dialect is stable, so the detector is named here the way
 /// upstream's own detection table maps it. Families without an
 /// evidenced gap keep `auto` - their vocab-sentinel rules work.
-fn sglang_tool_call_parser(arch: Option<&str>) -> &'static str {
-    let Some(arch) = arch.map(str::to_lowercase) else {
+///
+/// The detector NAME is upstream's to rename: sglang 1.0 replaced
+/// `qwen25` with `qwen` and rejects the old name at argparse, so a
+/// hardcoded name kills every spawn on the new build before it
+/// serves. Each family lists its spellings newest-first and the one
+/// the installed build admits wins (`admitted` = the lane manifest's
+/// probed `tool_call_parsers`). Nothing recorded or nothing admitted
+/// falls back to `auto`, a choice every sglang version accepts.
+fn family_parser_candidates(arch: Option<&str>) -> Option<&'static [&'static str]> {
+    let arch = arch?.to_lowercase();
+    if arch.starts_with("qwen3") {
+        Some(if arch.contains("coder") {
+            &["qwen3_coder"]
+        } else {
+            &["qwen", "qwen3"]
+        })
+    } else if arch.starts_with("qwen2") {
+        Some(&["qwen25", "qwen"])
+    } else {
+        None
+    }
+}
+
+fn sglang_tool_call_parser(arch: Option<&str>, admitted: Option<&[String]>) -> &'static str {
+    let Some(candidates) = family_parser_candidates(arch) else {
         return "auto";
     };
-    if arch.starts_with("qwen3") {
-        if arch.contains("coder") {
-            "qwen3_coder"
-        } else {
-            "qwen"
-        }
-    } else if arch.starts_with("qwen2") {
-        "qwen25"
-    } else {
-        "auto"
-    }
+    let Some(admitted) = admitted else {
+        return "auto";
+    };
+    candidates
+        .iter()
+        .copied()
+        .find(|name| admitted.iter().any(|a| a == name))
+        .unwrap_or("auto")
 }
 
 #[must_use]
@@ -1243,6 +1263,7 @@ pub fn sglang_argv(
     model: &blazar_core::ModelRow,
     profile: &Profile,
     endpoint: &Endpoint,
+    tool_call_parsers: Option<&[String]>,
 ) -> Vec<String> {
     let port = match endpoint {
         Endpoint::Tcp { port, .. } => *port,
@@ -1266,9 +1287,10 @@ pub fn sglang_argv(
         // succeeds, the structured tool_calls never appear. The
         // detector is derived from the arch row because upstream's
         // `auto` template-sniff cannot see qwen2-family templates
-        // (see sglang_tool_call_parser).
+        // (see sglang_tool_call_parser), and spelled with a name the
+        // installed build admits.
         "--tool-call-parser".to_string(),
-        sglang_tool_call_parser(model.arch.as_deref()).to_string(),
+        sglang_tool_call_parser(model.arch.as_deref(), tool_call_parsers).to_string(),
         "--served-model-name".to_string(),
         // sglang asserts on ':' (its LoRA model:adapter syntax) before
         // the model loads; the gateway's request-body stamp derives
@@ -1385,7 +1407,28 @@ impl Engine for SglangEngine {
         profile: &Profile,
         endpoint: &Endpoint,
     ) -> Vec<String> {
-        sglang_argv(model, profile, endpoint)
+        let admitted = self.manifest.tool_call_parsers.as_deref();
+        let arch = model.arch.as_deref();
+        if family_parser_candidates(arch).is_some() {
+            match admitted {
+                None => tracing::info!(
+                    tag = %self.manifest.tag,
+                    model = %model.name,
+                    "sglang parser list not recorded for this build - passing --tool-call-parser auto (blazar engine reprobe {} records it)",
+                    self.manifest.tag
+                ),
+                Some(list) if sglang_tool_call_parser(arch, admitted) == "auto" => {
+                    tracing::warn!(
+                        tag = %self.manifest.tag,
+                        model = %model.name,
+                        parsers = list.join(","),
+                        "no tool-call parser for this model's family is admitted by this sglang build - passing auto"
+                    );
+                }
+                _ => {}
+            }
+        }
+        sglang_argv(model, profile, endpoint, admitted)
     }
 
     async fn spawn(

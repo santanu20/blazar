@@ -196,6 +196,15 @@ pub struct Manifest {
     /// the blazar-core const snapshot.
     #[serde(default)]
     pub quant_methods: Option<Vec<String>>,
+    /// Names this build admits for `--tool-call-parser` - sglang lanes
+    /// only, probed at install time from the engine's own registry.
+    /// Upstream renames and removes entries between releases (`qwen25`
+    /// became `qwen` in 1.0) and an unknown name kills the server at
+    /// argument parsing, so the argv builder picks from this list.
+    /// `None` = not recorded; the builder then passes `auto`, which
+    /// every release admits.
+    #[serde(default)]
+    pub tool_call_parsers: Option<Vec<String>>,
     /// Path to the engine's server binary as recorded at install time.
     /// Stored RELATIVE to the data dir (`engines/<tag>/...`) so rows stay
     /// relocatable; the out-of-tree `local` lane (`BLAZAR_ENGINE_PATH`)
@@ -261,11 +270,13 @@ pub struct Manifest {
 /// `SpeculativeAlgorithm` + plugin-registry probe), which v2 rows
 /// recorded empty; v4 fills `cache_types` on llama.cpp lanes (the
 /// `--cache-type-k` allowed-values list), which v3 rows recorded
-/// empty. Bump whenever `parse_help` (or another probe)
+/// empty; v5 fills `tool_call_parsers` on sglang lanes (the names the
+/// installed build admits for `--tool-call-parser`), which v4 rows
+/// recorded empty. Bump whenever `parse_help` (or another probe)
 /// changes what the extracted vocabulary MEANS - stored rows stamped
 /// below the current version self-heal via the daemon-boot backfill
 /// and `blazar engine reprobe`.
-pub const MANIFEST_PROBE_VERSION: u32 = 4;
+pub const MANIFEST_PROBE_VERSION: u32 = 5;
 
 /// Preview of the spawn-time capability rescue (the re-route in
 /// `spawn_instance` after a lane dies rejecting an architecture): when
@@ -577,9 +588,11 @@ impl Manifest {
         true
     }
 
-    /// Adopt the freshly probed vocabulary (flags, spec types, devices)
-    /// and probe generation from `fresh`, preserving everything else -
-    /// provenance, trust, pinned paths, the sglang quant registry.
+    /// Adopt the freshly probed vocabulary (flags, spec types, cache
+    /// types, devices, tool-call parser names) and probe generation
+    /// from `fresh`, preserving everything else - provenance, trust,
+    /// pinned paths, the sglang quant registry. A probe that recorded
+    /// no parser names leaves the stored list alone.
     /// Shared by `engine reprobe` and the boot stale-vocab backfill so
     /// the two heals can never drift apart.
     pub fn merge_vocab_from(&mut self, fresh: &Manifest) {
@@ -587,6 +600,9 @@ impl Manifest {
         self.spec_types.clone_from(&fresh.spec_types);
         self.cache_types.clone_from(&fresh.cache_types);
         self.devices.clone_from(&fresh.devices);
+        if fresh.tool_call_parsers.is_some() {
+            self.tool_call_parsers.clone_from(&fresh.tool_call_parsers);
+        }
         self.probe_version = fresh.probe_version;
     }
 
@@ -839,6 +855,7 @@ pub fn probe_with_env(
         superseded_at_epoch: None,
         floor_release: None,
         quant_methods: None,
+        tool_call_parsers: None,
         probe_version: MANIFEST_PROBE_VERSION,
     })
 }
@@ -1193,6 +1210,9 @@ fn probe_sglang(server_path: &Path, tag: &str) -> Result<Manifest> {
     // Speculative-algorithm vocabulary: enum + plugin registry. LENIENT
     // (unlike the quant probe) - see probe_spec_algorithms.
     let spec_types = probe_spec_algorithms(&venv_python);
+    // Tool-call-parser vocabulary: likewise lenient. `None` only costs
+    // the builder its family-specific pick (it passes `auto`).
+    let tool_call_parsers = probe_tool_call_parsers(&venv_python);
 
     Ok(Manifest {
         tag: tag.to_string(),
@@ -1203,6 +1223,7 @@ fn probe_sglang(server_path: &Path, tag: &str) -> Result<Manifest> {
         spec_types,
         server_path: server.to_string(),
         quant_methods: Some(quant_methods),
+        tool_call_parsers,
         probe_version: MANIFEST_PROBE_VERSION,
         ..Default::default()
     })
@@ -1248,6 +1269,65 @@ pub(crate) fn probe_quant_registry(venv_python: &Path) -> Result<Vec<String>> {
         ));
     }
     Ok(quant_methods)
+}
+
+/// Read the lane's admitted `--tool-call-parser` names from the venv's
+/// own registry: `sglang.srt.function_call.parser_names` from 1.0 on,
+/// and before that release the detector table itself. LENIENT like the
+/// spec probe: upstream moves these modules between releases and a
+/// failed read must not brick an install - the manifest records `None`
+/// and the argv builder falls back to `auto`.
+pub(crate) fn probe_tool_call_parsers(venv_python: &Path) -> Option<Vec<String>> {
+    const PAYLOAD: &str = "\
+import json
+names = None
+try:
+    from sglang.srt.function_call.parser_names import TOOL_CALL_PARSER_NAMES as N
+    names = list(N)
+except Exception:
+    pass
+if names is None:
+    try:
+        from sglang.srt.function_call.function_call_parser import FunctionCallParser as F
+        names = list(F.ToolCallParserEnum)
+    except Exception:
+        pass
+print(json.dumps(sorted(str(n) for n in names) if names else None))";
+    let Some(probe) =
+        crate::probe::probe_output(Command::new(venv_python).arg("-c").arg(PAYLOAD), 90)
+    else {
+        tracing::warn!(
+            "sglang tool-call-parser probe could not run - the argv \
+             builder falls back to auto"
+        );
+        return None;
+    };
+    if !probe.status.success() {
+        tracing::warn!(
+            "sglang tool-call-parser probe exited {} - the argv builder \
+             falls back to auto",
+            probe.status
+        );
+        return None;
+    }
+    let parsers =
+        serde_json::from_str::<Option<Vec<String>>>(&String::from_utf8_lossy(&probe.stdout))
+            .ok()
+            .flatten()
+            .filter(|names| !names.is_empty())
+            .map(|mut names| {
+                // Canonical order: the recorded list must not depend on how the
+                // installed build orders its registry.
+                names.sort();
+                names
+            });
+    if parsers.is_none() {
+        tracing::warn!(
+            "sglang tool-call-parser probe returned no names - the argv \
+             builder falls back to auto"
+        );
+    }
+    parsers
 }
 
 /// Read the lane's speculative-decoding algorithm vocabulary from the
@@ -2829,7 +2909,7 @@ options:
         // METHODS registry dump
         std::fs::write(
             root.join("venv/bin/python"),
-            "#!/bin/sh\ncase \"$2\" in\n  *BASE_QUANTIZATION_METHODS*) echo '[\"awq\", \"fp8\"]' ;;\n  *SpeculativeAlgorithm*) echo '[\"DFLASH\", \"EAGLE3\", \"NGRAM\"]' ;;\n  *) echo 0.5.19 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$2\" in\n  *BASE_QUANTIZATION_METHODS*) echo '[\"awq\", \"fp8\"]' ;;\n  *SpeculativeAlgorithm*) echo '[\"DFLASH\", \"EAGLE3\", \"NGRAM\"]' ;;\n  *TOOL_CALL_PARSER_NAMES*) echo '[\"qwen3_coder\", \"qwen\"]' ;;\n  *) echo 0.5.19 ;;\nesac\n",
         )
         .expect("python stub");
         // shim stub: argparse-style help surface
@@ -2877,6 +2957,12 @@ options:
             m.quant_methods,
             Some(vec!["awq".to_string(), "fp8".to_string()])
         );
+        // The parser names the installed build admits ride the manifest
+        // (the argv builder picks the family detector from this list).
+        assert_eq!(
+            m.tool_call_parsers,
+            Some(vec!["qwen".to_string(), "qwen3_coder".to_string()])
+        );
         assert_eq!(
             m.sglang_lane_facts(),
             blazar_core::hfmeta::SglangLaneFacts {
@@ -2917,6 +3003,9 @@ options:
             .expect("lenient spec probe keeps the install alive");
         assert_eq!(m.spec_types, [] as [std::string::String; 0]);
         assert_eq!(m.quant_methods, Some(vec!["awq".to_string()]));
+        // The parser probe answers with the stub's default (a version
+        // string): junk is "not recorded", never a failed install.
+        assert_eq!(m.tool_call_parsers, None);
     }
 
     #[cfg(unix)]
@@ -3006,6 +3095,40 @@ options:
         });
         let m: Manifest = serde_json::from_value(fresh).expect("fresh manifest decodes");
         assert_eq!(m.quant_methods, Some(vec!["awq".into(), "fp8".into()]));
+    }
+
+    #[test]
+    fn unit__manifest__tool_call_parsers_field_is_additive() {
+        // A row probed before the field existed decodes with `None`: the
+        // argv builder then passes `auto`, which every sglang admits.
+        let legacy = r#"{
+            "tag": "sglang-0.5.23",
+            "build_number": 5023,
+            "version_raw": "sglang 0.5.23",
+            "devices": [],
+            "flags": [],
+            "spec_types": [],
+            "server_path": "engines/sglang-0.5.23/sglang-server",
+            "quant_methods": ["awq"]
+        }"#;
+        let m: Manifest = serde_json::from_str(legacy).expect("legacy manifest decodes");
+        assert_eq!(m.tool_call_parsers, None);
+        let fresh = serde_json::json!({
+            "tag": "sglang-1.0.1",
+            "build_number": 1_000_001,
+            "version_raw": "sglang 1.0.1",
+            "devices": [],
+            "flags": [],
+            "spec_types": [],
+            "server_path": "engines/sglang-1.0.1/sglang-server",
+            "tool_call_parsers": ["qwen", "qwen3_coder"],
+        });
+        let m: Manifest = serde_json::from_value(fresh).expect("fresh manifest decodes");
+        assert_eq!(
+            m.tool_call_parsers,
+            Some(vec!["qwen".to_string(), "qwen3_coder".to_string()])
+        );
+        assert_eq!(m.quant_methods, None);
     }
 
     #[test]

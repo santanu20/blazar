@@ -878,8 +878,10 @@ mod vocab_tests {
         // bumping it is what turns stored rows stale for the boot
         // backfill. Keep this pin aligned with the changelog when it
         // moves. v4 = llama lanes started mining the --cache-type-k
-        // allowed-values vocabulary (f8_e4m3 capability gate).
-        assert_eq!(MANIFEST_PROBE_VERSION, 4);
+        // allowed-values vocabulary (f8_e4m3 capability gate); v5 =
+        // sglang lanes record the tool-call parser names the build
+        // admits (the argv builder picks the family detector from it).
+        assert_eq!(MANIFEST_PROBE_VERSION, 5);
     }
 
     #[test]
@@ -896,6 +898,7 @@ mod vocab_tests {
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
+            tool_call_parsers: Some(vec!["qwen".into()]),
             probe_version: MANIFEST_PROBE_VERSION,
             ..Default::default()
         };
@@ -903,9 +906,20 @@ mod vocab_tests {
         // Vocabulary and generation come from the fresh probe...
         assert!(stored.flags.contains("--fim-qwen-1.5b-default"));
         assert_eq!(stored.probe_version, MANIFEST_PROBE_VERSION);
+        assert_eq!(
+            stored.tool_call_parsers,
+            Some(vec!["qwen".to_string()]),
+            "the parser names a fresh probe recorded ride along"
+        );
         // ...while provenance stays the stored row's own.
         assert_eq!(stored.trust, TrustTier::User);
         assert_eq!(stored.repo.as_deref(), Some("owner/fork"));
+        // A probe that recorded no parser names never blanks the list
+        // the row already carries.
+        let mut without_parsers = fresh.clone();
+        without_parsers.tool_call_parsers = None;
+        stored.merge_vocab_from(&without_parsers);
+        assert_eq!(stored.tool_call_parsers, Some(vec!["qwen".to_string()]));
     }
 }
 

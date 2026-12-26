@@ -1235,7 +1235,7 @@ fn sglang_profiles() -> Vec<Profile> {
         sglang: SglangTuning {
             attention_backend: Some("flashinfer".into()),
             sampling_backend: Some("flashinfer".into()),
-            tool_call_parser: Some("qwen25".into()),
+            tool_call_parser: Some("qwen".into()),
             reasoning_parser: Some("qwen3".into()),
             tokenizer_path: Some("/models/tokenizer.d".into()),
             dtype: Some("bfloat16".into()),

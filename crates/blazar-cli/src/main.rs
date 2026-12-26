@@ -22230,6 +22230,7 @@ fn sglang_spec_race_lane(
             host: "127.0.0.1".into(),
             port: 0,
         },
+        manifest.tool_call_parsers.as_deref(),
     );
     // NGRAM needs both the speculation flag and the attention-backend
     // flag (the working recipe pins triton - flashinfer verify kernels

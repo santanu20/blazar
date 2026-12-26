@@ -1,11 +1,25 @@
 //! sglang engine lane argv tests: tool-call detector derivation from
-//! the arch row (upstream `auto` cannot see qwen2-family templates)
-//! and the base spawn shape (forced loopback, served-model-name).
+//! the arch row against the parser names the installed engine admits
+//! (upstream `auto` cannot see qwen2-family templates, and a parser
+//! name upstream renames must not kill the spawn), and the base spawn
+//! shape (forced loopback, served-model-name).
 #![allow(non_snake_case)] // house test-naming: unit__subject__behavior
 
 use blazar_core::profile::{CapacityStatus, Endpoint, Profile};
 use blazar_core::store::ModelRow;
 use blazar_runtime::engine_impl::sglang_argv;
+
+/// Parser names sglang 1.0 admits (subset; `qwen` is its Qwen2.5 detector).
+const SGLANG_ONE: &[&str] = &[
+    "llama3",
+    "mistral",
+    "pythonic",
+    "qwen",
+    "qwen3_coder",
+    "qwen4",
+];
+/// Parser names a pre-1.0 sglang admits (subset).
+const SGLANG_PRE_ONE: &[&str] = &["llama3", "mistral", "pythonic", "qwen25", "qwen3_coder"];
 
 fn model(arch: Option<&str>) -> ModelRow {
     ModelRow {
@@ -41,15 +55,16 @@ fn profile() -> Profile {
     }
 }
 
-fn argv(arch: Option<&str>) -> Vec<String> {
-    sglang_argv(
-        &model(arch),
-        &profile(),
-        &Endpoint::Tcp {
-            host: "127.0.0.1".into(),
-            port: 41809,
-        },
-    )
+fn endpoint() -> Endpoint {
+    Endpoint::Tcp {
+        host: "127.0.0.1".into(),
+        port: 41809,
+    }
+}
+
+fn argv(arch: Option<&str>, admitted: &[&str]) -> Vec<String> {
+    let admitted: Vec<String> = admitted.iter().copied().map(str::to_string).collect();
+    sglang_argv(&model(arch), &profile(), &endpoint(), Some(&admitted))
 }
 
 fn parser_value(argv: &[String]) -> String {
@@ -62,7 +77,7 @@ fn parser_value(argv: &[String]) -> String {
 
 #[test]
 fn unit__sglang_argv__base_shape_forced_loopback() {
-    let argv = argv(Some("llama"));
+    let argv = argv(Some("llama"), SGLANG_ONE);
     let host = argv
         .windows(2)
         .find(|w| w[0] == "--host")
@@ -76,57 +91,88 @@ fn unit__sglang_argv__base_shape_forced_loopback() {
 }
 
 #[test]
-fn unit__sglang_argv__qwen2_gguf_arch_maps_to_qwen25() {
-    assert_eq!(parser_value(&argv(Some("qwen2"))), "qwen25");
+fn unit__sglang_argv__qwen2_family_takes_the_detector_sgl_1_0_admits() {
+    for arch in ["qwen2", "Qwen2ForCausalLM", "Qwen2.5ForCausalLM"] {
+        assert_eq!(
+            parser_value(&argv(Some(arch), SGLANG_ONE)),
+            "qwen",
+            "{arch}"
+        );
+    }
 }
 
 #[test]
-fn unit__sglang_argv__qwen2_hf_class_maps_to_qwen25() {
-    assert_eq!(parser_value(&argv(Some("Qwen2ForCausalLM"))), "qwen25");
+fn unit__sglang_argv__qwen2_family_keeps_qwen25_where_the_engine_admits_it() {
+    for arch in ["qwen2", "Qwen2ForCausalLM", "Qwen2.5ForCausalLM"] {
+        assert_eq!(
+            parser_value(&argv(Some(arch), SGLANG_PRE_ONE)),
+            "qwen25",
+            "{arch}"
+        );
+    }
 }
 
 #[test]
-fn unit__sglang_argv__qwen25_instruct_dir_keeps_qwen25() {
-    assert_eq!(parser_value(&argv(Some("Qwen2.5ForCausalLM"))), "qwen25");
-}
-
-#[test]
-fn unit__sglang_argv__qwen3_gguf_arch_maps_to_qwen() {
-    assert_eq!(parser_value(&argv(Some("qwen3"))), "qwen");
-}
-
-#[test]
-fn unit__sglang_argv__qwen3_hf_class_maps_to_qwen() {
-    assert_eq!(parser_value(&argv(Some("Qwen3ForCausalLM"))), "qwen");
-}
-
-#[test]
-fn unit__sglang_argv__qwen35_and_vl_variants_map_to_qwen() {
-    assert_eq!(parser_value(&argv(Some("qwen35"))), "qwen");
-    assert_eq!(parser_value(&argv(Some("qwen3vl"))), "qwen");
-    assert_eq!(
-        parser_value(&argv(Some("Qwen3_5ForConditionalGeneration"))),
-        "qwen"
-    );
+fn unit__sglang_argv__qwen3_family_maps_to_qwen() {
+    for arch in [
+        "qwen3",
+        "Qwen3ForCausalLM",
+        "qwen35",
+        "qwen3vl",
+        "Qwen3_5ForConditionalGeneration",
+    ] {
+        assert_eq!(
+            parser_value(&argv(Some(arch), SGLANG_ONE)),
+            "qwen",
+            "{arch}"
+        );
+    }
 }
 
 #[test]
 fn unit__sglang_argv__qwen3_coder_maps_to_dedicated_detector() {
-    assert_eq!(parser_value(&argv(Some("qwen3coder"))), "qwen3_coder");
-    assert_eq!(parser_value(&argv(Some("qwen3_coder"))), "qwen3_coder");
+    for admitted in [SGLANG_ONE, SGLANG_PRE_ONE] {
+        assert_eq!(
+            parser_value(&argv(Some("qwen3coder"), admitted)),
+            "qwen3_coder"
+        );
+        assert_eq!(
+            parser_value(&argv(Some("qwen3_coder"), admitted)),
+            "qwen3_coder"
+        );
+    }
 }
 
 #[test]
 fn unit__sglang_argv__unknown_llama_none_keep_auto() {
-    assert_eq!(parser_value(&argv(Some("llama"))), "auto");
-    assert_eq!(parser_value(&argv(None)), "auto");
-    assert_eq!(parser_value(&argv(Some("GemmaForCausalLM"))), "auto");
-    assert_eq!(parser_value(&argv(Some("qwen"))), "auto");
+    for arch in [Some("llama"), None, Some("GemmaForCausalLM"), Some("qwen")] {
+        assert_eq!(parser_value(&argv(arch, SGLANG_ONE)), "auto", "{arch:?}");
+    }
+}
+
+#[test]
+fn unit__sglang_argv__unrecorded_parser_list_falls_back_to_auto() {
+    let admitted = None;
+    let argv = sglang_argv(
+        &model(Some("Qwen2.5ForCausalLM")),
+        &profile(),
+        &endpoint(),
+        admitted,
+    );
+    assert_eq!(parser_value(&argv), "auto");
+}
+
+#[test]
+fn unit__sglang_argv__family_parser_missing_from_the_engine_falls_back_to_auto() {
+    assert_eq!(
+        parser_value(&argv(Some("Qwen2.5ForCausalLM"), &["llama3", "mistral"])),
+        "auto"
+    );
 }
 
 #[test]
 fn unit__sglang_argv__tool_parser_emitted_exactly_once() {
-    let argv = argv(Some("qwen2"));
+    let argv = argv(Some("qwen2"), SGLANG_ONE);
     assert_eq!(
         argv.iter().filter(|a| *a == "--tool-call-parser").count(),
         1
