@@ -1288,10 +1288,11 @@ fn event_kind(e: &blazar_runtime::BlazarEvent) -> &'static str {
     use blazar_runtime::BlazarEvent::{
         AdmissionHoldReleased, AutotuneAdvice, AutotuneRace, BenchmarkDone, ConfigReloadFailed,
         ConfigReloaded, EngineRemoved, EngineRolledBack, EngineUpdated, FailoverSwitched,
-        FleetWorkerDeparted, FleetWorkerJoined, InstanceStateChanged, ModelPreloaded, ModelPulled,
-        ModelRemoved, PullFailed, PullProgress, QueueDepth, SlotsAutoAdopted, SlotsCtxAutoFit,
-        SlotsDecodeBound, SlotsDrainCutover, SlotsPinnedPressure, SlotsPrewarmCutover,
-        SlotsReshaped, SpecGovernorOff, SpecGovernorRecovered,
+        FleetWorkerDeparted, FleetWorkerJoined, InstanceReleased, InstanceStateChanged,
+        ModelPreloaded, ModelPulled, ModelRemoved, PullFailed, PullProgress, QueueDepth,
+        SlotsAutoAdopted, SlotsCtxAutoFit, SlotsDecodeBound, SlotsDrainCutover,
+        SlotsPinnedPressure, SlotsPrewarmCutover, SlotsReshaped, SpecGovernorOff,
+        SpecGovernorRecovered,
     };
     match e {
         AdmissionHoldReleased { .. } => "admission_hold_released",
@@ -1313,6 +1314,7 @@ fn event_kind(e: &blazar_runtime::BlazarEvent) -> &'static str {
         ModelRemoved { .. } => "model_removed",
         PullProgress { .. } => "pull_progress",
         PullFailed { .. } => "pull_failed",
+        InstanceReleased { .. } => "instance_released",
         InstanceStateChanged { .. } => "instance_state_changed",
         BenchmarkDone { .. } => "benchmark_done",
         QueueDepth { .. } => "queue_depth",

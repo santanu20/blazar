@@ -1740,24 +1740,21 @@ pub async fn serve(
     // rate and EWMA it into the supervisor's CacheHints - the adaptive
     // --cache-ram clamp's input and the spec gauge's source. Bounded
     // (2 s) fetches; failures just skip a window.
-    // Wake admission waiters when a child swap changes slot capacity:
-    // a completed adaptive reshape (SlotsReshaped), an engine
-    // update/rollback or a released admission hold (AdmissionHoldReleased)
-    // replaced or removed the child while requests were parked on the
-    // admission queue - only stream completions signal otherwise, so
-    // these waiters would sit until the 2-min park timeout.
+    // Wake admission waiters whenever capacity may have come back: a
+    // child swap (adaptive reshape, engine update/rollback, a released
+    // admission hold), an evict finishing, or a child dying. Only stream
+    // completions signal otherwise, so a waiter parked while an evict was
+    // still tearing its victim down would sit until the 2-min park
+    // timeout even though the box went idle.
     let reshape_wake_task = {
         let state = Arc::clone(&state);
         tokio::spawn(async move {
             let mut rx = state.bus.subscribe();
             loop {
                 match rx.recv().await {
-                    Ok(
-                        blazar_runtime::events::BlazarEvent::SlotsReshaped { .. }
-                        | blazar_runtime::events::BlazarEvent::EngineUpdated { .. }
-                        | blazar_runtime::events::BlazarEvent::EngineRolledBack { .. }
-                        | blazar_runtime::events::BlazarEvent::AdmissionHoldReleased { .. },
-                    ) => state.queue.signal_free(),
+                    Ok(event) if crate::queue::frees_admission_capacity(&event) => {
+                        state.queue.signal_free();
+                    }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!(skipped = n, "reshape wake subscriber lagged");

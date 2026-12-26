@@ -7,6 +7,7 @@
 //! WFQ-delayed past their deadline by a later-deadline peer). Bounded
 //! wait -> 503 `all_slots_busy`.
 
+use blazar_runtime::{BlazarEvent, InstanceState};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -466,6 +467,33 @@ impl PriorityQueue {
     pub fn depth(&self) -> usize {
         self.inner.lock().expect("queue lock").waiters.len()
     }
+}
+
+/// Whether `event` can have freed the slot or the bytes a parked
+/// admission waiter was refused over, and so must wake one waiter.
+///
+/// Child swaps were always here (a reshape, an engine update or rollback,
+/// a released admission hold). Two other ways a resident leaves were
+/// missing: an evict finishing ([`BlazarEvent::InstanceReleased`]) and a
+/// child exiting ([`BlazarEvent::InstanceStateChanged`] with
+/// [`InstanceState::Crashed`] - published after the map removal). Only
+/// stream completions signalled otherwise, so a waiter could sit out its
+/// whole park timeout on an idle box (seen live: a request parked behind
+/// the two evictions its own admission had just performed).
+#[must_use]
+pub fn frees_admission_capacity(event: &BlazarEvent) -> bool {
+    matches!(
+        event,
+        BlazarEvent::SlotsReshaped { .. }
+            | BlazarEvent::EngineUpdated { .. }
+            | BlazarEvent::EngineRolledBack { .. }
+            | BlazarEvent::AdmissionHoldReleased { .. }
+            | BlazarEvent::InstanceReleased { .. }
+            | BlazarEvent::InstanceStateChanged {
+                state: InstanceState::Crashed,
+                ..
+            }
+    )
 }
 
 #[cfg(test)]
@@ -1022,4 +1050,54 @@ async fn unit__queue__timeout_admission_race_admits_not_times_out() {
             "admission racing the timeout must admit, got: {verdict:?}"
         );
     }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn unit__frees_admission_capacity__only_events_that_release_a_slot() {
+    let model = || "m".to_string();
+    let freeing = [
+        BlazarEvent::InstanceReleased { name: model() },
+        BlazarEvent::InstanceStateChanged {
+            name: model(),
+            state: InstanceState::Crashed,
+        },
+        BlazarEvent::SlotsReshaped {
+            model: model(),
+            slots: 2,
+        },
+        BlazarEvent::EngineUpdated {
+            tag: "t".to_string(),
+        },
+        BlazarEvent::EngineRolledBack {
+            from: "a".to_string(),
+            to: "b".to_string(),
+            reason: String::new(),
+        },
+        BlazarEvent::AdmissionHoldReleased { model: model() },
+    ];
+    for event in &freeing {
+        assert!(
+            frees_admission_capacity(event),
+            "{event:?} frees capacity a parked waiter must hear about"
+        );
+    }
+    // An evict only announces its start here - the victim still holds
+    // its slot and bytes until InstanceReleased.
+    let held = |state| BlazarEvent::InstanceStateChanged {
+        name: model(),
+        state,
+    };
+    for event in [
+        held(InstanceState::Loading),
+        held(InstanceState::Ready),
+        held(InstanceState::Sleeping),
+        held(InstanceState::Evicted),
+    ] {
+        assert!(
+            !frees_admission_capacity(&event),
+            "{event:?} changes no capacity"
+        );
+    }
+    assert!(!frees_admission_capacity(&BlazarEvent::QueueDepth { n: 3 }));
 }

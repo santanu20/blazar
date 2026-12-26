@@ -10295,6 +10295,13 @@ drop them from rpc_servers in config.toml",
             if let Endpoint::Unix { socket } = &inst.endpoint {
                 let _ = std::fs::remove_file(socket);
             }
+            // Announced only here, after the removal: a request parked on
+            // the admission queue behind this evict retries and finds the
+            // slot and the bytes really free. The Evicted state event above
+            // still precedes the shutdown grace, so it cannot wake anyone.
+            self.bus.publish(BlazarEvent::InstanceReleased {
+                name: name.to_string(),
+            });
         } else {
             tracing::info!(
                 model = name,
@@ -17724,6 +17731,29 @@ mod routing_tests {
         drop(live);
         sup.instances.remove("m");
         kill_all(&[po, pf]);
+    }
+
+    #[tokio::test]
+    async fn unit__evict__completion_announces_the_released_capacity() {
+        let sup = std::sync::Arc::new(routing_sup(1));
+        let (victim, pv) = fake_instance("m", InstanceState::Ready, 0);
+        sup.instances.insert("m".to_string(), victim);
+        std::fs::create_dir_all(sup.dirs.run_dir()).unwrap();
+        let mut rx = sup.bus.subscribe();
+        sup.evict("m").await.unwrap();
+        let mut released = false;
+        while let Ok(event) = rx.try_recv() {
+            if let BlazarEvent::InstanceReleased { name } = event {
+                assert_eq!(name, "m");
+                released = true;
+                assert!(
+                    sup.instances.get("m").is_none(),
+                    "the release is published only once the map entry is gone"
+                );
+            }
+        }
+        assert!(released, "a finished evict publishes InstanceReleased");
+        kill_all(&[pv]);
     }
 
     #[tokio::test]

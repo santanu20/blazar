@@ -172,6 +172,14 @@ pub enum BlazarEvent {
         name: String,
         state: InstanceState,
     },
+    /// An instance left the resident map for good: its evict finished and
+    /// the slot plus the bytes it held are free. Published after the
+    /// removal - unlike `InstanceStateChanged` with `InstanceState::Evicted`,
+    /// which precedes the shutdown grace - so an admission waiter woken by
+    /// it finds the capacity really available.
+    InstanceReleased {
+        name: String,
+    },
     BenchmarkDone {
         name: String,
         tok_s: f64,
