@@ -1769,6 +1769,98 @@ fn stage_server_lane(store: &Store, dirs: &BlazarDirs, tag: &str) {
         .unwrap();
 }
 
+/// Two lanes missing the same runtime share one extracted copy of it:
+/// the wheel is fetched once, and each lane holds hard links to the
+/// libraries kept beside the wheel.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__repair_of_two_lanes_shares_one_extracted_copy_of_the_runtime() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (_t, dirs) = tmp_dirs();
+    let mut servers = Vec::new();
+    let mut loader_arms = String::new();
+    for lane in ["lane-a", "lane-b"] {
+        let dir = dirs.engines_dir().join(lane);
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = dir.join("llama-server");
+        std::fs::write(&server, b"\x7fELFfake-server").unwrap();
+        let arm = format!(
+            "    */{lane}/llama-server)\n        if [ -f '{}/libcudart.so.12' ]; then echo '\\tlibcudart.so.12 => {}/libcudart.so.12 (0x0000)'; else echo '\\tlibcudart.so.12 => not found'; fi ;;\n",
+            dir.display(),
+            dir.display()
+        );
+        loader_arms.push_str(&arm);
+        servers.push(server);
+    }
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n{loader_arms}    *) echo '\\tlibc.so.6 => /lib/libc.so.6 (0x0000)' ;;\nesac\n"
+    );
+    let _tools = install_stub_ldd(&script);
+
+    let (wheel_bytes, digest) = cudart_wheel();
+    let index = MockServer::start().await;
+    let filename = "nvidia_cuda_runtime_cu12-12.6.77-py3-none-manylinux2014_x86_64.whl";
+    Mock::given(method("GET"))
+        .and(path("/pypi/nvidia-cuda-runtime-cu12/json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "info": { "name": "nvidia-cuda-runtime-cu12" },
+            "urls": [{
+                "filename": filename,
+                "url": format!("{}/wheels/{}", index.uri(), filename),
+                "packagetype": "bdist_wheel",
+                "digests": { "sha256": digest }
+            }]
+        })))
+        .expect(2)
+        .mount(&index)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/wheels/{filename}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(wheel_bytes))
+        .expect(1)
+        .mount(&index)
+        .await;
+
+    let cache = dirs.data_dir.join("downloads");
+    let mut lines = Vec::new();
+    for server in &servers {
+        blazar_runtime::engine::health::restore_runtime(
+            server,
+            &["libcudart.so.12".to_string()],
+            Some(&cache),
+            &format!("{}/pypi", index.uri()),
+            &mut |line| lines.push(line.to_string()),
+        )
+        .await
+        .unwrap();
+    }
+
+    let extracted = cache
+        .join("cuda-runtime")
+        .join(&digest)
+        .join("lib-cuda_runtime")
+        .join("libcudart.so.12");
+    let lane_inodes: Vec<u64> = servers
+        .iter()
+        .map(|server| {
+            std::fs::symlink_metadata(server.parent().unwrap().join("libcudart.so.12"))
+                .unwrap()
+                .ino()
+        })
+        .collect();
+    assert_eq!(lane_inodes[0], lane_inodes[1], "both lanes hold one file");
+    assert_eq!(
+        lane_inodes[0],
+        std::fs::symlink_metadata(&extracted).unwrap().ino(),
+        "the lanes hold the copy kept beside the wheel"
+    );
+    assert!(
+        lines.iter().all(|line| !line.contains("copied")),
+        "nothing had to be copied: {lines:?}"
+    );
+}
+
 /// A lane whose missing library no CUDA wheel ships stays broken and is
 /// reported with the commands that fix it by hand - nothing is deleted
 /// on the user's behalf, and the lane keeps its row with the reason.

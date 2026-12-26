@@ -373,9 +373,10 @@ fn file_sha256(path: &Path) -> Result<String> {
 }
 
 /// Where a wheel is kept once fetched: `<cache root>/cuda-runtime/<sha256>/`,
-/// so a later repair of the same library on another lane is a local copy.
-/// Without a cache root the wheel lives in a scratch directory for the
-/// length of the repair.
+/// with the one extracted copy of its libraries beside it. A later repair
+/// of the same library on another lane links that copy instead of
+/// extracting the wheel again. Without a cache root the wheel lives in a
+/// scratch directory for the length of the repair.
 struct WheelStore {
     dir: PathBuf,
     _scratch: Option<tempfile::TempDir>,
@@ -549,12 +550,122 @@ pub(crate) fn extract_wheel_libs(wheel: &Path, subdir: &str, dest: &Path) -> Res
     Ok(installed)
 }
 
+/// The one extracted copy of a wheel's libraries:
+/// `<store root>/<sha256>/lib-<subdir>/`. The first repair extracts the
+/// wheel into a staging directory and publishes it under a single rename,
+/// so a lane never links against a half-extracted copy; a repair that lost
+/// the race to another one adopts the winner's copy.
+fn extracted_libs_dir(
+    wheel: &Path,
+    sha256: &str,
+    subdir: &str,
+    store_root: &Path,
+) -> Result<PathBuf> {
+    let wheel_dir = store_root.join(sha256);
+    let extracted = wheel_dir.join(format!("lib-{subdir}"));
+    if extracted.is_dir() {
+        return Ok(extracted);
+    }
+    std::fs::create_dir_all(&wheel_dir)
+        .with_context(|| format!("create {}", wheel_dir.display()))?;
+    let staging = tempfile::Builder::new()
+        .prefix(".extract-")
+        .tempdir_in(&wheel_dir)
+        .with_context(|| format!("stage the extracted runtime under {}", wheel_dir.display()))?;
+    extract_wheel_libs(wheel, subdir, staging.path())?;
+    match std::fs::rename(staging.path(), &extracted) {
+        Ok(()) => {
+            // The staging directory is the published copy now: it must
+            // outlive this call instead of being removed on drop.
+            let _published = staging.keep();
+        }
+        Err(_) if extracted.is_dir() => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("publish the extracted runtime {}", extracted.display()));
+        }
+    }
+    Ok(extracted)
+}
+
+/// How a library reached the lane: a hard link to the shared copy, or a
+/// copy because the file system refused the link.
+#[derive(Debug)]
+enum Placement {
+    Linked,
+    Copied(std::io::Error),
+}
+
+/// Put one shared library into the lane as a hard link. A file system
+/// that refuses the link gets a copy, and the refusal comes back with it.
+/// A file already at the destination is replaced.
+fn place_file(
+    src: &Path,
+    dest: &Path,
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<Placement> {
+    if dest.symlink_metadata().is_ok() {
+        std::fs::remove_file(dest).with_context(|| format!("replace {}", dest.display()))?;
+    }
+    match link(src, dest) {
+        Ok(()) => Ok(Placement::Linked),
+        Err(refusal) => {
+            std::fs::copy(src, dest)
+                .with_context(|| format!("copy {} into the lane", dest.display()))?;
+            Ok(Placement::Copied(refusal))
+        }
+    }
+}
+
+/// Link every library of the shared copy into the lane: regular files as
+/// hard links, a symlinked soname recreated. `on_fallback` hears of every
+/// file that had to be copied instead. Returns the names placed.
+fn link_dir_libs(
+    src: &Path,
+    dest: &Path,
+    on_fallback: &mut dyn FnMut(&str, &std::io::Error),
+) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(src).with_context(|| format!("read {}", src.display()))? {
+        let entry = entry.with_context(|| format!("read {}", src.display()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let target = dest.join(&name);
+        let kind = entry
+            .file_type()
+            .with_context(|| format!("inspect {}", entry.path().display()))?;
+        #[cfg(unix)]
+        if kind.is_symlink() {
+            let link_to = std::fs::read_link(entry.path())
+                .with_context(|| format!("read the link {}", entry.path().display()))?;
+            let _ = std::fs::remove_file(&target);
+            std::os::unix::fs::symlink(&link_to, &target)
+                .with_context(|| format!("link {}", target.display()))?;
+            names.push(name);
+            continue;
+        }
+        if !kind.is_file() {
+            continue;
+        }
+        let placed = place_file(&entry.path(), &target, |source, target| {
+            std::fs::hard_link(source, target)
+        })?;
+        if let Placement::Copied(refusal) = placed {
+            on_fallback(&name, &refusal);
+        }
+        names.push(name);
+    }
+    names.sort();
+    Ok(names)
+}
+
 /// Put the CUDA runtime a lane is missing back into its directory, from
 /// the official redistributions on `PyPI`, then ask the loader again until
-/// everything resolves. Returns the libraries it installed. A library no
-/// CUDA wheel carries stops the repair with an error naming it.
-/// `index_root` is the package index the wheels are looked up in
-/// ([`PYPI_PROJECT_JSON`] in production).
+/// everything resolves. Returns the libraries it installed. Each lane
+/// receives hard links to the one extracted copy of the wheel's libraries
+/// kept beside the wheel; a file system that refuses the link gets a copy,
+/// and the report says so. A library no CUDA wheel carries stops the
+/// repair with an error naming it. `index_root` is the package index the
+/// wheels are looked up in ([`PYPI_PROJECT_JSON`] in production).
 pub async fn restore_runtime(
     server: &Path,
     missing: &[String],
@@ -596,10 +707,23 @@ pub async fn restore_runtime(
             })?;
             let path = store.fetch(&wheel).await?;
             let lane_dir = lane_dir.clone();
-            let names =
-                tokio::task::spawn_blocking(move || extract_wheel_libs(&path, subdir, &lane_dir))
-                    .await
-                    .context("the CUDA runtime extraction task did not finish")??;
+            let store_dir = store.dir.clone();
+            let sha256 = wheel.sha256.clone();
+            let (names, copied) = tokio::task::spawn_blocking(move || {
+                let extracted = extracted_libs_dir(&path, &sha256, subdir, &store_dir)?;
+                let mut copied = Vec::new();
+                let names = link_dir_libs(&extracted, &lane_dir, &mut |name, refusal| {
+                    copied.push((name.to_string(), refusal.to_string()));
+                })?;
+                Ok::<_, anyhow::Error>((names, copied))
+            })
+            .await
+            .context("the CUDA runtime linking task did not finish")??;
+            for (name, refusal) in &copied {
+                on_line(&format!(
+                    "copied {name} into the lane instead of linking it ({refusal})"
+                ));
+            }
             on_line(&format!(
                 "restored {} from {} (sha256 {})",
                 names.join(", "),
@@ -801,6 +925,125 @@ mod tests {
         let mut sorted: Vec<&str> = names.iter().map(String::as_str).collect();
         sorted.sort_unstable();
         sorted
+    }
+
+    fn write_runtime_wheel(path: &Path) {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("nvidia/cuda_runtime/include/cuda_runtime.h", stored)
+            .unwrap();
+        zip.write_all(b"#define FAKE 1\n").unwrap();
+        zip.add_directory("nvidia/cuda_runtime/lib/", stored)
+            .unwrap();
+        zip.start_file("nvidia/cuda_runtime/lib/libcudart.so.12", stored)
+            .unwrap();
+        zip.write_all(b"runtime-bytes").unwrap();
+        zip.finish().unwrap();
+    }
+
+    fn dir_names(path: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(path)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    fn inode(path: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::symlink_metadata(path).unwrap().ino()
+    }
+
+    /// One extracted copy per wheel, published under a single rename: a
+    /// second lane finds it in place and nothing half-extracted is left.
+    #[test]
+    fn unit__extracted_libs_dir__publishes_once_and_is_reused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wheel = tmp.path().join("runtime.whl");
+        write_runtime_wheel(&wheel);
+        let store_root = tmp.path().join("store");
+
+        let first = extracted_libs_dir(&wheel, "ab12", "cuda_runtime", &store_root).unwrap();
+        let second = extracted_libs_dir(&wheel, "ab12", "cuda_runtime", &store_root).unwrap();
+
+        assert_eq!(first, store_root.join("ab12").join("lib-cuda_runtime"));
+        assert_eq!(first, second);
+        assert_eq!(
+            std::fs::read(first.join("libcudart.so.12")).unwrap(),
+            b"runtime-bytes"
+        );
+        assert!(!first.join("include").exists());
+        assert_eq!(dir_names(&store_root.join("ab12")), ["lib-cuda_runtime"]);
+    }
+
+    /// A lane gets hard links to the shared libraries, so the lane's file
+    /// and the shared copy are one file; a symlinked soname is recreated.
+    #[cfg(unix)]
+    #[test]
+    fn unit__link_dir_libs__links_files_and_recreates_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("lib-cuda_runtime");
+        let lane = tmp.path().join("lane");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::create_dir(&lane).unwrap();
+        std::fs::write(shared.join("libcudart.so.12"), b"runtime-bytes").unwrap();
+        std::os::unix::fs::symlink("libcudart.so.12", shared.join("libcudart.so")).unwrap();
+        std::fs::write(lane.join("libcudart.so.12"), b"stale-copy").unwrap();
+
+        let mut fallbacks = 0;
+        let names = link_dir_libs(&shared, &lane, &mut |_, _| fallbacks += 1).unwrap();
+
+        assert_eq!(sorted_names(&names), ["libcudart.so", "libcudart.so.12"]);
+        assert_eq!(fallbacks, 0);
+        assert_eq!(
+            inode(&lane.join("libcudart.so.12")),
+            inode(&shared.join("libcudart.so.12"))
+        );
+        assert_eq!(
+            std::fs::read(lane.join("libcudart.so.12")).unwrap(),
+            b"runtime-bytes"
+        );
+        assert_eq!(
+            std::fs::read_link(lane.join("libcudart.so")).unwrap(),
+            Path::new("libcudart.so.12")
+        );
+    }
+
+    /// A file system that refuses the hard link still gets the library,
+    /// as a copy, and the caller is told why.
+    #[cfg(unix)]
+    #[test]
+    fn unit__place_file__links_or_copies_and_says_which() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.so");
+        let dest = tmp.path().join("lane").join("dest.so");
+        std::fs::write(&src, b"runtime-bytes").unwrap();
+        std::fs::create_dir(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, b"stale-copy").unwrap();
+
+        let linked = place_file(&src, &dest, |source, target| {
+            std::fs::hard_link(source, target)
+        })
+        .unwrap();
+        assert!(matches!(linked, Placement::Linked));
+        assert_eq!(inode(&dest), inode(&src));
+
+        let copied = place_file(&src, &dest, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::CrossesDevices,
+                "cross-device link",
+            ))
+        })
+        .unwrap();
+        let Placement::Copied(error) = copied else {
+            panic!("a refused link is reported as a copy");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::CrossesDevices);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"runtime-bytes");
+        assert_ne!(inode(&dest), inode(&src));
     }
 
     /// End to end through the loader report: a lane whose server misses
