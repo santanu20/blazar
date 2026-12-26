@@ -281,11 +281,14 @@ pub struct Manifest {
 /// `--cache-type-k` allowed-values list), which v3 rows recorded
 /// empty; v5 fills `tool_call_parsers` on sglang lanes (the names the
 /// installed build admits for `--tool-call-parser`), which v4 rows
-/// recorded empty. Bump whenever `parse_help` (or another probe)
+/// recorded empty; v6 completes `cache_types` and `spec_types` on
+/// lanes whose `--help` wraps a value list onto the next line (b13718
+/// lists `q5_0`/`q5_1` only there), which v5 rows recorded cut off.
+/// Bump whenever `parse_help` (or another probe)
 /// changes what the extracted vocabulary MEANS - stored rows stamped
 /// below the current version self-heal via the daemon-boot backfill
 /// and `blazar engine reprobe`.
-pub const MANIFEST_PROBE_VERSION: u32 = 5;
+pub const MANIFEST_PROBE_VERSION: u32 = 6;
 
 /// Preview of the spawn-time capability rescue (the re-route in
 /// `spawn_instance` after a lane dies rejecting an architecture): when
@@ -2068,8 +2071,24 @@ fn parse_help(help: &str) -> (BTreeSet<String>, Vec<String>, Vec<String>) {
     // grades; keying on the FIRST long flag keeps them from shadowing the
     // primary `-ctk, --cache-type-k TYPE` row.
     let mut pending_flag: Option<String> = None;
+    // A value list llama-server wrapped onto the next line(s). It ends
+    // at the first row that is not a bare value.
+    let mut open_list: Option<ValueList> = None;
     for line in help.lines() {
         let trimmed = line.trim_start();
+        if let Some(list) = open_list {
+            if line.starts_with(' ')
+                && !trimmed.is_empty()
+                && let Some(values) = wrapped_values(trimmed, list)
+            {
+                match list {
+                    ValueList::CacheGrades => extend_values(&mut cache_types, values),
+                    ValueList::SpecTypes => extend_values(&mut spec_types, values),
+                }
+                continue;
+            }
+            open_list = None;
+        }
         // Option-table rows start with tokens like `-c, --ctx-size N` or
         // `--spec-type none,draft-simple,...`. Scan every whitespace token.
         let mut first_long: Option<String> = None;
@@ -2119,6 +2138,7 @@ fn parse_help(help: &str) -> (BTreeSet<String>, Vec<String>, Vec<String>) {
                     .collect();
                 if values.len() > 1 {
                     cache_types = values;
+                    open_list = Some(ValueList::CacheGrades);
                 }
             }
             continue;
@@ -2140,16 +2160,125 @@ fn parse_help(help: &str) -> (BTreeSet<String>, Vec<String>, Vec<String>) {
                 .collect();
             if values.len() > 1 {
                 spec_types = values;
+                open_list = Some(ValueList::SpecTypes);
             }
         }
     }
     (flags, spec_types, cache_types)
 }
 
+#[derive(Clone, Copy)]
+enum ValueList {
+    /// `--cache-type-k` allowed grades: `f16`, `q8_0`, `q4_1`, `turbo4`.
+    CacheGrades,
+    /// `--spec-type` choices: `none`, `draft-eagle3`, `ngram-simple`.
+    SpecTypes,
+}
+
+/// The values on a wrapped continuation row of an open value list, or
+/// `None` when the row is something else (a default, an env hint, the
+/// next option): the list ends there. A single value is a valid tail.
+fn wrapped_values(row: &str, list: ValueList) -> Option<Vec<String>> {
+    let body = row.trim().strip_suffix(',').unwrap_or(row.trim());
+    let values: Vec<&str> = body.split(',').map(str::trim).collect();
+    let valid = |value: &str| match list {
+        ValueList::CacheGrades => {
+            !value.is_empty()
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        }
+        ValueList::SpecTypes => {
+            !value.is_empty()
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+                && (value == "none" || value.contains('-'))
+        }
+    };
+    values
+        .iter()
+        .all(|value| valid(value))
+        .then(|| values.iter().map(ToString::to_string).collect())
+}
+
+/// Add the values a wrapped row carried, keeping first-seen order and
+/// no duplicates (the list was already complete up to the wrap).
+fn extend_values(target: &mut Vec<String>, values: Vec<String>) {
+    for value in values {
+        if !target.contains(&value) {
+            target.push(value);
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit__parse_help__reads_a_value_list_wrapped_onto_the_next_line() {
+        // Real llama-server b13718 rows: the grade list wraps after
+        // iq4_nl, and a wrapped spec list keeps the same shape.
+        let help = [
+            "-ctk,  --cache-type-k TYPE              KV cache data type for K",
+            "                                        allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl,",
+            "                                        q5_0, q5_1",
+            "                                        (default: f16)",
+            "                                        (env: LLAMA_ARG_CACHE_TYPE_K)",
+            "-st,   --spec-type none,draft-simple,draft-eagle3,draft-mtp,",
+            "                                        ngram-cache",
+            "                                        comma-separated list of types (default: none)",
+            "--mlock                               lock memory",
+        ]
+        .join("\n");
+        let (_flags, spec_types, cache_types) = parse_help(&help);
+        assert_eq!(
+            cache_types,
+            [
+                "f32", "f16", "bf16", "f8_e4m3", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"
+            ]
+        );
+        assert_eq!(
+            spec_types,
+            [
+                "none",
+                "draft-simple",
+                "draft-eagle3",
+                "draft-mtp",
+                "ngram-cache"
+            ]
+        );
+    }
+
+    #[test]
+    fn unit__parse_help__a_wrapped_list_ends_at_prose_and_duplicates_are_dropped() {
+        // A fork lane printing extra grades over three rows; the default
+        // row and prose that happens to be lowercase never join a list.
+        let help = [
+            "-ctk,  --cache-type-k TYPE              KV cache data type for K",
+            "                                        allowed values: f32, f16, q8_0, turbo2,",
+            "                                        turbo3, turbo4",
+            "                                        turbo2",
+            "                                        (default: f16)",
+            "-ctv,  --cache-type-v TYPE              KV cache data type for V",
+            "                                        allowed values: f32, f16, q8_0,",
+            "                                        bf16",
+            "                                        (default: f16)",
+            "--spec-type none,draft-eagle3,",
+            "none_is_not_a_row_start",
+            "                                        draft-mtp draft-dflash",
+        ]
+        .join("\n");
+        let (_flags, spec_types, cache_types) = parse_help(&help);
+        // Only the K row is the vocabulary (the V row repeats it).
+        assert_eq!(
+            cache_types,
+            ["f32", "f16", "q8_0", "turbo2", "turbo3", "turbo4"]
+        );
+        assert_eq!(spec_types, ["none", "draft-eagle3"]);
+    }
 
     /// Platform-neutral `Output` seam for the zero-flag probe-error
     /// pins: `code` 0 renders a success status, anything else a

@@ -979,8 +979,10 @@ mod vocab_tests {
         // moves. v4 = llama lanes started mining the --cache-type-k
         // allowed-values vocabulary (f8_e4m3 capability gate); v5 =
         // sglang lanes record the tool-call parser names the build
-        // admits (the argv builder picks the family detector from it).
-        assert_eq!(MANIFEST_PROBE_VERSION, 5);
+        // admits (the argv builder picks the family detector from it);
+        // v6 = wrapped --help value lists are read whole (cache_types,
+        // spec_types).
+        assert_eq!(MANIFEST_PROBE_VERSION, 6);
     }
 
     #[test]
