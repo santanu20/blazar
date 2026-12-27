@@ -5077,12 +5077,14 @@ async fn e2e__starved_first_attempt_repairs_with_thinking_and_a_raised_budget() 
         );
     }
     // The re-ask kept thinking: the diag records the think controls of
-    // every chat round the child served.
+    // every chat round the child served. Only this request's rounds count
+    // (matched by its question): the lane's warm-up probes land in the
+    // same log, in no fixed order.
     let diag_text = std::fs::read_to_string(&diag).unwrap_or_default();
     let _ = std::fs::remove_file(&diag);
     let rounds: Vec<&str> = diag_text
         .lines()
-        .filter(|line| line.contains("chat [think-reflect"))
+        .filter(|line| line.contains("chat [think-reflect") && line.contains("ask=stub-starve:"))
         .collect();
     assert!(
         rounds.len() >= 2,
@@ -5156,9 +5158,11 @@ async fn e2e__clipped_stub_ping_repairs_with_thinking_off() {
     );
     let diag_text = std::fs::read_to_string(&diag).unwrap_or_default();
     let _ = std::fs::remove_file(&diag);
+    // Only this request's rounds count: the lane's warm-up probes land in
+    // the same diag log, in no fixed order.
     let rounds: Vec<&str> = diag_text
         .lines()
-        .filter(|line| line.contains("chat [think-reflect"))
+        .filter(|line| line.contains("chat [think-reflect") && line.contains("ask=stub-clip:"))
         .collect();
     assert!(
         rounds.len() >= 2,

@@ -833,6 +833,20 @@ fn stub_think_shape(text: String, req: &ChatRequest) -> String {
     text
 }
 
+/// Start of the first user message on one line. One diag log serves every
+/// request a lane gets, the warm-up and load probes included, so a test
+/// picks its own rounds out by the question it asked.
+fn ask_snippet(req: &ChatRequest) -> String {
+    let ask = req
+        .messages
+        .iter()
+        .find(|m| m.role == "user")
+        .map(|m| content_text(&m.content))
+        .unwrap_or_default();
+    let flat = ask.split_whitespace().collect::<Vec<_>>().join(" ");
+    flat.chars().take(48).collect()
+}
+
 /// The think controls the child RECEIVED, as a compact reflected tag.
 fn think_reflect(req: &ChatRequest) -> String {
     let et = match req.enable_thinking {
@@ -1020,9 +1034,10 @@ async fn chat_completions(
     // The diag line comes first so even a wedged or failed round records
     // what the child was asked to think with.
     diag_append(&format!(
-        "[pid {}] chat {}",
+        "[pid {}] chat {} ask={}",
         std::process::id(),
-        think_reflect(&req)
+        think_reflect(&req),
+        ask_snippet(&req)
     ));
     let text = stub_think_shape(stub_knob_text(&state, &req), &req);
     // Variant-ride reflection rides AFTER think shaping so the tag stays
