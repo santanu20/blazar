@@ -2276,7 +2276,7 @@ async fn integration__repair_of_two_lanes_shares_one_extracted_copy_of_the_runti
 
 /// The inode a path sits on: two paths share a file exactly when
 /// these agree.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn inode(path: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt as _;
     std::fs::symlink_metadata(path).unwrap().ino()
