@@ -2565,6 +2565,100 @@ async fn integration__repair_restores_a_file_from_the_lanes_own_archive() {
     assert!(manifest_of(&store, "lane-arch").broken.is_none());
 }
 
+/// A Windows lane that lacks the Visual C++ runtime is told what to install;
+/// re-installing or rebuilding the lane would not supply it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__repair_names_the_visual_cpp_runtime_a_lane_needs() {
+    let (_t, dirs) = tmp_dirs();
+    let api = MockServer::start().await;
+    let mgr = manager(&dirs, &api.uri());
+    let store = Store::open(&dirs).unwrap();
+    stage_server_lane(&store, &dirs, "lane-vc");
+    let _tools = stub_loader(
+        "\tMSVCP140.dll => not found\n\tVCRUNTIME140_1.dll => not found\n\tlibc.so.6 => /lib/libc.so.6 (0x0000)",
+    );
+    let mut lines = Vec::new();
+    let still = mgr
+        .repair_broken_lanes(Some("lane-vc"), &mut |line| lines.push(line.to_string()))
+        .await
+        .unwrap();
+    assert_eq!(still.len(), 1, "the lane stays broken: {lines:?}");
+    assert_eq!(
+        still[0].1.missing_libs,
+        vec!["MSVCP140.dll".to_string(), "VCRUNTIME140_1.dll".to_string()],
+        "the sweep names the two runtime libraries"
+    );
+    let report = lines.join("\n");
+    assert!(
+        report
+            .contains("lane lane-vc: still cannot start (needs MSVCP140.dll, VCRUNTIME140_1.dll)"),
+        "the report names the lane and the libraries: {report}"
+    );
+    assert!(
+        report.contains("install the Microsoft Visual C++ 2015-2022 Redistributable"),
+        "the way out is the redistributable, not a re-install: {report}"
+    );
+    if std::env::consts::ARCH == "x86_64" {
+        assert!(
+            report.contains("https://aka.ms/vc_redist.x64.exe"),
+            "the x64 download is named: {report}"
+        );
+    }
+    assert!(
+        !report.contains("reinstall it with") && !report.contains("rebuild it with"),
+        "a re-install or rebuild cannot supply the runtime: {report}"
+    );
+    assert!(manifest_of(&store, "lane-vc").broken.is_some());
+}
+
+/// A lane that lacks a runtime no install carries is told what to install:
+/// the Vulkan loader comes with the graphics driver, never with a lane.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__repair_names_the_vulkan_loader_a_lane_needs() {
+    let (_t, dirs) = tmp_dirs();
+    let api = MockServer::start().await;
+    let mgr = manager(&dirs, &api.uri());
+    let store = Store::open(&dirs).unwrap();
+    stage_server_lane(&store, &dirs, "lane-vk");
+    let _tools =
+        stub_loader("\tlibvulkan.so.1 => not found\n\tlibc.so.6 => /lib/libc.so.6 (0x0000)");
+    let mut lines = Vec::new();
+    let still = mgr
+        .repair_broken_lanes(Some("lane-vk"), &mut |line| lines.push(line.to_string()))
+        .await
+        .unwrap();
+
+    assert_eq!(still.len(), 1);
+    assert_eq!(still[0].0, "lane-vk");
+    assert_eq!(still[0].1.missing_libs, vec!["libvulkan.so.1".to_string()]);
+    let report = lines.join("\n");
+    assert!(
+        report.contains("lane lane-vk: still cannot start (needs libvulkan.so.1)"),
+        "the report names the lane and the library: {report}"
+    );
+    assert!(
+        report.contains("install the graphics driver for the GPU"),
+        "the report names what to install: {report}"
+    );
+    assert!(
+        report.contains("not from any lane install"),
+        "the report says why no repair fetched it: {report}"
+    );
+    assert!(
+        !report.contains("reinstall it with") && !report.contains("rebuild it with"),
+        "one way out, not two: {report}"
+    );
+    assert!(
+        report.contains("or remove it with `blazar engine rm lane-vk`"),
+        "the way out of last resort stays: {report}"
+    );
+    assert!(manifest_of(&store, "lane-vk").broken.is_some());
+}
+
 /// Naming a lane that is not installed is a mistake to report, not an
 /// empty success: the repair says so before it touches anything.
 #[cfg(target_os = "linux")]

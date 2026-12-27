@@ -4117,6 +4117,28 @@ impl EngineManager {
         self.sweep_install_debris(STALLED_INSTALL_GRACE);
         Ok(())
     }
+    /// The way out for a lane a repair could not fix. A lane whose missing
+    /// libraries all come from a runtime no lane install carries (the
+    /// Visual C++ runtime, the Vulkan loader, a GPU driver) is told what to
+    /// install; a fork is rebuilt, anything else re-installed.
+    fn still_broken_hint(row: &EngineRow, manifest: &Manifest, missing: &[String]) -> String {
+        if let Some(runtimes) = health::system_runtimes(missing) {
+            let installs = runtimes
+                .iter()
+                .map(|runtime| runtime.how_to_install())
+                .collect::<Vec<_>>()
+                .join(" and ");
+            return format!("{installs}, then run `blazar engine repair` again");
+        }
+        if is_fork_lane(row) {
+            return format!(
+                "rebuild it with {}",
+                Self::fork_rebuild_hint(&row.tag, manifest)
+            );
+        }
+        "reinstall it with `blazar engine install`".to_string()
+    }
+
     /// Say what a repair put back into a lane, record the CUDA wheels it
     /// used, so the next repair reuses them, and report it as repaired.
     fn report_restored(
@@ -4228,14 +4250,7 @@ impl EngineManager {
                 // The sweep found it healthy again on its own.
                 Ok(_) => {}
                 Err(e) => {
-                    let hint = if is_fork_lane(&row) {
-                        format!(
-                            "rebuild it with {}",
-                            Self::fork_rebuild_hint(&row.tag, &manifest)
-                        )
-                    } else {
-                        "reinstall it with `blazar engine install`".to_string()
-                    };
+                    let hint = Self::still_broken_hint(&row, &manifest, &broken.missing_libs);
                     on_line(&format!(
                         "lane {}: still cannot start (needs {libs}) - {e:#}; {hint} or remove it with `blazar engine rm {}`",
                         row.tag, row.tag

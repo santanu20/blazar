@@ -274,6 +274,102 @@ pub(crate) fn cuda_package_for(soname: &str) -> Option<(String, &'static str)> {
     Some((format!("nvidia-{family}-cu{major}"), subdir))
 }
 
+/// A runtime a lane may link that no lane install carries, so a repair
+/// cannot put it back. Each comes with something installed on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SystemRuntime {
+    /// The Microsoft Visual C++ 2015-2022 Redistributable, which the
+    /// Windows lane binaries link (`MSVCP140.dll`, `VCRUNTIME140_1.dll`).
+    VisualCpp,
+    /// The Vulkan loader, which comes with the graphics driver.
+    VulkanLoader,
+    /// The library of the installed NVIDIA driver.
+    NvidiaDriver,
+    /// The library of the installed AMD `ROCm` driver.
+    AmdDriver,
+}
+
+impl SystemRuntime {
+    /// The runtime's plain name, for the statement of where a library is.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::VisualCpp => "the Microsoft Visual C++ 2015-2022 Redistributable",
+            Self::VulkanLoader => "the Vulkan loader",
+            Self::NvidiaDriver => "the NVIDIA driver",
+            Self::AmdDriver => "the AMD ROCm driver",
+        }
+    }
+
+    /// What to install, in one line.
+    pub(crate) fn how_to_install(self) -> String {
+        match self {
+            Self::VisualCpp => {
+                // The x64 download link is official; no official short link
+                // exists for ARM64, so that host is told the edition by name.
+                if std::env::consts::ARCH == "x86_64" {
+                    "install the Microsoft Visual C++ 2015-2022 Redistributable \
+                     (https://aka.ms/vc_redist.x64.exe)"
+                } else {
+                    "install the Microsoft Visual C++ 2015-2022 Redistributable for ARM64"
+                }
+            }
+            Self::VulkanLoader => {
+                "install the graphics driver for the GPU, which brings the Vulkan \
+                 loader (vulkan-1.dll on Windows, libvulkan.so.1 on Linux)"
+            }
+            Self::NvidiaDriver => {
+                "install the NVIDIA driver for the GPU, which brings its library \
+                 (libcuda.so.1, nvcuda.dll on Windows)"
+            }
+            Self::AmdDriver => {
+                "install the AMD ROCm driver for the GPU, which brings its library \
+                 (libamdhip64.so, amdhip64.dll on Windows)"
+            }
+        }
+        .to_string()
+    }
+}
+
+/// The runtime a missing library belongs to, when it is one no lane
+/// install carries. Only the last path component counts: Windows names a
+/// plain file, Linux a soname, macOS an install name with directories.
+pub(crate) fn system_runtime_of(soname: &str) -> Option<SystemRuntime> {
+    let leaf = soname.rsplit(['/', '\\']).next().unwrap_or(soname);
+    let leaf = leaf.to_ascii_lowercase();
+    if let Some(stem) = leaf.strip_suffix(".dll") {
+        // The debug variants (`msvcp140d.dll`) ship with Visual Studio
+        // only, so no redistributable installs them: not counted.
+        let visual_cpp = ["msvcp140", "vcruntime140", "concrt140", "vcomp140"]
+            .iter()
+            .any(|family| stem.starts_with(family) && !stem.ends_with('d'));
+        if visual_cpp {
+            return Some(SystemRuntime::VisualCpp);
+        }
+    }
+    let starts = |prefix: &str| leaf.starts_with(prefix);
+    match leaf.as_str() {
+        "vulkan-1.dll" => Some(SystemRuntime::VulkanLoader),
+        "nvcuda.dll" => Some(SystemRuntime::NvidiaDriver),
+        "amdhip64.dll" | "amdhip64_.dll" => Some(SystemRuntime::AmdDriver),
+        _ if starts("libvulkan.so") => Some(SystemRuntime::VulkanLoader),
+        _ if starts("libcuda.so") => Some(SystemRuntime::NvidiaDriver),
+        _ if starts("libamdhip64.so") => Some(SystemRuntime::AmdDriver),
+        _ => None,
+    }
+}
+
+/// The runtimes behind a lane's missing libraries, when every one of them
+/// comes from a runtime no lane install carries; each runtime once.
+pub(crate) fn system_runtimes(missing: &[String]) -> Option<Vec<SystemRuntime>> {
+    let mut runtimes = missing
+        .iter()
+        .map(|library| system_runtime_of(library))
+        .collect::<Option<Vec<_>>>()?;
+    runtimes.sort_unstable();
+    runtimes.dedup();
+    (!runtimes.is_empty()).then_some(runtimes)
+}
+
 /// One wheel of the package store: where to fetch it, the digest the
 /// index states for it, and its file name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1087,6 +1183,9 @@ async fn restore_project(
 /// the report says so. A library neither source carries stops the repair
 /// with an error naming it. A reused recorded wheel says so in its report
 /// line, so an older version in the lane is never mistaken for a mistake.
+/// The errors state what is missing and why no source has it; the way out
+/// is the caller's to name. A lane that lacks only the Visual C++ runtime
+/// fails at once: nothing a repair fetches carries it.
 pub async fn restore_runtime(
     request: &RuntimeRestore<'_>,
     on_line: &mut dyn FnMut(&str),
@@ -1098,6 +1197,18 @@ pub async fn restore_runtime(
         .to_path_buf();
     let store = WheelStore::open(request.cache_root)?;
     let mut need: Vec<String> = request.missing.to_vec();
+    if let Some(runtimes) = system_runtimes(&need) {
+        // Nothing a repair can fetch carries these, and searching the
+        // download cache for them would only cost time.
+        let names = need.join(", ");
+        let sources = runtimes
+            .iter()
+            .map(|runtime| runtime.name())
+            .collect::<Vec<_>>()
+            .join(" and ");
+        let verb = if need.len() == 1 { "comes" } else { "come" };
+        bail!("{names} {verb} from {sources}, not from any lane install");
+    }
     let mut installed: BTreeSet<String> = BTreeSet::new();
     let mut wheels = BTreeSet::new();
     let mut fetched: BTreeSet<String> = BTreeSet::new();
@@ -1173,7 +1284,8 @@ pub async fn restore_runtime(
 /// archive is asked once per library; `found` memoizes the search of the
 /// download cache. Reports every file put back. Fails when the archive is
 /// not at hand, carries none of them, or has already been asked for all
-/// of them.
+/// of them; the error states the fact, the way out is the caller's to
+/// name.
 async fn restore_from_archive(
     request: &RuntimeRestore<'_>,
     unshipped: Vec<String>,
@@ -1188,10 +1300,7 @@ async fn restore_from_archive(
         .filter(|soname| !asked.contains(soname))
         .collect();
     if unasked.is_empty() {
-        bail!(
-            "the lane still needs {names} after asking its own archive - \
-             rebuild the lane on this host or remove it"
-        );
+        bail!("the lane still needs {names} after asking its own archive");
     }
     let archive = match request.archive {
         Some(archive) => lane_archive_file(request, archive.digest, found)
@@ -1202,8 +1311,7 @@ async fn restore_from_archive(
     let Some((file, root)) = archive else {
         bail!(
             "the lane needs {names}, which no CUDA redistribution ships, and its \
-             install archive is not in the download cache - reinstall it with \
-             blazar engine install or remove it"
+             install archive is not in the download cache"
         );
     };
     asked.extend(unasked.iter().cloned());
@@ -1214,7 +1322,7 @@ async fn restore_from_archive(
     if restored.is_empty() {
         bail!(
             "the lane needs {names}, which neither its own archive nor a CUDA \
-             redistribution carries - rebuild the lane on this host or remove it"
+             redistribution carries"
         );
     }
     for (library, bytes) in restored {
@@ -2073,5 +2181,73 @@ mod tests {
             error.to_string().contains("not a zip or tar.gz archive"),
             "the error says what the file is not: {error:#}"
         );
+    }
+    #[test]
+    fn unit__system_runtimes__names_the_runtime_no_lane_install_carries() {
+        use SystemRuntime::{AmdDriver, NvidiaDriver, VisualCpp, VulkanLoader};
+        for (name, runtime) in [
+            ("MSVCP140.dll", VisualCpp),
+            ("msvcp140_2.dll", VisualCpp),
+            ("VCRUNTIME140.dll", VisualCpp),
+            ("vcruntime140_1.dll", VisualCpp),
+            ("concrt140.dll", VisualCpp),
+            ("vcomp140.dll", VisualCpp),
+            (r"C:\Windows\System32\MSVCP140.dll", VisualCpp),
+            ("vulkan-1.dll", VulkanLoader),
+            ("libvulkan.so.1", VulkanLoader),
+            ("nvcuda.dll", NvidiaDriver),
+            ("libcuda.so.1", NvidiaDriver),
+            ("amdhip64.dll", AmdDriver),
+            ("amdhip64_.dll", AmdDriver),
+            ("libamdhip64.so.7", AmdDriver),
+        ] {
+            assert_eq!(system_runtime_of(name), Some(runtime), "{name}");
+        }
+        for name in [
+            "msvcp140d.dll",
+            "vcruntime140d.dll",
+            "vcruntime140_1d.dll",
+            "msvcp140",
+            "libcudart.so.12",
+            "libcublas.so.12",
+            "ggml.dll",
+            "libomp.dll",
+        ] {
+            assert_eq!(
+                system_runtime_of(name),
+                None,
+                "{name} comes with a lane or a wheel"
+            );
+        }
+        assert_eq!(
+            system_runtimes(&[
+                "VCRUNTIME140_1.dll".to_string(),
+                "MSVCP140.dll".to_string(),
+                "msvcp140_2.dll".to_string(),
+            ]),
+            Some(vec![VisualCpp]),
+            "the distinct runtimes, once each"
+        );
+        assert_eq!(
+            system_runtimes(&["libcuda.so.1".to_string(), "libvulkan.so.1".to_string()]),
+            Some(vec![VulkanLoader, NvidiaDriver]),
+            "in a stable order"
+        );
+        assert_eq!(
+            system_runtimes(&["MSVCP140.dll".to_string(), "ggml.dll".to_string()]),
+            None,
+            "a lane's own library among them keeps the whole list on the repair path"
+        );
+        assert_eq!(system_runtimes(&[]), None, "nothing missing, no runtime");
+        for (runtime, named) in [
+            (VisualCpp, "Visual C++ 2015-2022 Redistributable"),
+            (VulkanLoader, "graphics driver"),
+            (NvidiaDriver, "NVIDIA driver"),
+            (AmdDriver, "AMD ROCm driver"),
+        ] {
+            let advice = runtime.how_to_install();
+            assert!(advice.starts_with("install "), "{advice}");
+            assert!(advice.contains(named), "{advice}");
+        }
     }
 }
