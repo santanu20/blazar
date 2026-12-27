@@ -2633,8 +2633,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn unit__anchor_server_path__a_row_from_a_unix_data_dir_heals_on_windows() {
-        // `/home/other/...` reads as "relative" to `Path::is_relative` on
-        // Windows (no drive prefix); the row must still re-root to the
+        // A unix absolute row carries no drive prefix, so `Path::is_relative`
+        // calls it relative on Windows; the row must still re-root to the
         // live engines dir instead of being joined onto the data dir.
         let tmp = tempfile::tempdir().unwrap();
         let live_bin = tmp.path().join("engines/b10970-cuda/llama-server");
