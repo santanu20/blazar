@@ -239,9 +239,10 @@ pub struct Manifest {
     #[serde(default)]
     pub architectures: BTreeSet<String>,
     /// Who vouched for a fork lane (v2.1): curated lanes return through
-    /// the registry, user-built lanes through their build command. Both
-    /// retire by the same rule. Defaults to `user` for all pre-existing
-    /// manifests.
+    /// the registry, user-built lanes through their build command. Only
+    /// registry lanes retire on their own; a user-built lane stays
+    /// unless `fork_retire_hand_built` is set. Defaults to `user` for
+    /// all pre-existing manifests.
     #[serde(default)]
     pub trust: TrustTier,
     /// Tag of the upstream lane whose architecture coverage superseded
