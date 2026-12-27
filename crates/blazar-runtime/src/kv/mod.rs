@@ -52,6 +52,10 @@ pub struct KvSlotReceipt {
     pub tokens: Option<u64>,
 }
 
+/// How long the state probe (`GET /props`) may take before the child
+/// counts as unable to say: it answers in milliseconds when healthy.
+const STATE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
+
 /// The llama.cpp slot-bank protocol: `POST /slots/{id}?action=save|restore`.
 ///
 /// Holds per-instance request context; the HTTP client and base URL
@@ -147,6 +151,27 @@ impl LlamaCppSlotIo {
         Ok(KvSlotReceipt {
             tokens: slot_reported_tokens(&v, "n_restored"),
         })
+    }
+
+    /// Whether the engine reports itself asleep. llama-server drops its
+    /// slot KV when it goes to sleep on its own clock
+    /// (`--sleep-idle-seconds`), so a save would first wake it into a
+    /// model reload. `None` when the engine cannot say: a build without
+    /// the field, an error, no answer in time. Asking does not wake a
+    /// sleeping child (probed live 2026-12-27: 2-16 ms, VRAM unchanged).
+    pub async fn is_asleep(&self, client: &reqwest::Client, base: &str) -> Option<bool> {
+        let mut http = client
+            .get(format!("{base}/props"))
+            .timeout(STATE_PROBE_TIMEOUT);
+        if let Some(secret) = &self.auth {
+            http = http.bearer_auth(secret);
+        }
+        let resp = http.send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: serde_json::Value = resp.json().await.ok()?;
+        body.get("is_sleeping").and_then(serde_json::Value::as_bool)
     }
 }
 
@@ -263,5 +288,93 @@ impl KvConnector {
             )),
             Self::Unsupported(why) => Err(KvError::Unsupported((*why).to_string())),
         }
+    }
+
+    /// The engine's own report of whether it is asleep; `None` for every
+    /// store that cannot say, so callers proceed exactly as before.
+    pub async fn is_asleep(&self, client: &reqwest::Client, base: &str) -> Option<bool> {
+        match self {
+            Self::LlamaCpp(io) => io.is_asleep(client, base).await,
+            Self::Vllm(_) | Self::SglangLmcache(_) | Self::Unsupported(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(non_snake_case)] // suite convention: unit__scenario__expected
+    use super::*;
+
+    /// The state probe reads what the engine says about itself and
+    /// nothing else. A child that cannot say (a build without the field,
+    /// an error, a closed port) is `None` = unknown, and callers then
+    /// save exactly as before. The probe carries the child's own auth.
+    #[tokio::test]
+    async fn unit__llama_slot_io__is_asleep__reads_the_flag_and_answers_unknown_when_the_engine_cannot_say()
+     {
+        // The dial helper's provider-configured client (a bare
+        // `reqwest::Client::new()` panics under rustls-no-provider).
+        let client = crate::supervisor::test_local_http();
+        let io = LlamaCppSlotIo::new(Some("child-secret".into()), None);
+
+        let asleep = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/props"))
+            .and(wiremock::matchers::header(
+                "Authorization",
+                "Bearer child-secret",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "is_sleeping": true })),
+            )
+            .expect(1)
+            .mount(&asleep)
+            .await;
+        assert_eq!(io.is_asleep(client, &asleep.uri()).await, Some(true));
+
+        let awake = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/props"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "is_sleeping": false,
+                    "default_generation_settings": {}
+                })),
+            )
+            .mount(&awake)
+            .await;
+        assert_eq!(io.is_asleep(client, &awake.uri()).await, Some(false));
+
+        // A build without the field.
+        let silent = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/props"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&silent)
+            .await;
+        assert_eq!(io.is_asleep(client, &silent.uri()).await, None);
+
+        // No such route.
+        let missing = wiremock::MockServer::start().await;
+        assert_eq!(io.is_asleep(client, &missing.uri()).await, None);
+
+        // Nothing listening.
+        let binder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = binder.local_addr().unwrap().port();
+        drop(binder);
+        assert_eq!(
+            io.is_asleep(client, &format!("http://127.0.0.1:{port}"))
+                .await,
+            None
+        );
+
+        // Stores without the protocol never claim a state.
+        assert_eq!(
+            KvConnector::Unsupported("no slot protocol")
+                .is_asleep(client, "http://127.0.0.1:1")
+                .await,
+            None
+        );
     }
 }

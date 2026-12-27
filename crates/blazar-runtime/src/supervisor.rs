@@ -10633,8 +10633,36 @@ drop them from rpc_servers in config.toml",
             );
             return;
         }
-        let slots = self.instance_slot_count(inst);
+        let (client, base) = child_dial(&inst.endpoint);
+        let cfg = self.cfg();
+        // Slot IO rides the engine-neutral connector; file naming,
+        // budgeting and identity manifests stay here (the connector owns
+        // the protocol, the supervisor the policy).
+        let connector = crate::kv::registry::connector_for(
+            inst.kind,
+            inst.auth.clone(),
+            cfg.router.then(|| inst.name.clone()),
+            cfg.kv.lmcache.enabled && cfg.sglang.lmcache.enabled,
+        );
         let t0 = std::time::Instant::now();
+        // The mark only says a request completed since the last bank. A
+        // child that then went to sleep on its own clock has dropped its
+        // slot KV, and a keep-alive pin holds back the sweep that would
+        // have banked before that sleep. A save would wake the child into
+        // a model reload inside a 2 s request (seen at 1.045 s warm and
+        // past 2 s cold, 2026-12-27) and answer `n_saved: 0`, which
+        // removes the good pre-sleep checkpoint. Ask the child first; the
+        // probe counts against the sweep budget and does not wake it.
+        if connector.is_asleep(&client, &base).await == Some(true) {
+            tracing::debug!(
+                target: "blazar::bank",
+                model = %inst.name,
+                "bank sweep skipped: the child is asleep and dropped its slot KV at sleep"
+            );
+            inst.bank_dirty.store(false, Ordering::SeqCst);
+            return;
+        }
+        let slots = self.instance_slot_count(inst);
         let mut banked_bytes = 0u64;
         let mut failed = 0u32;
         let mut complete = true;
@@ -10654,17 +10682,6 @@ drop them from rpc_servers in config.toml",
                 format!("_auto-{}-s{id}", inst.profile_ctx)
             };
             let file = self.bank_slot_file(&inst.name, inst.profile_ctx, id);
-            // Slot IO rides the engine-neutral connector; file naming,
-            // budgeting and identity manifests stay here (the
-            // connector owns the protocol, the supervisor the policy).
-            let (client, base) = child_dial(&inst.endpoint);
-            let cfg = self.cfg();
-            let connector = crate::kv::registry::connector_for(
-                inst.kind,
-                inst.auth.clone(),
-                cfg.router.then(|| inst.name.clone()),
-                cfg.kv.lmcache.enabled && cfg.sglang.lmcache.enabled,
-            );
             let (saved, ok) = match connector
                 .export_prefix(crate::kv::KvExportRequest {
                     slot: id,
@@ -22396,10 +22413,126 @@ mod routing_tests {
             .received_requests()
             .await
             .expect("expect() mock keeps recording on");
-        let url = hits[0].url.as_str();
+        // The state probe (`GET /props`) goes first and gets no answer
+        // here: an engine that cannot say is saved as before.
+        let url = hits
+            .iter()
+            .find(|hit| hit.method.as_str() == "POST")
+            .map(|hit| hit.url.as_str())
+            .expect("the save is dialled exactly once");
         assert!(
             url.contains("action=save") && url.contains("filename=_auto-8"),
             "save must target the ctx-scoped slot-0 checkpoint, got {url}"
+        );
+        kill_all(&[pid]);
+    }
+
+    /// A child that went to sleep on its own clock has already dropped
+    /// its slot KV, while the dirty mark can still be set: a request
+    /// completed after the last bank, or a keep-alive pin skipped the
+    /// bank-before-sleep sweep. Saving then wakes the child, a model
+    /// reload inside a 2 s request (live 2026-12-27: 1.045 s warm, over
+    /// 2 s cold = a false "restore cold" warning), and it answers
+    /// `n_saved: 0`, which removes the good pre-sleep checkpoint. The
+    /// sweep asks the child's own state first and never dials a sleeping
+    /// child.
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    #[tokio::test]
+    async fn unit__bank_save__a_sleeping_child_is_not_woken_for_its_save() {
+        let (sup, _root) = gpu_sup();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/props"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "is_sleeping": true })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        // The save is the one request that must never reach a sleeping child.
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/slots/0"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "n_saved": 0 })),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+        let endpoint = Endpoint::Tcp {
+            host: "127.0.0.1".into(),
+            port: server.address().port(),
+        };
+        // The live shape: the daemon still sees Ready (only the reaper
+        // marks sleep, and a keep-alive pin holds that back) while the
+        // child sleeps, and a request completed after the last bank.
+        let (inst, pid) = fake_instance_at("m", InstanceState::Ready, 0, endpoint);
+        inst.bank_dirty.store(true, Ordering::SeqCst);
+        sup.bank_save(&inst).await;
+        server.verify().await;
+        assert!(
+            !sup.bank_file("m", 8).exists()
+                && !sup.bank_slot_file("m", inst.profile_ctx, 0).exists(),
+            "a sleeping child holds nothing to bank - no checkpoint may be written or replaced"
+        );
+        assert!(
+            !inst.bank_dirty.load(Ordering::SeqCst),
+            "the mark refers to KV the child dropped at sleep: cleared, so no sweep asks again"
+        );
+        kill_all(&[pid]);
+    }
+
+    /// The state probe never costs a real save: a child that reports
+    /// itself awake gets its slots saved exactly as before.
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    #[tokio::test]
+    async fn unit__bank_save__an_awake_child_gets_its_save_as_before() {
+        let (sup, _root) = gpu_sup();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/props"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "is_sleeping": false })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/slots/0"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "n_saved": 5
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let endpoint = Endpoint::Tcp {
+            host: "127.0.0.1".into(),
+            port: server.address().port(),
+        };
+        let (inst, pid) = fake_instance_at("m", InstanceState::Ready, 0, endpoint);
+        inst.bank_dirty.store(true, Ordering::SeqCst);
+        sup.bank_save(&inst).await;
+        server.verify().await;
+        let hits = server
+            .received_requests()
+            .await
+            .expect("expect() mock keeps recording on");
+        let url = hits
+            .iter()
+            .find(|hit| hit.method.as_str() == "POST")
+            .map(|hit| hit.url.as_str())
+            .expect("the save is dialled exactly once");
+        assert!(
+            url.contains("action=save") && url.contains("filename=_auto-8"),
+            "an awake child's save lands as before, got {url}"
+        );
+        assert!(
+            !inst.bank_dirty.load(Ordering::SeqCst),
+            "a completed sweep clears the mark"
         );
         kill_all(&[pid]);
     }
