@@ -1783,13 +1783,43 @@ fn cudart_wheel_with(runtime_bytes: &[u8]) -> (Vec<u8>, String) {
 /// A lane that cannot start gets its CUDA runtime back from the package
 /// index: the wheel is the one the index lists for this CPU, it is
 /// verified against the index's sha256, only the runtime directory is
+/// The one extracted copy of a restored CUDA runtime lives on the data
+/// dir, where the lanes are, so the lane hard-links it; the cache keeps the
+/// wheel archive only.
+#[cfg(target_os = "linux")]
+fn assert_lane_hard_links_the_shared_copy(
+    dirs: &BlazarDirs,
+    server: &Path,
+    cache: &Path,
+    digest: &str,
+    filename: &str,
+) {
+    use std::os::unix::fs::MetadataExt as _;
+    assert_eq!(
+        sorted_dir_names(&cache.join("cuda-runtime").join(digest)),
+        vec![filename.to_string()],
+        "the cache holds the wheel archive, nothing else"
+    );
+    let shared = dirs
+        .cuda_runtime_dir()
+        .join(digest)
+        .join("lib-cuda_runtime")
+        .join("libcudart.so.12");
+    assert_eq!(
+        std::fs::symlink_metadata(server.parent().unwrap().join("libcudart.so.12"))
+            .unwrap()
+            .ino(),
+        std::fs::symlink_metadata(&shared).unwrap().ino(),
+        "the lane hard-links the copy kept on the data dir"
+    );
+}
+
 /// installed, the lane's own directory receives it (its `$ORIGIN`
 /// runpath looks there first), and the loader resolves the lane again.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[allow(non_snake_case)]
 async fn integration__repair_restores_a_cuda_runtime_from_the_package_index() {
-    use std::os::unix::fs::MetadataExt as _;
     let (_t, dirs) = tmp_dirs();
     let (server, _tools) = cuda_lane_with_stub_loader(&dirs);
     let (wheel_bytes, digest) = cudart_wheel();
@@ -1836,6 +1866,7 @@ async fn integration__repair_restores_a_cuda_runtime_from_the_package_index() {
             shared_root: &dirs.cuda_runtime_dir(),
             index_root: &format!("{}/pypi", index.uri()),
             preferred: &[],
+            client: None,
             archive: None,
         },
         &mut |line| lines.push(line.to_string()),
@@ -1875,25 +1906,7 @@ async fn integration__repair_restores_a_cuda_runtime_from_the_package_index() {
             .exists(),
         "no partial download is left behind"
     );
-    // The one extracted copy lives on the data dir, where the lanes are,
-    // so a lane can hard-link it; the cache keeps the wheel archive only.
-    assert_eq!(
-        sorted_dir_names(&cache.join("cuda-runtime").join(&digest)),
-        vec![filename.to_string()],
-        "the cache holds the wheel archive, nothing else"
-    );
-    let shared = dirs
-        .cuda_runtime_dir()
-        .join(&digest)
-        .join("lib-cuda_runtime")
-        .join("libcudart.so.12");
-    assert_eq!(
-        std::fs::symlink_metadata(server.parent().unwrap().join("libcudart.so.12"))
-            .unwrap()
-            .ino(),
-        std::fs::symlink_metadata(&shared).unwrap().ino(),
-        "the lane hard-links the copy kept on the data dir"
-    );
+    assert_lane_hard_links_the_shared_copy(&dirs, &server, &cache, &digest, filename);
 }
 
 /// A recorded lane with an ELF-marked server. What the loader reports
@@ -2243,6 +2256,7 @@ async fn integration__repair_of_two_lanes_shares_one_extracted_copy_of_the_runti
                 shared_root: &dirs.cuda_runtime_dir(),
                 index_root: &format!("{}/pypi", index.uri()),
                 preferred: &[],
+                client: None,
                 archive: None,
             },
             &mut |line| lines.push(line.to_string()),
@@ -2521,6 +2535,133 @@ async fn integration__repair_restores_a_file_from_the_lanes_own_archive() {
 #[allow(non_snake_case)]
 async fn integration__repair_finds_the_archive_of_a_lane_whose_row_keeps_a_bare_digest() {
     assert_repair_restores_from_the_cached_archive(str::to_string).await;
+}
+
+/// Run the repair for one lane and hand back what it could not fix,
+/// together with every line it reported.
+#[cfg(target_os = "linux")]
+async fn repair_collecting_lines(
+    mgr: &EngineManager,
+    tag: &str,
+) -> (Vec<(String, blazar_core::store::BrokenLane)>, Vec<String>) {
+    let mut lines = Vec::new();
+    let still = mgr
+        .repair_broken_lanes(Some(tag), &mut |line| lines.push(line.to_string()))
+        .await
+        .unwrap();
+    (still, lines)
+}
+
+/// A lane's install archive need not sit in the download cache for a repair:
+/// the lane's manifest records the release archives it was unpacked from, so
+/// the repair fetches the archive again (once) and puts the lost library
+/// back. A second repair finds the archive the first one fetched.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__repair_fetches_the_lanes_archive_again_when_the_cache_lost_it() {
+    let (_t, dirs) = tmp_dirs();
+    let index = MockServer::start().await;
+    let mgr = EngineManager {
+        dirs: dirs.clone(),
+        gh: GhClient::with_base(&index.uri(), None)
+            .unwrap()
+            .with_downloads_cache(dirs.data_dir.join("downloads")),
+        bus: EventBus::default(),
+        asset_override: "ubuntu-vulkan-x64".into(),
+        package_index: format!("{}/pypi", index.uri()),
+    };
+    let store = Store::open(&dirs).unwrap();
+    stage_server_lane(&store, &dirs, "lane-refetch");
+    let lane = dirs.engines_dir().join("lane-refetch");
+    let library = b"\x7fELFlibggml-cpu-bytes";
+    std::fs::write(lane.join("libggml-cpu.so"), library).unwrap();
+    let archive = archive_zip(&[
+        ("llama-server", 0o755, b"\x7fELFfake-server"),
+        ("libggml-cpu.so", 0o755, library),
+    ]);
+    let digest = sha256_hex(&archive);
+    Mock::given(method("GET"))
+        .and(path("/lane.zip"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(archive.clone()))
+        .mount(&index)
+        .await;
+    // The row records the archive the way an install does: the digest
+    // bare, and the release asset in the lane's manifest.
+    let mut row = store.list_engines().unwrap().remove(0);
+    row.sha256 = digest.clone();
+    let mut manifest: serde_json::Value = serde_json::from_str(&row.manifest).unwrap();
+    manifest["archive_assets"] = serde_json::json!([{
+        "name": "lane.zip",
+        "digest": format!("sha256:{digest}"),
+        "size": archive.len(),
+        "browser_download_url": format!("{}/lane.zip", index.uri()),
+    }]);
+    row.manifest = manifest.to_string();
+    store.upsert_engine(&row).unwrap();
+    let _tools = install_stub_ldd(&format!(
+        "#!/bin/sh\ncase \"$1\" in\n    */lane-refetch/llama-server)\n        if [ -f '{dir}/libggml-cpu.so' ]; then echo '\tlibggml-cpu.so => {dir}/libggml-cpu.so (0x0000)'; else echo '\tlibggml-cpu.so => not found'; fi ;;\nesac\n",
+        dir = lane.display()
+    ));
+    let cache = dirs.data_dir.join("downloads");
+
+    // The cache holds nothing: the repair fetches the archive again.
+    std::fs::remove_file(lane.join("libggml-cpu.so")).unwrap();
+    let (still, lines) = repair_collecting_lines(&mgr, "lane-refetch").await;
+    assert!(still.is_empty(), "the lane can start again: {lines:?}");
+    let report = lines.join("\n");
+    assert!(
+        report.contains("downloading lane.zip again"),
+        "the repair says it fetches the archive: {report}"
+    );
+    assert!(
+        report.contains(&format!(
+            "lane lane-refetch: restored libggml-cpu.so from the lane's own archive ({} bytes)",
+            library.len()
+        )),
+        "{report}"
+    );
+    assert!(
+        report.contains(
+            "lane lane-refetch: restored libggml-cpu.so from its install archive - it can start again"
+        ),
+        "{report}"
+    );
+    assert_eq!(std::fs::read(lane.join("libggml-cpu.so")).unwrap(), library);
+    let blobs: Vec<_> = std::fs::read_dir(&cache)
+        .unwrap()
+        .filter_map(std::result::Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .collect();
+    assert_eq!(
+        blobs.len(),
+        1,
+        "the fetched archive sits in the download cache: {blobs:?}"
+    );
+    assert_eq!(
+        sha256_hex(&std::fs::read(blobs[0].path()).unwrap()),
+        digest,
+        "the cached blob is the lane's archive"
+    );
+
+    // Once is enough: the next repair reads what the first one fetched.
+    std::fs::remove_file(lane.join("libggml-cpu.so")).unwrap();
+    let (still, lines) = repair_collecting_lines(&mgr, "lane-refetch").await;
+    assert!(still.is_empty(), "the lane can start again: {lines:?}");
+    let report = lines.join("\n");
+    assert!(
+        report.contains("restored libggml-cpu.so from the lane's own archive"),
+        "{report}"
+    );
+    assert!(
+        !report.contains("downloading"),
+        "the archive is cached now: {report}"
+    );
+    assert_eq!(
+        index.received_requests().await.unwrap().len(),
+        1,
+        "the archive was fetched exactly once"
+    );
 }
 
 /// Stage a lane whose install archive sits in the download cache, take one

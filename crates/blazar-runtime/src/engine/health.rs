@@ -28,6 +28,7 @@ use blazar_core::dirs::BlazarDirs;
 use blazar_core::store::BrokenLane;
 use sha2::{Digest, Sha256};
 
+use super::gh::{GhAsset, GhClient};
 use super::manifest::{CudaWheel, Manifest};
 
 /// Passes of "restore, then ask the loader again": a restored library
@@ -1056,40 +1057,38 @@ pub struct RuntimeRestore<'a> {
     /// recorded wheel takes that wheel while the index still lists it;
     /// every other project takes the newest wheel.
     pub preferred: &'a [CudaWheel],
-    /// The lane's own install archive, when the download cache still
-    /// holds it. A library no CUDA wheel carries is looked up there
-    /// first: the archive was unpacked into the lane, so it carries
-    /// every file the lane shipped with.
+    /// The lane's own install archive. A library no CUDA wheel carries is
+    /// looked up there first: the archive was unpacked into the lane, so
+    /// it carries every file the lane shipped with. The download cache is
+    /// searched for it; when the cache no longer holds it and the lane
+    /// recorded its release archives, they are fetched again.
     pub archive: Option<LaneArchive<'a>>,
+    /// The client the lane's archives come from, for fetching them again.
+    pub client: Option<&'a GhClient>,
 }
 
-/// Where a lane's own install archive is and what it was unpacked into.
+/// What a lane's row records about its install archive, and where the
+/// archive was unpacked to.
 #[derive(Debug, Clone, Copy)]
 pub struct LaneArchive<'a> {
     /// The archive's digest, as the lane's row records it.
     pub digest: &'a str,
     /// The directory the archive was unpacked into (the lane's).
     pub root: &'a Path,
+    /// The release archives the lane recorded at install (its own first),
+    /// for fetching them again; empty for a lane installed before this
+    /// was recorded.
+    pub assets: &'a [GhAsset],
 }
 
-/// The search of the download cache for the lane's own install archive:
-/// not run yet, run without a find, or found.
+/// The lookup of the lane's own install archive: not run yet, or run and
+/// answering with the archive files at hand (none when the cache holds
+/// nothing to ask).
 #[derive(Debug, Default)]
 enum ArchiveLookup {
     #[default]
     NotRun,
-    NotFound,
-    Found(PathBuf),
-}
-
-impl ArchiveLookup {
-    /// The archive, when the search found it.
-    fn file(&self) -> Option<PathBuf> {
-        match self {
-            Self::Found(file) => Some(file.clone()),
-            _ => None,
-        }
-    }
+    Found(Vec<PathBuf>),
 }
 
 /// What a repair did: the libraries it put into the lane, the wheels they
@@ -1302,23 +1301,40 @@ async fn restore_from_archive(
     if unasked.is_empty() {
         bail!("the lane still needs {names} after asking its own archive");
     }
-    let archive = match request.archive {
-        Some(archive) => lane_archive_file(request, archive.digest, found)
-            .await
-            .map(|file| (file, archive.root.to_path_buf())),
-        None => None,
-    };
-    let Some((file, root)) = archive else {
+    let Some(archive) = request.archive else {
         bail!(
             "the lane needs {names}, which no CUDA redistribution ships, and its \
              install archive is not in the download cache"
         );
     };
+    let files = match lane_archive_files(request, archive, found, &mut *on_line).await {
+        Ok(files) => files,
+        Err(e) => bail!(
+            "the lane needs {names}, which no CUDA redistribution ships, and fetching \
+             its install archive again failed - {e:#}"
+        ),
+    };
+    if files.is_empty() {
+        bail!(
+            "the lane needs {names}, which no CUDA redistribution ships, and its \
+             install archive is not in the download cache"
+        );
+    }
     asked.extend(unasked.iter().cloned());
-    let restored =
-        tokio::task::spawn_blocking(move || restore_archived_libraries(&file, &root, &unasked))
-            .await
-            .context("the archive restore task did not finish")??;
+    let root = archive.root.to_path_buf();
+    let mut remaining = unasked;
+    let mut restored: Vec<(String, u64)> = Vec::new();
+    for file in files {
+        let (root, left) = (root.clone(), remaining.clone());
+        let back =
+            tokio::task::spawn_blocking(move || restore_archived_libraries(&file, &root, &left))
+                .await
+                .context("the archive restore task did not finish")??;
+        for (library, bytes) in back {
+            remaining.retain(|name| *name != library);
+            restored.push((library, bytes));
+        }
+    }
     if restored.is_empty() {
         bail!(
             "the lane needs {names}, which neither its own archive nor a CUDA \
@@ -1334,39 +1350,72 @@ async fn restore_from_archive(
     Ok(())
 }
 
-/// Find the lane's own install archive in the download cache. The lane's
-/// row records only the archive's digest, so the cache is searched by
-/// content; `found` remembers the answer for the rest of the repair.
-/// `None` when the request names no cache or no recorded digest, or the
-/// cache holds nothing with that digest.
-async fn lane_archive_file(
+/// Bring the lane's own install archive to hand and say where its files
+/// are. The archives the lane recorded at install come first: the
+/// download cache names its blobs after them, so no search is needed and
+/// a missing one is fetched again. When the lane recorded none, or no
+/// download cache is configured, the cache is searched by the digest the
+/// row records. `found` remembers the answer for the rest of the repair.
+/// An error means a recorded archive could not be fetched; an empty
+/// answer means no archive is at hand.
+async fn lane_archive_files(
     request: &RuntimeRestore<'_>,
-    digest: &str,
+    archive: LaneArchive<'_>,
     found: &mut ArchiveLookup,
-) -> Option<PathBuf> {
-    if let ArchiveLookup::Found(file) = found {
-        return Some(file.clone());
+    on_line: &mut dyn FnMut(&str),
+) -> Result<Vec<PathBuf>> {
+    if let ArchiveLookup::Found(files) = found {
+        return Ok(files.clone());
     }
-    let (Some(root), Some(hex)) = (request.cache_root, super::archive_digest(digest)) else {
-        *found = ArchiveLookup::NotFound;
-        return None;
-    };
-    let root = root.to_path_buf();
-    let hex = hex.to_string();
-    let looked =
-        tokio::task::spawn_blocking(move || super::find_cached_blob_by_digest(&root, &hex))
-            .await
-            .context("the archive lookup task did not finish")
-            .and_then(|found| found);
-    *found = match looked {
-        Ok(Some((file, _bytes))) => ArchiveLookup::Found(file),
-        Ok(None) => ArchiveLookup::NotFound,
-        Err(e) => {
-            tracing::warn!("search the download cache for the lane's install archive: {e:#}");
-            ArchiveLookup::NotFound
+    let mut files = Vec::new();
+    if let Some(client) = request.client.filter(|_| !archive.assets.is_empty()) {
+        let digest = super::archive_digest(archive.digest)
+            .unwrap_or_default()
+            .to_string();
+        for (position, recorded) in archive.assets.iter().enumerate() {
+            let mut asset = recorded.clone();
+            // The lane's own archive must hash to the digest its row
+            // records; the stream verifier then rejects anything else.
+            if position == 0 && !digest.is_empty() {
+                asset.digest = Some(format!("sha256:{digest}"));
+            }
+            if client.cached_asset(&asset).is_none() {
+                on_line(&format!(
+                    "downloading {} again - the download cache no longer holds the lane's archive",
+                    asset.name
+                ));
+            }
+            // `None` here: no usable download cache, so the digest search
+            // below has nothing to search either.
+            if let Some((blob, _len)) = client.ensure_asset_cached(&asset).await? {
+                files.push(blob);
+            }
         }
-    };
-    found.file()
+    }
+    if files.is_empty() {
+        files = match (request.cache_root, super::archive_digest(archive.digest)) {
+            (Some(root), Some(hex)) => {
+                let root = root.to_path_buf();
+                let hex = hex.to_string();
+                tokio::task::spawn_blocking(move || super::find_cached_blob_by_digest(&root, &hex))
+                    .await
+                    .context("the archive lookup task did not finish")
+                    .and_then(|found| found)
+                    .map_or_else(
+                        |e| {
+                            tracing::warn!(
+                                "search the download cache for the lane's install archive: {e:#}"
+                            );
+                            Vec::new()
+                        },
+                        |found| found.map(|(file, _bytes)| file).into_iter().collect(),
+                    )
+            }
+            _ => Vec::new(),
+        };
+    }
+    *found = ArchiveLookup::Found(files.clone());
+    Ok(files)
 }
 
 /// Put the files a lane lost back from its own install archive. Only

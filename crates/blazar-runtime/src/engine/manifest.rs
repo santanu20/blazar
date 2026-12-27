@@ -279,6 +279,13 @@ pub struct Manifest {
     /// two versions of one library into a lane.
     #[serde(default)]
     pub cuda_runtime: Option<CudaRuntime>,
+    /// The release archives the lane was unpacked from: the lane's own
+    /// first, a companion archive (the CUDA runtime a Windows lane needs)
+    /// after it. A repair fetches them again when the download cache no
+    /// longer holds them. A lane installed before this was recorded names
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archive_assets: Vec<super::gh::GhAsset>,
 }
 
 /// The CUDA wheels a repair installed into a lane, and when.
@@ -949,6 +956,7 @@ pub fn probe_with_env(
         tool_call_parsers: None,
         broken: None,
         cuda_runtime: None,
+        archive_assets: Vec::new(),
         probe_version: MANIFEST_PROBE_VERSION,
     })
 }
@@ -2880,6 +2888,36 @@ mod tests {
 
     /// The two row decoders: `from_row` hands back what the row holds
     /// (a relative path), `anchored_from_row` the path a spawn can run.
+    #[test]
+    fn unit__manifest__archive_assets_round_trip_and_are_empty_for_an_older_manifest() {
+        let older = r#"{"tag":"b1-cuda","build_number":1,"version_raw":"b1","devices":[],"flags":[],"spec_types":[],"server_path":"engines/b1-cuda/llama-server"}"#;
+        let mut manifest: Manifest =
+            serde_json::from_str(older).expect("an older manifest still reads");
+        assert!(
+            manifest.archive_assets.is_empty(),
+            "a manifest written before archives were recorded names none"
+        );
+        let written = serde_json::to_string(&manifest).unwrap();
+        assert!(
+            !written.contains("archive_assets"),
+            "an empty list is not written: {written}"
+        );
+        let recorded = crate::engine::gh::GhAsset {
+            name: "llama-b1-bin-ubuntu-cuda-13.5-x64.tar.gz".to_string(),
+            digest: Some("sha256:abc123".to_string()),
+            size: Some(1234),
+            browser_download_url: "https://example.test/lane.tar.gz".to_string(),
+        };
+        manifest.archive_assets.push(recorded.clone());
+        let back: Manifest =
+            serde_json::from_str(&serde_json::to_string(&manifest).unwrap()).unwrap();
+        assert_eq!(
+            back.archive_assets,
+            vec![recorded],
+            "the recorded archives round-trip"
+        );
+    }
+
     #[test]
     fn unit__anchored_from_row__resolves_a_relative_row_and_heals_a_legacy_absolute_one() {
         let tmp = tempfile::tempdir().unwrap();

@@ -2385,54 +2385,70 @@ impl EngineManager {
         let tag = release.tag_name.clone();
         let pick_name = pick.name.clone();
         let pick_label = pick.label.clone();
-        self.install_with_rollback(
-            &tag,
-            &pick_label,
-            &digest,
-            EngineKind::LlamaCpp,
-            |dir| async move {
-                std::fs::create_dir_all(&dir)?;
-                let archive = dir.join(&pick_name);
-                self.gh.download_asset_file(asset, &archive).await?;
-                let extracted = extract_archive_file(&archive, &dir, &pick_name);
-                std::fs::remove_file(&archive).context("remove downloaded archive")?;
-                extracted?;
-                if let Some(comp) = companion {
-                    let comp_size = comp
-                        .size
-                        .map_or_else(String::new, |b| format!(" ({} MiB)", b / 1_048_576));
-                    tracing::info!(
-                        "downloading CUDA runtime companion {}{} - the system lacks \
+        let row = self
+            .install_with_rollback(
+                &tag,
+                &pick_label,
+                &digest,
+                EngineKind::LlamaCpp,
+                |dir| async move {
+                    std::fs::create_dir_all(&dir)?;
+                    let archive = dir.join(&pick_name);
+                    self.gh.download_asset_file(asset, &archive).await?;
+                    let extracted = extract_archive_file(&archive, &dir, &pick_name);
+                    std::fs::remove_file(&archive).context("remove downloaded archive")?;
+                    extracted?;
+                    if let Some(comp) = companion {
+                        let comp_size = comp
+                            .size
+                            .map_or_else(String::new, |b| format!(" ({} MiB)", b / 1_048_576));
+                        tracing::info!(
+                            "downloading CUDA runtime companion {}{} - the system lacks \
                          the runtime for this build and the binary dlopens it at boot",
-                        comp.name,
-                        comp_size
-                    );
-                    let comp_archive = dir.join(&comp.name);
-                    self.gh.download_asset_file(comp, &comp_archive).await?;
-                    let scratch = dir.join("cudart-incoming");
-                    std::fs::create_dir_all(&scratch).context("stage companion extract")?;
-                    let comp_extracted = extract_archive_file(&comp_archive, &scratch, &comp.name);
-                    let _ = std::fs::remove_file(&comp_archive);
-                    let merged = comp_extracted.and_then(|()| {
-                        let server = find_server(&dir).map_err(|e| {
-                            e.context(ENGINE_PROBE_FAILED)
-                                .context("companion merge needs the server binary location")
-                        })?;
-                        let bin_dir = server
-                            .parent()
-                            .ok_or_else(|| {
-                                anyhow!("server path {} has no parent", server.display())
-                            })?
-                            .to_path_buf();
-                        flatten_payload_into(&scratch, &bin_dir)
-                    });
-                    let _ = std::fs::remove_dir_all(&scratch);
-                    merged?;
-                }
-                Ok(())
-            },
-        )
-        .await
+                            comp.name,
+                            comp_size
+                        );
+                        let comp_archive = dir.join(&comp.name);
+                        self.gh.download_asset_file(comp, &comp_archive).await?;
+                        let scratch = dir.join("cudart-incoming");
+                        std::fs::create_dir_all(&scratch).context("stage companion extract")?;
+                        let comp_extracted =
+                            extract_archive_file(&comp_archive, &scratch, &comp.name);
+                        let _ = std::fs::remove_file(&comp_archive);
+                        let merged = comp_extracted.and_then(|()| {
+                            let server = find_server(&dir).map_err(|e| {
+                                e.context(ENGINE_PROBE_FAILED)
+                                    .context("companion merge needs the server binary location")
+                            })?;
+                            let bin_dir = server
+                                .parent()
+                                .ok_or_else(|| {
+                                    anyhow!("server path {} has no parent", server.display())
+                                })?
+                                .to_path_buf();
+                            flatten_payload_into(&scratch, &bin_dir)
+                        });
+                        let _ = std::fs::remove_dir_all(&scratch);
+                        merged?;
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+        // The lane is installed: note where its archive came from, so a
+        // repair can fetch it again. A note that fails costs that later
+        // repair its archive, never this install.
+        let archives: Vec<&gh::GhAsset> = std::iter::once(asset).chain(companion).collect();
+        if let Err(e) = Store::open(&self.dirs)
+            .map_err(anyhow::Error::from)
+            .and_then(|store| record_archive_assets(&store, &tag, &archives))
+        {
+            tracing::warn!(
+                "record the archives {tag} was installed from: {e:#} - a later repair \
+                 cannot fetch the lane's archive again"
+            );
+        }
+        Ok(row)
     }
 
     /// Install one mistralrs release asset. Same shape as
@@ -2486,22 +2502,33 @@ impl EngineManager {
             .unwrap_or_else(|| "unverified".into());
         let tag = release.tag_name.clone();
         let asset_name = asset.name.clone();
-        self.install_with_rollback(&tag, label, &digest, kind, |dir| async move {
-            std::fs::create_dir_all(&dir)?;
-            let archive = dir.join(&asset_name);
-            self.gh.download_asset_file(asset, &archive).await?;
-            let extracted = extract_archive_file(&archive, &dir, &asset_name);
-            std::fs::remove_file(&archive).context("remove downloaded archive")?;
-            extracted?;
-            if cpu_fallback {
-                tracing::warn!(
-                    "installed the CPU fallback asset {asset_name} - no GPU-qualified \
+        let row = self
+            .install_with_rollback(&tag, label, &digest, kind, |dir| async move {
+                std::fs::create_dir_all(&dir)?;
+                let archive = dir.join(&asset_name);
+                self.gh.download_asset_file(asset, &archive).await?;
+                let extracted = extract_archive_file(&archive, &dir, &asset_name);
+                std::fs::remove_file(&archive).context("remove downloaded archive")?;
+                extracted?;
+                if cpu_fallback {
+                    tracing::warn!(
+                        "installed the CPU fallback asset {asset_name} - no GPU-qualified \
                      prebuilt matched this machine; expect CPU-only speed",
-                );
-            }
-            Ok(())
-        })
-        .await
+                    );
+                }
+                Ok(())
+            })
+            .await?;
+        if let Err(e) = Store::open(&self.dirs)
+            .map_err(anyhow::Error::from)
+            .and_then(|store| record_archive_assets(&store, &tag, &[asset]))
+        {
+            tracing::warn!(
+                "record the archive {tag} was installed from: {e:#} - a later repair \
+                 cannot fetch the lane's archive again"
+            );
+        }
+        Ok(row)
     }
 
     /// Install a sglang engine: venv + pip + shim under
@@ -4244,7 +4271,9 @@ impl EngineManager {
                     archive: archive_digest(&row.sha256).map(|_| health::LaneArchive {
                         digest: &row.sha256,
                         root: &lane_root,
+                        assets: &manifest.archive_assets,
                     }),
+                    client: Some(&self.gh),
                 },
                 &mut |line| on_line(&format!("lane {}: {line}", row.tag)),
             )
@@ -5289,6 +5318,23 @@ fn record_runtime_wheels(
     runtime.wheels.sort();
     runtime.installed_at_epoch = now_secs();
     manifest.cuda_runtime = Some(runtime);
+    store.update_engine_manifest(tag, &serde_json::to_string(&manifest)?)?;
+    Ok(())
+}
+
+/// Note in the lane's manifest which release archives it was unpacked
+/// from, so a repair can fetch the lane's archive again when the download
+/// cache no longer holds it. Reads the stored row fresh and writes it
+/// back in stored form.
+fn record_archive_assets(store: &Store, tag: &str, assets: &[&gh::GhAsset]) -> Result<()> {
+    let row = store
+        .list_engines()?
+        .into_iter()
+        .find(|row| row.tag == tag)
+        .with_context(|| format!("lane {tag} vanished while its archives were recorded"))?;
+    let mut manifest =
+        Manifest::from_row(&row).with_context(|| format!("read the manifest of {tag}"))?;
+    manifest.archive_assets = assets.iter().map(|asset| (*asset).clone()).collect();
     store.update_engine_manifest(tag, &serde_json::to_string(&manifest)?)?;
     Ok(())
 }

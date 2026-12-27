@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use blazar_core::config::UpdateChannel;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::build::parse_version_pair;
@@ -138,7 +138,7 @@ const PROGRESS_MIN_BYTES: u64 = 1024 * 1024;
 /// redirect chain, parallel-chunk setup).
 const PROGRESS_GRACE: std::time::Duration = std::time::Duration::from_secs(90);
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GhAsset {
     pub name: String,
     #[serde(default)]
@@ -1382,21 +1382,20 @@ impl GhClient {
         Ok(bytes.to_vec())
     }
 
-    /// Download an asset to `dest`, reusing the on-disk cache when the
-    /// client has one (see `default_downloads_cache`). A cache hit
-    /// costs zero network; a miss downloads into the cache blob and
-    /// hardlinks (or copies, cross-device) to `dest`, so the blob
-    /// survives the caller's post-extract archive cleanup and later
+    /// Make the asset sit in the download cache (see
+    /// `default_downloads_cache`) and say where: the blob's path and
+    /// length, once a cache hit or a fresh download brought it there. A
+    /// hit costs zero network; a miss downloads into the cache blob, so
+    /// it survives the caller's post-extract archive cleanup and later
     /// installs - and a stalled parallel download's `.part` state -
-    /// resume across runs. Cache disabled or unusable -> plain
-    /// download straight to `dest`.
-    pub async fn download_asset_file(
+    /// resumes across runs. `Ok(None)` when the client has no cache or
+    /// its directory cannot be created: there is nothing to ensure then.
+    pub async fn ensure_asset_cached(
         &self,
         asset: &GhAsset,
-        dest: &std::path::Path,
-    ) -> Result<u64> {
+    ) -> Result<Option<(std::path::PathBuf, u64)>> {
         let Some(cache_root) = self.downloads_cache.clone() else {
-            return self.download_asset_file_uncached(asset, dest).await;
+            return Ok(None);
         };
         let blob = cache_root.join(Self::asset_cache_key(asset));
         if let Some(len) = cache_hit(asset, &blob) {
@@ -1405,55 +1404,87 @@ impl GhClient {
                 url = %asset.browser_download_url,
                 "engine asset cache hit"
             );
-            hardlink_or_copy(&blob, dest)?;
-            return Ok(len);
+            return Ok(Some((blob, len)));
         }
         // Best-effort: a cache dir we cannot create (read-only fs,
         // permissions) degrades to a direct download, never an error.
-        if std::fs::create_dir_all(&cache_root).is_ok() {
-            // Serialize concurrent downloads of the same blob: the
-            // second installer waits for the first to finish, then
-            // takes the cache hit instead of racing the same .part.
-            // Without this, two `engine update` terminals duplicate
-            // every byte and the loser dies at the final rename.
-            let _lock = BlobLock::acquire(&cache_root, &blob).await;
-            // The winner may have finalized while we waited.
-            if let Some(len) = cache_hit(asset, &blob) {
-                tracing::info!(
-                    bytes = len,
-                    url = %asset.browser_download_url,
-                    "engine asset cache hit (after wait)"
-                );
-                hardlink_or_copy(&blob, dest)?;
-                return Ok(len);
-            }
-            let len = Self::progress_guard(
-                self.download_asset_file_uncached(asset, &blob),
-                &blob,
-                self.download_speed_limit_mb > 0.0,
-                PROGRESS_WINDOW,
-                PROGRESS_MIN_BYTES,
-                PROGRESS_GRACE,
-            )
-            .await?;
+        if std::fs::create_dir_all(&cache_root).is_err() {
+            tracing::debug!(root = %cache_root.display(), "engine asset cache dir unusable");
+            return Ok(None);
+        }
+        // Serialize concurrent downloads of the same blob: the
+        // second installer waits for the first to finish, then
+        // takes the cache hit instead of racing the same .part.
+        // Without this, two `engine update` terminals duplicate
+        // every byte and the loser dies at the final rename.
+        let _lock = BlobLock::acquire(&cache_root, &blob).await;
+        // The winner may have finalized while we waited.
+        if let Some(len) = cache_hit(asset, &blob) {
             tracing::info!(
                 bytes = len,
-                blob = %blob.display(),
-                "engine asset cached for reuse"
+                url = %asset.browser_download_url,
+                "engine asset cache hit (after wait)"
             );
-            hardlink_or_copy(&blob, dest)?;
-            return Ok(len);
+            return Ok(Some((blob, len)));
         }
-        tracing::debug!(root = %cache_root.display(), "engine asset cache dir unusable");
-        Self::progress_guard(
-            self.download_asset_file_uncached(asset, dest),
-            dest,
+        let len = Self::progress_guard(
+            self.download_asset_file_uncached(asset, &blob),
+            &blob,
             self.download_speed_limit_mb > 0.0,
             PROGRESS_WINDOW,
             PROGRESS_MIN_BYTES,
             PROGRESS_GRACE,
         )
-        .await
+        .await?;
+        tracing::info!(
+            bytes = len,
+            blob = %blob.display(),
+            "engine asset cached for reuse"
+        );
+        Ok(Some((blob, len)))
+    }
+
+    /// The length of the asset's cache blob when the download cache holds
+    /// it; `None` on a miss or without a cache.
+    #[must_use]
+    pub fn cached_asset(&self, asset: &GhAsset) -> Option<u64> {
+        let blob = self
+            .downloads_cache
+            .as_ref()?
+            .join(Self::asset_cache_key(asset));
+        cache_hit(asset, &blob)
+    }
+
+    /// Download an asset to `dest`, reusing the on-disk cache when the
+    /// client has one: the blob is ensured first
+    /// ([`Self::ensure_asset_cached`]) and hardlinked (or copied,
+    /// cross-device) to `dest`. Cache disabled or unusable -> plain
+    /// download straight to `dest`.
+    pub async fn download_asset_file(
+        &self,
+        asset: &GhAsset,
+        dest: &std::path::Path,
+    ) -> Result<u64> {
+        if self.downloads_cache.is_none() {
+            return self.download_asset_file_uncached(asset, dest).await;
+        }
+        match self.ensure_asset_cached(asset).await? {
+            Some((blob, len)) => {
+                hardlink_or_copy(&blob, dest)?;
+                Ok(len)
+            }
+            None => {
+                Self::progress_guard(
+                    self.download_asset_file_uncached(asset, dest),
+                    dest,
+                    self.download_speed_limit_mb > 0.0,
+                    PROGRESS_WINDOW,
+                    PROGRESS_MIN_BYTES,
+                    PROGRESS_GRACE,
+                )
+                .await
+            }
+        }
     }
 
     /// A stalled asset download must fail loud, not grind forever: the
@@ -4284,6 +4315,42 @@ mod tests {
         let back = std::fs::read(&second).expect("second");
         assert_eq!(back.len(), body.len(), "same length via cache");
         assert!(back.iter().all(|&b| b == 7), "same content via cache");
+    }
+
+    #[tokio::test]
+    async fn unit__ensure_asset_cached__a_cache_miss_downloads_once_and_answers_from_then_on() {
+        let body: &'static [u8] = Box::leak(vec![9u8; 200_000].into_boxed_slice());
+        let url = serve_once(body);
+        let cache = tempfile::tempdir().expect("cache dir");
+        let client = GhClient::with_base("http://127.0.0.1", None)
+            .expect("client")
+            .with_downloads_cache(cache.path().to_path_buf());
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(body)));
+        let a = asset(&url, Some(&digest));
+        assert_eq!(client.cached_asset(&a), None, "nothing is cached yet");
+        let (blob, len) = client
+            .ensure_asset_cached(&a)
+            .await
+            .expect("fetch the asset")
+            .expect("a download cache is configured");
+        assert_eq!(len, body.len() as u64);
+        assert_eq!(std::fs::read(&blob).expect("blob"), body);
+        assert_eq!(client.cached_asset(&a), Some(body.len() as u64));
+        // serve_once dropped its listener: only a cache hit can answer now.
+        let again = client
+            .ensure_asset_cached(&a)
+            .await
+            .expect("second call")
+            .expect("still cached");
+        assert_eq!(again, (blob, len));
+        // Without a download cache there is nothing to ensure.
+        let bare = GhClient::with_base("http://127.0.0.1", None).expect("client");
+        assert!(
+            bare.ensure_asset_cached(&a)
+                .await
+                .expect("no cache")
+                .is_none()
+        );
     }
 
     #[tokio::test]
