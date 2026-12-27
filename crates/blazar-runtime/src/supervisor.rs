@@ -13887,17 +13887,28 @@ fn audit_signal(action: &str, pid: u32, note: &str) {
 /// group from Blazar. Group math (-pgid) is one removed step from
 /// signalling an unrelated group (pid reuse, group 0 = the session);
 /// a single positive pid of our own unreaped child cannot miss.
+///
+/// A platform without a single-pid graceful signal (a console control
+/// event on Windows addresses a whole process group, which is exactly
+/// what this function must never do) gets the kill at once: no stop can
+/// end the wait early there, so the grace would only delay the same kill.
 #[allow(unsafe_code)] // one audited libc::kill call below
 async fn terminate_group(pid: u32, grace: Duration, child: &mut ChildHandle) -> Result<()> {
     let still_ours_and_alive = pid > 1 && matches!(child.try_status(), Ok(None));
+    #[cfg(unix)]
     if still_ours_and_alive {
         audit_signal("TERM", pid, "graceful stop of own child");
-        #[cfg(unix)]
         // SAFETY: pid > 1 was verified against our own unreaped child two
         // lines above; libc::kill signals exactly that pid, no group.
         unsafe {
             libc::kill(i32::try_from(pid).unwrap_or(-1), libc::SIGTERM);
         }
+    }
+    #[cfg(not(unix))]
+    if still_ours_and_alive {
+        audit_signal("KILL", pid, "no single-pid graceful stop on this platform");
+        let _ = child.kill().await;
+        let _ = child.reap().await;
     }
     let deadline = tokio::time::Instant::now() + grace;
     loop {
@@ -19243,6 +19254,35 @@ mod routing_tests {
         }
         assert_eq!(released.as_deref(), Some("m"), "parked waiters are woken");
         kill_all(&[ph]);
+    }
+
+    /// A live child is stopped well inside a long grace on every platform.
+    /// Where no single-pid graceful signal exists the stop goes straight to
+    /// the kill: waiting out a grace nothing can end early only delays it.
+    #[tokio::test]
+    async fn unit__terminate_group__a_live_child_stops_well_inside_a_long_grace() {
+        let proc = dummy_process();
+        let pid = proc.id().expect("fabricated child pid");
+        let mut child = ChildHandle::new(
+            Endpoint::Tcp {
+                host: "127.0.0.1".into(),
+                port: 0,
+            },
+            proc,
+        );
+        let started = Instant::now();
+        terminate_group(pid, Duration::from_secs(20), &mut child)
+            .await
+            .expect("terminate");
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_secs(10),
+            "the stop is not parked for the whole grace, waited {waited:?}"
+        );
+        assert!(
+            !matches!(child.try_status(), Ok(None)),
+            "the child is gone and reaped"
+        );
     }
 
     /// A victim whose work never ends is still evicted when the bound
