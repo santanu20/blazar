@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 #[cfg(unix)]
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -960,14 +960,52 @@ pub struct RuntimeRestore<'a> {
     /// recorded wheel takes that wheel while the index still lists it;
     /// every other project takes the newest wheel.
     pub preferred: &'a [CudaWheel],
+    /// The lane's own install archive, when the download cache still
+    /// holds it. A library no CUDA wheel carries is looked up there
+    /// first: the archive was unpacked into the lane, so it carries
+    /// every file the lane shipped with.
+    pub archive: Option<LaneArchive<'a>>,
 }
 
-/// What a repair did: the libraries it put into the lane and the wheels
-/// they came from, one per project.
+/// Where a lane's own install archive is and what it was unpacked into.
+#[derive(Debug, Clone, Copy)]
+pub struct LaneArchive<'a> {
+    /// The archive's digest, as the lane's row records it.
+    pub digest: &'a str,
+    /// The directory the archive was unpacked into (the lane's).
+    pub root: &'a Path,
+}
+
+/// The search of the download cache for the lane's own install archive:
+/// not run yet, run without a find, or found.
+#[derive(Debug, Default)]
+enum ArchiveLookup {
+    #[default]
+    NotRun,
+    NotFound,
+    Found(PathBuf),
+}
+
+impl ArchiveLookup {
+    /// The archive, when the search found it.
+    fn file(&self) -> Option<PathBuf> {
+        match self {
+            Self::Found(file) => Some(file.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// What a repair did: the libraries it put into the lane, the wheels they
+/// came from (one per project), and the libraries it put back from the
+/// lane's own install archive.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct RestoredRuntime {
+    /// Libraries that came from CUDA wheels.
     pub libs: Vec<String>,
     pub wheels: Vec<CudaWheel>,
+    /// Libraries that came from the lane's own install archive.
+    pub archived: Vec<String>,
 }
 
 /// One project's share of a repair: fetch its wheel (the one an earlier
@@ -1039,15 +1077,16 @@ async fn restore_project(
     ))
 }
 
-/// Put the CUDA runtime a lane is missing back into its directory, from
-/// the official redistributions on `PyPI`, then ask the loader again until
-/// everything resolves. Each lane receives hard links to the one extracted
-/// copy of the wheel's libraries kept on the data dir beside the lanes; a
-/// file system that
-/// refuses the link gets a copy, and the report says so. A library no CUDA
-/// wheel carries stops the repair with an error naming it. A reused
-/// recorded wheel says so in its report line, so an older version in the
-/// lane is never mistaken for a mistake.
+/// Put what a lane is missing back into its directory, then ask the loader
+/// again until everything resolves. A library no CUDA wheel carries comes
+/// from the lane's own install archive when the download cache still holds
+/// it (`RuntimeRestore::archive`); the CUDA runtime comes from the
+/// official redistributions on `PyPI`. Each lane receives hard links to
+/// the one extracted copy of the wheel's libraries kept on the data dir
+/// beside the lanes; a file system that refuses the link gets a copy, and
+/// the report says so. A library neither source carries stops the repair
+/// with an error naming it. A reused recorded wheel says so in its report
+/// line, so an older version in the lane is never mistaken for a mistake.
 pub async fn restore_runtime(
     request: &RuntimeRestore<'_>,
     on_line: &mut dyn FnMut(&str),
@@ -1062,7 +1101,13 @@ pub async fn restore_runtime(
     let mut installed: BTreeSet<String> = BTreeSet::new();
     let mut wheels = BTreeSet::new();
     let mut fetched: BTreeSet<String> = BTreeSet::new();
-    for _ in 0..RESTORE_PASSES {
+    let mut archived: BTreeSet<String> = BTreeSet::new();
+    let mut archive_asked: BTreeSet<String> = BTreeSet::new();
+    // The search of the download cache for the lane's own archive runs
+    // once per repair at most.
+    let mut archive_file = ArchiveLookup::default();
+    let mut passes_left = RESTORE_PASSES;
+    loop {
         if need.is_empty() {
             break;
         }
@@ -1070,14 +1115,28 @@ pub async fn restore_runtime(
         // One wheel per project and pass: both cublas libraries live in
         // the same wheel and must not be fetched twice.
         let mut projects: BTreeSet<(String, &'static str)> = BTreeSet::new();
+        let mut unshipped = Vec::new();
         for soname in &need {
-            let Some(package) = cuda_package_for(soname) else {
-                bail!(
-                    "the lane needs {soname}, which no CUDA redistribution ships - \
-                     rebuild the lane on this host or remove it"
-                );
-            };
-            projects.insert(package);
+            match cuda_package_for(soname) {
+                Some(package) => {
+                    projects.insert(package);
+                }
+                None => unshipped.push(soname.clone()),
+            }
+        }
+        if !unshipped.is_empty() {
+            restore_from_archive(
+                request,
+                unshipped,
+                &mut archive_asked,
+                &mut archive_file,
+                &mut archived,
+                on_line,
+            )
+            .await?;
+            // The archive step fetches nothing, so it costs no pass.
+            need = super::loader::missing_shared_libs(server);
+            continue;
         }
         for (project, subdir) in projects {
             let (names, wheel) =
@@ -1087,7 +1146,8 @@ pub async fn restore_runtime(
             installed.extend(names);
         }
         need = super::loader::missing_shared_libs(server);
-        if need == before {
+        passes_left -= 1;
+        if need == before || passes_left == 0 {
             // Nothing new resolved: another pass would fetch the same
             // wheels again.
             break;
@@ -1096,6 +1156,7 @@ pub async fn restore_runtime(
     if need.is_empty() {
         Ok(RestoredRuntime {
             libs: installed.into_iter().collect(),
+            archived: archived.into_iter().collect(),
             wheels: wheels.into_iter().collect(),
         })
     } else {
@@ -1104,6 +1165,283 @@ pub async fn restore_runtime(
             fetched.iter().cloned().collect::<Vec<_>>().join(", "),
             need.join(", ")
         )
+    }
+}
+
+/// Take the libraries no CUDA wheel carries from the lane's own install
+/// archive. `asked` names the libraries already looked for there, so the
+/// archive is asked once per library; `found` memoizes the search of the
+/// download cache. Reports every file put back. Fails when the archive is
+/// not at hand, carries none of them, or has already been asked for all
+/// of them.
+async fn restore_from_archive(
+    request: &RuntimeRestore<'_>,
+    unshipped: Vec<String>,
+    asked: &mut BTreeSet<String>,
+    found: &mut ArchiveLookup,
+    archived: &mut BTreeSet<String>,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<()> {
+    let names = unshipped.join(", ");
+    let unasked: Vec<String> = unshipped
+        .into_iter()
+        .filter(|soname| !asked.contains(soname))
+        .collect();
+    if unasked.is_empty() {
+        bail!(
+            "the lane still needs {names} after asking its own archive - \
+             rebuild the lane on this host or remove it"
+        );
+    }
+    let archive = match request.archive {
+        Some(archive) => lane_archive_file(request, archive.digest, found)
+            .await
+            .map(|file| (file, archive.root.to_path_buf())),
+        None => None,
+    };
+    let Some((file, root)) = archive else {
+        bail!(
+            "the lane needs {names}, which no CUDA redistribution ships, and its \
+             install archive is not in the download cache - reinstall it with \
+             blazar engine install or remove it"
+        );
+    };
+    asked.extend(unasked.iter().cloned());
+    let restored =
+        tokio::task::spawn_blocking(move || restore_archived_libraries(&file, &root, &unasked))
+            .await
+            .context("the archive restore task did not finish")??;
+    if restored.is_empty() {
+        bail!(
+            "the lane needs {names}, which neither its own archive nor a CUDA \
+             redistribution carries - rebuild the lane on this host or remove it"
+        );
+    }
+    for (library, bytes) in restored {
+        on_line(&format!(
+            "restored {library} from the lane's own archive ({bytes} bytes)"
+        ));
+        archived.insert(library);
+    }
+    Ok(())
+}
+
+/// Find the lane's own install archive in the download cache. The lane's
+/// row records only the archive's digest, so the cache is searched by
+/// content; `found` remembers the answer for the rest of the repair.
+/// `None` when the request names no cache or no recorded digest, or the
+/// cache holds nothing with that digest.
+async fn lane_archive_file(
+    request: &RuntimeRestore<'_>,
+    digest: &str,
+    found: &mut ArchiveLookup,
+) -> Option<PathBuf> {
+    if let ArchiveLookup::Found(file) = found {
+        return Some(file.clone());
+    }
+    let (Some(root), Some(hex)) = (request.cache_root, digest.strip_prefix("sha256:")) else {
+        *found = ArchiveLookup::NotFound;
+        return None;
+    };
+    let root = root.to_path_buf();
+    let hex = hex.to_string();
+    let looked =
+        tokio::task::spawn_blocking(move || super::find_cached_blob_by_digest(&root, &hex))
+            .await
+            .context("the archive lookup task did not finish")
+            .and_then(|found| found);
+    *found = match looked {
+        Ok(Some((file, _bytes))) => ArchiveLookup::Found(file),
+        Ok(None) => ArchiveLookup::NotFound,
+        Err(e) => {
+            tracing::warn!("search the download cache for the lane's install archive: {e:#}");
+            ArchiveLookup::NotFound
+        }
+    };
+    found.file()
+}
+
+/// Put the files a lane lost back from its own install archive. Only
+/// entries whose file name equals a missing name's are taken (the loader
+/// names a library the way its users do: `@rpath/libllama.dylib` is the
+/// file `libllama.dylib`), each to the path it has in the archive, so the
+/// lane directory comes back as it was unpacked. Every entry is checked
+/// before the first byte is written; one that would land outside the lane
+/// stops the restore naming it. The answer names each missing library the
+/// archive carries, with the bytes written for it.
+pub(crate) fn restore_archived_libraries(
+    archive: &Path,
+    lane_root: &Path,
+    missing: &[String],
+) -> Result<Vec<(String, u64)>> {
+    let leaves: BTreeSet<&str> = missing.iter().map(|name| leaf_of(name)).collect();
+    let mut wanted: Vec<String> = Vec::new();
+    EntrySource::open(archive)?.for_each_file(|name, _mode, _bytes| {
+        if leaves.contains(leaf_of(name)) {
+            entry_target(lane_root, name)?;
+            wanted.push(name.to_string());
+        }
+        Ok(())
+    })?;
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut written: Vec<(String, u64)> = Vec::new();
+    EntrySource::open(archive)?.for_each_file(|name, mode, bytes| {
+        if !wanted.iter().any(|wanted| wanted == name) {
+            return Ok(());
+        }
+        let target = entry_target(lane_root, name)?;
+        let count = write_entry(bytes, &target, mode)?;
+        for library in missing
+            .iter()
+            .filter(|library| leaf_of(library) == leaf_of(name))
+        {
+            match written.iter_mut().find(|(done, _)| done == library) {
+                Some((_, total)) => *total += count,
+                None => written.push((library.clone(), count)),
+            }
+        }
+        Ok(())
+    })?;
+    Ok(missing
+        .iter()
+        .filter_map(|name| {
+            written
+                .iter()
+                .find(|(done, _)| done == name)
+                .map(|(_, total)| (name.clone(), *total))
+        })
+        .collect())
+}
+
+/// The file name inside a name that may carry directories: what the
+/// loader calls a library, without the directories that lead to it.
+fn leaf_of(name: &str) -> &str {
+    name.rsplit(['/', '\\']).next().unwrap_or(name)
+}
+
+/// Where an archive entry lands in the lane, or an error when it would
+/// land outside it: an absolute path, a drive prefix or a parent step.
+fn entry_target(lane_root: &Path, name: &str) -> Result<PathBuf> {
+    let mut components = name.split(['/', '\\']);
+    let first = components.next().unwrap_or("");
+    let leaves = first.is_empty()
+        || std::iter::once(first)
+            .chain(components)
+            .any(|component| component == ".." || component.contains(':'));
+    if leaves {
+        bail!("the archive entry {name} leaves the lane directory - not restoring it");
+    }
+    Ok(lane_root.join(name))
+}
+
+/// Write one archive entry to its place in the lane, through a temporary
+/// file beside it, so a failed write leaves the lane as it was.
+fn write_entry(reader: &mut dyn Read, target: &Path, mode: Option<u32>) -> Result<u64> {
+    let directory = target
+        .parent()
+        .context("the archive entry has no directory")?;
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("the archive entry has no file name")?;
+    std::fs::create_dir_all(directory)?;
+    let temporary = directory.join(format!(".{name}.restore"));
+    let result = write_entry_into(reader, &temporary, target, mode);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn write_entry_into(
+    reader: &mut dyn Read,
+    temporary: &Path,
+    target: &Path,
+    mode: Option<u32>,
+) -> Result<u64> {
+    let mut out = std::io::BufWriter::new(std::fs::File::create(temporary)?);
+    let bytes = std::io::copy(reader, &mut out)?;
+    out.flush()?;
+    drop(out);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Some(mode) = mode {
+            std::fs::set_permissions(temporary, std::fs::Permissions::from_mode(mode & 0o777))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    std::fs::rename(temporary, target)?;
+    Ok(bytes)
+}
+
+/// A lane's install archive, open for reading: a zip, or a tar inside a
+/// gzip stream.
+enum EntrySource {
+    Zip(Box<zip::ZipArchive<std::fs::File>>),
+    Tar(Box<tar::Archive<flate2::read::GzDecoder<std::fs::File>>>),
+}
+
+impl EntrySource {
+    /// Open the archive and tell the two formats apart by their first
+    /// bytes.
+    fn open(archive: &Path) -> Result<Self> {
+        let mut file = std::fs::File::open(archive)
+            .with_context(|| format!("open the lane's install archive {}", archive.display()))?;
+        let mut magic = [0_u8; 4];
+        file.read_exact(&mut magic)
+            .context("read the header of the lane's install archive")?;
+        file.seek(SeekFrom::Start(0))
+            .context("seek back to the start of the lane's install archive")?;
+        if magic == *b"PK\x03\x04" {
+            Ok(Self::Zip(Box::new(zip::ZipArchive::new(file).context(
+                "the lane's install archive is not a readable zip",
+            )?)))
+        } else if magic[..2] == *b"\x1f\x8b" {
+            Ok(Self::Tar(Box::new(tar::Archive::new(
+                flate2::read::GzDecoder::new(file),
+            ))))
+        } else {
+            bail!("the lane's install archive is not a zip or tar.gz archive")
+        }
+    }
+
+    /// Hand every regular file to `visit`: its name in the archive, its
+    /// Unix permissions when the archive records them, and its bytes.
+    fn for_each_file(
+        self,
+        mut visit: impl FnMut(&str, Option<u32>, &mut dyn Read) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::Zip(mut zip) => {
+                for index in 0..zip.len() {
+                    let mut entry = zip.by_index(index)?;
+                    let name = match entry.name() {
+                        Ok(name) => name.into_owned(),
+                        Err(_) => continue,
+                    };
+                    if !entry.is_file() {
+                        continue;
+                    }
+                    visit(&name, entry.unix_mode(), &mut entry)?;
+                }
+            }
+            Self::Tar(mut tar) => {
+                for entry in tar.entries()? {
+                    let mut entry = entry?;
+                    if !entry.header().entry_type().is_file() {
+                        continue;
+                    }
+                    let name = entry.path()?.to_string_lossy().into_owned();
+                    let mode = Some(entry.header().mode()?);
+                    visit(&name, mode, &mut entry)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1544,5 +1882,196 @@ mod tests {
         if !original_path.is_empty() {
             crate::test_env::set_env("PATH", &original_path);
         }
+    }
+    fn archive_zip(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, mode, bytes) in entries {
+            let options = zip::write::SimpleFileOptions::default().unix_permissions(*mode);
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn archive_tar_gz(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, mode, bytes) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(*mode);
+            header.set_size(u64::try_from(bytes.len()).unwrap());
+            header.set_cksum();
+            builder.append_data(&mut header, *name, *bytes).unwrap();
+        }
+        let tar = builder.into_inner().unwrap();
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(&tar).unwrap();
+        gzip.finish().unwrap()
+    }
+
+    #[test]
+    fn unit__restore_archived_libraries__puts_the_missing_files_back_from_a_zip_with_their_paths_and_permissions()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("lane.zip");
+        std::fs::write(
+            &archive,
+            archive_zip(&[
+                ("build/bin/llama-server", 0o755, b"\x7fELFserver"),
+                ("build/bin/libggml-cpu.so", 0o755, b"library-bytes"),
+                ("README.md", 0o644, b"read me"),
+            ]),
+        )
+        .unwrap();
+        let lane = tmp.path().join("lane");
+        std::fs::create_dir_all(lane.join("build/bin")).unwrap();
+
+        let restored =
+            restore_archived_libraries(&archive, &lane, &["libggml-cpu.so".to_string()]).unwrap();
+
+        assert_eq!(restored, vec![("libggml-cpu.so".to_string(), 13)]);
+        assert_eq!(
+            std::fs::read(lane.join("build/bin/libggml-cpu.so")).unwrap(),
+            b"library-bytes"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(lane.join("build/bin/libggml-cpu.so"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755, "the file keeps the archive's mode");
+        }
+        assert!(
+            !lane.join("build/bin/llama-server").exists() && !lane.join("README.md").exists(),
+            "the archive's other files stay unpacked"
+        );
+        let mut names: Vec<String> = std::fs::read_dir(lane.join("build/bin"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["libggml-cpu.so"],
+            "no temporary file is left behind"
+        );
+    }
+
+    #[test]
+    fn unit__restore_archived_libraries__a_tar_gz_answers_by_file_name_including_an_at_rpath_name()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("lane.tar.gz");
+        std::fs::write(
+            &archive,
+            archive_tar_gz(&[
+                ("llama-b1/llama-server", 0o755, b"\x7fELFserver"),
+                ("llama-b1/libllama.dylib", 0o755, b"dylib-bytes"),
+            ]),
+        )
+        .unwrap();
+        let lane = tmp.path().join("lane");
+
+        let restored = restore_archived_libraries(
+            &archive,
+            &lane,
+            &[
+                "@rpath/libllama.dylib".to_string(),
+                "libgone.dylib".to_string(),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            restored,
+            vec![("@rpath/libllama.dylib".to_string(), 11)],
+            "the answer names the missing name as the loader gave it; a file the archive lacks is left alone"
+        );
+        assert_eq!(
+            std::fs::read(lane.join("llama-b1/libllama.dylib")).unwrap(),
+            b"dylib-bytes"
+        );
+        assert!(
+            !lane.join("llama-b1/llama-server").exists(),
+            "the archive's other files stay unpacked"
+        );
+    }
+
+    #[test]
+    fn unit__restore_archived_libraries__an_entry_that_leaves_the_lane_is_an_error_naming_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("lane.zip");
+        std::fs::write(
+            &archive,
+            archive_zip(&[
+                ("llama-server", 0o755, b"\x7fELFserver"),
+                ("../outside.so", 0o755, b"outside"),
+            ]),
+        )
+        .unwrap();
+        let lane = tmp.path().join("lane");
+
+        let error = restore_archived_libraries(
+            &archive,
+            &lane,
+            &["llama-server".to_string(), "outside.so".to_string()],
+        )
+        .expect_err("an entry that leaves the lane directory is not restored");
+
+        assert!(
+            error.to_string().contains("../outside.so"),
+            "the error names the entry: {error:#}"
+        );
+        assert!(
+            !tmp.path().join("outside.so").exists(),
+            "nothing was written outside the lane"
+        );
+        assert!(
+            !lane.join("llama-server").exists(),
+            "nothing is written when one matching entry is bad"
+        );
+    }
+
+    #[test]
+    fn unit__restore_archived_libraries__a_file_the_archive_does_not_carry_is_left_to_the_cuda_pass()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("lane.zip");
+        std::fs::write(
+            &archive,
+            archive_zip(&[("llama-server", 0o755, b"\x7fELFserver")]),
+        )
+        .unwrap();
+        let lane = tmp.path().join("lane");
+
+        let restored =
+            restore_archived_libraries(&archive, &lane, &["libcudart.so.12".to_string()]).unwrap();
+
+        assert!(
+            restored.is_empty(),
+            "a file the archive does not carry is not answered: {restored:?}"
+        );
+        let entries = std::fs::read_dir(&lane).map_or(0, |entries| entries.flatten().count());
+        assert_eq!(entries, 0, "nothing is written");
+    }
+
+    #[test]
+    fn unit__restore_archived_libraries__a_file_that_is_no_archive_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("lane.bin");
+        std::fs::write(&archive, b"not an archive").unwrap();
+        let lane = tmp.path().join("lane");
+
+        let error = restore_archived_libraries(&archive, &lane, &["libggml-cpu.so".to_string()])
+            .expect_err("a file that is no archive is an error");
+
+        assert!(
+            error.to_string().contains("not a zip or tar.gz archive"),
+            "the error says what the file is not: {error:#}"
+        );
     }
 }

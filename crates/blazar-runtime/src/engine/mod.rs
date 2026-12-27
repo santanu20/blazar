@@ -4117,6 +4117,36 @@ impl EngineManager {
         self.sweep_install_debris(STALLED_INSTALL_GRACE);
         Ok(())
     }
+    /// Say what a repair put back into a lane, record the CUDA wheels it
+    /// used, so the next repair reuses them, and report it as repaired.
+    fn report_restored(
+        store: &Store,
+        tag: &str,
+        restored: &health::RestoredRuntime,
+        on_line: &mut dyn FnMut(&str),
+    ) {
+        let outcome = match (restored.libs.is_empty(), restored.archived.is_empty()) {
+            (true, _) => format!(
+                "restored {} from its install archive",
+                restored.archived.join(", ")
+            ),
+            (false, true) => {
+                format!("restored its CUDA runtime ({})", restored.libs.join(", "))
+            }
+            (false, false) => format!(
+                "restored its CUDA runtime ({}) and {} from its install archive",
+                restored.libs.join(", "),
+                restored.archived.join(", ")
+            ),
+        };
+        on_line(&format!("lane {tag}: {outcome} - it can start again"));
+        if !restored.wheels.is_empty() {
+            let recorded = record_runtime_wheels(store, tag, &restored.wheels);
+            if let Err(e) = recorded {
+                tracing::warn!("record the CUDA wheels of {tag} after its repair: {e:#}");
+            }
+        }
+    }
 
     /// Repair lanes that cannot start, then report the ones that still
     /// cannot. The health sweep first stamps every lane whose server the
@@ -4170,6 +4200,7 @@ impl EngineManager {
                 .cuda_runtime
                 .as_ref()
                 .map_or(&[][..], |runtime| runtime.wheels.as_slice());
+            let lane_root = self.dirs.engines_dir().join(&row.tag);
             let outcome = health::restore_runtime(
                 &health::RuntimeRestore {
                     server: &server,
@@ -4178,23 +4209,20 @@ impl EngineManager {
                     shared_root: &self.dirs.cuda_runtime_dir(),
                     index_root: &self.package_index,
                     preferred,
+                    archive: row
+                        .sha256
+                        .starts_with("sha256:")
+                        .then_some(health::LaneArchive {
+                            digest: &row.sha256,
+                            root: &lane_root,
+                        }),
                 },
                 &mut |line| on_line(&format!("lane {}: {line}", row.tag)),
             )
             .await;
             match outcome {
-                Ok(restored) if !restored.libs.is_empty() => {
-                    on_line(&format!(
-                        "lane {}: restored its CUDA runtime ({}) - it can start again",
-                        row.tag,
-                        restored.libs.join(", ")
-                    ));
-                    if let Err(e) = record_runtime_wheels(&store, &row.tag, &restored.wheels) {
-                        tracing::warn!(
-                            "record the CUDA wheels of {} after its repair: {e:#}",
-                            row.tag
-                        );
-                    }
+                Ok(restored) if !restored.libs.is_empty() || !restored.archived.is_empty() => {
+                    Self::report_restored(&store, &row.tag, &restored, on_line);
                     repaired.push(row.tag.clone());
                 }
                 // The sweep found it healthy again on its own.

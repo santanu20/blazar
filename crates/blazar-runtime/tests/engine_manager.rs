@@ -1836,6 +1836,7 @@ async fn integration__repair_restores_a_cuda_runtime_from_the_package_index() {
             shared_root: &dirs.cuda_runtime_dir(),
             index_root: &format!("{}/pypi", index.uri()),
             preferred: &[],
+            archive: None,
         },
         &mut |line| lines.push(line.to_string()),
     )
@@ -2242,6 +2243,7 @@ async fn integration__repair_of_two_lanes_shares_one_extracted_copy_of_the_runti
                 shared_root: &dirs.cuda_runtime_dir(),
                 index_root: &format!("{}/pypi", index.uri()),
                 preferred: &[],
+                archive: None,
             },
             &mut |line| lines.push(line.to_string()),
         )
@@ -2466,6 +2468,12 @@ async fn integration__repair_reports_a_lane_it_cannot_fix() {
             && line.contains("`blazar engine rm lane-dead`")),
         "the report names the lane, the library and the way out: {lines:?}"
     );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("its install archive is not in the download cache")),
+        "the report says the lane's own archive is not cached either: {lines:?}"
+    );
     let manifest = manifest_of(&store, "lane-dead");
     assert!(
         manifest.broken.is_some(),
@@ -2479,6 +2487,82 @@ async fn integration__repair_reports_a_lane_it_cannot_fix() {
             .any(|e| e.tag == "lane-dead"),
         "nothing is deleted on the user's behalf"
     );
+}
+
+#[cfg(target_os = "linux")]
+fn archive_zip(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, mode, bytes) in entries {
+        let options = zip::write::SimpleFileOptions::default().unix_permissions(*mode);
+        zip.start_file(*name, options).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// A lane that lost a file its own install archive carries is repaired
+/// from that archive: the digest recorded in the lane's row finds the
+/// cached archive, the missing file is written back at its archive path,
+/// and the lane can start again without any download.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__repair_restores_a_file_from_the_lanes_own_archive() {
+    let (_t, dirs) = tmp_dirs();
+    let index = MockServer::start().await;
+    let mgr = EngineManager {
+        dirs: dirs.clone(),
+        gh: GhClient::with_base(&index.uri(), None)
+            .unwrap()
+            .with_downloads_cache(dirs.data_dir.join("downloads")),
+        bus: EventBus::default(),
+        asset_override: "ubuntu-vulkan-x64".into(),
+        package_index: format!("{}/pypi", index.uri()),
+    };
+    let store = Store::open(&dirs).unwrap();
+    stage_server_lane(&store, &dirs, "lane-arch");
+    let lane = dirs.engines_dir().join("lane-arch");
+    let library = b"\x7fELFlibggml-cpu-bytes";
+    std::fs::write(lane.join("libggml-cpu.so"), library).unwrap();
+    let archive = archive_zip(&[
+        ("llama-server", 0o755, b"\x7fELFfake-server"),
+        ("libggml-cpu.so", 0o755, library),
+    ]);
+    let cache = dirs.data_dir.join("downloads");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("blob-1"), &archive).unwrap();
+    let mut row = store.list_engines().unwrap().remove(0);
+    row.sha256 = format!("sha256:{}", sha256_hex(&archive));
+    store.upsert_engine(&row).unwrap();
+    let _tools = install_stub_ldd(&format!(
+        "#!/bin/sh\ncase \"$1\" in\n    */lane-arch/llama-server)\n        if [ -f '{dir}/libggml-cpu.so' ]; then echo '\tlibggml-cpu.so => {dir}/libggml-cpu.so (0x0000)'; else echo '\tlibggml-cpu.so => not found'; fi ;;\nesac\n",
+        dir = lane.display()
+    ));
+    std::fs::remove_file(lane.join("libggml-cpu.so")).unwrap();
+    let mut lines = Vec::new();
+
+    let still = mgr
+        .repair_broken_lanes(Some("lane-arch"), &mut |line| lines.push(line.to_string()))
+        .await
+        .unwrap();
+
+    let report = lines.join("\n");
+    assert!(still.is_empty(), "the lane can start again: {report}");
+    assert!(
+        report.contains(&format!(
+            "lane lane-arch: restored libggml-cpu.so from the lane's own archive ({} bytes)",
+            library.len()
+        )),
+        "{report}"
+    );
+    assert!(
+        report.contains(
+            "lane lane-arch: restored libggml-cpu.so from its install archive - it can start again"
+        ),
+        "{report}"
+    );
+    assert_eq!(std::fs::read(lane.join("libggml-cpu.so")).unwrap(), library);
+    assert!(manifest_of(&store, "lane-arch").broken.is_none());
 }
 
 /// Naming a lane that is not installed is a mistake to report, not an
