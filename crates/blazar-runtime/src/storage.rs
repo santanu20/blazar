@@ -11,7 +11,7 @@
 //!   store owns no row for (aborted pulls, replaced quants), stale `.part`
 //!   debris, and models nobody has loaded in a chosen window.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
@@ -74,22 +74,95 @@ pub fn disk_total_bytes(path: &Path) -> Option<u64> {
 /// frees nothing while the other link lives).
 #[must_use]
 pub fn du(path: &Path) -> u64 {
+    let mut total = 0u64;
+    walk_files(path, &mut |meta| total += meta.len());
+    total
+}
+
+/// Size of `path` with every file counted once: a file hard-linked under
+/// several paths inside the tree is one file on disk. Windows has no stable
+/// way to tell two links to one file apart, so every path counts there.
+#[must_use]
+pub fn du_unique(path: &Path) -> u64 {
+    let mut seen = BTreeSet::new();
+    let mut total = 0u64;
+    walk_files(path, &mut |meta| {
+        if first_sighting(&mut seen, meta) {
+            total += meta.len();
+        }
+    });
+    total
+}
+
+/// What a directory tree holds on disk, split by what removing the tree
+/// alone frees.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DiskSplit {
+    /// Bytes of files no other path links to.
+    pub own: u64,
+    /// Bytes of files hard-linked elsewhere (another lane, a package
+    /// cache): removing this tree frees none of them.
+    pub shared: u64,
+}
+
+/// [`du`] split into what only the tree holds and what it shares with
+/// other paths.
+#[must_use]
+pub fn du_split(path: &Path) -> DiskSplit {
+    let mut split = DiskSplit::default();
+    walk_files(path, &mut |meta| {
+        if linked_elsewhere(meta) {
+            split.shared += meta.len();
+        } else {
+            split.own += meta.len();
+        }
+    });
+    split
+}
+
+/// Every regular file under `path`, depth first, through symlink metadata:
+/// a symlink is never followed and never reported.
+fn walk_files(path: &Path, on_file: &mut impl FnMut(&std::fs::Metadata)) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return 0;
+        return;
     };
     if meta.is_file() {
-        return meta.len();
-    }
-    if !meta.is_dir() {
-        return 0;
-    }
-    let mut total = 0u64;
-    if let Ok(entries) = std::fs::read_dir(path) {
+        on_file(&meta);
+    } else if meta.is_dir()
+        && let Ok(entries) = std::fs::read_dir(path)
+    {
         for entry in entries.flatten() {
-            total += du(&entry.path());
+            walk_files(&entry.path(), on_file);
         }
     }
-    total
+}
+
+/// Whether other paths link to the same file.
+#[cfg(unix)]
+fn linked_elsewhere(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    meta.nlink() > 1
+}
+
+/// Windows: every path is read as its own file.
+#[cfg(not(unix))]
+fn linked_elsewhere(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Whether this is the walk's first path to the file.
+#[cfg(unix)]
+fn first_sighting(seen: &mut BTreeSet<(u64, u64)>, meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    seen.insert((meta.dev(), meta.ino()))
+}
+
+/// Windows: every path is read as its own file.
+#[cfg(not(unix))]
+fn first_sighting(_seen: &mut BTreeSet<()>, _meta: &std::fs::Metadata) -> bool {
+    true
 }
 
 /// FIT verdict for `required` bytes against `available` (None = unknown).
@@ -366,6 +439,51 @@ mod tests {
         assert_eq!(du(&d), 150);
         assert_eq!(du(&d.join("a.bin")), 100);
         assert_eq!(du(&d.join("missing")), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unit__du_split__a_file_another_path_links_to_is_shared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().join("tree");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.bin"), vec![0u8; 100]).unwrap();
+        std::fs::write(tmp.path().join("b.bin"), vec![0u8; 50]).unwrap();
+        std::fs::hard_link(tmp.path().join("b.bin"), d.join("twin.bin")).unwrap();
+        let split = du_split(&d);
+        assert_eq!(split.shared, 50, "a file another path links to is shared");
+        assert_eq!(split.own, 100, "the files only this tree holds are its own");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unit__du_unique__a_file_under_two_paths_counts_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().join("tree");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.bin"), vec![0u8; 100]).unwrap();
+        std::fs::hard_link(d.join("a.bin"), d.join("twin.bin")).unwrap();
+        assert_eq!(du(&d), 200, "du counts every path");
+        assert_eq!(du_unique(&d), 100, "one file under two paths is one file");
+    }
+
+    #[test]
+    fn unit__du_split_and_du_unique__plain_tree_matches_du() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().join("tree");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("a.bin"), vec![0u8; 100]).unwrap();
+        std::fs::write(d.join("sub").join("b.bin"), vec![0u8; 50]).unwrap();
+        assert_eq!(
+            du_split(&d),
+            DiskSplit {
+                own: 150,
+                shared: 0
+            }
+        );
+        assert_eq!(du_unique(&d), 150);
+        assert_eq!(du_split(&tmp.path().join("missing")), DiskSplit::default());
+        assert_eq!(du_unique(&tmp.path().join("missing")), 0);
     }
 
     #[test]

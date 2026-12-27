@@ -1213,7 +1213,11 @@ enum EngineCmd {
         /// omitted
         tag: Option<String>,
     },
-    /// List installed engines with capability summaries
+    /// List installed engines with what each one holds on disk
+    ///
+    /// SIZE is what the lane alone holds (what `engine rm` frees); SHARED
+    /// is what it hard-links with other lanes or a package cache, which
+    /// stays on disk while another path leads to it.
     List {
         /// One JSON object per installed engine (JSONL); suppresses the
         /// table and the install-catalog hints
@@ -7529,21 +7533,98 @@ fn gpu_arch_match_check(d: &BlazarDirs, sm: Option<u32>) -> Option<Check> {
     })
 }
 
-/// Recursive on-disk size of an engine directory (tarball included
-/// until the keep-tarball improvement lands).
-fn dir_bytes_deep(p: &std::path::Path) -> u64 {
-    let Ok(rd) = std::fs::read_dir(p) else {
-        return 0;
+/// Each engine directory's disk split, in `tags` order. Every lane is
+/// walked on its own thread: a pip venv lane holds tens of thousands of
+/// files, and a listing waits for all of them.
+fn engine_disk_splits<S: AsRef<str> + Sync>(
+    tags: &[S],
+    engines_dir: &std::path::Path,
+) -> Vec<blazar_runtime::storage::DiskSplit> {
+    std::thread::scope(|scope| {
+        let walks: Vec<_> = tags
+            .iter()
+            .map(|tag| {
+                let dir = engines_dir.join(tag.as_ref());
+                scope.spawn(move || blazar_runtime::storage::du_split(&dir))
+            })
+            .collect();
+        walks
+            .into_iter()
+            .map(|walk| {
+                walk.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
+}
+
+/// The SIZE and SHARED cells of an engine row: what the lane alone holds
+/// (what `engine rm` frees) and what it shares with other paths. A lane
+/// that shares nothing shows a dash.
+fn engine_size_cells(split: blazar_runtime::storage::DiskSplit) -> (String, String) {
+    let size = |bytes: u64| humansize(i64::try_from(bytes).unwrap_or(i64::MAX));
+    let shared = if split.shared == 0 {
+        "-".to_string()
+    } else {
+        size(split.shared)
     };
-    let mut n = 0u64;
-    for e in rd.flatten() {
-        match e.file_type() {
-            Ok(ft) if ft.is_dir() => n += dir_bytes_deep(&e.path()),
-            Ok(_) => n += e.metadata().map_or(0, |m| m.len()),
-            Err(_) => {}
-        }
+    (size(split.own), shared)
+}
+
+#[cfg(test)]
+#[allow(non_snake_case)] // suite convention: unit__scenario__expected
+mod engine_disk_tests {
+    use super::*;
+    use blazar_runtime::storage::DiskSplit;
+
+    #[cfg(unix)]
+    #[test]
+    fn unit__engine_disk_splits__a_file_two_lanes_share_is_shared_for_both() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("lane-a")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("lane-b")).unwrap();
+        std::fs::write(tmp.path().join("lane-a/server"), vec![0u8; 300]).unwrap();
+        std::fs::write(tmp.path().join("lane-b/libcudart.so"), vec![0u8; 100]).unwrap();
+        std::fs::hard_link(
+            tmp.path().join("lane-b/libcudart.so"),
+            tmp.path().join("lane-a/libcudart.so"),
+        )
+        .unwrap();
+        let splits = engine_disk_splits(&["lane-a", "lane-b", "lane-gone"], tmp.path());
+        assert_eq!(
+            splits,
+            vec![
+                DiskSplit {
+                    own: 300,
+                    shared: 100
+                },
+                DiskSplit {
+                    own: 0,
+                    shared: 100
+                },
+                DiskSplit::default(),
+            ]
+        );
     }
-    n
+
+    #[test]
+    fn unit__engine_size_cells__shared_only_when_a_lane_shares_bytes() {
+        let mib = 1_048_576u64;
+        assert_eq!(
+            engine_size_cells(DiskSplit {
+                own: 865 * mib,
+                shared: 0
+            }),
+            ("865 MiB".to_string(), "-".to_string())
+        );
+        assert_eq!(
+            engine_size_cells(DiskSplit {
+                own: 198 * mib,
+                shared: 9 * 1_073_741_824
+            }),
+            ("198 MiB".to_string(), "9.0 GiB".to_string())
+        );
+    }
 }
 
 /// ENGINES section additions: per-kind inventory (tag, size,
@@ -7574,6 +7655,23 @@ fn doctor_engines(d: &BlazarDirs) -> Vec<Check> {
             ),
         ));
     }
+    out.extend(doctor_engine_inventory(d, &engines));
+    out.extend(doctor_manifest_vocab(&engines));
+    out.extend(doctor_hardware_receipts(
+        &engines,
+        blazar_runtime::engine::system_gpu_vendor(),
+    ));
+    out.extend(doctor_engine_retention(d, &engines));
+    out
+}
+
+/// Per-kind inventory: every installed lane with its asset, provenance and
+/// disk split, and a warning for a kind that has none.
+fn doctor_engine_inventory(
+    d: &BlazarDirs,
+    engines: &[blazar_core::store::EngineRow],
+) -> Vec<Check> {
+    let mut out = Vec::new();
     for (kind, label) in [
         ("llamacpp", "inventory llamacpp"),
         ("mistralrs", "inventory mistralrs"),
@@ -7591,44 +7689,9 @@ fn doctor_engines(d: &BlazarDirs) -> Vec<Check> {
             ));
             continue;
         }
-        let mut any_missing = false;
-        let entries: Vec<String> = rows
-            .iter()
-            .map(|e| {
-                #[allow(clippy::cast_precision_loss)] // GiB display
-                let gib = dir_bytes_deep(&d.engines_dir().join(&e.tag)) as f64 / 1_073_741_824.0;
-                let provenance = if e.asset.starts_with("built-") {
-                    "source-built"
-                } else if e.asset.starts_with("pip:") {
-                    "pip venv"
-                } else {
-                    "overlay prebuilt"
-                };
-                let active_mark = if e.active { " [active]" } else { "" };
-                // Rows can outlive their files (tree deleted under the
-                // store) - flag them here too; `engine list` shows the
-                // same state in its STATE column.
-                let files = d
-                    .engines_dir()
-                    .join(&e.tag)
-                    .read_dir()
-                    .is_ok_and(|mut rd| rd.next().is_some());
-                if !files {
-                    any_missing = true;
-                    return format!(
-                        "{tag} ({asset}, {provenance}) FILES MISSING - blazar engine install --kind {kind}{active_mark}",
-                        tag = e.tag,
-                        asset = e.asset,
-                        kind = e.kind
-                    );
-                }
-                format!(
-                    "{} ({asset}, {provenance}, {gib:.1} GiB){active_mark}",
-                    e.tag,
-                    asset = e.asset
-                )
-            })
-            .collect();
+        let entries: Vec<(String, bool)> = rows.iter().map(|e| doctor_engine_entry(d, e)).collect();
+        let any_missing = entries.iter().any(|(_, missing)| *missing);
+        let entries: Vec<String> = entries.into_iter().map(|(entry, _)| entry).collect();
         if any_missing {
             out.push(Check::warn(
                 label,
@@ -7641,13 +7704,58 @@ fn doctor_engines(d: &BlazarDirs) -> Vec<Check> {
             out.push(Check::ok(label, entries.join(" | ")));
         }
     }
-    out.extend(doctor_manifest_vocab(&engines));
-    out.extend(doctor_hardware_receipts(
-        &engines,
-        blazar_runtime::engine::system_gpu_vendor(),
-    ));
-    out.extend(doctor_engine_retention(d, &engines));
     out
+}
+
+/// One inventory entry, `tag (asset, provenance, size)`, and `true` when
+/// the engine directory is gone from disk.
+fn doctor_engine_entry(d: &BlazarDirs, e: &blazar_core::store::EngineRow) -> (String, bool) {
+    let disk = blazar_runtime::storage::du_split(&d.engines_dir().join(&e.tag));
+    #[allow(clippy::cast_precision_loss)] // GiB display
+    let gib = |bytes: u64| bytes as f64 / 1_073_741_824.0;
+    let size = if disk.shared == 0 {
+        format!("{:.1} GiB", gib(disk.own))
+    } else {
+        format!(
+            "{:.1} GiB own, {:.1} GiB shared",
+            gib(disk.own),
+            gib(disk.shared)
+        )
+    };
+    let provenance = if e.asset.starts_with("built-") {
+        "source-built"
+    } else if e.asset.starts_with("pip:") {
+        "pip venv"
+    } else {
+        "overlay prebuilt"
+    };
+    let active_mark = if e.active { " [active]" } else { "" };
+    // Rows can outlive their files (tree deleted under the store) - flag
+    // them here too; `engine list` shows the same state in its STATE column.
+    let files = d
+        .engines_dir()
+        .join(&e.tag)
+        .read_dir()
+        .is_ok_and(|mut rd| rd.next().is_some());
+    if !files {
+        return (
+            format!(
+                "{tag} ({asset}, {provenance}) FILES MISSING - blazar engine install --kind {kind}{active_mark}",
+                tag = e.tag,
+                asset = e.asset,
+                kind = e.kind
+            ),
+            true,
+        );
+    }
+    (
+        format!(
+            "{} ({asset}, {provenance}, {size}){active_mark}",
+            e.tag,
+            asset = e.asset
+        ),
+        false,
+    )
 }
 
 /// Which installed GPU lanes have run live on the hardware class of this
@@ -7780,19 +7888,32 @@ fn doctor_engine_retention(
     let tags: std::collections::HashSet<&str> = engines.iter().map(|e| e.tag.as_str()).collect();
     let orphaned: Vec<String> = std::fs::read_dir(d.engines_dir())
         .map(|rd| {
-            let mut dirs: Vec<(String, u64)> = rd
+            let mut dirs: Vec<(String, blazar_runtime::storage::DiskSplit)> = rd
                 .filter_map(Result::ok)
                 .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
                 .map(|e| e.file_name().to_string_lossy().into_owned())
                 .filter(|name| !tags.contains(name.as_str()))
                 .map(|name| {
-                    let bytes = dir_bytes_deep(&d.engines_dir().join(&name));
-                    (name, bytes)
+                    let split = blazar_runtime::storage::du_split(&d.engines_dir().join(&name));
+                    (name, split)
                 })
                 .collect();
             dirs.sort_by(|a, b| a.0.cmp(&b.0));
             dirs.into_iter()
-                .map(|(name, bytes)| format!("{name} ({})", humansize(bytes.cast_signed())))
+                .map(|(name, split)| {
+                    let own = humansize(i64::try_from(split.own).unwrap_or(i64::MAX));
+                    // A directory whose files other paths link to frees
+                    // only its own bytes.
+                    let size = if split.shared == 0 {
+                        own
+                    } else {
+                        format!(
+                            "{own} + {} shared",
+                            humansize(i64::try_from(split.shared).unwrap_or(i64::MAX))
+                        )
+                    };
+                    format!("{name} ({size})")
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -24143,9 +24264,12 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                 }
             }
             let store = Store::open(&d)?;
+            let rows = store.list_engines()?;
+            let tags: Vec<&str> = rows.iter().map(|e| e.tag.as_str()).collect();
+            let disks = engine_disk_splits(&tags, &d.engines_dir());
             let mut seen: Vec<&str> = Vec::new();
             let mut table: Vec<Vec<String>> = Vec::new();
-            for e in store.list_engines()? {
+            for (e, disk) in rows.into_iter().zip(disks) {
                 // Provenance suffix from the row's manifest: fork lanes
                 // show their immutable pin, source builds their commit.
                 // v1 rows (pre-Manifest-v2) decode as plain upstream.
@@ -24175,6 +24299,10 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                         "sha256": e.sha256,
                         "source": prov.as_ref().map_or("unknown", |(_, s)| s.as_str()),
                         "disk": if files_present { "present" } else { "missing" },
+                        // What the lane alone holds, and what it hard-links
+                        // with other lanes or a package cache.
+                        "size_bytes": disk.own,
+                        "shared_bytes": disk.shared,
                     });
                     if let Some((label, _)) = &prov
                         && !label.is_empty()
@@ -24227,6 +24355,7 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                 } else {
                     superseded
                 };
+                let (size, shared) = engine_size_cells(disk);
                 table.push(vec![
                     e.tag.clone(),
                     e.kind.as_str().to_string(),
@@ -24240,6 +24369,8 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                     } else {
                         "-".to_string()
                     },
+                    size,
+                    shared,
                     e.sha256.chars().take(12).collect::<String>(),
                     notes,
                 ]);
@@ -24251,7 +24382,9 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                 print!(
                     "{}",
                     render_table(
-                        &["TAG", "KIND", "ASSET", "STATE", "SHA256", "NOTES"],
+                        &[
+                            "TAG", "KIND", "ASSET", "STATE", "SIZE", "SHARED", "SHA256", "NOTES"
+                        ],
                         &table,
                         &[]
                     )
@@ -30050,7 +30183,9 @@ async fn storage_cmd(json: bool) -> Result<()> {
         .unwrap_or_default();
     let (residents, daemon_up) = resident_models().await;
     let models_bytes = storage::du(&d.models_dir());
-    let engines_bytes = storage::du(&d.engines_dir());
+    // Lanes hard-link shared files (the CUDA runtime copy, cached wheels):
+    // one file is one file on disk, however many paths lead to it.
+    let engines_bytes = storage::du_unique(&d.engines_dir());
     let sessions_bytes = storage::du(&d.sessions_dir());
     let speccache_bytes = storage::du(&d.speccache_dir());
     let voices_bytes = storage::du(&d.voices_dir());
