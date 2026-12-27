@@ -547,7 +547,7 @@ async fn integration__prune_keeps_newest_keep_tags_and_local() {
     // b2 marked active (old but active -> kept).
     store.set_active_engine("b2").unwrap();
 
-    mgr.prune(&store, None).unwrap();
+    mgr.prune(&store, None, None).unwrap();
     let remaining: Vec<String> = store
         .list_engines()
         .unwrap()
@@ -613,7 +613,7 @@ async fn integration__prune_config_keep_tags_one_drops_rollback_anchor() {
     std::fs::create_dir_all(&dirs.config_dir).unwrap();
     std::fs::write(dirs.config_file(), "keep_tags = 1\n").unwrap();
 
-    mgr.prune(&store, None).unwrap();
+    mgr.prune(&store, None, None).unwrap();
     let remaining: Vec<String> = store
         .list_engines()
         .unwrap()
@@ -656,7 +656,7 @@ async fn integration__prune_reports_freed_tag_bytes() {
             })
             .unwrap();
     }
-    let freed = mgr.prune(&store, None).unwrap();
+    let freed = mgr.prune(&store, None, None).unwrap();
     assert_eq!(
         freed,
         vec![("b1".to_string(), 512)],
@@ -702,7 +702,7 @@ async fn integration__prune_retention_is_scoped_per_kind() {
     stage("s1", EngineKind::Sglang, 1005);
     store.set_active_engine("b2").unwrap();
 
-    mgr.prune(&store, None).unwrap();
+    mgr.prune(&store, None, None).unwrap();
     let mut remaining: Vec<String> = store
         .list_engines()
         .unwrap()
@@ -768,7 +768,7 @@ async fn integration__prune_registration_scoped_to_changed_lane() {
     // changed: the mistralrs registration must not touch any llamacpp
     // row, even though the active flag is away from that lane.
     let freed = mgr
-        .prune(&store, Some(EngineKind::MistralRs.as_str()))
+        .prune(&store, Some(EngineKind::MistralRs.as_str()), None)
         .unwrap();
     assert!(freed.is_empty(), "away-lane retention freed {freed:?}");
     let mut remaining: Vec<String> = store
@@ -794,7 +794,7 @@ async fn integration__prune_registration_scoped_to_changed_lane() {
     // Manual `engine prune` keeps full-scope semantics: with the active
     // slot still on mistralrs, llamacpp retention applies on its own
     // sweep and the third-newest mainstream row (b11193-cuda) retires.
-    let freed = mgr.prune(&store, None).unwrap();
+    let freed = mgr.prune(&store, None, None).unwrap();
     assert_eq!(freed.len(), 1, "manual sweep retired {freed:?}");
     assert_eq!(freed[0].0, "b11193-cuda");
     assert!(!dirs.engines_dir().join("b11193-cuda").exists());
@@ -924,7 +924,7 @@ async fn integration__prune_never_removes_fork_lanes() {
     stage_fork_row(&store, &dirs, fork_tag, 1);
     store.set_active_engine("b5").unwrap();
 
-    mgr.prune(&store, None).unwrap();
+    mgr.prune(&store, None, None).unwrap();
     let mut remaining: Vec<String> = store
         .list_engines()
         .unwrap()
@@ -1052,6 +1052,66 @@ async fn integration__register_engine_provenanced_bakes_source_and_architectures
     assert!(
         label.contains("base b10980"),
         "label shows the merge target: {label}"
+    );
+}
+
+/// An update never destroys its own way back. With `keep_tags = 1` the
+/// engine a new registration dethrones stays installed until retention
+/// runs again: the regression gate compares against it and can roll back
+/// to it, and the update sequence applies retention after its verdict.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__registration_keeps_the_engine_it_dethroned_until_retention_runs() {
+    let (_t, dirs) = tmp_dirs();
+    let api = MockServer::start().await;
+    let mgr = manager(&dirs, &api.uri());
+    std::fs::write(dirs.config_file(), "keep_tags = 1\n").unwrap();
+    let kind = blazar_core::engine_kind::EngineKind::LlamaCpp;
+
+    let (first_dir, _first_guard) = stub_engine_dir("first");
+    mgr.register_engine(&first_dir, "b1000-cuda", "cuda-asset", "aaaa", kind)
+        .unwrap();
+    let (second_dir, _second_guard) = stub_engine_dir("second");
+    mgr.register_engine(&second_dir, "b1001-cuda", "cuda-asset", "bbbb", kind)
+        .unwrap();
+
+    let store = Store::open(&dirs).unwrap();
+    let tags: Vec<String> = store
+        .list_engines()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.tag)
+        .collect();
+    assert_eq!(
+        store
+            .active_engine()
+            .unwrap()
+            .as_ref()
+            .map(|e| e.tag.as_str()),
+        Some("b1001-cuda"),
+        "the newer build took over"
+    );
+    assert!(
+        tags.contains(&"b1000-cuda".to_string()),
+        "the dethroned engine stays as the way back: {tags:?}"
+    );
+
+    // Retention applied after the verdict honours keep_tags = 1 again.
+    let freed = mgr.prune(&store, None, None).unwrap();
+    assert_eq!(
+        freed
+            .iter()
+            .map(|(tag, _)| tag.as_str())
+            .collect::<Vec<_>>(),
+        vec!["b1000-cuda"]
+    );
+    assert!(
+        !store
+            .list_engines()
+            .unwrap()
+            .iter()
+            .any(|e| e.tag == "b1000-cuda"),
+        "the explicit retention pass removes it"
     );
 }
 
@@ -3572,7 +3632,7 @@ async fn integration__prune__escaped_dir_keeps_row_and_target() {
     std::fs::remove_dir_all(dirs.engines_dir()).unwrap();
     std::os::unix::fs::symlink(&real_root, dirs.engines_dir()).unwrap();
 
-    let freed = mgr.prune(&store, None).unwrap();
+    let freed = mgr.prune(&store, None, None).unwrap();
     assert!(
         freed.iter().all(|(tag, _)| tag != "b1-cuda"),
         "the escaped dir is not reclaimed: {freed:?}"

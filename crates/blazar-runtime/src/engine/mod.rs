@@ -3429,6 +3429,15 @@ impl EngineManager {
             kind,
         };
         let store = Store::open(&self.dirs)?;
+        // The engine this registration may dethrone is captured before
+        // the row lands: the CLI's regression gate compares against it
+        // after the install returns, so retention must not delete it on
+        // the way out (see `prune`).
+        let dethroned = store
+            .list_engines()?
+            .into_iter()
+            .find(|e| e.active && e.kind == row.kind && e.tag != tag)
+            .map(|e| e.tag);
         store.upsert_engine(&row)?;
         // Live-measured on a 4070 (BENCHMARK.md 2026-09-11): the Vulkan
         // asset costs ~34 ms first-token vs CUDA. Activation used to be
@@ -3470,7 +3479,15 @@ impl EngineManager {
         self.bus.publish(BlazarEvent::EngineUpdated {
             tag: tag.to_string(),
         });
-        self.prune(&store, Some(row.kind.as_str()))?;
+        self.prune(
+            &store,
+            Some(row.kind.as_str()),
+            if activated {
+                dethroned.as_deref()
+            } else {
+                None
+            },
+        )?;
         Self::registration_notes(
             &store,
             tag,
@@ -3885,7 +3902,19 @@ impl EngineManager {
     /// v0.9.3 --kind mistralrs` pruned the active b11193-cuda). Other
     /// lanes keep their own retention moment: their next own-lane
     /// registration or a manual prune.
-    pub fn prune(&self, store: &Store, changed_kind: Option<&str>) -> Result<Vec<(String, u64)>> {
+    ///
+    /// `keep_tag` names one row this pass spares past its retention
+    /// slot: registration passes the engine it just dethroned, because
+    /// the CLI's regression gate compares against that engine once the
+    /// install returns, and with `keep_tags = 1` retention had already
+    /// deleted it (the gate then had nothing to compare against). The
+    /// retention pass that follows the gate applies the limit as before.
+    pub fn prune(
+        &self,
+        store: &Store,
+        changed_kind: Option<&str>,
+        keep_tag: Option<&str>,
+    ) -> Result<Vec<(String, u64)>> {
         let engines = store.list_engines()?; // newest first
         let active = engines.iter().find(|e| e.active).map(|e| e.tag.clone());
         let keep = effective_keep_tags(&self.dirs)?;
@@ -3915,7 +3944,11 @@ impl EngineManager {
             }
             let seen = kept_per_kind.entry(e.kind.as_str()).or_insert(0);
             *seen += 1;
-            if *seen <= keep || e.tag == LOCAL_TAG || Some(&e.tag) == active.as_ref() {
+            if *seen <= keep
+                || e.tag == LOCAL_TAG
+                || Some(e.tag.as_str()) == keep_tag
+                || Some(&e.tag) == active.as_ref()
+            {
                 continue;
             }
             let dir = self.dirs.engines_dir().join(&e.tag);

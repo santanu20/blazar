@@ -714,8 +714,10 @@ pub struct Config {
     /// Engine builds retained per kind after an install: the newest N
     /// survive auto-prune, with `local` and the active tag protected on
     /// top. 2 (default) = fresh build plus one rollback anchor;
-    /// 1 = an update deletes the previous build (no rollback target for
-    /// `blazar engine rollback`). Also governs the whisper/piper
+    /// 1 = an update deletes the previous build once its regression
+    /// gate has run (no rollback target for `blazar engine rollback`);
+    /// registration itself never deletes the engine it dethrones, so
+    /// the gate always has it to compare against. Also governs the whisper/piper
     /// voice-dir retention, which mirrors the engine-lane policy.
     #[serde(default = "default_keep_tags")]
     pub keep_tags: usize,

@@ -24025,9 +24025,8 @@ fn engine_regression_gate(
                 "{}",
                 dim_line(&format!(
                     "gate: nothing to compare against - recorded baseline engine {recorded_tag} \
-                     is gone and the engine this update replaced was deleted too (keep_tags = 1 \
-                     removes it at registration; keep_tags = 2 keeps one rollback anchor) - \
-                     skipping the comparison"
+                     is not installed and no previous engine of this lane is installed either \
+                     (a first install, or retention ran since) - skipping the comparison"
                 ))
             );
             return Ok(());
@@ -28411,7 +28410,7 @@ fn engine_prune_summary(d: &BlazarDirs) -> Result<String> {
     // crash window; adopting any other leftover is a free heal.
     let mut adopted = mgr.adopt_whisper_legacy_trees();
     adopted.extend(mgr.adopt_piper_legacy_trees());
-    let freed = mgr.prune(&store, None)?;
+    let freed = mgr.prune(&store, None, None)?;
     // Row-less dirs are invisible to the table sweep above yet eat disk;
     // reclaim them in the same manual pass.
     let orphans = mgr.prune_orphan_dirs()?;
