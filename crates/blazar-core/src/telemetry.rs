@@ -298,16 +298,39 @@ pub fn sink_metrics() -> String {
 /// (the `serve` path passes `run/daemon.log`): under systemd the
 /// journal is a secondary stream that rotation can strand - the file
 /// is the one the daemon itself owns end to end.
-#[allow(clippy::needless_pass_by_value)] // PathBuf-free: caller keeps ownership
 pub fn init_tracing(verbosity: u8, log_level: Option<&str>, log_file: Option<&Path>) {
+    // `RUST_LOG` is read here, at the process edge, and handed down as
+    // text: the subscriber below is a pure function of what it is given,
+    // so a test can ask what a `RUST_LOG` value does to the file sink
+    // without touching the process environment.
+    tracing_dispatch(
+        std::env::var("RUST_LOG").ok().as_deref(),
+        log_level,
+        verbosity,
+        log_file,
+    )
+    .init();
+}
+
+/// The dispatch [`init_tracing`] installs. `env_directive` is the text of
+/// `RUST_LOG`: a set, parseable value decides alone; an unset or
+/// unparseable one falls through to `log_level`, then to the `verbosity`
+/// default.
+#[allow(clippy::needless_pass_by_value)] // PathBuf-free: caller keeps ownership
+fn tracing_dispatch(
+    env_directive: Option<&str>,
+    log_level: Option<&str>,
+    verbosity: u8,
+    log_file: Option<&Path>,
+) -> tracing::dispatcher::Dispatch {
     let default = match verbosity {
         0 => "blazar=info,warn",
         1 => "blazar=debug,info",
         _ => "blazar=trace,debug",
     };
-    let filter = match EnvFilter::try_from_default_env() {
-        Ok(f) => f,
-        Err(_) => match log_level.map(|d| EnvFilter::builder().parse(d)) {
+    let filter = match env_directive.and_then(|d| EnvFilter::builder().parse(d).ok()) {
+        Some(f) => f,
+        None => match log_level.map(|d| EnvFilter::builder().parse(d)) {
             Some(Ok(f)) => f,
             Some(Err(e)) => {
                 eprintln!("blazar: invalid log_level directive ({e}) - using built-in default");
@@ -355,23 +378,23 @@ pub fn init_tracing(verbosity: u8, log_level: Option<&str>, log_file: Option<&Pa
     // log, which is the artifact post-mortems actually read).
     // JOURNAL_STREAM is systemd's documented marker for journald-attached
     // stdio.
+    // The formatter ships its own cap (INFO by default) under the filter
+    // above; without lifting it a debug or trace directive lets an event
+    // through only for the formatter to drop it, so no debug line was
+    // ever written.
+    let formatter = tracing_subscriber::fmt()
+        .with_max_level(tracing::level_filters::LevelFilter::TRACE)
+        .with_target(false)
+        .with_writer(tee);
     if std::env::var_os("JOURNAL_STREAM").is_some() && log_file.is_none() {
-        tracing_subscriber::fmt()
-            .with_target(false)
+        formatter
             .without_time()
-            .with_writer(tee)
             .finish()
             .with(EventCounter)
             .with(filter)
-            .init();
+            .into()
     } else {
-        tracing_subscriber::fmt()
-            .with_target(false)
-            .with_writer(tee)
-            .finish()
-            .with(EventCounter)
-            .with(filter)
-            .init();
+        formatter.finish().with(EventCounter).with(filter).into()
     }
 }
 
@@ -592,5 +615,81 @@ mod tests {
         ] {
             assert!(text.contains(needle), "missing {needle} in:\n{text}");
         }
+    }
+
+    /// Drive the real subscriber stack for a moment: `RUST_LOG` as text,
+    /// a file sink, and three events. Returns what landed in the file.
+    fn lines_in_the_file(
+        env_directive: Option<&str>,
+        log_level: Option<&str>,
+        verbosity: u8,
+    ) -> String {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("daemon.log");
+        let dispatch = tracing_dispatch(env_directive, log_level, verbosity, Some(&log));
+        tracing::dispatcher::with_default(&dispatch, || {
+            // Targets are named the way the daemon's own sites name them.
+            tracing::debug!(target: "blazar::sink_check", "debug reaches the sink");
+            tracing::info!(target: "blazar::sink_check", "info reaches the sink");
+            tracing::trace!(target: "blazar::sink_check", "trace reaches the sink");
+        });
+        std::fs::read_to_string(&log).unwrap_or_default()
+    }
+
+    #[test]
+    fn unit__tracing_dispatch__a_rust_log_debug_directive_reaches_the_file_sink() {
+        let _guard = sink_lock();
+        let text = lines_in_the_file(Some("blazar=debug"), None, 0);
+        assert!(
+            text.contains("debug reaches the sink"),
+            "no debug line in the file: {text:?}"
+        );
+        assert!(
+            text.contains("info reaches the sink"),
+            "no info line in the file: {text:?}"
+        );
+        assert!(
+            !text.contains("trace reaches the sink"),
+            "a trace line passed a debug filter: {text:?}"
+        );
+    }
+
+    #[test]
+    fn unit__tracing_dispatch__without_rust_log_the_verbosity_default_keeps_debug_out_of_the_file()
+    {
+        let _guard = sink_lock();
+        let text = lines_in_the_file(None, None, 0);
+        assert!(
+            !text.contains("debug reaches the sink"),
+            "debug passed the default filter: {text:?}"
+        );
+        assert!(
+            text.contains("info reaches the sink"),
+            "no info line in the file: {text:?}"
+        );
+    }
+
+    #[test]
+    fn unit__tracing_dispatch__an_unparseable_rust_log_value_falls_back_to_the_config_level() {
+        let _guard = sink_lock();
+        let text = lines_in_the_file(Some("blazar=notalevel"), Some("blazar=debug"), 0);
+        assert!(
+            text.contains("debug reaches the sink"),
+            "the config level did not take over: {text:?}"
+        );
+    }
+
+    #[test]
+    fn unit__tracing_dispatch__a_parseable_rust_log_value_wins_over_the_config_level() {
+        let _guard = sink_lock();
+        let text = lines_in_the_file(Some("blazar=info"), Some("blazar=debug"), 0);
+        assert!(
+            !text.contains("debug reaches the sink"),
+            "RUST_LOG lost against the config level: {text:?}"
+        );
+        assert!(
+            text.contains("info reaches the sink"),
+            "no info line in the file: {text:?}"
+        );
     }
 }
