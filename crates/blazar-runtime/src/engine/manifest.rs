@@ -2671,7 +2671,11 @@ mod tests {
         let mut m =
             bare_manifest("/home/other/.local/share/blazar/engines/b10970-cuda/llama-server");
         m.anchor_server_path(tmp.path());
-        assert_eq!(m.server_path, live_bin.display().to_string());
+        // Compared as paths and resolved for real: the anchored row
+        // carries this platform's separators, the joined expectation
+        // whatever `join` was given.
+        assert_eq!(Path::new(m.server_path.as_str()), live_bin.as_path());
+        assert!(Path::new(m.server_path.as_str()).exists());
     }
 
     #[test]
