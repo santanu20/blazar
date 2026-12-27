@@ -2664,6 +2664,115 @@ async fn integration__repair_fetches_the_lanes_archive_again_when_the_cache_lost
     );
 }
 
+/// A lane can be unpacked from two archives: its own and a companion (the
+/// CUDA runtime a Windows lane needs). A repair that fetches the companion
+/// again checks it against the digest the release states for it, as the
+/// install did: bytes that do not match are refused and named, the lane
+/// stays broken, and nothing of the refused archive is kept.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__repair_refuses_a_companion_archive_whose_digest_does_not_match() {
+    let (_t, dirs) = tmp_dirs();
+    let index = MockServer::start().await;
+    let mgr = EngineManager {
+        dirs: dirs.clone(),
+        gh: GhClient::with_base(&index.uri(), None)
+            .unwrap()
+            .with_downloads_cache(dirs.data_dir.join("downloads")),
+        bus: EventBus::default(),
+        asset_override: "ubuntu-vulkan-x64".into(),
+        package_index: format!("{}/pypi", index.uri()),
+    };
+    let store = Store::open(&dirs).unwrap();
+    stage_server_lane(&store, &dirs, "lane-companion");
+    let lane = dirs.engines_dir().join("lane-companion");
+    let own_archive = archive_zip(&[("llama-server", 0o755, b"\x7fELFfake-server")]);
+    let own_digest = sha256_hex(&own_archive);
+    // What the host serves is not what the release stated for the companion.
+    let served = archive_zip(&[("cublasLt64_12.dll", 0o755, b"\x7fELFnot-the-real-cublas")]);
+    Mock::given(method("GET"))
+        .and(path("/lane.zip"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(own_archive.clone()))
+        .mount(&index)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/companion.zip"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(served.clone()))
+        .mount(&index)
+        .await;
+    // The row records both archives the way an install does; the companion
+    // carries the digest the release stated, which the served bytes lack.
+    let mut row = store.list_engines().unwrap().remove(0);
+    row.sha256 = own_digest.clone();
+    let mut manifest: serde_json::Value = serde_json::from_str(&row.manifest).unwrap();
+    manifest["archive_assets"] = serde_json::json!([
+        {
+            "name": "lane.zip",
+            "digest": format!("sha256:{own_digest}"),
+            "size": own_archive.len(),
+            "browser_download_url": format!("{}/lane.zip", index.uri()),
+        },
+        {
+            "name": "companion.zip",
+            "digest": format!("sha256:{}", "0".repeat(64)),
+            "size": served.len(),
+            "browser_download_url": format!("{}/companion.zip", index.uri()),
+        }
+    ]);
+    row.manifest = manifest.to_string();
+    store.upsert_engine(&row).unwrap();
+    let _tools = stub_loader("\tcublasLt64_12.dll => not found\n");
+
+    let (still, lines) = repair_collecting_lines(&mgr, "lane-companion").await;
+    assert_eq!(still.len(), 1, "the lane stays broken: {lines:?}");
+    assert_eq!(
+        still[0].1.missing_libs,
+        vec!["cublasLt64_12.dll".to_string()]
+    );
+    let report = lines.join("\n");
+    assert!(
+        report.contains("lane lane-companion: still cannot start (needs cublasLt64_12.dll)"),
+        "{report}"
+    );
+    assert!(
+        report.contains("fetching its install archive again failed"),
+        "the repair says the fetch failed: {report}"
+    );
+    assert!(
+        report.contains("sha256 mismatch for companion.zip"),
+        "the refused archive is named with the reason: {report}"
+    );
+    assert!(
+        !lane.join("cublasLt64_12.dll").exists(),
+        "nothing of the refused archive reaches the lane"
+    );
+    assert!(
+        manifest_of(&store, "lane-companion").broken.is_some(),
+        "the lane is still recorded broken"
+    );
+    let blobs: Vec<_> = std::fs::read_dir(dirs.data_dir.join("downloads"))
+        .unwrap()
+        .filter_map(std::result::Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| std::fs::read(entry.path()).unwrap())
+        .collect();
+    assert!(
+        !blobs.iter().any(|blob| blob == &served),
+        "the refused bytes are not kept in the download cache"
+    );
+    assert!(
+        blobs.iter().any(|blob| blob == &own_archive),
+        "the lane's own archive, which matched its digest, is kept: {} blobs",
+        blobs.len()
+    );
+    assert_eq!(
+        index.received_requests().await.unwrap().len(),
+        2,
+        "each archive was asked for once"
+    );
+}
+
 /// Stage a lane whose install archive sits in the download cache, take one
 /// of its shipped libraries away and run the repair. The row must find the
 /// archive through the digest in the form `row_digest` writes it, and the
