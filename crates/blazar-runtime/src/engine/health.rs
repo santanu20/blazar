@@ -15,6 +15,8 @@
 //! copy.
 
 use std::collections::BTreeSet;
+#[cfg(unix)]
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -402,9 +404,14 @@ struct WheelStore {
 }
 
 impl WheelStore {
+    /// Where wheel archives live under a download cache root.
+    fn archived_dir(cache_root: &Path) -> PathBuf {
+        cache_root.join("cuda-runtime")
+    }
+
     fn open(cache_root: Option<&Path>) -> Result<Self> {
         if let Some(root) = cache_root {
-            let dir = root.join("cuda-runtime");
+            let dir = Self::archived_dir(root);
             std::fs::create_dir_all(&dir)
                 .with_context(|| format!("create the CUDA runtime cache {}", dir.display()))?;
             Ok(Self {
@@ -675,6 +682,280 @@ fn link_dir_libs(
     }
     names.sort();
     Ok(names)
+}
+
+/// What a relink pass did: one line per event, for the caller to print.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RelinkReport {
+    pub lines: Vec<String>,
+    pub linked: usize,
+    pub freed_bytes: u64,
+}
+
+#[cfg(unix)]
+struct SharedLib {
+    path: PathBuf,
+    len: u64,
+    dev: u64,
+    ino: u64,
+}
+
+/// Every regular file under `<shared_root>/<digest>/lib-*/`, by name.
+#[cfg(unix)]
+fn index_shared_libs(shared_root: &Path) -> Result<BTreeMap<String, SharedLib>> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let mut index = BTreeMap::new();
+    let digest_dirs = match std::fs::read_dir(shared_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(index),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("read the shared runtime copy {}", shared_root.display())
+            });
+        }
+    };
+    for digest_dir in digest_dirs {
+        let digest_dir = digest_dir.with_context(|| format!("read {}", shared_root.display()))?;
+        if !digest_dir.file_type()?.is_dir() {
+            continue;
+        }
+        for lib_dir in std::fs::read_dir(digest_dir.path())
+            .with_context(|| format!("read {}", digest_dir.path().display()))?
+        {
+            let lib_dir =
+                lib_dir.with_context(|| format!("read {}", digest_dir.path().display()))?;
+            if !lib_dir.file_name().to_string_lossy().starts_with("lib-") {
+                continue;
+            }
+            for file in std::fs::read_dir(lib_dir.path())
+                .with_context(|| format!("read {}", lib_dir.path().display()))?
+            {
+                let file = file.with_context(|| format!("read {}", lib_dir.path().display()))?;
+                let meta = std::fs::symlink_metadata(file.path())
+                    .with_context(|| format!("read {}", file.path().display()))?;
+                if !meta.is_file() {
+                    continue;
+                }
+                index.insert(
+                    file.file_name().to_string_lossy().into_owned(),
+                    SharedLib {
+                        path: file.path(),
+                        len: meta.len(),
+                        dev: meta.dev(),
+                        ino: meta.ino(),
+                    },
+                );
+            }
+        }
+    }
+    Ok(index)
+}
+
+/// The `nvidia/<name>/lib/` directories a CUDA wheel carries.
+#[cfg(unix)]
+fn wheel_subdirs(wheel: &Path) -> Result<BTreeSet<String>> {
+    let mut subdirs = BTreeSet::new();
+    let mut archive = zip::ZipArchive::new(
+        std::fs::File::open(wheel).with_context(|| format!("open {}", wheel.display()))?,
+    )
+    .with_context(|| format!("read the wheel {}", wheel.display()))?;
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .with_context(|| format!("read entry {index} of {}", wheel.display()))?;
+        let name = entry
+            .name()
+            .with_context(|| format!("read the name of entry {index} in {}", wheel.display()))?
+            .into_owned();
+        let Some((subdir, _)) = name
+            .strip_prefix("nvidia/")
+            .and_then(|rest| rest.split_once("/lib/"))
+        else {
+            continue;
+        };
+        subdirs.insert(subdir.to_string());
+    }
+    Ok(subdirs)
+}
+
+/// Extract every cached wheel archive into the shared copy when its
+/// libraries are not there yet, so a shared copy that was lost (or a lane
+/// repaired before shared copies existed) is rebuilt without the network.
+#[cfg(unix)]
+fn extract_archived_wheels(
+    cache_root: &Path,
+    shared_root: &Path,
+    report: &mut RelinkReport,
+) -> Result<()> {
+    let archived = WheelStore::archived_dir(cache_root);
+    let digest_dirs = match std::fs::read_dir(&archived) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("read the wheel cache {}", archived.display()));
+        }
+    };
+    for digest_dir in digest_dirs {
+        let digest_dir = digest_dir.with_context(|| format!("read {}", archived.display()))?;
+        let digest = digest_dir.file_name().to_string_lossy().into_owned();
+        for wheel in std::fs::read_dir(digest_dir.path())
+            .with_context(|| format!("read {}", digest_dir.path().display()))?
+        {
+            let wheel = wheel.with_context(|| format!("read {}", digest_dir.path().display()))?;
+            let path = wheel.path();
+            if path.extension().is_none_or(|ext| ext != "whl") {
+                continue;
+            }
+            let subdirs = wheel_subdirs(&path)?;
+            let missing: Vec<&String> = subdirs
+                .iter()
+                .filter(|subdir| {
+                    !shared_root
+                        .join(&digest)
+                        .join(format!("lib-{subdir}"))
+                        .is_dir()
+                })
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+            let filename = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            if file_sha256(&path)? != digest {
+                report.lines.push(format!(
+                    "cached wheel {filename} does not hash to its digest - not extracted into the shared copy"
+                ));
+                continue;
+            }
+            for subdir in missing {
+                extracted_libs_dir(&path, &digest, subdir, shared_root)?;
+            }
+            report
+                .lines
+                .push(format!("extracted {filename} into the shared runtime copy"));
+        }
+    }
+    Ok(())
+}
+
+/// `path`'s content digest, each path hashed once per pass.
+#[cfg(unix)]
+fn content_digest(path: &Path, digests: &mut HashMap<PathBuf, String>) -> Result<String> {
+    if let Some(digest) = digests.get(path) {
+        return Ok(digest.clone());
+    }
+    let digest = file_sha256(path)?;
+    digests.insert(path.to_path_buf(), digest.clone());
+    Ok(digest)
+}
+
+/// Replace each lane's own copies of the CUDA runtime libraries with hard
+/// links to the shared copy. A lane file is replaced only when a shared
+/// file has the same name, size and content, and it already is the shared
+/// file nothing happens, so an unchanged installation hashes nothing.
+/// Cached wheel archives whose libraries are missing from the shared copy
+/// are extracted there first. Nothing is downloaded.
+#[cfg(unix)]
+pub fn relink_shared_runtime(
+    lanes: &[(String, PathBuf)],
+    cache_root: &Path,
+    shared_root: &Path,
+) -> Result<RelinkReport> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let mut report = RelinkReport::default();
+    extract_archived_wheels(cache_root, shared_root, &mut report)?;
+    let shared = index_shared_libs(shared_root)?;
+    if shared.is_empty() {
+        return Ok(report);
+    }
+
+    let mut digests: HashMap<PathBuf, String> = HashMap::new();
+
+    for (tag, lane_dir) in lanes {
+        let entries = match std::fs::read_dir(lane_dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                report.lines.push(format!(
+                    "could not read lane {tag} ({error}) - its files were left alone"
+                ));
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    report.lines.push(format!(
+                        "could not read lane {tag} ({error}) - its files were left alone"
+                    ));
+                    break;
+                }
+            };
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    report.lines.push(format!(
+                        "could not read {} ({error})",
+                        entry.path().display()
+                    ));
+                    continue;
+                }
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(shared) = shared.get(&name) else {
+                continue;
+            };
+            if meta.dev() == shared.dev && meta.ino() == shared.ino {
+                continue;
+            }
+            if meta.len() != shared.len {
+                continue;
+            }
+            let lane_digest = content_digest(&entry.path(), &mut digests)?;
+            let shared_digest = content_digest(&shared.path, &mut digests)?;
+            if lane_digest != shared_digest {
+                continue;
+            }
+            let staging = lane_dir.join(format!(".{name}.relink"));
+            match std::fs::hard_link(&shared.path, &staging)
+                .and_then(|()| std::fs::rename(&staging, entry.path()))
+            {
+                Ok(()) => {
+                    report.linked += 1;
+                    report.freed_bytes += shared.len;
+                    report.lines.push(format!(
+                        "linked {name} in lane {tag} to the shared copy ({} bytes freed)",
+                        shared.len
+                    ));
+                }
+                Err(error) => {
+                    let mut line = format!(
+                        "could not link {name} in lane {tag} ({error}) - its own copy stays"
+                    );
+                    if staging.exists()
+                        && let Err(cleanup) = std::fs::remove_file(&staging)
+                    {
+                        line = format!(
+                            "{line}; the staging file {} stays ({cleanup})",
+                            staging.display()
+                        );
+                    }
+                    report.lines.push(line);
+                }
+            }
+        }
+    }
+    Ok(report)
 }
 
 /// What a repair puts back into a lane, and where it looks for it.

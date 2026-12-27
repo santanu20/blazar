@@ -4180,8 +4180,24 @@ impl EngineManager {
                 }
             }
         }
+        let store = self.reprobe_repaired(&repaired)?;
+        // Lanes repaired before shared copies existed hold their own copies
+        // of the CUDA runtime libraries: link them to the shared copy now.
+        #[cfg(unix)]
+        self.relink_runtime_copies(&store, only, on_line).await?;
+        Ok(store
+            .list_engines()?
+            .iter()
+            .filter(|row| only.is_none_or(|tag| tag == row.tag))
+            .filter_map(|row| row.broken().map(|broken| (row.tag.clone(), broken)))
+            .collect())
+    }
+
+    /// A repaired lane may carry an older probe than the current one: sweep
+    /// the health state again, then bring each repaired lane's vocabulary
+    /// up to date. Returns the store as it stands after the sweep.
+    fn reprobe_repaired(&self, repaired: &[String]) -> Result<Store> {
         health::sweep_lane_health(&self.dirs);
-        // A repaired lane may carry an older probe than the current one.
         let store = Store::open(&self.dirs)?;
         for row in store.list_engines()? {
             if !repaired.contains(&row.tag) || row.is_broken() {
@@ -4194,12 +4210,50 @@ impl EngineManager {
                 );
             }
         }
-        Ok(store
+        Ok(store)
+    }
+
+    /// Replace the lanes' own copies of the CUDA runtime libraries with
+    /// links to the shared copy, so an installation repaired before
+    /// shared copies existed gives its duplicate copies up.
+    #[cfg(unix)]
+    async fn relink_runtime_copies(
+        &self,
+        store: &Store,
+        only: Option<&str>,
+        on_line: &mut dyn FnMut(&str),
+    ) -> Result<()> {
+        let Some(cache_root) = self.gh.downloads_cache_root() else {
+            return Ok(());
+        };
+        let lanes: Vec<(String, PathBuf)> = store
             .list_engines()?
             .iter()
             .filter(|row| only.is_none_or(|tag| tag == row.tag))
-            .filter_map(|row| row.broken().map(|broken| (row.tag.clone(), broken)))
-            .collect())
+            .filter_map(|row| {
+                let mut manifest = serde_json::from_str::<Manifest>(&row.manifest).ok()?;
+                manifest.anchor_server_path(&self.dirs.data_dir);
+                Some((
+                    row.tag.clone(),
+                    Path::new(&manifest.server_path).parent()?.to_path_buf(),
+                ))
+            })
+            .collect();
+        let shared_root = self.dirs.cuda_runtime_dir();
+        let relinked = tokio::task::spawn_blocking(move || {
+            health::relink_shared_runtime(&lanes, &cache_root, &shared_root)
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.into()));
+        match relinked {
+            Ok(report) => {
+                for line in report.lines {
+                    on_line(&line);
+                }
+            }
+            Err(e) => tracing::warn!("relink the CUDA runtime copies: {e:#}"),
+        }
+        Ok(())
     }
 
     /// Supersede step (a): heal relocated engine rows in place. The

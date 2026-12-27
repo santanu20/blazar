@@ -1926,7 +1926,8 @@ fn stage_server_lane(store: &Store, dirs: &BlazarDirs, tag: &str) {
 
 /// A lane whose stub loader reports `libcudart.so.12` missing until
 /// the lane holds it, with a manager whose CUDA repair looks wheels up
-/// in `index`. The temp dirs must outlive the repair.
+/// in `index` and caches fetched wheels under the data dir. The temp
+/// dirs must outlive the repair.
 #[cfg(target_os = "linux")]
 struct LaneMissingCudart {
     _data: tempfile::TempDir,
@@ -1950,7 +1951,9 @@ fn lane_missing_cudart(tag: &'static str, index: &MockServer) -> LaneMissingCuda
     ));
     let mgr = EngineManager {
         dirs: dirs.clone(),
-        gh: GhClient::with_base(&index.uri(), None).unwrap(),
+        gh: GhClient::with_base(&index.uri(), None)
+            .unwrap()
+            .with_downloads_cache(dirs.data_dir.join("downloads")),
         bus: EventBus::default(),
         asset_override: "ubuntu-vulkan-x64".into(),
         package_index: format!("{}/pypi", index.uri()),
@@ -2271,6 +2274,14 @@ async fn integration__repair_of_two_lanes_shares_one_extracted_copy_of_the_runti
     );
 }
 
+/// The inode a path sits on: two paths share a file exactly when
+/// these agree.
+#[cfg(unix)]
+fn inode(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::symlink_metadata(path).unwrap().ino()
+}
+
 /// Sorted names of a directory's entries.
 #[cfg(target_os = "linux")]
 fn sorted_dir_names(dir: &Path) -> Vec<String> {
@@ -2280,6 +2291,150 @@ fn sorted_dir_names(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// A lane repaired before lanes shared the runtime keeps its own full
+/// copy of the libraries. A later repair turns such a copy into a link
+/// to the shared one when name, size and content match, and leaves a
+/// same-named file with other bytes alone.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__repair_relinks_a_lanes_own_copy_of_a_cached_runtime() {
+    let index = MockServer::start().await;
+    let (wheel_bytes, digest) = cudart_wheel();
+    let filename = "nvidia_cuda_runtime_cu12-12.6.77-py3-none-manylinux2014_x86_64.whl";
+    mount_cudart_index(&index, 1, &[(filename, &digest, wheel_bytes, 1)]).await;
+    let lane = lane_missing_cudart("lane-relink", &index);
+    let mut lines = Vec::new();
+    let still = lane
+        .mgr
+        .repair_broken_lanes(None, &mut |line| lines.push(line.to_string()))
+        .await
+        .unwrap();
+    assert!(still.is_empty(), "{still:?}");
+
+    let lane_dir = lane.dirs.engines_dir().join("lane-relink");
+    let lane_file = lane_dir.join("libcudart.so.12");
+    let shared = lane
+        .dirs
+        .cuda_runtime_dir()
+        .join(&digest)
+        .join("lib-cuda_runtime")
+        .join("libcudart.so.12");
+    assert_eq!(
+        inode(&lane_file),
+        inode(&shared),
+        "the repair links the lane to the shared copy"
+    );
+
+    // The state an older repair left behind: the lane's own copy of
+    // the same bytes, on an inode of its own.
+    let bytes = std::fs::read(&shared).unwrap();
+    std::fs::remove_file(&lane_file).unwrap();
+    std::fs::write(&lane_file, &bytes).unwrap();
+    assert_ne!(inode(&lane_file), inode(&shared));
+    // Another lane keeps a file of the same name and size whose bytes
+    // differ: nothing in the shared runtime matches it.
+    stage_server_lane(&lane.store, &lane.dirs, "lane-other");
+    let other_file = lane
+        .dirs
+        .engines_dir()
+        .join("lane-other")
+        .join("libcudart.so.12");
+    std::fs::write(&other_file, b"runtime-byteZ").unwrap();
+
+    lines.clear();
+    let still = lane
+        .mgr
+        .repair_broken_lanes(None, &mut |line| lines.push(line.to_string()))
+        .await
+        .unwrap();
+    assert!(still.is_empty(), "{still:?}");
+    assert_eq!(
+        inode(&lane_file),
+        inode(&shared),
+        "the lane's own copy became a link to the shared one"
+    );
+    assert_eq!(std::fs::read(&lane_file).unwrap(), b"runtime-bytes");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("linked libcudart.so.12 in lane lane-relink")),
+        "the report names the relinked file and its lane: {lines:?}"
+    );
+    assert_eq!(
+        std::fs::read(&other_file).unwrap(),
+        b"runtime-byteZ",
+        "a file with other bytes is never replaced"
+    );
+    assert!(
+        sorted_dir_names(&lane_dir)
+            .iter()
+            .all(|name| !name.ends_with(".relink")),
+        "no staging file is left in the lane"
+    );
+}
+
+/// The shared copy can be lost (a user clearing it, a restore from a
+/// backup). A repair rebuilds it from the wheel the cache still holds
+/// and relinks a lane that kept a copy, without the network.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__repair_rebuilds_a_lost_shared_copy_from_the_cached_wheel() {
+    let index = MockServer::start().await;
+    let (wheel_bytes, digest) = cudart_wheel();
+    let filename = "nvidia_cuda_runtime_cu12-12.6.77-py3-none-manylinux2014_x86_64.whl";
+    mount_cudart_index(&index, 1, &[(filename, &digest, wheel_bytes, 1)]).await;
+    let lane = lane_missing_cudart("lane-rebuild", &index);
+    let mut lines = Vec::new();
+    let still = lane
+        .mgr
+        .repair_broken_lanes(None, &mut |line| lines.push(line.to_string()))
+        .await
+        .unwrap();
+    assert!(still.is_empty(), "{still:?}");
+
+    let lane_file = lane
+        .dirs
+        .engines_dir()
+        .join("lane-rebuild")
+        .join("libcudart.so.12");
+    let shared = lane
+        .dirs
+        .cuda_runtime_dir()
+        .join(&digest)
+        .join("lib-cuda_runtime")
+        .join("libcudart.so.12");
+    let bytes = std::fs::read(&shared).unwrap();
+    std::fs::remove_dir_all(lane.dirs.cuda_runtime_dir()).unwrap();
+    std::fs::remove_file(&lane_file).unwrap();
+    std::fs::write(&lane_file, &bytes).unwrap();
+
+    lines.clear();
+    let still = lane
+        .mgr
+        .repair_broken_lanes(None, &mut |line| lines.push(line.to_string()))
+        .await
+        .unwrap();
+    assert!(still.is_empty(), "{still:?}");
+    assert_eq!(
+        std::fs::read(&shared).unwrap(),
+        b"runtime-bytes",
+        "the shared copy is back"
+    );
+    assert_eq!(
+        inode(&lane_file),
+        inode(&shared),
+        "and the lane links to it again"
+    );
+    assert!(
+        lines.iter().any(|line| line.contains(&format!(
+            "extracted {filename} into the shared runtime copy"
+        ))),
+        "the report names the wheel it extracted: {lines:?}"
+    );
 }
 
 /// A lane whose missing library no CUDA wheel ships stays broken and is
