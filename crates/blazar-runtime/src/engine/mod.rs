@@ -9,6 +9,7 @@ pub mod gh;
 pub mod health;
 pub mod kokoro_install;
 pub mod litert_install;
+pub mod loader;
 pub mod manifest;
 pub mod mlx_install;
 pub(crate) mod net_probe;

@@ -7,12 +7,13 @@
 //! every daemon boot logged a reprobe failure, and the rescue path could
 //! still route a model onto it.
 //!
-//! [`sweep_lane_health`] asks the loader (`ldd`) what it cannot resolve
-//! and records the answer in the lane manifest (`broken`); routing skips
-//! such lanes. [`restore_runtime`] then puts the official CUDA runtime
-//! redistributions (NVIDIA's `PyPI` wheels) back into the lane directory,
-//! where the lane's `$ORIGIN` runpath finds them ahead of any system
-//! copy.
+//! [`sweep_lane_health`] asks the system loader what it cannot resolve
+//! (`ldd` on Linux, the binaries' own load commands and import tables on
+//! macOS and Windows: [`super::loader`]) and records the answer in the
+//! lane manifest (`broken`); routing skips such lanes. [`restore_runtime`]
+//! then puts the official CUDA runtime redistributions (NVIDIA's `PyPI`
+//! wheels, Linux lanes) back into the lane directory, where the lane's
+//! `$ORIGIN` runpath finds them ahead of any system copy.
 
 use std::collections::BTreeSet;
 #[cfg(unix)]
@@ -133,22 +134,10 @@ fn collect_shared_objects(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Sonames the dynamic loader cannot resolve for a lane on this host.
-/// Empty = everything resolves, or the host offers no way to ask (no
-/// `ldd`, not Linux, server is not an ELF): unknown never counts as
-/// broken.
-#[must_use]
-pub fn missing_shared_libs(server: &Path) -> Vec<String> {
-    if !cfg!(target_os = "linux") {
-        return Vec::new();
-    }
-    missing_shared_libs_in(server, None).unwrap_or_default()
-}
-
-/// [`missing_shared_libs`] with the question answered: `Err` when the
-/// host offers no way to ask. A `search` directory goes in front of the
-/// loader's path, so the answer reflects a lane that carries its own
-/// libraries.
+/// The Linux half of [`super::loader::missing_shared_libs`], with the
+/// question answered: `Err` when the host offers no way to ask. A
+/// `search` directory goes in front of the loader's path, so the answer
+/// reflects a lane that carries its own libraries.
 pub(crate) fn missing_shared_libs_in(server: &Path, search: Option<&OsStr>) -> Result<Vec<String>> {
     let ldd = loader_report_tool().context("this host offers no `ldd` to ask the loader with")?;
     let mut missing = BTreeSet::new();
@@ -222,16 +211,12 @@ pub fn sweep_lane_health(dirs: &BlazarDirs) -> Vec<String> {
             continue;
         };
         let server = PathBuf::from(manifest.anchored_clone(&dirs.data_dir).server_path);
-        let missing = if is_elf(&server) {
-            missing_shared_libs(&server)
-        } else {
-            Vec::new()
-        };
+        let missing = super::loader::missing_shared_libs(&server);
         match (&manifest.broken, missing.is_empty()) {
             (None, false) => {
                 tracing::warn!(
                     tag = %row.tag,
-                    "lane cannot start: the loader cannot find {libs} - `blazar engine repair` restores them",
+                    "lane cannot start: the system loader cannot find {libs} - `blazar engine repair` repairs what it can",
                     libs = missing.join(", ")
                 );
                 manifest.broken = Some(BrokenLane {
@@ -1101,7 +1086,7 @@ pub async fn restore_runtime(
             wheels.insert(wheel);
             installed.extend(names);
         }
-        need = missing_shared_libs(server);
+        need = super::loader::missing_shared_libs(server);
         if need == before {
             // Nothing new resolved: another pass would fetch the same
             // wheels again.
