@@ -3,8 +3,9 @@
 # and stubbed toolchain commands.
 #
 # Proves, without touching GitHub, the real remote or the toolchain:
-#   1. gate order - hygiene, fmt, host clippy, tests all run before the
-#      push, and the remote proof comes right after it
+#   1. gate order - hygiene, fmt, host clippy, cross clippy, MSRV
+#      check, stable canary, tests all run before the push, and the
+#      remote proof comes right after it
 #   2. cross targets - every target installed for the toolchain other
 #      than the host gets its own clippy run, before the push
 #   3. red cross target - stops the publish before git push, naming the
@@ -16,6 +17,13 @@
 #   6. CI pointer - a publish ends with the CI runs of the pushed
 #      commit; without gh, or before GitHub lists a run, it still says
 #      to read CI
+#   7. MSRV floor - the workspace is checked on the toolchain Cargo.toml
+#      names; a host without it is told, a missing rust-version aborts,
+#      and a red check stops before the push
+#   8. stable canary - clippy on the current stable runs as advice: red
+#      is reported and the push still happens; no stable toolchain is
+#      reported too
+#   9. BLAZAR_PUSH_FAST skips the MSRV check, the canary and the tests
 #
 # Requires: git, sh. cargo, rustc, rustup, gh and sleep are stubbed.
 
@@ -54,6 +62,10 @@ mkdir -p "$BIN" "$TMP/no-gh"
 cat > "$BIN/cargo" <<'EOF'
 #!/bin/sh
 printf 'cargo %s\n' "$*" >> "$STUB_LOG"
+if [ -n "${STUB_FAIL_TOOLCHAIN:-}" ] && [ "$1" = "$STUB_FAIL_TOOLCHAIN" ]; then
+    echo "error: could not compile on $STUB_FAIL_TOOLCHAIN" >&2
+    exit 101
+fi
 if [ -n "${STUB_FAIL_TARGET:-}" ]; then
     case " $* " in
         *" --target $STUB_FAIL_TARGET "*)
@@ -74,6 +86,11 @@ cat > "$BIN/rustup" <<'EOF'
 printf 'rustup %s\n' "$*" >> "$STUB_LOG"
 if [ "$1 $2 $3" = "target list --installed" ]; then
     for target in ${STUB_TARGETS:-}; do printf '%s\n' "$target"; done
+fi
+if [ "$1 $2" = "toolchain list" ]; then
+    for chain in ${STUB_TOOLCHAINS:-1.95-x86_64-unknown-linux-gnu stable-x86_64-unknown-linux-gnu}; do
+        printf '%s\n' "$chain"
+    done
 fi
 EOF
 cat > "$BIN/gh" <<'EOF'
@@ -107,12 +124,15 @@ new_repo() {
     git init -q --bare "$REMOTE"
     git init -q -b main "$WORK"
     cp "$PUSH_SH" "$WORK/scripts/push-export.sh"
+    # The workspace manifest the MSRV gate reads the floor from.
+    printf '[workspace]\n' > "$WORK/Cargo.toml"
+    [ -n "${STUB_NO_MSRV:-}" ] || printf 'rust-version = "1.95"\n' >> "$WORK/Cargo.toml"
     cat > "$WORK/scripts/check_hygiene.sh" <<'EOF'
 #!/bin/sh
 printf 'hygiene GLYPH_GATE_BASE=%s\n' "${GLYPH_GATE_BASE:-}" >> "$STUB_LOG"
 EOF
     git -C "$WORK" remote add origin "$REMOTE"
-    git -C "$WORK" add scripts
+    git -C "$WORK" add scripts Cargo.toml
     git -C "$WORK" commit -q -m "publish gate under test"
 }
 
@@ -142,6 +162,8 @@ call() {
 HOST_CLIPPY='cargo clippy --workspace --all-targets --all-features --quiet -- -D warnings'
 WINDOWS_CLIPPY='cargo clippy --workspace --all-targets --all-features --quiet --target x86_64-pc-windows-gnu -- -D warnings'
 MAC_CLIPPY='cargo clippy --workspace --all-targets --all-features --quiet --target aarch64-apple-darwin -- -D warnings'
+MSRV_CHECK='cargo +1.95 check --workspace --all-targets --all-features --quiet'
+STABLE_CLIPPY='cargo +stable clippy --workspace --all-targets --all-features --quiet -- -D warnings'
 
 echo "case 1: gate order, then the push, then the CI runs"
 new_repo one
@@ -153,17 +175,19 @@ fmt=$(line 'cargo fmt --all --check')
 clippy=$(line "$HOST_CLIPPY")
 windows=$(line "$WINDOWS_CLIPPY")
 mac=$(line "$MAC_CLIPPY")
+msrv=$(line "$MSRV_CHECK")
+canary=$(line "$STABLE_CLIPPY")
 tests=$(line 'cargo nextest run --workspace')
 push=$(line 'git push origin main:main')
 remote=$(line 'git ls-remote origin refs/heads/main')
 ci=$(line 'gh run list --commit')
 ordered=yes
 prev=0
-for n in "$hygiene" "$fmt" "$clippy" "$windows" "$mac" "$tests" "$push" "$remote" "$ci"; do
+for n in "$hygiene" "$fmt" "$clippy" "$windows" "$mac" "$msrv" "$canary" "$tests" "$push" "$remote" "$ci"; do
     if [ -z "$n" ] || [ "$n" -le "$prev" ]; then ordered=no; fi
     [ -n "$n" ] && prev=$n
 done
-check "case 1: hygiene, fmt, host clippy, cross clippy, tests, push, proof, CI - in that order" "$ordered" yes
+check "case 1: hygiene, fmt, host clippy, cross clippy, MSRV check, stable canary, tests, push, proof, CI - in that order" "$ordered" yes
 sha=$("$REAL_GIT" -C "$WORK" rev-parse main)
 short=$("$REAL_GIT" -C "$WORK" rev-parse --short main)
 contains "case 1: the proof names the published commit" "$OUT" "published $short -> main (verified via ls-remote)"
@@ -209,6 +233,46 @@ check "case 6a: exits 0" "$RC" 0
 contains "case 6a: still says to read CI" "$OUT" "read it before building on top"
 check "case 6b: without gh the publish succeeds" "$(cd "$WORK" && env PATH="$TMP/no-gh:$PATH" STUB_TARGETS=x86_64-unknown-linux-gnu sh scripts/push-export.sh > "$TMP/out-no-gh" 2>&1 && echo 0 || echo 1)" 0
 contains "case 6b: still says to read CI" "$(cat "$TMP/out-no-gh")" "read it before building on top"
+
+echo "case 7: the MSRV floor"
+new_repo seven
+publish seven STUB_TARGETS="x86_64-unknown-linux-gnu" STUB_TOOLCHAINS="stable-x86_64-unknown-linux-gnu"
+check "case 7a: exits 0 without the floor toolchain" "$RC" 0
+contains "case 7a: the log names the floor that is not installed" "$OUT" "toolchain 1.95 (the MSRV floor) is not installed"
+lacks "case 7a: no check on a toolchain that is absent" "$(cat "$STUB_LOG")" "cargo +1.95 check"
+contains "case 7a: the push still happened" "$OUT" "verified via ls-remote"
+STUB_NO_MSRV=1 new_repo seven-b
+publish seven-b STUB_TARGETS="x86_64-unknown-linux-gnu"
+if [ "$RC" -ne 0 ]; then ok "case 7b: a manifest without rust-version aborts"; else bad "case 7b: a manifest without rust-version aborts (got 0)"; fi
+contains "case 7b: the output says the floor is missing" "$OUT" "declares no rust-version"
+lacks "case 7b: nothing was pushed" "$(cat "$STUB_LOG")" "git push"
+new_repo seven-d
+publish seven-d STUB_TARGETS="x86_64-unknown-linux-gnu" STUB_FAIL_TOOLCHAIN=+1.95
+if [ "$RC" -ne 0 ]; then ok "case 7c: a red MSRV check stops the publish"; else bad "case 7c: a red MSRV check stops the publish (got 0)"; fi
+contains "case 7c: the output names the floor check" "$OUT" "MSRV floor: check the workspace on toolchain 1.95"
+contains "case 7c: the compiler error is shown" "$OUT" "could not compile on +1.95"
+lacks "case 7c: nothing was pushed" "$(cat "$STUB_LOG")" "git push"
+lacks "case 7c: the tests never ran" "$(cat "$STUB_LOG")" "cargo nextest run"
+
+echo "case 8: the stable canary"
+new_repo eight
+publish eight STUB_TARGETS="x86_64-unknown-linux-gnu" STUB_FAIL_TOOLCHAIN=+stable
+check "case 8a: a red canary never stops the push" "$RC" 0
+contains "case 8a: the red canary is reported as advice" "$OUT" "stable canary: clippy on the current stable is red - the next pin bump has work in it"
+contains "case 8a: the push still happened" "$OUT" "verified via ls-remote"
+publish eight STUB_TARGETS="x86_64-unknown-linux-gnu" STUB_TOOLCHAINS="1.95-x86_64-unknown-linux-gnu"
+check "case 8b: exits 0 without a stable toolchain" "$RC" 0
+contains "case 8b: the log says the canary did not run" "$OUT" "no stable toolchain is installed - the stable canary was not run here"
+lacks "case 8b: no stable run" "$(cat "$STUB_LOG")" "cargo +stable clippy"
+
+echo "case 9: BLAZAR_PUSH_FAST skips the floor check, the canary and the tests"
+new_repo nine
+publish nine STUB_TARGETS="x86_64-unknown-linux-gnu" BLAZAR_PUSH_FAST=1
+check "case 9: exits 0" "$RC" 0
+lacks "case 9: no tests" "$(cat "$STUB_LOG")" "cargo nextest run"
+lacks "case 9: no MSRV check" "$(cat "$STUB_LOG")" "cargo +1.95 check"
+lacks "case 9: no stable canary" "$(cat "$STUB_LOG")" "cargo +stable clippy"
+contains "case 9: the push still happened" "$OUT" "verified via ls-remote"
 
 echo "push_export_e2e: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

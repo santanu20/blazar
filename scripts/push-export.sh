@@ -7,7 +7,8 @@
 # anything reaches the remote.
 #
 # Flow: clean-tree check -> hygiene -> fmt/clippy (host, then the other
-# targets)/tests -> credential scan on the HEAD tree -> push
+# targets)/MSRV check/stable canary/tests -> credential scan on the
+# HEAD tree -> push
 # (fast-forward only; a diverged remote aborts loudly) ->
 # remote-sha verification -> the CI runs to read.
 #
@@ -15,8 +16,9 @@
 #   BLAZAR_PUSH_REMOTE  remote name (default: origin)
 #   BLAZAR_PUSH_FROM    local branch to publish (default: main)
 #   BLAZAR_PUSH_TO      remote branch (default: main)
-#   BLAZAR_PUSH_FAST    set to 1 to skip the test suite (CI already
-#                          ran it; never for release pushes)
+#   BLAZAR_PUSH_FAST    set to 1 to skip the MSRV check, the stable
+#                          canary and the test suite (CI already ran
+#                          them; never for release pushes)
 #   BLAZAR_PUSH_TARGETS space-separated targets for the cross-target
 #                          clippy (default: every target installed for
 #                          the pinned toolchain other than the host; a
@@ -84,6 +86,33 @@ for target in $cross_targets; do
     cargo clippy --workspace --all-targets --all-features --quiet --target "$target" -- -D warnings
 done
 if [ "${BLAZAR_PUSH_FAST:-0}" != "1" ]; then
+    # CI's MSRV job compiles the workspace on the oldest toolchain the
+    # workspace says it supports (rust-version in Cargo.toml) and fails
+    # the run there. The same compile runs here when that toolchain is
+    # installed; a host without it is told, not stopped, because
+    # installing a toolchain is not this script's decision.
+    msrv=$(sed -n 's/^rust-version *= *"\([^"]*\)"/\1/p' Cargo.toml | head -1)
+    if [ -z "$msrv" ]; then
+        say "workspace Cargo.toml declares no rust-version" >&2
+        exit 1
+    fi
+    if rustup toolchain list | grep -q "^$msrv-"; then
+        say "MSRV floor: check the workspace on toolchain $msrv"
+        cargo "+$msrv" check --workspace --all-targets --all-features --quiet
+    else
+        say "toolchain $msrv (the MSRV floor) is not installed - CI's MSRV job was not checked here"
+    fi
+    # CI's stable canary reports clippy on the current stable without
+    # gating on it (new lints show up run after run). The same report
+    # here is advice too: it never stops the push.
+    if rustup toolchain list | grep -q '^stable-'; then
+        say "stable canary: clippy on the current stable (advice, never a blocker)"
+        if ! cargo +stable clippy --workspace --all-targets --all-features --quiet -- -D warnings; then
+            say "stable canary: clippy on the current stable is red - the next pin bump has work in it"
+        fi
+    else
+        say "no stable toolchain is installed - the stable canary was not run here"
+    fi
     cargo nextest --version >/dev/null 2>&1 || {
         say "cargo-nextest missing - install it with: cargo install cargo-nextest --locked" >&2
         exit 1
