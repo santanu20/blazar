@@ -461,6 +461,19 @@ pub fn predicted_rescue_lane(
     EngineView::build(engine_rows, None).rescue_lane(arch, pin, picked_tag, picked_kind)
 }
 
+/// Whether a stored `server_path` is in its data-dir-relative form
+/// (`engines/<tag>/...`): its first component is a plain name, with no
+/// drive prefix and no root. `Path::is_relative` cannot answer this: on
+/// Windows it also reports a unix absolute path as relative (no drive
+/// prefix), and a row recorded on another OS must heal as a relocated
+/// one, never be joined onto the live data dir.
+fn is_data_relative(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(std::path::Component::Normal(_))
+    )
+}
+
 impl Manifest {
     #[must_use]
     pub fn has_flag(&self, flag: &str) -> bool {
@@ -578,7 +591,7 @@ impl Manifest {
     /// data dir and resolves there on decode, wherever the process runs.
     pub fn re_root_server_path(&mut self, engines_dir: &Path) -> bool {
         let recorded = Path::new(&self.server_path);
-        if recorded.is_relative() || recorded.exists() {
+        if is_data_relative(recorded) || recorded.exists() {
             return false;
         }
         let components: Vec<_> = recorded.components().collect();
@@ -638,7 +651,7 @@ impl Manifest {
             return;
         }
         let recorded = Path::new(&self.server_path);
-        if recorded.is_relative() {
+        if is_data_relative(recorded) {
             self.server_path = data_dir.join(recorded).display().to_string();
         } else {
             self.re_root_server_path(&data_dir.join("engines"));
@@ -2588,6 +2601,49 @@ mod tests {
         };
         assert!(!m.re_root_server_path(&engines));
         assert_eq!(m.server_path, "engines/b10970-cuda/llama-server");
+    }
+
+    /// A stored row is data-relative only when it starts with a plain
+    /// name. `Path::is_relative` cannot tell: on Windows it also calls a
+    /// unix absolute path relative (no drive prefix), and a row recorded
+    /// on another OS must heal as a relocated one, not join the data dir.
+    #[test]
+    fn unit__is_data_relative__only_a_leading_plain_name_counts() {
+        assert!(is_data_relative(Path::new(
+            "engines/b10970-cuda/llama-server"
+        )));
+        assert!(!is_data_relative(Path::new("")));
+        assert!(!is_data_relative(Path::new(
+            "/home/other/.local/share/blazar/engines/b10970-cuda/llama-server"
+        )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unit__is_data_relative__a_drive_prefix_is_not_a_plain_name() {
+        assert!(!is_data_relative(Path::new(
+            r"C:\blazar\engines\b10970-cuda\llama-server"
+        )));
+        assert!(!is_data_relative(Path::new(r"C:engines\b10970-cuda")));
+        assert!(is_data_relative(Path::new(
+            r"engines\b10970-cuda\llama-server"
+        )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unit__anchor_server_path__a_row_from_a_unix_data_dir_heals_on_windows() {
+        // `/home/other/...` reads as "relative" to `Path::is_relative` on
+        // Windows (no drive prefix); the row must still re-root to the
+        // live engines dir instead of being joined onto the data dir.
+        let tmp = tempfile::tempdir().unwrap();
+        let live_bin = tmp.path().join("engines/b10970-cuda/llama-server");
+        std::fs::create_dir_all(live_bin.parent().unwrap()).unwrap();
+        std::fs::write(&live_bin, b"#!/bin/sh\n").unwrap();
+        let mut m =
+            bare_manifest("/home/other/.local/share/blazar/engines/b10970-cuda/llama-server");
+        m.anchor_server_path(tmp.path());
+        assert_eq!(m.server_path, live_bin.display().to_string());
     }
 
     #[test]
