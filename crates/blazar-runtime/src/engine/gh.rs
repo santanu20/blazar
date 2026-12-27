@@ -248,7 +248,7 @@ pub fn same_build(a: &str, b: &str) -> bool {
 /// install under the b-tag; the v-tag is the stable name users compare
 /// against ("v0.6.0"), so currency surfaces carry this pair to bridge
 /// the two dialects.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StableMarker {
     /// The stable release tag, e.g. "v0.6.0".
     pub vtag: String,

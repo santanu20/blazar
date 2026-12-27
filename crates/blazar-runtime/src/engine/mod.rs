@@ -377,7 +377,7 @@ fn sdcpp_channel_walk<'a>(
 
 /// Channel truth for the sd.cpp lane, owned for the async boundary to
 /// the CLI (`sdcpp_channel_target`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SdcppChannelTarget {
     /// Newest upstream master tag, gate or no gate.
     pub newest_tag: String,

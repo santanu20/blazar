@@ -10379,7 +10379,8 @@ async fn doctor_engine(d: &BlazarDirs) -> Vec<Check> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |n| n.as_secs());
-        let marker_usable = now.saturating_sub(v["checked_at"].as_u64().unwrap_or(0)) <= 2 * 86_400
+        let marker_usable = now.saturating_sub(v["checked_at"].as_u64().unwrap_or(0))
+            <= ENGINE_CHECK_FRESH_SECS
             && marker_channel_matches(&v, cfg_channel);
         if marker_usable && let Some(live) = census_names(&v) {
             let drift = device_drift(&frozen_gpu_names, &live);
@@ -11261,7 +11262,8 @@ fn marker_currency_verdict(d: &BlazarDirs, tag: &str, asset: &str) -> Option<Che
     let cfg_channel = blazar_core::Config::load(d)
         .map(|c| c.update_channel)
         .unwrap_or_default();
-    let fresh = now.saturating_sub(v["checked_at"].as_u64().unwrap_or(0)) <= 2 * 86_400
+    let fresh = now.saturating_sub(v["checked_at"].as_u64().unwrap_or(0))
+        <= ENGINE_CHECK_FRESH_SECS
         && marker_channel_matches(&v, cfg_channel);
     if !fresh {
         return None;
@@ -11381,7 +11383,7 @@ fn currency_verdict(
         ));
     }
     let checked_at = marker["checked_at"].as_u64().unwrap_or(0);
-    let stale = now_secs.saturating_sub(checked_at) > 2 * 86_400;
+    let stale = now_secs.saturating_sub(checked_at) > ENGINE_CHECK_FRESH_SECS;
     // The marker's `channel` is what `latest` was resolved against at
     // write time (old markers predate the knob: default latest).
     let channel = marker["channel"].as_str().unwrap_or("latest");
@@ -28189,73 +28191,278 @@ fn llama_channel_hint_applies(tag: &str, kind: blazar_core::engine_kind::EngineK
     tag != "local" && kind == blazar_core::engine_kind::EngineKind::LlamaCpp
 }
 
-async fn upstream_update_hint(dirs: &BlazarDirs) {
-    llama_update_hint(dirs).await;
-    sdcpp_update_hint(dirs).await;
+/// How long an engine-check marker answers a reader before that reader asks
+/// upstream again (the doctor and the listings share the one lifetime).
+const ENGINE_CHECK_FRESH_SECS: u64 = 2 * 86_400;
+
+/// A marker-sourced hint states its age once it is this old; a younger one
+/// reads exactly like a live answer.
+const HINT_AGE_NOTE_SECS: u64 = 600;
+
+/// Seconds since the Unix epoch, as the engine-check marker stamps them.
+fn epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
-async fn llama_update_hint(dirs: &BlazarDirs) {
-    let Ok(store) = Store::open(dirs) else { return };
-    let Ok(Some(active)) = store.active_engine() else {
-        return;
-    };
-    if !llama_channel_hint_applies(&active.tag, active.kind) {
-        return; // local build or a foreign lane: the llama.cpp channel speaks for neither
-    }
-    let Ok(cfg) = Config::load(dirs) else { return };
-    let token = std::env::var("GH_TOKEN").ok();
-    let Ok(gh) = GhClient::new(token) else { return };
-    let latest = gh.channel_b_release(cfg.update_channel).await;
-    if let Ok(rel) = latest {
-        // Advisory stable-name context; marker failure degrades to the
-        // plain channel wording.
-        let stable = gh.stable_marker().await.ok().flatten();
-        if same_build(&active.tag, &rel.tag_name) {
-            println!(
-                "engine up to date: {} ({}channel: {})",
+/// What one upstream walk learned about the llama.cpp channel.
+#[derive(Debug, Clone)]
+struct LlamaSurvey {
+    latest: String,
+    stable: Option<StableMarker>,
+    /// When the walk behind this answer ran; `None` while it is still live.
+    checked_at: Option<u64>,
+}
+
+impl LlamaSurvey {
+    fn hint_line(
+        &self,
+        active: &blazar_core::EngineRow,
+        channel: blazar_core::config::UpdateChannel,
+        now: u64,
+    ) -> String {
+        let note = self
+            .checked_at
+            .and_then(|checked| age_note(now.saturating_sub(checked)))
+            .map_or_else(String::new, |age| format!("; last checked {age}"));
+        if same_build(&active.tag, &self.latest) {
+            format!(
+                "engine up to date: {} ({}channel: {}{note})",
                 active.tag,
-                stable_prefix(stable.as_ref(), &active.tag),
-                cfg.update_channel
-            );
+                stable_prefix(self.stable.as_ref(), &active.tag),
+                channel
+            )
         } else {
-            println!(
-                "{} available: {}{} (active: {}, channel: {}) - run: {}",
-                channel_word(&active.tag, &rel.tag_name),
-                rel.tag_name,
-                stable_alias_paren(stable.as_ref(), &rel.tag_name),
+            format!(
+                "{} available: {}{} (active: {}, channel: {}{note}) - run: {}",
+                channel_word(&active.tag, &self.latest),
+                self.latest,
+                stable_alias_paren(self.stable.as_ref(), &self.latest),
                 active.tag,
-                cfg.update_channel,
+                channel,
                 engine_update_command(&active.tag, &active.asset)
-            );
+            )
         }
     }
 }
 
-/// sdcpp lane visibility for `engine list`: the diffusion lane never
-/// owns the serving-active flag the llama hint keys on, so it gets its
-/// own hint line from the same host-gated walk update/doctor use -
-/// the three surfaces can never disagree about what "current" means.
-/// Silent on any failure: a hint must never block a listing.
-async fn sdcpp_update_hint(dirs: &BlazarDirs) {
-    let Ok(store) = Store::open(dirs) else { return };
-    let Ok(Some(installed)) = newest_sdcpp_tag(&store) else {
-        return;
-    };
-    let Ok(mgr) = local_engine_manager(dirs) else {
-        return;
-    };
-    let Ok(target) = mgr.sdcpp_channel_target().await else {
-        return;
-    };
-    for line in sdcpp_hint_lines(&installed, &target) {
-        println!("{line}");
+/// What one upstream walk learned about the sd.cpp lane.
+#[derive(Debug, Clone)]
+struct SdcppSurvey {
+    installed: String,
+    target: blazar_runtime::engine::SdcppChannelTarget,
+    checked_at: Option<u64>,
+}
+
+impl SdcppSurvey {
+    fn hint_lines(&self) -> Vec<String> {
+        sdcpp_hint_lines(&self.installed, &self.target)
     }
 }
 
+fn age_note(age_secs: u64) -> Option<String> {
+    if age_secs < HINT_AGE_NOTE_SECS {
+        None
+    } else if age_secs < 3_600 {
+        Some(format!("{}m ago", age_secs / 60))
+    } else {
+        Some(format!("{}h ago", age_secs / 3_600))
+    }
+}
+
+fn read_engine_check_marker(dirs: &BlazarDirs) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(dirs.run_dir().join("engine-check.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The llama.cpp answer a marker holds, while it is fresh and speaks for
+/// the configured channel.
+fn llama_from_marker(
+    marker: Option<&serde_json::Value>,
+    channel: blazar_core::config::UpdateChannel,
+    now: u64,
+) -> Option<LlamaSurvey> {
+    let marker = marker?;
+    let checked_at = marker["checked_at"].as_u64()?;
+    if now.saturating_sub(checked_at) > ENGINE_CHECK_FRESH_SECS
+        || !marker_channel_matches(marker, channel)
+    {
+        return None;
+    }
+    Some(LlamaSurvey {
+        latest: marker["latest"].as_str()?.to_string(),
+        stable: serde_json::from_value(marker["stable"].clone()).ok()?,
+        checked_at: Some(checked_at),
+    })
+}
+
+fn sdcpp_section(now: u64, survey: &SdcppSurvey) -> serde_json::Value {
+    serde_json::json!({
+        "checked_at": survey.checked_at.unwrap_or(now),
+        "installed": survey.installed,
+        "target": survey.target,
+    })
+}
+
+/// The sd.cpp answer a marker holds, while it is fresh and was written for
+/// the build that is still installed.
+fn sdcpp_from_marker(
+    marker: Option<&serde_json::Value>,
+    installed: &str,
+    now: u64,
+) -> Option<SdcppSurvey> {
+    let section = &marker?["sdcpp"];
+    if !section.is_object() {
+        return None;
+    }
+    let checked_at = section["checked_at"].as_u64()?;
+    if now.saturating_sub(checked_at) > ENGINE_CHECK_FRESH_SECS {
+        return None;
+    }
+    if section["installed"].as_str()? != installed {
+        return None;
+    }
+    Some(SdcppSurvey {
+        installed: installed.to_string(),
+        target: serde_json::from_value(section["target"].clone()).ok()?,
+        checked_at: Some(checked_at),
+    })
+}
+
+/// The marker one upstream check leaves behind for the doctor, `ps` and
+/// `engine list`.
+fn engine_check_marker(
+    now: u64,
+    active: &blazar_core::EngineRow,
+    channel: blazar_core::config::UpdateChannel,
+    llama: &LlamaSurvey,
+    devices: &serde_json::Value,
+    sdcpp: Option<&SdcppSurvey>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "checked_at": now,
+        "latest": llama.latest,
+        "active": active.tag,
+        "channel": channel.to_string(),
+        "update_available": !same_build(&active.tag, &llama.latest),
+        "devices": devices,
+        "stable": llama.stable,
+        "sdcpp": sdcpp.map(|survey| sdcpp_section(now, survey)),
+    })
+}
+
+/// One upstream walk of the llama.cpp channel: the configured channel's
+/// newest build and, as context, the stable name (a stable-name failure
+/// degrades to the plain channel wording).
+async fn ask_upstream(
+    gh: &GhClient,
+    channel: blazar_core::config::UpdateChannel,
+) -> anyhow::Result<(String, Option<StableMarker>)> {
+    let release = gh.channel_b_release(channel).await?;
+    let stable = gh.stable_marker().await.ok().flatten();
+    Ok((release.tag_name, stable))
+}
+
+/// One upstream walk of the sd.cpp lane: the same host-gated walk update
+/// and doctor use, so every surface says the same thing about "current".
+async fn ask_sdcpp(dirs: &BlazarDirs, installed: &str) -> Option<SdcppSurvey> {
+    let manager = local_engine_manager(dirs).ok()?;
+    let target = manager.sdcpp_channel_target().await.ok()?;
+    Some(SdcppSurvey {
+        installed: installed.to_string(),
+        target,
+        checked_at: None,
+    })
+}
+
+/// The update hints `ps` and `engine list` print before their tables. Both
+/// read the daemon's last upstream check first and walk GitHub only for
+/// what that check cannot answer (older than two days, another channel, a
+/// build installed since); a walk made here is written back to the same
+/// marker. A hint never fails a listing.
+async fn upstream_update_hint(dirs: &BlazarDirs) {
+    let now = epoch_secs();
+    let mut previous = read_engine_check_marker(dirs);
+    let Ok(store) = Store::open(dirs) else { return };
+    let active = store.active_engine().ok().flatten();
+    let sdcpp_installed = newest_sdcpp_tag(&store).ok().flatten();
+    let Ok(cfg) = Config::load(dirs) else { return };
+    let channel = cfg.update_channel;
+    let llama_lane = active
+        .as_ref()
+        .is_some_and(|row| llama_channel_hint_applies(&row.tag, row.kind));
+    let llama = llama_lane
+        .then(|| llama_from_marker(previous.as_ref(), channel, now))
+        .flatten();
+    let sdcpp = sdcpp_installed
+        .as_deref()
+        .and_then(|installed| sdcpp_from_marker(previous.as_ref(), installed, now));
+
+    let llama_walk = async {
+        if llama.is_some() || !llama_lane {
+            return None;
+        }
+        let token = std::env::var("GH_TOKEN").ok();
+        let gh = GhClient::new(token).ok()?;
+        let (latest, stable) = ask_upstream(&gh, channel).await.ok()?;
+        Some(LlamaSurvey {
+            latest,
+            stable,
+            checked_at: None,
+        })
+    };
+    let sdcpp_walk = async {
+        if sdcpp.is_some() {
+            return None;
+        }
+        let installed = sdcpp_installed.as_deref()?;
+        ask_sdcpp(dirs, installed).await
+    };
+    let (llama_walked, sdcpp_walked) = tokio::join!(llama_walk, sdcpp_walk);
+    let sdcpp = sdcpp.or(sdcpp_walked.clone());
+
+    match (llama_walked.as_ref(), active.as_ref()) {
+        (Some(asked), Some(row)) => {
+            // The device census is the daemon's to take; it rides along only
+            // while the marker it came from is still current.
+            let devices = previous
+                .as_ref()
+                .filter(|marker| {
+                    now.saturating_sub(marker["checked_at"].as_u64().unwrap_or(0))
+                        <= ENGINE_CHECK_FRESH_SECS
+                })
+                .map_or(serde_json::Value::Null, |marker| marker["devices"].clone());
+            write_engine_check_marker(
+                dirs,
+                &engine_check_marker(now, row, channel, asked, &devices, sdcpp.as_ref()),
+            );
+        }
+        (None, _) => {
+            if let (Some(asked), Some(marker)) = (sdcpp_walked.as_ref(), previous.as_mut()) {
+                let mut merged = marker.take();
+                merged["sdcpp"] = sdcpp_section(now, asked);
+                write_engine_check_marker(dirs, &merged);
+            }
+        }
+        _ => {}
+    }
+
+    if let (Some(row), Some(llama)) = (active.as_ref(), llama.as_ref())
+        && llama_lane
+    {
+        println!("{}", llama.hint_line(row, channel, now));
+    }
+    for line in sdcpp.iter().flat_map(SdcppSurvey::hint_lines) {
+        println!("{line}");
+    }
+}
 /// Background engine-currency check (`engine_check_secs`, default daily):
-/// asks GitHub for the newest llama.cpp b-release and writes a marker the
-/// doctor/ps surfaces read. Never auto-installs - `blazar engine update`
-/// stays a human action; failures log at debug and retry next tick.
+/// asks GitHub for the configured channel's newest llama.cpp build, the
+/// stable name and the sd.cpp lane's newest host-installable build, and
+/// writes a marker the doctor, `ps` and `engine list` read. Never
+/// auto-installs - `blazar engine update` stays a human action; a failed
+/// check is logged and retried in ten minutes.
 fn spawn_engine_check_task(
     dirs: &BlazarDirs,
     every_secs: u64,
@@ -28307,9 +28514,9 @@ fn spawn_engine_check_task(
             // Bounded-retry budget covers the full stable-channel
             // resolve chain (latest -> v-tag -> nightly-tag.txt ->
             // concrete b-tag) with room to re-issue dropped connections.
-            let latest = gh.channel_b_release(cfg.update_channel).await;
-            let Ok(rel) = latest else {
-                let reason = match latest.as_ref() {
+            let asked = ask_upstream(&gh, cfg.update_channel).await;
+            let Ok((latest, stable)) = asked else {
+                let reason = match asked.as_ref() {
                     Err(e) => format!("{e:#}"),
                     Ok(_) => unreachable!("guarded by the let-else"),
                 };
@@ -28320,16 +28527,17 @@ fn spawn_engine_check_task(
                 delay = retry_delay;
                 continue;
             };
-            let newer = !same_build(&active.tag, &rel.tag_name);
-            if newer {
+            let survey = LlamaSurvey {
+                latest,
+                stable,
+                checked_at: None,
+            };
+            let now = epoch_secs();
+            if !same_build(&active.tag, &survey.latest) {
                 tracing::info!(
                     target: "blazar::engine",
-                    "{} available: {} (active: {}, channel: {}) - run: {}",
-                    channel_word(&active.tag, &rel.tag_name),
-                    rel.tag_name,
-                    active.tag,
-                    cfg.update_channel,
-                    engine_update_command(&active.tag, &active.asset)
+                    "{}",
+                    survey.hint_line(&active, cfg.update_channel, now)
                 );
             }
             // Child-context device census: the serving child's own view of
@@ -28344,16 +28552,19 @@ fn spawn_engine_check_task(
                         )
                         .collect()
                 });
-            let marker = serde_json::json!({
-                "checked_at": std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs()),
-                "latest": rel.tag_name,
-                "active": active.tag,
-                "channel": cfg.update_channel.to_string(),
-                "update_available": newer,
-                "devices": devices,
-            });
+            let sdcpp = match newest_sdcpp_tag(&store).ok().flatten() {
+                Some(installed) => ask_sdcpp(&dirs, &installed).await,
+                None => None,
+            };
+            let marker = engine_check_marker(
+                now,
+                &active,
+                cfg.update_channel,
+                &survey,
+                &serde_json::json!(devices),
+                sdcpp.as_ref(),
+            );
+            write_engine_check_marker(&dirs, &marker);
             write_engine_check_marker(&dirs, &marker);
             delay = full_delay;
         }
@@ -32702,6 +32913,194 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed["latest"], "b2");
         assert!(!dirs.run_dir().join("engine-check.json.tmp").exists());
+    }
+
+    #[test]
+    fn unit__llama_survey__a_marker_answer_reads_like_a_live_one_and_says_its_age() {
+        let active = blazar_core::EngineRow {
+            tag: "b100-cuda".into(),
+            asset: "ubuntu-cuda-x64".into(),
+            sha256: String::new(),
+            installed_at: 1,
+            active: true,
+            manifest: String::new(),
+            kind: EngineKind::LlamaCpp,
+        };
+        let channel = blazar_core::config::UpdateChannel::Latest;
+        let live = LlamaSurvey {
+            latest: "b100".into(),
+            stable: None,
+            checked_at: None,
+        };
+        assert_eq!(
+            live.hint_line(&active, channel, 1_000),
+            "engine up to date: b100-cuda (channel: latest)"
+        );
+        // Under ten minutes old: worded exactly like a live answer.
+        let fresh = LlamaSurvey {
+            latest: "b100".into(),
+            stable: None,
+            checked_at: Some(1_000 - 599),
+        };
+        assert_eq!(
+            fresh.hint_line(&active, channel, 1_000),
+            live.hint_line(&active, channel, 1_000)
+        );
+        let aged = LlamaSurvey {
+            latest: "b100".into(),
+            stable: None,
+            checked_at: Some(10_000 - 3_600),
+        };
+        assert_eq!(
+            aged.hint_line(&active, channel, 10_000),
+            "engine up to date: b100-cuda (channel: latest; last checked 1h ago)"
+        );
+        let newer = LlamaSurvey {
+            latest: "b101".into(),
+            stable: Some(StableMarker {
+                vtag: "v0.6.0".into(),
+                btag: "b101".into(),
+            }),
+            checked_at: Some(1_000 - 600),
+        };
+        assert_eq!(
+            newer.hint_line(&active, channel, 1_000),
+            "upgrade available: b101 (stable v0.6.0) (active: b100-cuda, channel: latest; last checked 10m ago) - run: blazar engine update"
+        );
+    }
+
+    #[test]
+    fn unit__llama_from_marker__a_fresh_marker_of_this_channel_answers_a_stale_or_foreign_one_does_not()
+     {
+        let channel = blazar_core::config::UpdateChannel::Latest;
+        let marker = serde_json::json!({
+            "checked_at": 900,
+            "latest": "b101",
+            "channel": "latest",
+            "stable": {"vtag": "v0.6.0", "btag": "b101"},
+        });
+        let answered = llama_from_marker(Some(&marker), channel, 1_000).unwrap();
+        assert_eq!(
+            (answered.latest.as_str(), answered.checked_at),
+            ("b101", Some(900))
+        );
+        assert_eq!(
+            answered.stable,
+            Some(StableMarker {
+                vtag: "v0.6.0".into(),
+                btag: "b101".into(),
+            })
+        );
+        // Another channel's answer, an answer older than the marker
+        // lifetime, a marker without a build, and no marker at all.
+        assert!(
+            llama_from_marker(
+                Some(&marker),
+                blazar_core::config::UpdateChannel::Stable,
+                1_000
+            )
+            .is_none()
+        );
+        assert!(
+            llama_from_marker(Some(&marker), channel, 900 + ENGINE_CHECK_FRESH_SECS + 1).is_none()
+        );
+        let no_build = serde_json::json!({"checked_at": 900, "channel": "latest"});
+        assert!(llama_from_marker(Some(&no_build), channel, 1_000).is_none());
+        assert!(llama_from_marker(None, channel, 1_000).is_none());
+    }
+
+    #[test]
+    fn unit__sdcpp_from_marker__answers_for_the_same_installed_build_while_fresh() {
+        let target = blazar_runtime::engine::SdcppChannelTarget {
+            newest_tag: "v1.10".into(),
+            installable_tag: Some("v1.9".into()),
+            skipped: vec!["upstream newest v1.10 was skipped".into()],
+        };
+        let survey = SdcppSurvey {
+            installed: "v1.8".into(),
+            target: target.clone(),
+            checked_at: None,
+        };
+        let mut marker = serde_json::json!({"checked_at": 900, "latest": "b101"});
+        marker["sdcpp"] = sdcpp_section(900, &survey);
+        let answered = sdcpp_from_marker(Some(&marker), "v1.8", 1_000).unwrap();
+        assert_eq!(
+            (
+                answered.installed.as_str(),
+                answered.target.installable_tag.as_deref(),
+                answered.checked_at
+            ),
+            ("v1.8", Some("v1.9"), Some(900))
+        );
+        assert_eq!(answered.hint_lines(), sdcpp_hint_lines("v1.8", &target));
+        // A build installed since the answer, a stale section, and no
+        // section: each asks upstream again.
+        assert!(sdcpp_from_marker(Some(&marker), "v1.9", 1_000).is_none());
+        assert!(
+            sdcpp_from_marker(Some(&marker), "v1.8", 900 + ENGINE_CHECK_FRESH_SECS + 1).is_none()
+        );
+        assert!(
+            sdcpp_from_marker(Some(&serde_json::json!({"checked_at": 900})), "v1.8", 1_000)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn unit__engine_check_marker__answers_the_next_reader_like_the_walk_that_wrote_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = BlazarDirs {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+        };
+        std::fs::create_dir_all(dirs.run_dir()).unwrap();
+        assert!(read_engine_check_marker(&dirs).is_none());
+        let active = blazar_core::EngineRow {
+            tag: "b100-cuda".into(),
+            asset: "ubuntu-cuda-x64".into(),
+            sha256: String::new(),
+            installed_at: 1,
+            active: true,
+            manifest: String::new(),
+            kind: EngineKind::LlamaCpp,
+        };
+        let channel = blazar_core::config::UpdateChannel::Latest;
+        let llama = LlamaSurvey {
+            latest: "b101".into(),
+            stable: Some(StableMarker {
+                vtag: "v0.6.0".into(),
+                btag: "b101".into(),
+            }),
+            checked_at: None,
+        };
+        let sdcpp = SdcppSurvey {
+            installed: "v1.8".into(),
+            target: blazar_runtime::engine::SdcppChannelTarget {
+                newest_tag: "v1.8".into(),
+                installable_tag: None,
+                skipped: vec![],
+            },
+            checked_at: None,
+        };
+        let marker = engine_check_marker(
+            1_000,
+            &active,
+            channel,
+            &llama,
+            &serde_json::Value::Null,
+            Some(&sdcpp),
+        );
+        assert_eq!(marker["update_available"], true);
+        assert_eq!(marker["channel"], "latest");
+        write_engine_check_marker(&dirs, &marker);
+        let read = read_engine_check_marker(&dirs).unwrap();
+        let llama = llama_from_marker(Some(&read), channel, 1_000 + 60).unwrap();
+        assert_eq!(
+            llama.hint_line(&active, channel, 1_000 + 60),
+            "upgrade available: b101 (stable v0.6.0) (active: b100-cuda, channel: latest) - run: blazar engine update"
+        );
+        // Current with nothing skipped: nothing to teach.
+        let sdcpp = sdcpp_from_marker(Some(&read), "v1.8", 1_000 + 60).unwrap();
+        assert_eq!(sdcpp.hint_lines(), Vec::<String>::new());
     }
 
     #[test]
