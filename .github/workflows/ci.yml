@@ -159,7 +159,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y shellcheck
-      - run: shellcheck -S warning scripts/*.sh tests/install_e2e.sh
+      - run: shellcheck -S warning scripts/*.sh tests/install_e2e.sh tests/push_export_e2e.sh
+      # The publish gate's e2e runs against stubs and a local bare remote:
+      # no build and no network, so it runs before the toolchain is set up.
+      - run: sh tests/push_export_e2e.sh
       # e2e installs real artifacts: host blazar binary + the stub engine
       # (stub only needed where case 4 runs — x86_64).
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable

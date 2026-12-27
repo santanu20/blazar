@@ -1,13 +1,15 @@
 #!/bin/sh
 # Publishes the dev branch with the full logical history behind the
 # publish gates (the squash-mirror flow retired once history was
-# purged of secrets). Hygiene, fmt, clippy, tests, and a
-# credential-shape scan on the exact tree being pushed run as hard
-# blockers - any failure stops before anything reaches the remote.
+# purged of secrets). Hygiene, fmt, clippy (the host and every other
+# installed target), tests, and a credential-shape scan on the exact
+# tree being pushed run as hard blockers - any failure stops before
+# anything reaches the remote.
 #
-# Flow: clean-tree check -> hygiene -> fmt/clippy/tests ->
-# credential scan on the HEAD tree -> push (fast-forward only; a
-# diverged remote aborts loudly) -> remote-sha verification.
+# Flow: clean-tree check -> hygiene -> fmt/clippy (host, then the other
+# targets)/tests -> credential scan on the HEAD tree -> push
+# (fast-forward only; a diverged remote aborts loudly) ->
+# remote-sha verification -> the CI runs to read.
 #
 # Environment:
 #   BLAZAR_PUSH_REMOTE  remote name (default: origin)
@@ -15,6 +17,11 @@
 #   BLAZAR_PUSH_TO      remote branch (default: main)
 #   BLAZAR_PUSH_FAST    set to 1 to skip the test suite (CI already
 #                          ran it; never for release pushes)
+#   BLAZAR_PUSH_TARGETS space-separated targets for the cross-target
+#                          clippy (default: every target installed for
+#                          the pinned toolchain other than the host; a
+#                          host with no C compiler for one of them
+#                          names the ones it can check)
 #
 # Tags ride separately: git push <remote> --tags
 
@@ -55,6 +62,27 @@ fi
 GLYPH_GATE_BASE="$remote/$dst_branch" sh scripts/check_hygiene.sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --quiet -- -D warnings
+
+# CI's test matrix also compiles the workspace on Windows and macOS. A
+# publisher on a Linux or macOS host never compiles for the other one:
+# code behind a wrong cfg (an ungated std::os::unix import, a helper
+# only that platform calls) passes every gate above and turns the other
+# platform's job red after the push. Every target installed for the
+# pinned toolchain other than the host gets the same clippy run here,
+# so that is caught before anything reaches the remote.
+host=$(rustc -vV | sed -n 's/^host: //p')
+if [ -n "${BLAZAR_PUSH_TARGETS:-}" ]; then
+    cross_targets=$BLAZAR_PUSH_TARGETS
+else
+    cross_targets=$(rustup target list --installed | grep -vx "$host" || true)
+fi
+if [ -z "$cross_targets" ]; then
+    say "no target besides the host ($host) is installed - the platforms CI builds on besides this one were not checked"
+fi
+for target in $cross_targets; do
+    say "clippy for target $target"
+    cargo clippy --workspace --all-targets --all-features --quiet --target "$target" -- -D warnings
+done
 if [ "${BLAZAR_PUSH_FAST:-0}" != "1" ]; then
     cargo nextest --version >/dev/null 2>&1 || {
         say "cargo-nextest missing - install it with: cargo install cargo-nextest --locked" >&2
@@ -89,3 +117,30 @@ remote_sha=$(git ls-remote "$remote" "refs/heads/${dst_branch}" | cut -f1)
     exit 1
 }
 say "published $(git rev-parse --short "$src_branch") -> ${dst_branch} (verified via ls-remote)"
+
+# The push starts CI. A red job nobody reads is how the Windows job
+# stayed red through two pushes, so the log ends with the runs of this
+# commit.
+# GitHub takes a few seconds to list them; without gh they are not
+# listed, and the publisher is still told to read them.
+published_sha=$(git rev-parse "$src_branch")
+runs=
+if command -v gh >/dev/null 2>&1; then
+    attempt=0
+    while [ "$attempt" -lt 6 ]; do
+        runs=$(gh run list --commit "$published_sha" --limit 10 \
+            --json workflowName,status,conclusion,url \
+            --jq '.[] | "\(.workflowName): \(.status) \(.conclusion // "") \(.url)"' 2>/dev/null) || runs=
+        if [ -n "$runs" ]; then
+            break
+        fi
+        attempt=$((attempt + 1))
+        sleep 5
+    done
+fi
+if [ -n "$runs" ]; then
+    say "CI for this push (read it before building on top):"
+    printf '%s\n' "$runs"
+else
+    say "no CI run is listed for $published_sha yet - read it before building on top"
+fi
