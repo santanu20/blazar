@@ -25,6 +25,8 @@
 #   when a release has no native build.
 #   [env] BLAZAR_INSTALL_BASE_URL  replace the GitHub API base (mirrors, tests)
 #   [env] BLAZAR_AUTO_DRIVER        '0' skips the GPU driver preflight advisory
+#   [env] BLAZAR_VC_RUNTIME_PROBE   folder to look in for the Visual C++ runtime
+#                                    (tests; default: the system folder)
 #   [env] GITHUB_TOKEN               optional API token
 #
 #   flags need a saved script: irm <url> -OutFile install.ps1; .\install.ps1 -Build
@@ -301,6 +303,25 @@ try {
                 Write-Host '>>> GPU preflight: NVIDIA driver present - CUDA engine lane eligible (blazar engine update picks the newest driver-compatible CUDA build)'
             }
         }
+    }
+
+    # Visual C++ runtime preflight (advise-only). The llama.cpp lanes for
+    # Windows link the Microsoft Visual C++ 2015-2022 Redistributable,
+    # which Windows does not ship: a lane that lacks it dies at start
+    # (exit code 0xc0000135). Detect and say so before the engine
+    # bootstrap below spends its download. The probe looks in the system
+    # folder; BLAZAR_VC_RUNTIME_PROBE points it elsewhere (tests).
+    $vcProbe = [Environment]::GetEnvironmentVariable('BLAZAR_VC_RUNTIME_PROBE')
+    if (-not $vcProbe) { $vcProbe = Join-Path $env:SystemRoot 'System32' }
+    $vcWanted = @('vcruntime140.dll', 'msvcp140.dll')
+    if (-not $isArm64Host) { $vcWanted += 'vcruntime140_1.dll' }
+    $vcMissing = @($vcWanted | Where-Object { -not (Test-Path (Join-Path $vcProbe $_)) })
+    if ($vcMissing.Count -eq 0) {
+        Write-Host '>>> Visual C++ runtime present - the Windows lanes can start'
+    } else {
+        $vcWhere = if ($isArm64Host) { 'the Microsoft Visual C++ 2015-2022 Redistributable for ARM64' } else { 'the Microsoft Visual C++ 2015-2022 Redistributable (https://aka.ms/vc_redist.x64.exe)' }
+        Write-Host ">>> WARN: Visual C++ runtime not found ($($vcMissing -join ', ') absent in $vcProbe) - the llama.cpp lanes for Windows cannot start without it."
+        Write-Host ">>>       install $vcWhere, then: blazar engine update"
     }
 
     # One-click readiness: persist config migrations (legacy api_keys ->
