@@ -64,8 +64,7 @@ pub fn lane_row_at(store: &blazar_core::Store) -> Option<blazar_core::store::Eng
 #[must_use]
 pub fn shim_for_row(row: &blazar_core::store::EngineRow, dirs: &BlazarDirs) -> Option<PathBuf> {
     let dir = dirs.engines_dir().join(&row.tag);
-    if let Ok(mut m) = serde_json::from_str::<crate::engine::manifest::Manifest>(&row.manifest) {
-        m.anchor_server_path(&dirs.data_dir);
+    if let Ok(m) = crate::engine::manifest::Manifest::anchored_from_row(row, &dirs.data_dir) {
         let probed = PathBuf::from(&m.server_path);
         if probed.is_file() {
             return Some(probed);

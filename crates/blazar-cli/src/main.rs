@@ -6023,11 +6023,7 @@ fn routed_engine_lane(
             .enumerate()
             .filter(|(_, r)| r.kind == blazar_core::engine_kind::EngineKind::LlamaCpp)
             .filter(|(_, r)| r.lane_class() == blazar_core::engine_kind::LaneClass::Fork)
-            .filter_map(|(i, r)| {
-                serde_json::from_str::<blazar_runtime::Manifest>(&r.manifest)
-                    .ok()
-                    .map(|m| (i, m))
-            })
+            .filter_map(|(i, r)| blazar_runtime::Manifest::from_row(r).ok().map(|m| (i, m)))
             .collect();
         let lanes: Vec<blazar_core::engine_kind::LaneArchView> = decoded
             .iter()
@@ -6129,7 +6125,7 @@ fn engine_arch_gap(
     let Some(arch) = model_arch else {
         return Some(NO_ARCH_METADATA.to_string());
     };
-    match serde_json::from_str::<blazar_runtime::Manifest>(&row.manifest) {
+    match blazar_runtime::Manifest::from_row(row) {
         Ok(m) if !m.architectures.is_empty() && !m.advertises_arch(arch) => Some(arch.to_string()),
         Ok(_) => None,
         Err(e) => {
@@ -7061,7 +7057,7 @@ fn doctor_moe_cache(d: &blazar_core::dirs::BlazarDirs) -> Vec<Check> {
     let mut engine_note = String::from("no active engine");
     if let Some(row) = engine_rows.iter().find(|r| r.active) {
         engine_note.clone_from(&row.tag);
-        if let Ok(manifest) = serde_json::from_str::<blazar_runtime::Manifest>(&row.manifest) {
+        if let Ok(manifest) = blazar_runtime::Manifest::from_row(row) {
             flags_ok = manifest.flags.contains("--moe-cache-mib")
                 && manifest.flags.contains("--moe-cache-cpu-share");
         }
@@ -12454,11 +12450,8 @@ async fn serve() -> Result<()> {
     };
     let engine_row =
         engine_row.ok_or_else(|| anyhow!("no engine installed; run: blazar engine update"))?;
-    let mut manifest: blazar_runtime::Manifest = serde_json::from_str(&engine_row.manifest)
+    let manifest = blazar_runtime::Manifest::anchored_from_row(&engine_row, &d.data_dir)
         .with_context(|| format!("decode engine manifest {}", engine_row.tag))?;
-    // Relative rows (storage invariant) resolve against the live data
-    // dir; legacy absolute rows heal via the same anchor.
-    manifest.anchor_server_path(&d.data_dir);
     println!(
         "engine: {} (build {})",
         engine_row.tag, manifest.build_number
@@ -15481,7 +15474,7 @@ async fn plan_install_cmd(prefer: Option<Prefer>, json: bool) -> Result<()> {
         .active_engine()
         .ok()
         .flatten()
-        .and_then(|e| serde_json::from_str::<blazar_runtime::Manifest>(&e.manifest).ok())
+        .and_then(|e| blazar_runtime::Manifest::from_row(&e).ok())
         .map_or(0, |m| {
             blazar_runtime::probe_hardware(Some(&m)).total_vram_mib()
         });
@@ -20208,7 +20201,7 @@ fn coreside_cmd() -> Result<()> {
         .active_engine()
         .ok()
         .flatten()
-        .and_then(|e| serde_json::from_str::<blazar_runtime::Manifest>(&e.manifest).ok());
+        .and_then(|e| blazar_runtime::Manifest::from_row(&e).ok());
     let vram = manifest.as_ref().map_or(0, |m| {
         blazar_runtime::probe_hardware(Some(m)).total_vram_mib()
     });
@@ -22354,8 +22347,7 @@ fn sglang_spec_race_lane(
         .ok_or_else(|| {
             anyhow!("no sglang engine installed - `blazar engine install --kind sglang` first")
         })?;
-    let mut manifest: blazar_runtime::Manifest = serde_json::from_str(&engine_row.manifest)?;
-    manifest.anchor_server_path(&d.data_dir);
+    let manifest = blazar_runtime::Manifest::anchored_from_row(&engine_row, &d.data_dir)?;
     // Live device census: race verdicts read free MiB, which a
     // neighbour spawn can invalidate between arms.
     let hw = blazar_runtime::probe::live_census_hardware(
@@ -22515,8 +22507,7 @@ fn tune_lane_setup(
         .ok_or_else(|| {
             anyhow!("no llamacpp engine installed; `blazar bench` drives llama-bench - run: blazar engine update")
         })?;
-    let mut manifest: blazar_runtime::Manifest = serde_json::from_str(&engine_row.manifest)?;
-    manifest.anchor_server_path(&d.data_dir);
+    let manifest = blazar_runtime::Manifest::anchored_from_row(&engine_row, &d.data_dir)?;
     let bench_bin = blazar_runtime::bench::find_bench_bin(d)?;
     // Live device census, not the stored-manifest snapshot: the tune
     // fit verdicts read free_mib, which goes stale the moment a
@@ -24273,7 +24264,7 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                 // Provenance suffix from the row's manifest: fork lanes
                 // show their immutable pin, source builds their commit.
                 // v1 rows (pre-Manifest-v2) decode as plain upstream.
-                let m = serde_json::from_str::<blazar_runtime::Manifest>(&e.manifest).ok();
+                let m = blazar_runtime::Manifest::from_row(&e).ok();
                 let prov = m
                     .as_ref()
                     .map(|m| (m.provenance_label(), m.source.as_str().to_string()));
@@ -24583,7 +24574,7 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                 .active_engine()?
                 .map(|r| r.tag);
             let row = mgr.register_local(&path, &config()?.engine_env)?;
-            let m: blazar_runtime::Manifest = serde_json::from_str(&row.manifest)?;
+            let m = blazar_runtime::Manifest::from_row(&row)?;
             mgr.use_tag(&row.tag)?;
             println!(
                 "engine local active (build {}, {} devices, {} flags)",
@@ -24776,7 +24767,7 @@ fn engine_card(
 
     let (card, install_note) = match row {
         Some(r) => {
-            match serde_json::from_str::<blazar_runtime::Manifest>(&r.manifest) {
+            match blazar_runtime::Manifest::from_row(r) {
                 Ok(m) => (m.capability_card(kind, sglang_lmcache), None),
                 Err(_) => (
                     // Row exists but its manifest JSON is unreadable:
@@ -25042,7 +25033,7 @@ async fn engine_install_mistralrs(d: &BlazarDirs, tag: Option<String>) -> Result
         ))
     );
     let row = mgr.update_mistralrs(tag.as_deref()).await?;
-    let m: blazar_runtime::Manifest = serde_json::from_str(&row.manifest)?;
+    let m = blazar_runtime::Manifest::from_row(&row)?;
     println!(
         "engine {} active ({} flags probed, build {})",
         row.tag,
@@ -25167,7 +25158,7 @@ async fn engine_install_sdcpp(d: &BlazarDirs, tag: Option<String>) -> Result<()>
         ))
     );
     let row = mgr.update_sdcpp(tag.as_deref()).await?;
-    let m: blazar_runtime::Manifest = serde_json::from_str(&row.manifest)?;
+    let m = blazar_runtime::Manifest::from_row(&row)?;
     println!(
         "engine {} active ({} flags probed, build {})",
         row.tag,
@@ -25428,7 +25419,7 @@ async fn engine_install_speech(d: &BlazarDirs, tag: Option<String>) -> Result<()
         ))
     );
     let row = mgr.update_speech(tag.as_deref()).await?;
-    let m: blazar_runtime::Manifest = serde_json::from_str(&row.manifest)?;
+    let m = blazar_runtime::Manifest::from_row(&row)?;
     println!(
         "engine {} installed ({} flags probed, build {})",
         row.tag,
@@ -25558,7 +25549,7 @@ async fn engine_install_whisper(d: &BlazarDirs, tag: Option<String>) -> Result<(
         ))
     );
     let row = mgr.update_whisper(tag.as_deref()).await?;
-    let m: blazar_runtime::Manifest = serde_json::from_str(&row.manifest)?;
+    let m = blazar_runtime::Manifest::from_row(&row)?;
     println!(
         "engine {} active ({} flags probed, build {})",
         row.tag,
@@ -25654,7 +25645,7 @@ async fn engine_install_piper(d: &BlazarDirs, tag: Option<String>) -> Result<()>
         ))
     );
     let row = mgr.update_piper(tag.as_deref()).await?;
-    let m: blazar_runtime::Manifest = serde_json::from_str(&row.manifest)?;
+    let m = blazar_runtime::Manifest::from_row(&row)?;
     println!(
         "engine {} installed ({} flags probed, build {})",
         row.tag,
@@ -25692,7 +25683,7 @@ async fn engine_install_kokoro(d: &BlazarDirs, version: Option<String>) -> Resul
         ))
     );
     let row = mgr.install_kokoro(version.as_deref()).await?;
-    let m: blazar_runtime::Manifest = serde_json::from_str(&row.manifest)?;
+    let m = blazar_runtime::Manifest::from_row(&row)?;
     println!(
         "engine {} installed ({} - {})",
         row.tag,
@@ -26051,7 +26042,7 @@ async fn engine_install_sglang(
         );
     }
     let row = mgr.install_sglang(version.as_deref(), with).await?;
-    let m: blazar_runtime::Manifest = serde_json::from_str(&row.manifest)?;
+    let m = blazar_runtime::Manifest::from_row(&row)?;
     println!(
         "engine {} active ({} flags probed, build {})",
         row.tag,
@@ -26116,7 +26107,7 @@ async fn engine_install_vllm(
         );
     }
     let row = mgr.install_vllm(version.as_deref(), with).await?;
-    let m: blazar_runtime::Manifest = serde_json::from_str(&row.manifest)?;
+    let m = blazar_runtime::Manifest::from_row(&row)?;
     println!(
         "engine {} active ({} flags probed, build {})",
         row.tag,
@@ -26228,7 +26219,7 @@ async fn engine_install_mlx(d: &BlazarDirs, version: Option<String>) -> Result<(
         );
     }
     let row = mgr.install_mlx(version.as_deref()).await?;
-    let m: blazar_runtime::Manifest = serde_json::from_str(&row.manifest)?;
+    let m = blazar_runtime::Manifest::from_row(&row)?;
     println!(
         "engine {} active ({} flags probed, build {})",
         row.tag,
@@ -26341,7 +26332,7 @@ async fn engine_install_litert(d: &BlazarDirs, version: Option<String>) -> Resul
         println!("{}", dim_line("installing litert-lm (pip venv lane)"));
     }
     let row = mgr.install_litert(version.as_deref()).await?;
-    let m: blazar_runtime::Manifest = serde_json::from_str(&row.manifest)?;
+    let m = blazar_runtime::Manifest::from_row(&row)?;
     println!(
         "engine {} active ({} flags probed, build {})",
         row.tag,
@@ -26778,7 +26769,7 @@ fn fork_tag_update_advice(d: &BlazarDirs, tag: &str) -> Result<()> {
     else {
         return Ok(());
     };
-    let rebuild = serde_json::from_str::<blazar_runtime::Manifest>(&row.manifest).map_or_else(
+    let rebuild = blazar_runtime::Manifest::from_row(&row).map_or_else(
         |_| "its source checkout".to_string(),
         |manifest| EngineManager::fork_rebuild_hint(tag, &manifest),
     );
@@ -27261,7 +27252,7 @@ async fn update_llamacpp_lane(
             println!("lane {} now holds only {target_tag}", row.kind);
         }
     }
-    let m: blazar_runtime::Manifest = serde_json::from_str(&row.manifest)?;
+    let m = blazar_runtime::Manifest::from_row(&row)?;
     if from_channel {
         println!("update channel: {}", cfg.update_channel);
     }
@@ -27462,7 +27453,7 @@ async fn engine_build(d: &BlazarDirs, a: BackendArg) -> Result<()> {
     } else {
         println!("engine {} installed; regression gate skipped", row.tag);
     }
-    let m: blazar_runtime::Manifest = serde_json::from_str(&row.manifest)?;
+    let m = blazar_runtime::Manifest::from_row(&row)?;
     if fork {
         print_fork_lane_howto(&row, &m);
     }
@@ -27617,7 +27608,7 @@ fn engine_delta(d: &BlazarDirs, tag: Option<&str>, json: bool) -> Result<()> {
         (new_row, old_row)
     };
     let parse = |row: &blazar_core::store::EngineRow| {
-        serde_json::from_str::<blazar_runtime::Manifest>(&row.manifest).map_err(|_| {
+        blazar_runtime::Manifest::from_row(row).map_err(|_| {
             anyhow!(
                 "manifest for {} predates capability mining (Manifest v2) - no architecture set recorded",
                 row.tag
@@ -28169,7 +28160,7 @@ async fn engine_install_lane(d: &BlazarDirs, lane_id: &str, backend: Option<&str
     let row = mgr
         .build_and_install(&opts, &mut |line| println!("  {line}"))
         .await?;
-    let m: blazar_runtime::Manifest = serde_json::from_str(&row.manifest)?;
+    let m = blazar_runtime::Manifest::from_row(&row)?;
     println!(
         "engine {} installed; regression gate skipped (curated lane - outside the upstream \
          b-tag currency)",
@@ -29973,7 +29964,7 @@ async fn fit(target: &str, json: bool) -> Result<()> {
             .and_then(|s| {
                 blazar_core::store::row_or_warn("engines.active", s.active_engine()).flatten()
             })
-            .and_then(|e| serde_json::from_str::<blazar_runtime::Manifest>(&e.manifest).ok())
+            .and_then(|e| blazar_runtime::Manifest::from_row(&e).ok())
             .map_or(0, |m| {
                 blazar_runtime::probe_hardware(Some(&m)).total_vram_mib()
             })

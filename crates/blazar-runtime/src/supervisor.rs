@@ -6720,14 +6720,14 @@ impl Supervisor {
                 .join(", ");
             SupervisionError::UnsupportedModel(LaneError::LitertUnserved { roster }.to_string())
         })?;
-        let mut manifest: crate::engine::manifest::Manifest = serde_json::from_str(&row.manifest)
-            .map_err(|e| {
-            SupervisionError::Internal(anyhow!(
-                "openaihost engine {} manifest decode: {e}",
-                row.tag
-            ))
-        })?;
-        manifest.anchor_server_path(&self.dirs.data_dir);
+        let manifest =
+            crate::engine::manifest::Manifest::anchored_from_row(&row, &self.dirs.data_dir)
+                .map_err(|e| {
+                    SupervisionError::Internal(anyhow!(
+                        "openaihost engine {} manifest decode: {e}",
+                        row.tag
+                    ))
+                })?;
         let env: Vec<(String, String)> = self
             .cfg()
             .engine_env
@@ -7108,13 +7108,9 @@ impl Supervisor {
                 );
                 return None;
             }
-            let mut manifest: crate::engine::manifest::Manifest =
-                serde_json::from_str(&row.manifest).ok()?;
-            // Rows store data-dir-relative server paths: anchor back to
-            // an absolute live path (legacy absolute rows re-root, the
-            // relative invariant joins the data dir) so the spawn never
-            // execs the storage form raw.
-            manifest.anchor_server_path(&self.dirs.data_dir);
+            let manifest =
+                crate::engine::manifest::Manifest::anchored_from_row(row, &self.dirs.data_dir)
+                    .ok()?;
             let env: Vec<(String, String)> = self
                 .cfg()
                 .engine_env
@@ -7179,10 +7175,9 @@ impl Supervisor {
                     // lane) must not keep holding the model: drop the
                     // learned pin and let the normal resolver prefer
                     // the newer mainstream lane.
-                    let superseded =
-                        serde_json::from_str::<crate::engine::manifest::Manifest>(&row.manifest)
-                            .ok()
-                            .and_then(|m| m.superseded_by);
+                    let superseded = crate::engine::manifest::Manifest::from_row(row)
+                        .ok()
+                        .and_then(|m| m.superseded_by);
                     if let Some(coverer) = superseded {
                         self.capability_pins
                             .lock()
@@ -9622,7 +9617,7 @@ impl Supervisor {
             // A lane the loader cannot start is no rescue candidate.
             .filter(|r| !r.is_broken())
             .filter_map(|r| {
-                serde_json::from_str::<crate::engine::manifest::Manifest>(&r.manifest)
+                crate::engine::manifest::Manifest::from_row(r)
                     .ok()
                     .map(|m| (r, m))
             })
@@ -9654,7 +9649,7 @@ impl Supervisor {
             .filter(|r| !r.is_broken())
             .filter(|r| r.lane_class() == blazar_core::engine_kind::LaneClass::Fork)
             .filter_map(|r| {
-                serde_json::from_str::<crate::engine::manifest::Manifest>(&r.manifest)
+                crate::engine::manifest::Manifest::from_row(r)
                     .ok()
                     .map(|m| (r, m))
             })
@@ -11403,14 +11398,13 @@ drop them from rpc_servers in config.toml",
             tracing::debug!("autotune race: no llamacpp engine installed; nothing to race");
             return;
         };
-        let mut manifest: crate::Manifest = match serde_json::from_str(&engine_row.manifest) {
+        let manifest = match crate::Manifest::anchored_from_row(&engine_row, &self.dirs.data_dir) {
             Ok(m) => m,
             Err(e) => {
                 tracing::warn!("autotune race: engine manifest unreadable: {e}");
                 return;
             }
         };
-        manifest.anchor_server_path(&self.dirs.data_dir);
         // Race-provenance fingerprint matches the manual lane: the
         // engine row's manifest, not the live census.
         let race_hw =

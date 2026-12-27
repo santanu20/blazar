@@ -2348,7 +2348,7 @@ fn sglang_admission_warning(engines: &[EngineRow], repo: &str, dir: &Path) -> Op
     let mut sglang_lanes = 0usize;
     for lane in engines.iter().filter(|e| e.kind == EngineKind::Sglang) {
         sglang_lanes += 1;
-        let facts = serde_json::from_str::<crate::Manifest>(&lane.manifest)
+        let facts = crate::Manifest::from_row(lane)
             .map(|m| m.sglang_lane_facts())
             .unwrap_or_default();
         // `?` here = this installed lane can load it, so there is nothing to warn about.

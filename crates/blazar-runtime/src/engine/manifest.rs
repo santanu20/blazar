@@ -370,7 +370,7 @@ impl EngineView {
                 .map(|row| {
                     let class = row.lane_class();
                     if row.kind == EngineKind::LlamaCpp
-                        && let Ok(manifest) = serde_json::from_str::<Manifest>(&row.manifest)
+                        && let Ok(manifest) = Manifest::from_row(row)
                     {
                         lanes.push((row.tag.clone(), class, manifest.advertised_archs().cloned()));
                     }
@@ -470,7 +470,7 @@ pub fn lane_flag_sets(
             let manifest = startable
                 .iter()
                 .find(|row| row.tag == tag)
-                .map(|row| serde_json::from_str::<Manifest>(&row.manifest))
+                .map(|row| Manifest::from_row(row))
                 .and_then(Result::ok)?;
             Some((kind, manifest.flags))
         })
@@ -665,14 +665,14 @@ impl Manifest {
     }
 
     /// Anchor a stored (possibly relative) `server_path` to an absolute
-    /// live path - call at EVERY row decode before the manifest reaches
-    /// consumers (spawns expect an executable path). Relative rows
-    /// (`engines/<tag>/...`, the storage invariant) resolve against the
-    /// live data dir; absolute rows are legacy installs or the
-    /// out-of-tree `local` lane - legacy ones heal via
-    /// [`Manifest::re_root_server_path`] when their recorded root moved,
-    /// user-given local paths stay untouched. An empty path stays empty
-    /// (guards the orphan sweep against a match-everything reference).
+    /// live path. Relative rows (`engines/<tag>/...`, the storage
+    /// invariant) resolve against the live data dir; absolute rows are
+    /// legacy installs or the out-of-tree `local` lane - legacy ones
+    /// heal via [`Manifest::re_root_server_path`] when their recorded
+    /// root moved, user-given local paths stay untouched. An empty path
+    /// stays empty (guards the orphan sweep against a match-everything
+    /// reference). Rows are read through [`Manifest::anchored_from_row`],
+    /// which calls this.
     pub fn anchor_server_path(&mut self, data_dir: &Path) {
         if self.server_path.is_empty() {
             return;
@@ -683,6 +683,39 @@ impl Manifest {
         } else {
             self.re_root_server_path(&data_dir.join("engines"));
         }
+    }
+
+    /// Decode a lane's manifest from its store row: the one reader every
+    /// caller goes through. The result is the stored form, whose
+    /// `server_path` is relative to the data dir whenever the row could
+    /// be stored that way. Fine for flags, architectures and build
+    /// facts, and the form to change and write back; a path to open,
+    /// stat or spawn comes from [`Manifest::anchored_from_row`].
+    pub fn from_row(row: &blazar_core::store::EngineRow) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(&row.manifest)
+    }
+
+    /// Decode a lane's manifest with `server_path` resolved against the
+    /// live data dir: the form every spawn, liveness probe and path
+    /// check uses. A manifest read this way is never written back
+    /// without [`Manifest::relativize_server_path`] first.
+    pub fn anchored_from_row(
+        row: &blazar_core::store::EngineRow,
+        data_dir: &Path,
+    ) -> Result<Self, serde_json::Error> {
+        let mut manifest = Self::from_row(row)?;
+        manifest.anchor_server_path(data_dir);
+        Ok(manifest)
+    }
+
+    /// A copy with `server_path` resolved against the live data dir, for
+    /// a caller that runs the server and also changes and writes back
+    /// the stored manifest: the copy is run, the original is written.
+    #[must_use]
+    pub fn anchored_clone(&self, data_dir: &Path) -> Self {
+        let mut live = self.clone();
+        live.anchor_server_path(data_dir);
+        live
     }
 
     /// Fold an absolute in-tree `server_path` into its data-dir-relative
@@ -2262,6 +2295,94 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unit__row_decode__every_lane_manifest_comes_through_the_one_decoder() {
+        // The workspace root, two levels above this crate.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut offenders = Vec::new();
+        hand_decodes(&root.join("crates"), &mut offenders);
+        assert!(
+            offenders.is_empty(),
+            "a lane manifest is decoded by hand (read the row with `Manifest::from_row` or \
+             `Manifest::anchored_from_row`):\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// Every `serde_json::from_str` in workspace source, outside test
+    /// modules and `tests/` directories, that reads an engine row's
+    /// `manifest` field into a lane manifest anywhere but the decoders in
+    /// this file. blazar-core reads the same field as raw JSON and as a
+    /// broken probe; those are not lane manifests.
+    fn hand_decodes(dir: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if entry.file_name() != "tests" {
+                    hand_decodes(&path, out);
+                }
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                hand_decodes_in_file(&path, out);
+            }
+        }
+    }
+
+    fn hand_decodes_in_file(path: &Path, out: &mut Vec<String>) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        let mut index = 0;
+        while let Some(line) = lines.get(index) {
+            let trimmed = line.trim_start();
+            if line.trim_end().starts_with("#[cfg(") && line.contains("test") {
+                // A test module ends at the first brace back in column 0.
+                let opens_module = lines[index + 1..]
+                    .iter()
+                    .find(|next| !next.trim_start().starts_with("#["))
+                    .is_some_and(|next| next.trim_start().starts_with("mod "));
+                if opens_module {
+                    if let Some(end) = lines[index + 1..].iter().position(|l| *l == "}") {
+                        index += end + 2;
+                        continue;
+                    }
+                    return;
+                }
+            }
+            if trimmed.starts_with("pub fn from_row(")
+                || trimmed.starts_with("pub fn anchored_from_row(")
+            {
+                index += lines[index + 1..]
+                    .iter()
+                    .position(|l| *l == "    }")
+                    .unwrap_or(0)
+                    + 2;
+                continue;
+            }
+            if let Some(start) = line.find("from_str") {
+                // The call's own text, across the line break a long
+                // argument list may use.
+                let mut call = line[start..].to_string();
+                let mut rest = index + 1;
+                while call.matches('(').count() > call.matches(')').count() && rest <= index + 2 {
+                    call.push(' ');
+                    call.push_str(lines[rest]);
+                    rest += 1;
+                }
+                if call.contains(".manifest")
+                    && !call.contains("serde_json::Value")
+                    && !call.contains("BrokenProbe")
+                {
+                    out.push(format!("{}:{}: {}", path.display(), index + 1, trimmed));
+                }
+            }
+            index += 1;
+        }
+    }
+
+    #[test]
     fn unit__parse_help__reads_a_value_list_wrapped_onto_the_next_line() {
         // Real llama-server b13718 rows: the grade list wraps after
         // iq4_nl, and a wrapped spec list keeps the same shape.
@@ -2754,6 +2875,46 @@ mod tests {
             data.join("engines/b1-cuda/llama-b1-cuda/llama-server")
                 .display()
                 .to_string()
+        );
+    }
+
+    /// The two row decoders: `from_row` hands back what the row holds
+    /// (a relative path), `anchored_from_row` the path a spawn can run.
+    #[test]
+    fn unit__anchored_from_row__resolves_a_relative_row_and_heals_a_legacy_absolute_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data/blazar");
+        let live_bin = data.join("engines/b1-cuda/llama-server");
+        std::fs::create_dir_all(live_bin.parent().unwrap()).unwrap();
+        std::fs::write(&live_bin, b"bin").unwrap();
+        let row = |server_path: &str| blazar_core::store::EngineRow {
+            tag: "b1-cuda".into(),
+            asset: String::new(),
+            sha256: String::new(),
+            installed_at: 0,
+            active: true,
+            manifest: format!(
+                r#"{{"tag":"b1-cuda","build_number":1,"version_raw":"b1","devices":[],"flags":["--ctx-size"],"spec_types":[],"server_path":"{server_path}"}}"#
+            ),
+            kind: EngineKind::LlamaCpp,
+        };
+
+        let stored = Manifest::from_row(&row("engines/b1-cuda/llama-server")).unwrap();
+        assert_eq!(stored.server_path, "engines/b1-cuda/llama-server");
+
+        let live =
+            Manifest::anchored_from_row(&row("engines/b1-cuda/llama-server"), &data).unwrap();
+        assert_eq!(Path::new(&live.server_path), live_bin.as_path());
+        assert_eq!(live.flags, BTreeSet::from(["--ctx-size".to_string()]));
+
+        let legacy =
+            Manifest::anchored_from_row(&row("/gone/engines/b1-cuda/llama-server"), &data).unwrap();
+        assert_eq!(Path::new(&legacy.server_path), live_bin.as_path());
+        let mut broken = row("");
+        broken.manifest = "{not json".into();
+        assert!(
+            Manifest::from_row(&broken).is_err(),
+            "an unreadable manifest is an error, never a default"
         );
     }
 

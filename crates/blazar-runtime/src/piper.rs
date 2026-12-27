@@ -334,8 +334,7 @@ fn engines_lane_server_bin(
     dirs: &BlazarDirs,
     row: &blazar_core::store::EngineRow,
 ) -> Option<PathBuf> {
-    if let Ok(mut m) = serde_json::from_str::<crate::engine::manifest::Manifest>(&row.manifest) {
-        m.anchor_server_path(&dirs.data_dir);
+    if let Ok(m) = crate::engine::manifest::Manifest::anchored_from_row(row, &dirs.data_dir) {
         let probed = PathBuf::from(&m.server_path);
         if probed.is_file() {
             return Some(probed);

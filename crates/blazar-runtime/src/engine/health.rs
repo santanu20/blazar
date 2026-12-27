@@ -218,12 +218,10 @@ pub fn sweep_lane_health(dirs: &BlazarDirs) -> Vec<String> {
     let now = now_epoch();
     let mut changed = Vec::new();
     for row in rows {
-        let Ok(mut manifest) = serde_json::from_str::<Manifest>(&row.manifest) else {
+        let Ok(mut manifest) = Manifest::from_row(&row) else {
             continue;
         };
-        let mut anchored = manifest.clone();
-        anchored.anchor_server_path(&dirs.data_dir);
-        let server = PathBuf::from(&anchored.server_path);
+        let server = PathBuf::from(manifest.anchored_clone(&dirs.data_dir).server_path);
         let missing = if is_elf(&server) {
             missing_shared_libs(&server)
         } else {

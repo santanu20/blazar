@@ -23,7 +23,7 @@ pub async fn engines(State(state): State<Arc<AppState>>) -> Json<Value> {
             // Same join the CLI renders; an unreadable manifest keeps
             // the row listed with the honest lane-only card (engine
             // reprobe heals the row) instead of dropping it silently.
-            let card = serde_json::from_str::<blazar_runtime::Manifest>(&r.manifest).map_or_else(
+            let card = blazar_runtime::Manifest::from_row(r).map_or_else(
                 |_| blazar_runtime::lane_only_capability_card(r.kind, sglang_lmcache),
                 |m| m.capability_card(r.kind, sglang_lmcache),
             );

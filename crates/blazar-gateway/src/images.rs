@@ -3132,7 +3132,7 @@ pub async fn upscale(
         .read_store_list_or_empty("engines.list", blazar_core::Store::list_engines)
         .into_iter()
         .find(|r| r.kind == blazar_core::engine_kind::EngineKind::SdCpp && r.active)
-        .and_then(|r| serde_json::from_str::<blazar_runtime::Manifest>(&r.manifest).ok())
+        .and_then(|r| blazar_runtime::Manifest::from_row(&r).ok())
         .is_some_and(|m| m.build_number < 929);
     if too_old {
         return openai_error(

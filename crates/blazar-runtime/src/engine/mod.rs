@@ -640,7 +640,7 @@ pub fn backfill_sglang_quant_facts(dirs: &BlazarDirs) -> Vec<String> {
         if row.kind != EngineKind::Sglang {
             continue;
         }
-        let Ok(mut manifest) = serde_json::from_str::<Manifest>(&row.manifest) else {
+        let Ok(mut manifest) = Manifest::from_row(&row) else {
             tracing::warn!(
                 tag = %row.tag,
                 "sglang quant backfill skipped an undecodable manifest"
@@ -650,9 +650,7 @@ pub fn backfill_sglang_quant_facts(dirs: &BlazarDirs) -> Vec<String> {
         if manifest.quant_methods.is_some() {
             continue;
         }
-        let mut anchored = manifest.clone();
-        anchored.anchor_server_path(&dirs.data_dir);
-        let Some(venv_python) = Path::new(&anchored.server_path)
+        let Some(venv_python) = Path::new(&manifest.anchored_clone(&dirs.data_dir).server_path)
             .parent()
             .map(|lane_dir| lane_dir.join("venv").join("bin").join("python"))
         else {
@@ -715,7 +713,7 @@ pub fn spawn_sglang_quant_backfill(dirs: BlazarDirs) {
 pub fn stale_probe_vocab_tags(rows: &[blazar_core::store::EngineRow]) -> Vec<String> {
     rows.iter()
         .filter(|row| {
-            serde_json::from_str::<Manifest>(&row.manifest)
+            Manifest::from_row(row)
                 .is_ok_and(|m| m.probe_version < manifest::MANIFEST_PROBE_VERSION)
         })
         .map(|row| row.tag.clone())
@@ -733,17 +731,16 @@ fn refresh_row_vocab(
     row: &blazar_core::store::EngineRow,
     data_dir: &Path,
 ) -> Option<usize> {
-    let Ok(mut manifest) = serde_json::from_str::<Manifest>(&row.manifest) else {
+    let Ok(mut manifest) = Manifest::from_row(row) else {
         tracing::warn!(
             "reprobe {}: stored manifest undecodable - re-register the lane to rebuild it",
             row.tag
         );
         return None;
     };
-    // Relative rows resolve against the live data dir (the same heal
-    // smoke_probe applies).
-    manifest.anchor_server_path(data_dir);
-    let server = PathBuf::from(&manifest.server_path);
+    // The probe runs the live path; the row is written back in its
+    // storage form below.
+    let server = PathBuf::from(manifest.anchored_clone(data_dir).server_path);
     if !server.is_file() {
         tracing::warn!(
             "reprobe {}: binary missing at {} - manifest unchanged",
@@ -964,6 +961,45 @@ mod vocab_tests {
             "the lane that cannot start keeps its stored vocabulary until it runs again"
         );
         assert!(dead.broken.is_some(), "the record stands");
+    }
+
+    /// A refresh keeps the row in its storage form: the server path
+    /// stays relative to the data dir (the probe runs a resolved copy),
+    /// so a row never depends on where the data dir sat when it was
+    /// last probed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unit__backfill_stale_probe_vocab__keeps_the_row_relative_to_the_data_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = blazar_core::BlazarDirs {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+        };
+        let lane = dirs.data_dir.join("engines/lane-ok");
+        std::fs::create_dir_all(&lane).unwrap();
+        let server = lane.join("llama-server");
+        std::fs::write(
+            &server,
+            b"#!/bin/sh\ncase \"$1\" in --version) echo 'version: 4242 (stub)';; --help) echo '  --ctx-size N';; esac; exit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let store = Store::open(&dirs).unwrap();
+        let manifest = r#"{"tag":"lane-ok","build_number":1,"version_raw":"stub","devices":[],"flags":["--ctx-size"],"spec_types":[],"server_path":"engines/lane-ok/llama-server"}"#;
+        store.upsert_engine(&row("lane-ok", manifest)).unwrap();
+
+        let healed = backfill_stale_probe_vocab(&dirs);
+
+        assert_eq!(healed, ["lane-ok"]);
+        let refreshed = store.list_engines().unwrap().remove(0);
+        let stored = Manifest::from_row(&refreshed).unwrap();
+        assert_eq!(stored.probe_version, MANIFEST_PROBE_VERSION);
+        assert_eq!(
+            stored.server_path, "engines/lane-ok/llama-server",
+            "a refreshed row is written back in its storage form"
+        );
     }
 
     #[test]
@@ -1191,8 +1227,7 @@ pub fn is_cuda_engine(tag: &str, asset_label: &str) -> bool {
 #[must_use]
 pub fn is_fork_lane(row: &EngineRow) -> bool {
     row.tag.starts_with("fork-")
-        || serde_json::from_str::<manifest::Manifest>(&row.manifest)
-            .is_ok_and(|m| m.source == manifest::EngineSource::Fork)
+        || Manifest::from_row(row).is_ok_and(|m| m.source == manifest::EngineSource::Fork)
 }
 
 /// Pre-download mirror of the keep-CUDA activation guard: on a
@@ -4122,14 +4157,13 @@ impl EngineManager {
                 continue;
             };
             let libs = broken.missing_libs.join(", ");
-            let Ok(mut manifest) = serde_json::from_str::<Manifest>(&row.manifest) else {
+            let Ok(manifest) = Manifest::anchored_from_row(&row, &self.dirs.data_dir) else {
                 on_line(&format!(
                     "lane {}: its manifest cannot be read - remove it with `blazar engine rm {}`",
                     row.tag, row.tag
                 ));
                 continue;
             };
-            manifest.anchor_server_path(&self.dirs.data_dir);
             let server = std::path::PathBuf::from(&manifest.server_path);
             let preferred = manifest
                 .cuda_runtime
@@ -4231,11 +4265,10 @@ impl EngineManager {
             .iter()
             .filter(|row| only.is_none_or(|tag| tag == row.tag))
             .filter_map(|row| {
-                let mut manifest = serde_json::from_str::<Manifest>(&row.manifest).ok()?;
-                manifest.anchor_server_path(&self.dirs.data_dir);
+                let live = Manifest::anchored_from_row(row, &self.dirs.data_dir).ok()?;
                 Some((
                     row.tag.clone(),
-                    Path::new(&manifest.server_path).parent()?.to_path_buf(),
+                    Path::new(&live.server_path).parent()?.to_path_buf(),
                 ))
             })
             .collect();
@@ -4266,7 +4299,7 @@ impl EngineManager {
     fn re_root_engine_rows(&self, store: &Store) {
         let rows = store.list_engines().unwrap_or_default();
         for row in &rows {
-            let Ok(mut manifest) = serde_json::from_str::<Manifest>(&row.manifest) else {
+            let Ok(mut manifest) = Manifest::from_row(row) else {
                 continue;
             };
             let mut dirty = manifest.re_root_server_path(&self.dirs.engines_dir());
@@ -4304,7 +4337,7 @@ impl EngineManager {
             if row.kind != EngineKind::LlamaCpp {
                 continue;
             }
-            let Ok(mut manifest) = serde_json::from_str::<Manifest>(&row.manifest) else {
+            let Ok(mut manifest) = Manifest::from_row(row) else {
                 continue;
             };
             if manifest.source != manifest::EngineSource::Upstream
@@ -4380,7 +4413,7 @@ impl EngineManager {
         let mut decoded: Vec<(EngineRow, Manifest)> = rows
             .iter()
             .filter_map(|row| {
-                serde_json::from_str::<Manifest>(&row.manifest)
+                Manifest::from_row(row)
                     .ok()
                     .map(|manifest| (row.clone(), manifest))
             })
@@ -4540,7 +4573,7 @@ impl EngineManager {
                 i64::try_from(policy.grace_days.saturating_mul(86_400)).unwrap_or(i64::MAX),
             );
         for row in store.list_engines()? {
-            let Ok(manifest) = serde_json::from_str::<Manifest>(&row.manifest) else {
+            let Ok(manifest) = Manifest::from_row(&row) else {
                 continue;
             };
             if manifest.superseded_at_epoch.is_none_or(|at| at >= cutoff) {
@@ -4676,14 +4709,8 @@ impl EngineManager {
         let engines = store.list_engines()?;
         let mut referenced: std::collections::HashSet<PathBuf> = engines
             .iter()
-            .filter_map(|e| serde_json::from_str::<Manifest>(&e.manifest).ok())
-            .map(|mut m| {
-                // Relative storage form resolves against the live data
-                // dir before it joins the referenced set; legacy absolute
-                // paths heal via the same anchor.
-                m.anchor_server_path(&self.dirs.data_dir);
-                PathBuf::from(m.server_path)
-            })
+            .filter_map(|e| Manifest::anchored_from_row(e, &self.dirs.data_dir).ok())
+            .map(|m| PathBuf::from(m.server_path))
             // A default/empty server_path would match every dir (all paths
             // start_with the empty component list) and disable the sweep.
             .filter(|p| !p.as_os_str().is_empty())
@@ -4875,9 +4902,8 @@ impl EngineManager {
         let Some(row) = store.active_engine()? else {
             return Ok(None);
         };
-        let mut m: Manifest = serde_json::from_str(&row.manifest)
+        let m = Manifest::anchored_from_row(&row, &self.dirs.data_dir)
             .with_context(|| format!("decode manifest for {}", row.tag))?;
-        m.anchor_server_path(&self.dirs.data_dir);
         Ok(Some(m))
     }
 
@@ -4896,8 +4922,7 @@ impl EngineManager {
         };
         rows.into_iter()
             .filter_map(|row| {
-                let mut m: Manifest = serde_json::from_str(&row.manifest).ok()?;
-                m.anchor_server_path(&self.dirs.data_dir);
+                let m = Manifest::anchored_from_row(&row, &self.dirs.data_dir).ok()?;
                 let anchored = PathBuf::from(&m.server_path);
                 if anchored.is_file() {
                     None
@@ -4939,12 +4964,8 @@ impl EngineManager {
             let already = rows.iter().any(|row| {
                 row.kind == EngineKind::Whisper
                     && row.tag == tag
-                    && serde_json::from_str::<manifest::Manifest>(&row.manifest).is_ok_and(
-                        |mut m| {
-                            m.anchor_server_path(&self.dirs.data_dir);
-                            PathBuf::from(&m.server_path).is_file()
-                        },
-                    )
+                    && Manifest::anchored_from_row(row, &self.dirs.data_dir)
+                        .is_ok_and(|m| PathBuf::from(&m.server_path).is_file())
             });
             if already {
                 continue;
@@ -5071,12 +5092,8 @@ impl EngineManager {
             let already = rows.iter().any(|row| {
                 row.kind == EngineKind::Piper
                     && row.tag == tag
-                    && serde_json::from_str::<manifest::Manifest>(&row.manifest).is_ok_and(
-                        |mut m| {
-                            m.anchor_server_path(&self.dirs.data_dir);
-                            PathBuf::from(&m.server_path).is_file()
-                        },
-                    )
+                    && Manifest::anchored_from_row(row, &self.dirs.data_dir)
+                        .is_ok_and(|m| PathBuf::from(&m.server_path).is_file())
             });
             if already {
                 continue;
@@ -5211,8 +5228,8 @@ fn record_runtime_wheels(
         .into_iter()
         .find(|row| row.tag == tag)
         .with_context(|| format!("lane {tag} vanished while its repair was recorded"))?;
-    let mut manifest: Manifest = serde_json::from_str(&row.manifest)
-        .with_context(|| format!("read the manifest of {tag}"))?;
+    let mut manifest =
+        Manifest::from_row(&row).with_context(|| format!("read the manifest of {tag}"))?;
     let mut runtime = manifest.cuda_runtime.clone().unwrap_or_default();
     for wheel in installed {
         runtime.wheels.retain(|kept| kept.project != wheel.project);

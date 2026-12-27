@@ -5656,7 +5656,7 @@ fn cache_metrics(state: &AppState, merged: &mut String) {
 /// Active engine build gauge; absent when the store is not readable.
 fn engine_build_gauge(state: &AppState, out: &mut String) {
     if let Some(Ok(Some(engine))) = state.with_store(blazar_core::Store::active_engine)
-        && let Ok(m) = serde_json::from_str::<blazar_runtime::Manifest>(&engine.manifest)
+        && let Ok(m) = blazar_runtime::Manifest::from_row(&engine)
     {
         let _ = write!(
             out,

@@ -619,9 +619,7 @@ pub(crate) async fn fit(
                 engines
                     .iter()
                     .find(|r| r.kind == k)
-                    .and_then(|r| {
-                        serde_json::from_str::<blazar_runtime::Manifest>(&r.manifest).ok()
-                    })
+                    .and_then(|r| blazar_runtime::Manifest::from_row(r).ok())
                     .map(|m| m.flags)
             })
         });
