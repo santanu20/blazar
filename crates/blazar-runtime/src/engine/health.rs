@@ -1347,7 +1347,7 @@ async fn lane_archive_file(
     if let ArchiveLookup::Found(file) = found {
         return Some(file.clone());
     }
-    let (Some(root), Some(hex)) = (request.cache_root, digest.strip_prefix("sha256:")) else {
+    let (Some(root), Some(hex)) = (request.cache_root, super::archive_digest(digest)) else {
         *found = ArchiveLookup::NotFound;
         return None;
     };

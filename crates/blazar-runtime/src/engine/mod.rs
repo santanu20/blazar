@@ -76,6 +76,16 @@ fn find_cached_blob_by_digest(root: &Path, want_hex: &str) -> Result<Option<(Pat
     }
     Ok(None)
 }
+
+/// The digest a row recorded for the archive its lane was installed from.
+/// Rows keep it bare; rows written with the prefix still name their
+/// archive. A row that records nothing (`unverified`, empty) or a pip
+/// venv fingerprint names no archive.
+pub(crate) fn archive_digest(sha: &str) -> Option<&str> {
+    let sha = sha.trim();
+    (!sha.is_empty() && sha != "unverified" && !sha.starts_with(pip_verify::PIP_DIGEST_PREFIX))
+        .then(|| sha.strip_prefix("sha256:").unwrap_or(sha))
+}
 pub mod sglang_install;
 pub mod vllm_install;
 
@@ -3686,12 +3696,6 @@ impl EngineManager {
             });
         }
         let sha = row_sha.trim().to_string();
-        if sha.is_empty() || sha == "unverified" {
-            return Ok(EngineVerifyReport::Unverified {
-                tag: row_tag,
-                reason: "row predates digest recording".into(),
-            });
-        }
         if sha.starts_with(pip_verify::PIP_DIGEST_PREFIX) {
             let venv_sha = sha.clone();
             let tag_for_err = row_tag.clone();
@@ -3720,7 +3724,13 @@ impl EngineManager {
         // GitHub/archive lane: the digest covers the downloaded archive,
         // not the extracted tree, so verification re-hashes the cached
         // blob when it survives and reports an honest skip otherwise.
-        let want = sha.strip_prefix("sha256:").unwrap_or(&sha).to_string();
+        let Some(want) = archive_digest(&sha) else {
+            return Ok(EngineVerifyReport::Unverified {
+                tag: row_tag,
+                reason: "row predates digest recording".into(),
+            });
+        };
+        let want = want.to_string();
         let Some(root) = self.gh.downloads_cache_root() else {
             return Ok(EngineVerifyReport::CacheMiss {
                 tag: row_tag,
@@ -4231,13 +4241,10 @@ impl EngineManager {
                     shared_root: &self.dirs.cuda_runtime_dir(),
                     index_root: &self.package_index,
                     preferred,
-                    archive: row
-                        .sha256
-                        .starts_with("sha256:")
-                        .then_some(health::LaneArchive {
-                            digest: &row.sha256,
-                            root: &lane_root,
-                        }),
+                    archive: archive_digest(&row.sha256).map(|_| health::LaneArchive {
+                        digest: &row.sha256,
+                        root: &lane_root,
+                    }),
                 },
                 &mut |line| on_line(&format!("lane {}: {line}", row.tag)),
             )
@@ -5812,6 +5819,18 @@ mod verify_tests {
     #![allow(non_snake_case)]
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn unit__archive_digest__bare_and_prefixed_rows_name_their_archive_and_others_do_not() {
+        let hex = "511b671f876c6c63d48c0bc786d9b5cccf2b87c937c950600b253c964ad9f174";
+        assert_eq!(archive_digest(hex), Some(hex));
+        assert_eq!(archive_digest(&format!("sha256:{hex}")), Some(hex));
+        assert_eq!(archive_digest(&format!("  {hex}\t")), Some(hex));
+        assert_eq!(archive_digest("unverified"), None);
+        assert_eq!(archive_digest(""), None);
+        assert_eq!(archive_digest("   "), None);
+        assert_eq!(archive_digest(&format!("pip:{hex}")), None);
+    }
 
     fn fake_bin(dir: &std::path::Path, rel: &str, body: &str) -> PathBuf {
         let p = dir.join(rel);

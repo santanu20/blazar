@@ -2508,6 +2508,27 @@ fn archive_zip(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
 #[tokio::test]
 #[allow(non_snake_case)]
 async fn integration__repair_restores_a_file_from_the_lanes_own_archive() {
+    assert_repair_restores_from_the_cached_archive(|hex| format!("sha256:{hex}")).await;
+}
+
+/// Rows keep an archive's digest bare: the installer strips the digest's
+/// `sha256:` prefix before it writes the row. A repair that asked only for
+/// prefixed rows told a live lane its archive was not cached while it sat
+/// in the download cache (checked against a live install on 2026-12-27,
+/// where every upstream lane's row held the bare 64-hex digest).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__repair_finds_the_archive_of_a_lane_whose_row_keeps_a_bare_digest() {
+    assert_repair_restores_from_the_cached_archive(str::to_string).await;
+}
+
+/// Stage a lane whose install archive sits in the download cache, take one
+/// of its shipped libraries away and run the repair. The row must find the
+/// archive through the digest in the form `row_digest` writes it, and the
+/// library must come back from that archive.
+#[cfg(target_os = "linux")]
+async fn assert_repair_restores_from_the_cached_archive(row_digest: impl FnOnce(&str) -> String) {
     let (_t, dirs) = tmp_dirs();
     let index = MockServer::start().await;
     let mgr = EngineManager {
@@ -2532,7 +2553,7 @@ async fn integration__repair_restores_a_file_from_the_lanes_own_archive() {
     std::fs::create_dir_all(&cache).unwrap();
     std::fs::write(cache.join("blob-1"), &archive).unwrap();
     let mut row = store.list_engines().unwrap().remove(0);
-    row.sha256 = format!("sha256:{}", sha256_hex(&archive));
+    row.sha256 = row_digest(&sha256_hex(&archive));
     store.upsert_engine(&row).unwrap();
     let _tools = install_stub_ldd(&format!(
         "#!/bin/sh\ncase \"$1\" in\n    */lane-arch/llama-server)\n        if [ -f '{dir}/libggml-cpu.so' ]; then echo '\tlibggml-cpu.so => {dir}/libggml-cpu.so (0x0000)'; else echo '\tlibggml-cpu.so => not found'; fi ;;\nesac\n",
