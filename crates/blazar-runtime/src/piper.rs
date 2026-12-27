@@ -916,11 +916,10 @@ impl PiperRuntime {
                 Ok((wav, data))
             }
             Err(fail) => {
-                let status = match guard.child.try_wait() {
-                    Ok(Some(code)) => format!("piper exited {code}"),
-                    Ok(None) => "piper worker died mid-reply".to_string(),
-                    Err(_) => "piper worker state unknown".to_string(),
-                };
+                // A worker that closed its reply is on its way out: give the
+                // exit status a moment to arrive before reading the child.
+                let closed_reply = matches!(&fail, WorkerIoFail::Closed);
+                let status = exit_status(&mut guard.child, closed_reply).await;
                 let _ = guard.child.kill().await;
                 let tail = guard
                     .tail
@@ -1080,6 +1079,29 @@ fn spawn_worker(key: &WorkerKey, lib_dir: &Path) -> Result<Arc<SharedWorker>, Pi
             tail,
         }),
     }))
+}
+
+/// How long a worker that closed its reply gets to exit on its own before
+/// its status is read as "died mid-reply".
+const EXIT_COLLECT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The worker's exit status for the fault report. A process can close its
+/// stdout before its exit status can be collected (macOS does this on
+/// nearly every crash), so a worker whose reply ended by EOF is asked for
+/// its status through a bounded wait; one that merely timed out may be
+/// alive and hung, so it is not waited for.
+async fn exit_status(child: &mut tokio::process::Child, closed_reply: bool) -> String {
+    match child.try_wait() {
+        Ok(Some(code)) => format!("piper exited {code}"),
+        Ok(None) if closed_reply => {
+            match tokio::time::timeout(EXIT_COLLECT_GRACE, child.wait()).await {
+                Ok(Ok(code)) => format!("piper exited {code}"),
+                _ => "piper worker died mid-reply".to_string(),
+            }
+        }
+        Ok(None) => "piper worker died mid-reply".to_string(),
+        Err(_) => "piper worker state unknown".to_string(),
+    }
 }
 
 /// Read one complete WAV off a worker's stdout: 12-byte RIFF header,
@@ -1563,6 +1585,7 @@ while IFS= read -r line; do
   case "$line" in
     *CRASH_NOW*) exit 3 ;;
     *HANG_NOW*) sleep 5 ;;
+    *CLOSE_THEN_EXIT*) exec 1>&-; sleep 1; exit 3 ;;
   esac
   payload="$(printf 'PID=%s %s' "$$" "$line")"
   dsize=${#payload}
@@ -1696,6 +1719,37 @@ done
             worker_pid(&first),
             worker_pid(&third),
             "the crashed worker must be replaced by a fresh process"
+        );
+        piper.shutdown().await;
+    }
+
+    /// A worker can close its reply stream before its exit status can be
+    /// collected (macOS does this on nearly every crash): the report must
+    /// still carry the exit status, not "died mid-reply".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unit__piper_runtime__a_worker_that_closes_its_reply_before_exiting_reports_its_exit_status()
+     {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dirs = BlazarDirs {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+        };
+        fake_piper_install(&dirs);
+        let piper = PiperRuntime::new();
+        let fault = piper
+            .synthesize(
+                &dirs,
+                TEST_VOICE,
+                "please CLOSE_THEN_EXIT",
+                SpeakOptions::default(),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect_err("the worker closes its reply, then exits");
+        assert!(
+            fault.to_string().contains("piper exited exit status: 3"),
+            "{fault}"
         );
         piper.shutdown().await;
     }
