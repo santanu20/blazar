@@ -1029,6 +1029,9 @@ pub struct EngineManager {
     pub gh: GhClient,
     pub bus: EventBus,
     pub asset_override: String,
+    /// Root of the package index the CUDA repair looks wheels up in:
+    /// `PyPI` in production; tests point it at a server of their own.
+    pub package_index: String,
 }
 
 /// Dry-run report for `blazar engine update --check` (see
@@ -4128,21 +4131,34 @@ impl EngineManager {
             };
             manifest.anchor_server_path(&self.dirs.data_dir);
             let server = std::path::PathBuf::from(&manifest.server_path);
+            let preferred = manifest
+                .cuda_runtime
+                .as_ref()
+                .map_or(&[][..], |runtime| runtime.wheels.as_slice());
             let outcome = health::restore_runtime(
-                &server,
-                &broken.missing_libs,
-                cache_root.as_deref(),
-                health::PYPI_PROJECT_JSON,
+                &health::RuntimeRestore {
+                    server: &server,
+                    missing: &broken.missing_libs,
+                    cache_root: cache_root.as_deref(),
+                    index_root: &self.package_index,
+                    preferred,
+                },
                 &mut |line| on_line(&format!("lane {}: {line}", row.tag)),
             )
             .await;
             match outcome {
-                Ok(restored) if !restored.is_empty() => {
+                Ok(restored) if !restored.libs.is_empty() => {
                     on_line(&format!(
                         "lane {}: restored its CUDA runtime ({}) - it can start again",
                         row.tag,
-                        restored.join(", ")
+                        restored.libs.join(", ")
                     ));
+                    if let Err(e) = record_runtime_wheels(&store, &row.tag, &restored.wheels) {
+                        tracing::warn!(
+                            "record the CUDA wheels of {} after its repair: {e:#}",
+                            row.tag
+                        );
+                    }
                     repaired.push(row.tag.clone());
                 }
                 // The sweep found it healthy again on its own.
@@ -5126,6 +5142,34 @@ fn legacy_tree_digest(bin: &Path) -> Result<String> {
     Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
+/// Note in the lane's manifest which CUDA wheels its repair just
+/// installed, so a later repair reuses the same builds. Reads the stored
+/// row fresh and writes it back in stored form (the server path stays
+/// data-dir relative).
+fn record_runtime_wheels(
+    store: &Store,
+    tag: &str,
+    installed: &[manifest::CudaWheel],
+) -> Result<()> {
+    let row = store
+        .list_engines()?
+        .into_iter()
+        .find(|row| row.tag == tag)
+        .with_context(|| format!("lane {tag} vanished while its repair was recorded"))?;
+    let mut manifest: Manifest = serde_json::from_str(&row.manifest)
+        .with_context(|| format!("read the manifest of {tag}"))?;
+    let mut runtime = manifest.cuda_runtime.clone().unwrap_or_default();
+    for wheel in installed {
+        runtime.wheels.retain(|kept| kept.project != wheel.project);
+        runtime.wheels.push(wheel.clone());
+    }
+    runtime.wheels.sort();
+    runtime.installed_at_epoch = now_secs();
+    manifest.cuda_runtime = Some(runtime);
+    store.update_engine_manifest(tag, &serde_json::to_string(&manifest)?)?;
+    Ok(())
+}
+
 fn now_secs() -> i64 {
     i64::try_from(
         SystemTime::now()
@@ -5844,6 +5888,7 @@ mod verify_tests {
                 gh: GhClient::with_base("http://127.0.0.1", None).expect("gh client"),
                 bus: crate::events::EventBus::default(),
                 asset_override: "auto".into(),
+                package_index: health::PYPI_PROJECT_JSON.to_string(),
             }
         }
 
@@ -5933,6 +5978,7 @@ mod verify_tests {
                     .with_downloads_cache(cache),
                 bus: crate::events::EventBus::default(),
                 asset_override: "auto".into(),
+                package_index: health::PYPI_PROJECT_JSON.to_string(),
             }
         }
 
@@ -6203,6 +6249,7 @@ mod verify_tests {
                 gh: GhClient::with_base("http://127.0.0.1", None).expect("gh client"),
                 bus: crate::events::EventBus::default(),
                 asset_override: "auto".into(),
+                package_index: health::PYPI_PROJECT_JSON.to_string(),
             }
         }
 

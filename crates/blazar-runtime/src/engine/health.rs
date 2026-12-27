@@ -25,7 +25,7 @@ use blazar_core::dirs::BlazarDirs;
 use blazar_core::store::BrokenLane;
 use sha2::{Digest, Sha256};
 
-use super::manifest::Manifest;
+use super::manifest::{CudaWheel, Manifest};
 
 /// Passes of "restore, then ask the loader again": a restored library
 /// can depend on another one (`libcublas` needs `libnvJitLink`), and
@@ -329,6 +329,25 @@ pub(crate) fn pick_pypi_wheel(json: &str, arch: &str) -> Option<PypiWheel> {
             sha256: sha256.to_string(),
             filename: filename.to_string(),
         })
+    })
+}
+
+/// The listed file that is exactly the wheel an earlier repair
+/// recorded: same file name and same digest. Anything else (the file
+/// re-uploaded, renamed, or gone from the index) is not the recorded
+/// build and returns `None`, so the caller takes the newest wheel.
+fn recorded_pypi_wheel(json: &str, recorded: &CudaWheel) -> Option<PypiWheel> {
+    let index: serde_json::Value = serde_json::from_str(json).ok()?;
+    index.get("urls")?.as_array()?.iter().find_map(|file| {
+        let field = |name: &str| file.get(name)?.as_str();
+        let sha256 = file.get("digests")?.get("sha256")?.as_str()?;
+        let url = field("url")?;
+        (field("filename")? == recorded.filename && sha256 == recorded.sha256 && !url.is_empty())
+            .then(|| PypiWheel {
+                url: url.to_string(),
+                sha256: sha256.to_string(),
+                filename: recorded.filename.clone(),
+            })
     })
 }
 
@@ -658,32 +677,125 @@ fn link_dir_libs(
     Ok(names)
 }
 
+/// What a repair puts back into a lane, and where it looks for it.
+pub struct RuntimeRestore<'a> {
+    /// The lane's server binary; the libraries land in its directory.
+    pub server: &'a Path,
+    /// Sonames the loader could not resolve.
+    pub missing: &'a [String],
+    /// Root of the wheel archive cache (`None` = a scratch directory
+    /// that lives as long as the call).
+    pub cache_root: Option<&'a Path>,
+    /// Root of the package index the wheels are looked up in.
+    pub index_root: &'a str,
+    /// Wheels an earlier repair recorded for this lane. A project with a
+    /// recorded wheel takes that wheel while the index still lists it;
+    /// every other project takes the newest wheel.
+    pub preferred: &'a [CudaWheel],
+}
+
+/// What a repair did: the libraries it put into the lane and the wheels
+/// they came from, one per project.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RestoredRuntime {
+    pub libs: Vec<String>,
+    pub wheels: Vec<CudaWheel>,
+}
+
+/// One project's share of a repair: fetch its wheel (the one an earlier
+/// repair recorded, else the newest for this architecture), link its
+/// libraries into the lane, and report both.
+async fn restore_project(
+    store: &WheelStore,
+    project: &str,
+    subdir: &'static str,
+    lane_dir: &Path,
+    request: &RuntimeRestore<'_>,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<(Vec<String>, CudaWheel)> {
+    let index = fetch_project_index(request.index_root, project).await?;
+    let recorded = request
+        .preferred
+        .iter()
+        .find(|wheel| wheel.project == project)
+        .and_then(|recorded| recorded_pypi_wheel(&index, recorded));
+    let (wheel, reused) = if let Some(wheel) = recorded {
+        (wheel, true)
+    } else {
+        let arch = wheel_arch_keyword()
+            .context("no CUDA wheels are published for this CPU architecture")?;
+        (
+            pick_pypi_wheel(&index, arch).with_context(|| {
+                format!("the package index lists no {arch} wheel for {project}")
+            })?,
+            false,
+        )
+    };
+    let path = store.fetch(&wheel).await?;
+    let lane_dir = lane_dir.to_path_buf();
+    let store_dir = store.dir.clone();
+    let sha256 = wheel.sha256.clone();
+    let (names, copied) = tokio::task::spawn_blocking(move || {
+        let extracted = extracted_libs_dir(&path, &sha256, subdir, &store_dir)?;
+        let mut copied = Vec::new();
+        let names = link_dir_libs(&extracted, &lane_dir, &mut |name, refusal| {
+            copied.push((name.to_string(), refusal.to_string()));
+        })?;
+        Ok::<_, anyhow::Error>((names, copied))
+    })
+    .await
+    .context("the CUDA runtime linking task did not finish")??;
+    for (name, refusal) in &copied {
+        on_line(&format!(
+            "copied {name} into the lane instead of linking it ({refusal})"
+        ));
+    }
+    on_line(&format!(
+        "restored {} from {} (sha256 {}){}",
+        names.join(", "),
+        wheel.filename,
+        short_digest(&wheel.sha256),
+        if reused {
+            " - the wheel an earlier repair recorded"
+        } else {
+            ""
+        }
+    ));
+    Ok((
+        names,
+        CudaWheel {
+            project: project.to_string(),
+            filename: wheel.filename,
+            sha256: wheel.sha256,
+        },
+    ))
+}
+
 /// Put the CUDA runtime a lane is missing back into its directory, from
 /// the official redistributions on `PyPI`, then ask the loader again until
-/// everything resolves. Returns the libraries it installed. Each lane
-/// receives hard links to the one extracted copy of the wheel's libraries
-/// kept beside the wheel; a file system that refuses the link gets a copy,
-/// and the report says so. A library no CUDA wheel carries stops the
-/// repair with an error naming it. `index_root` is the package index the
-/// wheels are looked up in ([`PYPI_PROJECT_JSON`] in production).
+/// everything resolves. Each lane receives hard links to the one extracted
+/// copy of the wheel's libraries kept beside the wheel; a file system that
+/// refuses the link gets a copy, and the report says so. A library no CUDA
+/// wheel carries stops the repair with an error naming it. A reused
+/// recorded wheel says so in its report line, so an older version in the
+/// lane is never mistaken for a mistake.
 pub async fn restore_runtime(
-    server: &Path,
-    missing: &[String],
-    cache_root: Option<&Path>,
-    index_root: &str,
+    request: &RuntimeRestore<'_>,
     on_line: &mut dyn FnMut(&str),
-) -> Result<Vec<String>> {
+) -> Result<RestoredRuntime> {
+    let server = request.server;
     let lane_dir = server
         .parent()
         .context("the lane's server has no directory to restore libraries into")?
         .to_path_buf();
-    let store = WheelStore::open(cache_root)?;
-    let mut need: Vec<String> = missing.to_vec();
+    let store = WheelStore::open(request.cache_root)?;
+    let mut need: Vec<String> = request.missing.to_vec();
     let mut installed: BTreeSet<String> = BTreeSet::new();
+    let mut wheels = BTreeSet::new();
     let mut fetched: BTreeSet<String> = BTreeSet::new();
     for _ in 0..RESTORE_PASSES {
         if need.is_empty() {
-            return Ok(installed.into_iter().collect());
+            break;
         }
         let before = need.clone();
         // One wheel per project and pass: both cublas libraries live in
@@ -699,38 +811,10 @@ pub async fn restore_runtime(
             projects.insert(package);
         }
         for (project, subdir) in projects {
-            let index = fetch_project_index(index_root, &project).await?;
-            let arch = wheel_arch_keyword()
-                .context("no CUDA wheels are published for this CPU architecture")?;
-            let wheel = pick_pypi_wheel(&index, arch).with_context(|| {
-                format!("the package index lists no {arch} wheel for {project}")
-            })?;
-            let path = store.fetch(&wheel).await?;
-            let lane_dir = lane_dir.clone();
-            let store_dir = store.dir.clone();
-            let sha256 = wheel.sha256.clone();
-            let (names, copied) = tokio::task::spawn_blocking(move || {
-                let extracted = extracted_libs_dir(&path, &sha256, subdir, &store_dir)?;
-                let mut copied = Vec::new();
-                let names = link_dir_libs(&extracted, &lane_dir, &mut |name, refusal| {
-                    copied.push((name.to_string(), refusal.to_string()));
-                })?;
-                Ok::<_, anyhow::Error>((names, copied))
-            })
-            .await
-            .context("the CUDA runtime linking task did not finish")??;
-            for (name, refusal) in &copied {
-                on_line(&format!(
-                    "copied {name} into the lane instead of linking it ({refusal})"
-                ));
-            }
-            on_line(&format!(
-                "restored {} from {} (sha256 {})",
-                names.join(", "),
-                wheel.filename,
-                short_digest(&wheel.sha256)
-            ));
+            let (names, wheel) =
+                restore_project(&store, &project, subdir, &lane_dir, request, on_line).await?;
             fetched.insert(format!("{} ({})", wheel.filename, wheel.sha256));
+            wheels.insert(wheel);
             installed.extend(names);
         }
         need = missing_shared_libs(server);
@@ -741,7 +825,10 @@ pub async fn restore_runtime(
         }
     }
     if need.is_empty() {
-        Ok(installed.into_iter().collect())
+        Ok(RestoredRuntime {
+            libs: installed.into_iter().collect(),
+            wheels: wheels.into_iter().collect(),
+        })
     } else {
         bail!(
             "the lane still cannot start after restoring {} - the loader still misses {}",
@@ -868,6 +955,47 @@ mod tests {
         let digestless = serde_json::json!({"urls": [{"packagetype": "bdist_wheel",
             "filename": "x-manylinux_x86_64.whl", "url": "https://f/x.whl", "digests": {}}]});
         assert!(pick_pypi_wheel(&digestless.to_string(), "x86_64").is_none());
+    }
+
+    /// A recorded wheel is taken only as the exact build the record
+    /// names: same file name, same digest. The newest release listed
+    /// first never stands in for it, a same-named file with another
+    /// digest is another build, and a file the index dropped is gone.
+    #[test]
+    fn unit__recorded_pypi_wheel__only_the_listed_file_with_the_recorded_digest() {
+        let index = serde_json::json!({
+            "urls": [
+                {"packagetype": "bdist_wheel",
+                 "filename": "nvidia_cublas_cu12-12.9.1-py3-none-manylinux2014_x86_64.whl",
+                 "url": "https://files.example/new", "digests": {"sha256": "cc"}},
+                {"packagetype": "bdist_wheel",
+                 "filename": "nvidia_cublas_cu12-12.6.4-py3-none-manylinux2014_x86_64.whl",
+                 "url": "https://files.example/old", "digests": {"sha256": "bb"}}
+            ]
+        });
+        let recorded = |sha256: &str| CudaWheel {
+            project: "nvidia-cublas-cu12".to_string(),
+            filename: "nvidia_cublas_cu12-12.6.4-py3-none-manylinux2014_x86_64.whl".to_string(),
+            sha256: sha256.to_string(),
+        };
+        let wheel = recorded_pypi_wheel(&index.to_string(), &recorded("bb"))
+            .expect("the recorded build is listed");
+        assert_eq!(
+            wheel,
+            PypiWheel {
+                url: "https://files.example/old".to_string(),
+                sha256: "bb".to_string(),
+                filename: "nvidia_cublas_cu12-12.6.4-py3-none-manylinux2014_x86_64.whl".to_string(),
+            }
+        );
+        assert!(
+            recorded_pypi_wheel(&index.to_string(), &recorded("aa")).is_none(),
+            "the same file name with another digest is another build"
+        );
+        let mut unlisted = recorded("bb");
+        unlisted.filename = "nvidia_cublas_cu12-12.4.127-py3-none-manylinux2014_x86_64.whl".into();
+        assert!(recorded_pypi_wheel(&index.to_string(), &unlisted).is_none());
+        assert!(recorded_pypi_wheel("not json", &recorded("bb")).is_none());
     }
 
     /// Only the runtime libraries of the asked-for directory land in the

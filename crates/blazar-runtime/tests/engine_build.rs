@@ -85,6 +85,7 @@ fn manager(dirs: &BlazarDirs) -> EngineManager {
         gh: blazar_runtime::engine::gh::GhClient::new(None).unwrap(),
         bus: EventBus::default(),
         asset_override: "auto".into(),
+        package_index: blazar_runtime::engine::health::PYPI_PROJECT_JSON.to_string(),
     }
 }
 

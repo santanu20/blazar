@@ -133,6 +133,7 @@ fn manager(dirs: &BlazarDirs, api_uri: &str) -> EngineManager {
         gh,
         bus: EventBus::default(),
         asset_override: "ubuntu-vulkan-x64".into(),
+        package_index: blazar_runtime::engine::health::PYPI_PROJECT_JSON.to_string(),
     }
 }
 
@@ -144,6 +145,7 @@ fn manager_auto(dirs: &BlazarDirs, api_uri: &str) -> EngineManager {
         gh,
         bus: EventBus::default(),
         asset_override: "auto".into(),
+        package_index: blazar_runtime::engine::health::PYPI_PROJECT_JSON.to_string(),
     }
 }
 
@@ -1754,6 +1756,13 @@ fn cuda_lane_with_stub_loader(dirs: &BlazarDirs) -> (PathBuf, tempfile::TempDir)
 /// lane. Returns the bytes and their sha256.
 #[cfg(target_os = "linux")]
 fn cudart_wheel() -> (Vec<u8>, String) {
+    cudart_wheel_with(b"runtime-bytes")
+}
+
+/// [`cudart_wheel`] with `runtime_bytes` as the library's content, so
+/// two wheels differ in what they put into a lane.
+#[cfg(target_os = "linux")]
+fn cudart_wheel_with(runtime_bytes: &[u8]) -> (Vec<u8>, String) {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let stored =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
@@ -1763,7 +1772,7 @@ fn cudart_wheel() -> (Vec<u8>, String) {
         .unwrap();
     zip.start_file("nvidia/cuda_runtime/lib/libcudart.so.12", stored)
         .unwrap();
-    zip.write_all(b"runtime-bytes").unwrap();
+    zip.write_all(runtime_bytes).unwrap();
     zip.start_file("nvidia/cuda_runtime/include/cuda_runtime.h", stored)
         .unwrap();
     zip.write_all(b"#define FAKE 1\n").unwrap();
@@ -1819,16 +1828,19 @@ async fn integration__repair_restores_a_cuda_runtime_from_the_package_index() {
     let cache = dirs.data_dir.join("downloads");
     let mut lines = Vec::new();
     let restored = blazar_runtime::engine::health::restore_runtime(
-        &server,
-        &["libcudart.so.12".to_string()],
-        Some(&cache),
-        &format!("{}/pypi", index.uri()),
+        &blazar_runtime::engine::health::RuntimeRestore {
+            server: &server,
+            missing: &["libcudart.so.12".to_string()],
+            cache_root: Some(&cache),
+            index_root: &format!("{}/pypi", index.uri()),
+            preferred: &[],
+        },
         &mut |line| lines.push(line.to_string()),
     )
     .await
     .unwrap();
 
-    assert_eq!(restored, vec!["libcudart.so.12".to_string()]);
+    assert_eq!(restored.libs, vec!["libcudart.so.12".to_string()]);
     assert_eq!(
         std::fs::read(server.parent().unwrap().join("libcudart.so.12")).unwrap(),
         b"runtime-bytes",
@@ -1891,6 +1903,256 @@ fn stage_server_lane(store: &Store, dirs: &BlazarDirs, tag: &str) {
         .unwrap();
 }
 
+/// A lane whose stub loader reports `libcudart.so.12` missing until
+/// the lane holds it, with a manager whose CUDA repair looks wheels up
+/// in `index`. The temp dirs must outlive the repair.
+#[cfg(target_os = "linux")]
+struct LaneMissingCudart {
+    _data: tempfile::TempDir,
+    _tools: tempfile::TempDir,
+    dirs: BlazarDirs,
+    store: Store,
+    mgr: EngineManager,
+    tag: &'static str,
+}
+
+#[cfg(target_os = "linux")]
+fn lane_missing_cudart(tag: &'static str, index: &MockServer) -> LaneMissingCudart {
+    let (data, dirs) = tmp_dirs();
+    let store = Store::open(&dirs).unwrap();
+    stage_server_lane(&store, &dirs, tag);
+    let dir = dirs.engines_dir().join(tag);
+    let tools = install_stub_ldd(&format!(
+        "#!/bin/sh\ncase \"$1\" in\n    */{tag}/llama-server)\n        if [ -f '{}/libcudart.so.12' ]; then echo '\\tlibcudart.so.12 => {}/libcudart.so.12 (0x0000)'; else echo '\\tlibcudart.so.12 => not found'; fi ;;\n    *) echo '\\tlibc.so.6 => /lib/libc.so.6 (0x0000)' ;;\nesac\n",
+        dir.display(),
+        dir.display()
+    ));
+    let mgr = EngineManager {
+        dirs: dirs.clone(),
+        gh: GhClient::with_base(&index.uri(), None).unwrap(),
+        bus: EventBus::default(),
+        asset_override: "ubuntu-vulkan-x64".into(),
+        package_index: format!("{}/pypi", index.uri()),
+    };
+    LaneMissingCudart {
+        _data: data,
+        _tools: tools,
+        dirs,
+        store,
+        mgr,
+        tag,
+    }
+}
+
+/// The package index lists `wheels` (file name, digest, bytes, how
+/// often the wheel itself may be fetched) newest first, each served
+/// under `/wheels/<file name>`, and answers the project page `index_hits`
+/// times.
+#[cfg(target_os = "linux")]
+async fn mount_cudart_index(
+    index: &MockServer,
+    index_hits: u64,
+    wheels: &[(&str, &str, Vec<u8>, u64)],
+) {
+    let files: Vec<serde_json::Value> = wheels
+        .iter()
+        .map(|(filename, sha256, _, _)| {
+            serde_json::json!({
+                "filename": filename,
+                "url": format!("{}/wheels/{}", index.uri(), filename),
+                "packagetype": "bdist_wheel",
+                "digests": { "sha256": sha256 }
+            })
+        })
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/pypi/nvidia-cuda-runtime-cu12/json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "info": { "name": "nvidia-cuda-runtime-cu12" },
+            "urls": files
+        })))
+        .expect(index_hits)
+        .mount(index)
+        .await;
+    for (filename, _, bytes, wheel_hits) in wheels {
+        Mock::given(method("GET"))
+            .and(path(format!("/wheels/{filename}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.clone()))
+            .expect(*wheel_hits)
+            .mount(index)
+            .await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cudart_record(filename: &str, sha256: &str) -> blazar_runtime::engine::manifest::CudaRuntime {
+    use blazar_runtime::engine::manifest::CudaWheel;
+    blazar_runtime::engine::manifest::CudaRuntime {
+        wheels: vec![CudaWheel {
+            project: "nvidia-cuda-runtime-cu12".to_string(),
+            filename: filename.to_string(),
+            sha256: sha256.to_string(),
+        }],
+        installed_at_epoch: 1,
+    }
+}
+
+/// A repair notes in the lane's manifest which wheels it installed, and
+/// the row keeps its stored form: the server path stays relative to the
+/// data dir.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__repair_records_the_wheels_it_installed_in_the_lane_manifest() {
+    use blazar_runtime::engine::manifest::CudaWheel;
+
+    let (bytes, digest) = cudart_wheel();
+    let filename = "nvidia_cuda_runtime_cu12-12.6.77-py3-none-manylinux2014_x86_64.whl";
+    let index = MockServer::start().await;
+    mount_cudart_index(&index, 1, &[(filename, &digest, bytes, 1)]).await;
+    let lane = lane_missing_cudart("lane-recorded", &index);
+
+    let still = lane
+        .mgr
+        .repair_broken_lanes(Some(lane.tag), &mut |_| {})
+        .await
+        .unwrap();
+
+    assert!(still.is_empty(), "{still:?}");
+    let recorded = manifest_of(&lane.store, lane.tag)
+        .cuda_runtime
+        .expect("the repair is recorded");
+    assert_eq!(
+        recorded.wheels,
+        vec![CudaWheel {
+            project: "nvidia-cuda-runtime-cu12".to_string(),
+            filename: filename.to_string(),
+            sha256: digest,
+        }]
+    );
+    assert!(recorded.installed_at_epoch > 0);
+    let stored: serde_json::Value = serde_json::from_str(
+        &lane
+            .store
+            .list_engines()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.tag == lane.tag)
+            .unwrap()
+            .manifest,
+    )
+    .unwrap();
+    assert_eq!(
+        stored["server_path"],
+        format!("engines/{}/llama-server", lane.tag),
+        "recording never anchors the stored path"
+    );
+}
+
+/// Two repairs of one lane put the same build of a library into it: the
+/// second repair takes the wheel the first one recorded, even though the
+/// index lists a newer release, and says so.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__repair_reuses_the_wheel_an_earlier_repair_recorded() {
+    let (older_bytes, older_digest) = cudart_wheel_with(b"older-runtime-bytes");
+    let (newer_bytes, newer_digest) = cudart_wheel_with(b"newer-runtime-bytes");
+    let older = "nvidia_cuda_runtime_cu12-12.6.77-py3-none-manylinux2014_x86_64.whl";
+    let newer = "nvidia_cuda_runtime_cu12-12.9.79-py3-none-manylinux2014_x86_64.whl";
+    let index = MockServer::start().await;
+    // The newer release is listed first and must never be fetched.
+    mount_cudart_index(
+        &index,
+        1,
+        &[
+            (newer, &newer_digest, newer_bytes, 0),
+            (older, &older_digest, older_bytes, 1),
+        ],
+    )
+    .await;
+    let lane = lane_missing_cudart("lane-reuse", &index);
+    let mut manifest = manifest_of(&lane.store, lane.tag);
+    manifest.cuda_runtime = Some(cudart_record(older, &older_digest));
+    lane.store
+        .update_engine_manifest(lane.tag, &serde_json::to_string(&manifest).unwrap())
+        .unwrap();
+
+    let mut lines = Vec::new();
+    let still = lane
+        .mgr
+        .repair_broken_lanes(Some(lane.tag), &mut |line| lines.push(line.to_string()))
+        .await
+        .unwrap();
+
+    assert!(still.is_empty(), "{still:?}");
+    assert_eq!(
+        std::fs::read(
+            lane.dirs
+                .engines_dir()
+                .join(lane.tag)
+                .join("libcudart.so.12")
+        )
+        .unwrap(),
+        b"older-runtime-bytes",
+        "the recorded wheel is reused, not the newest one"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("the wheel an earlier repair recorded")),
+        "the report says which wheel was reused: {lines:?}"
+    );
+    let recorded = manifest_of(&lane.store, lane.tag).cuda_runtime.unwrap();
+    assert_eq!(recorded.wheels, cudart_record(older, &older_digest).wheels);
+}
+
+/// A recorded wheel the index no longer lists is gone for good: the
+/// repair takes the newest wheel instead and the record follows.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__repair_falls_back_to_the_newest_wheel_when_the_recorded_one_is_gone() {
+    let (newer_bytes, newer_digest) = cudart_wheel_with(b"newer-runtime-bytes");
+    let gone = "nvidia_cuda_runtime_cu12-12.4.127-py3-none-manylinux2014_x86_64.whl";
+    let newer = "nvidia_cuda_runtime_cu12-12.9.79-py3-none-manylinux2014_x86_64.whl";
+    let index = MockServer::start().await;
+    mount_cudart_index(&index, 1, &[(newer, &newer_digest, newer_bytes, 1)]).await;
+    let lane = lane_missing_cudart("lane-fallback", &index);
+    let mut manifest = manifest_of(&lane.store, lane.tag);
+    manifest.cuda_runtime = Some(cudart_record(gone, &"0".repeat(64)));
+    lane.store
+        .update_engine_manifest(lane.tag, &serde_json::to_string(&manifest).unwrap())
+        .unwrap();
+
+    let mut lines = Vec::new();
+    let still = lane
+        .mgr
+        .repair_broken_lanes(Some(lane.tag), &mut |line| lines.push(line.to_string()))
+        .await
+        .unwrap();
+
+    assert!(still.is_empty(), "{still:?}");
+    assert_eq!(
+        std::fs::read(
+            lane.dirs
+                .engines_dir()
+                .join(lane.tag)
+                .join("libcudart.so.12")
+        )
+        .unwrap(),
+        b"newer-runtime-bytes"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("an earlier repair recorded")),
+        "{lines:?}"
+    );
+    let recorded = manifest_of(&lane.store, lane.tag).cuda_runtime.unwrap();
+    assert_eq!(recorded.wheels, cudart_record(newer, &newer_digest).wheels);
+}
+
 /// Two lanes missing the same runtime share one extracted copy of it:
 /// the wheel is fetched once, and each lane holds hard links to the
 /// libraries kept beside the wheel.
@@ -1949,10 +2211,13 @@ async fn integration__repair_of_two_lanes_shares_one_extracted_copy_of_the_runti
     let mut lines = Vec::new();
     for server in &servers {
         blazar_runtime::engine::health::restore_runtime(
-            server,
-            &["libcudart.so.12".to_string()],
-            Some(&cache),
-            &format!("{}/pypi", index.uri()),
+            &blazar_runtime::engine::health::RuntimeRestore {
+                server,
+                missing: &["libcudart.so.12".to_string()],
+                cache_root: Some(&cache),
+                index_root: &format!("{}/pypi", index.uri()),
+                preferred: &[],
+            },
             &mut |line| lines.push(line.to_string()),
         )
         .await

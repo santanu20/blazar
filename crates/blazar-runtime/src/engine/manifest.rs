@@ -272,6 +272,30 @@ pub struct Manifest {
     /// set; `blazar engine repair` restores what it can and clears it.
     #[serde(default)]
     pub broken: Option<blazar_core::store::BrokenLane>,
+    /// CUDA wheels a repair installed into this lane (`blazar engine
+    /// repair`, or the repair `engine update` runs first). `None` = no
+    /// repair touched the lane. A later repair reuses exactly these
+    /// wheels while the index still lists them, so two repairs never put
+    /// two versions of one library into a lane.
+    #[serde(default)]
+    pub cuda_runtime: Option<CudaRuntime>,
+}
+
+/// The CUDA wheels a repair installed into a lane, and when.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CudaRuntime {
+    pub wheels: Vec<CudaWheel>,
+    pub installed_at_epoch: i64,
+}
+
+/// One CUDA wheel a repair installed: the index project it came from,
+/// its file name and the digest the index states for it. File name and
+/// digest together pin the exact build.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CudaWheel {
+    pub project: String,
+    pub filename: String,
+    pub sha256: String,
 }
 
 /// Generation of the manifest vocabulary probe. v1 (implicit - all
@@ -891,6 +915,7 @@ pub fn probe_with_env(
         quant_methods: None,
         tool_call_parsers: None,
         broken: None,
+        cuda_runtime: None,
         probe_version: MANIFEST_PROBE_VERSION,
     })
 }

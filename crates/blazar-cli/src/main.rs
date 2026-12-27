@@ -26916,6 +26916,7 @@ async fn update_llamacpp_lane(
         gh,
         bus: EventBus::default(),
         asset_override: cfg.engine_asset.clone(),
+        package_index: blazar_runtime::engine::health::PYPI_PROJECT_JSON.to_string(),
     };
     // Stable-name context for every report below: upstream's newest
     // non-prerelease vX.Y.Z marker names the b-build it stamps, so
@@ -27305,6 +27306,7 @@ async fn engine_build(d: &BlazarDirs, a: BackendArg) -> Result<()> {
         gh,
         bus: EventBus::default(),
         asset_override: cfg.engine_asset.clone(),
+        package_index: blazar_runtime::engine::health::PYPI_PROJECT_JSON.to_string(),
     };
     let row = mgr
         .build_and_install(&opts, &mut |line| println!("  {line}"))
@@ -28019,6 +28021,7 @@ async fn engine_install_lane(d: &BlazarDirs, lane_id: &str, backend: Option<&str
         gh,
         bus: EventBus::default(),
         asset_override: cfg.engine_asset.clone(),
+        package_index: blazar_runtime::engine::health::PYPI_PROJECT_JSON.to_string(),
     };
     // First-of-its-kind fork lanes activate; additive siblings do not -
     // the restart hook decides from the returned row, not the lane type.
@@ -28572,6 +28575,7 @@ fn local_engine_manager(d: &BlazarDirs) -> Result<EngineManager> {
         gh,
         bus: EventBus::default(),
         asset_override: "auto".into(),
+        package_index: blazar_runtime::engine::health::PYPI_PROJECT_JSON.to_string(),
     })
 }
 
@@ -34235,6 +34239,7 @@ mod tests {
             gh: GhClient::new(None).unwrap(),
             bus: EventBus::default(),
             asset_override: String::new(),
+            package_index: blazar_runtime::engine::health::PYPI_PROJECT_JSON.to_string(),
         };
         let candidate = gap_engine_row("b2-cuda", EngineKind::LlamaCpp, &[]);
         // Old behavior: hard Err ("baseline engine pruned") turned a
@@ -34265,6 +34270,7 @@ mod tests {
             gh: GhClient::new(None).unwrap(),
             bus: EventBus::default(),
             asset_override: String::new(),
+            package_index: blazar_runtime::engine::health::PYPI_PROJECT_JSON.to_string(),
         };
         let candidate = gap_engine_row("b2-cuda", EngineKind::LlamaCpp, &[]);
         engine_regression_gate(&mgr, &d, &candidate, None).unwrap();

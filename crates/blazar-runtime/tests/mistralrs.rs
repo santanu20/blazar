@@ -562,6 +562,7 @@ fn manager(dirs: &BlazarDirs, api_uri: &str) -> EngineManager {
         gh,
         bus: EventBus::default(),
         asset_override: "auto".into(),
+        package_index: blazar_runtime::engine::health::PYPI_PROJECT_JSON.to_string(),
     }
 }
 

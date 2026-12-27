@@ -9887,6 +9887,7 @@ drop them from rpc_servers in config.toml",
                     gh,
                     bus,
                     asset_override: "auto".to_string(),
+                    package_index: crate::engine::health::PYPI_PROJECT_JSON.to_string(),
                 };
                 let mut progress = |line: &str| {
                     tracing::info!(
