@@ -391,10 +391,10 @@ fn file_sha256(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Where a wheel is kept once fetched: `<cache root>/cuda-runtime/<sha256>/`,
-/// with the one extracted copy of its libraries beside it. A later repair
-/// of the same library on another lane links that copy instead of
-/// extracting the wheel again. Without a cache root the wheel lives in a
+/// Where a wheel is kept once fetched: `<cache root>/cuda-runtime/<sha256>/`.
+/// The cache holds the wheel archive only; the one extracted copy of its
+/// libraries is kept on the data dir (`shared_root`), where the lanes are,
+/// so a lane can hard-link it. Without a cache root the wheel lives in a
 /// scratch directory for the length of the repair.
 struct WheelStore {
     dir: PathBuf,
@@ -570,7 +570,7 @@ pub(crate) fn extract_wheel_libs(wheel: &Path, subdir: &str, dest: &Path) -> Res
 }
 
 /// The one extracted copy of a wheel's libraries:
-/// `<store root>/<sha256>/lib-<subdir>/`. The first repair extracts the
+/// `<shared root>/<sha256>/lib-<subdir>/`. The first repair extracts the
 /// wheel into a staging directory and publishes it under a single rename,
 /// so a lane never links against a half-extracted copy; a repair that lost
 /// the race to another one adopts the winner's copy.
@@ -686,6 +686,10 @@ pub struct RuntimeRestore<'a> {
     /// Root of the wheel archive cache (`None` = a scratch directory
     /// that lives as long as the call).
     pub cache_root: Option<&'a Path>,
+    /// Where the one extracted copy of each wheel lives, `<data
+    /// dir>/cuda-runtime`: the data dir's file system, the lanes' own, so
+    /// a lane can hard-link it.
+    pub shared_root: &'a Path,
     /// Root of the package index the wheels are looked up in.
     pub index_root: &'a str,
     /// Wheels an earlier repair recorded for this lane. A project with a
@@ -733,10 +737,10 @@ async fn restore_project(
     };
     let path = store.fetch(&wheel).await?;
     let lane_dir = lane_dir.to_path_buf();
-    let store_dir = store.dir.clone();
+    let shared_root = request.shared_root.to_path_buf();
     let sha256 = wheel.sha256.clone();
     let (names, copied) = tokio::task::spawn_blocking(move || {
-        let extracted = extracted_libs_dir(&path, &sha256, subdir, &store_dir)?;
+        let extracted = extracted_libs_dir(&path, &sha256, subdir, &shared_root)?;
         let mut copied = Vec::new();
         let names = link_dir_libs(&extracted, &lane_dir, &mut |name, refusal| {
             copied.push((name.to_string(), refusal.to_string()));
@@ -774,7 +778,8 @@ async fn restore_project(
 /// Put the CUDA runtime a lane is missing back into its directory, from
 /// the official redistributions on `PyPI`, then ask the loader again until
 /// everything resolves. Each lane receives hard links to the one extracted
-/// copy of the wheel's libraries kept beside the wheel; a file system that
+/// copy of the wheel's libraries kept on the data dir beside the lanes; a
+/// file system that
 /// refuses the link gets a copy, and the report says so. A library no CUDA
 /// wheel carries stops the repair with an error naming it. A reused
 /// recorded wheel says so in its report line, so an older version in the

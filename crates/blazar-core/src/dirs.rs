@@ -72,6 +72,14 @@ impl BlazarDirs {
         self.data_dir.join("engines")
     }
 
+    /// The one extracted copy of every CUDA runtime wheel a repair
+    /// installs. Lanes under `engines/` hold hard links into it, so it
+    /// lives on the data dir's file system, next to them.
+    #[must_use]
+    pub fn cuda_runtime_dir(&self) -> PathBuf {
+        self.data_dir.join("cuda-runtime")
+    }
+
     #[must_use]
     pub fn run_dir(&self) -> PathBuf {
         self.data_dir.join("run")

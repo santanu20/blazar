@@ -4140,6 +4140,7 @@ impl EngineManager {
                     server: &server,
                     missing: &broken.missing_libs,
                     cache_root: cache_root.as_deref(),
+                    shared_root: &self.dirs.cuda_runtime_dir(),
                     index_root: &self.package_index,
                     preferred,
                 },

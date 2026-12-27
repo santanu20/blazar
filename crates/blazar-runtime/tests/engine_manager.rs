@@ -1789,6 +1789,7 @@ fn cudart_wheel_with(runtime_bytes: &[u8]) -> (Vec<u8>, String) {
 #[tokio::test]
 #[allow(non_snake_case)]
 async fn integration__repair_restores_a_cuda_runtime_from_the_package_index() {
+    use std::os::unix::fs::MetadataExt as _;
     let (_t, dirs) = tmp_dirs();
     let (server, _tools) = cuda_lane_with_stub_loader(&dirs);
     let (wheel_bytes, digest) = cudart_wheel();
@@ -1832,6 +1833,7 @@ async fn integration__repair_restores_a_cuda_runtime_from_the_package_index() {
             server: &server,
             missing: &["libcudart.so.12".to_string()],
             cache_root: Some(&cache),
+            shared_root: &dirs.cuda_runtime_dir(),
             index_root: &format!("{}/pypi", index.uri()),
             preferred: &[],
         },
@@ -1871,6 +1873,25 @@ async fn integration__repair_restores_a_cuda_runtime_from_the_package_index() {
             .join(format!("{filename}.part"))
             .exists(),
         "no partial download is left behind"
+    );
+    // The one extracted copy lives on the data dir, where the lanes are,
+    // so a lane can hard-link it; the cache keeps the wheel archive only.
+    assert_eq!(
+        sorted_dir_names(&cache.join("cuda-runtime").join(&digest)),
+        vec![filename.to_string()],
+        "the cache holds the wheel archive, nothing else"
+    );
+    let shared = dirs
+        .cuda_runtime_dir()
+        .join(&digest)
+        .join("lib-cuda_runtime")
+        .join("libcudart.so.12");
+    assert_eq!(
+        std::fs::symlink_metadata(server.parent().unwrap().join("libcudart.so.12"))
+            .unwrap()
+            .ino(),
+        std::fs::symlink_metadata(&shared).unwrap().ino(),
+        "the lane hard-links the copy kept on the data dir"
     );
 }
 
@@ -2155,7 +2176,7 @@ async fn integration__repair_falls_back_to_the_newest_wheel_when_the_recorded_on
 
 /// Two lanes missing the same runtime share one extracted copy of it:
 /// the wheel is fetched once, and each lane holds hard links to the
-/// libraries kept beside the wheel.
+/// libraries kept on the data dir, where the lanes are.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[allow(non_snake_case)]
@@ -2215,6 +2236,7 @@ async fn integration__repair_of_two_lanes_shares_one_extracted_copy_of_the_runti
                 server,
                 missing: &["libcudart.so.12".to_string()],
                 cache_root: Some(&cache),
+                shared_root: &dirs.cuda_runtime_dir(),
                 index_root: &format!("{}/pypi", index.uri()),
                 preferred: &[],
             },
@@ -2224,8 +2246,8 @@ async fn integration__repair_of_two_lanes_shares_one_extracted_copy_of_the_runti
         .unwrap();
     }
 
-    let extracted = cache
-        .join("cuda-runtime")
+    let extracted = dirs
+        .cuda_runtime_dir()
         .join(&digest)
         .join("lib-cuda_runtime")
         .join("libcudart.so.12");
@@ -2241,12 +2263,23 @@ async fn integration__repair_of_two_lanes_shares_one_extracted_copy_of_the_runti
     assert_eq!(
         lane_inodes[0],
         std::fs::symlink_metadata(&extracted).unwrap().ino(),
-        "the lanes hold the copy kept beside the wheel"
+        "the lanes hold the copy kept on the data dir"
     );
     assert!(
         lines.iter().all(|line| !line.contains("copied")),
         "nothing had to be copied: {lines:?}"
     );
+}
+
+/// Sorted names of a directory's entries.
+#[cfg(target_os = "linux")]
+fn sorted_dir_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
 }
 
 /// A lane whose missing library no CUDA wheel ships stays broken and is
