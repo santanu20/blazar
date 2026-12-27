@@ -13,7 +13,7 @@ use blazar_core::store::Store;
 use blazar_runtime::EventBus;
 use blazar_runtime::engine::gh::GhClient;
 use blazar_runtime::engine::manifest::{EngineSource, LaneProvenance, Manifest, TrustTier};
-use blazar_runtime::engine::{EngineManager, KEEP_TAGS, LOCAL_TAG};
+use blazar_runtime::engine::{EngineManager, KEEP_TAGS, LOCAL_TAG, RetirePolicy};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1277,13 +1277,17 @@ async fn integration__supersede_stamps_fully_covered_fork_lanes() {
     );
 
     // 0 = retirement sweep disabled; this pin only exercises stamping.
-    mgr.refresh_supersede_state(0, &[]).await.unwrap();
+    mgr.refresh_supersede_state(RetirePolicy::NEVER, &[])
+        .await
+        .unwrap();
 
     let m = manifest_of(&store, "fork-acme_llama.cpp-7c81a9f0-cpu");
     assert_eq!(m.superseded_by.as_deref(), Some("b-main"));
     assert!(m.superseded_at_epoch.is_some(), "stamp carries a clock");
     // Idempotent: a second pass does not re-stamp or error.
-    mgr.refresh_supersede_state(0, &[]).await.unwrap();
+    mgr.refresh_supersede_state(RetirePolicy::NEVER, &[])
+        .await
+        .unwrap();
     let m2 = manifest_of(&store, "fork-acme_llama.cpp-7c81a9f0-cpu");
     assert_eq!(m2.superseded_at_epoch, m.superseded_at_epoch);
 }
@@ -1327,7 +1331,9 @@ async fn integration__re_root_heal_persists_stale_engine_row() {
         })
         .unwrap();
 
-    mgr.refresh_supersede_state(0, &[]).await.unwrap();
+    mgr.refresh_supersede_state(RetirePolicy::NEVER, &[])
+        .await
+        .unwrap();
 
     let healed = manifest_of(&store, "sglang-0.5.19");
     // The walk heals to the live engines dir, then persists in the
@@ -1339,7 +1345,9 @@ async fn integration__re_root_heal_persists_stale_engine_row() {
 
     // Idempotent: the healed row decodes, anchors back to the live
     // binary, and the pass leaves it byte-identical.
-    mgr.refresh_supersede_state(0, &[]).await.unwrap();
+    mgr.refresh_supersede_state(RetirePolicy::NEVER, &[])
+        .await
+        .unwrap();
     let again = manifest_of(&store, "sglang-0.5.19");
     assert_eq!(again.server_path, healed.server_path);
 }
@@ -1412,7 +1420,9 @@ async fn integration__supersede_skips_partially_covered_fork_lanes() {
         None,
     );
 
-    mgr.refresh_supersede_state(0, &[]).await.unwrap();
+    mgr.refresh_supersede_state(RetirePolicy::NEVER, &[])
+        .await
+        .unwrap();
 
     let m = manifest_of(&store, "fork-acme_llama.cpp-7c81a9f0-cpu");
     assert!(
@@ -1421,13 +1431,14 @@ async fn integration__supersede_skips_partially_covered_fork_lanes() {
     );
 }
 
-/// Every fork lane retires on the same clock once a mainline lane covers
-/// it, curated or hand-built alike: `fork_retire_days` past the stamp the
-/// directory is reclaimed. The active lane, a lane a model pin names and a
-/// lane inside its grace stay.
+/// A registry fork lane retires once a mainline lane covers it and
+/// `fork_retire_days` has passed. A hand-built lane is never deleted on
+/// that evidence alone: it keeps its stamp until `fork_retire_hand_built`
+/// opts it in. The active lane, a lane a model pin names and a lane
+/// inside its grace stay either way.
 #[tokio::test]
 #[allow(non_snake_case)]
-async fn integration__retire_sweep_deletes_every_superseded_lane_past_the_grace() {
+async fn integration__retire_sweep_deletes_curated_lanes_and_spares_hand_built_ones_by_default() {
     let (_t, dirs) = tmp_dirs();
     let api = MockServer::start().await;
     let mgr = manager(&dirs, &api.uri());
@@ -1471,24 +1482,56 @@ async fn integration__retire_sweep_deletes_every_superseded_lane_past_the_grace(
     store.set_active_engine(active_curated).unwrap();
 
     let pinned = vec![pinned_curated.to_string(), user_pinned.to_string()];
-    mgr.refresh_supersede_state(7, &pinned).await.unwrap();
+    let tags = || -> Vec<String> {
+        store
+            .list_engines()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.tag)
+            .collect()
+    };
 
-    let tags: Vec<String> = store
-        .list_engines()
-        .unwrap()
-        .into_iter()
-        .map(|e| e.tag)
-        .collect();
-    for retired in [doomed, user_old] {
+    // Default policy: only the registry lane past its grace goes.
+    mgr.refresh_supersede_state(RetirePolicy::curated_after(7), &pinned)
+        .await
+        .unwrap();
+    assert!(
+        !tags().contains(&doomed.to_string()),
+        "{doomed}: a superseded registry lane past the grace is retired"
+    );
+    assert!(
+        !dirs.engines_dir().join(doomed).exists(),
+        "{doomed}: retired lane's directory is reclaimed"
+    );
+    for kept in [
+        user_old,
+        active_curated,
+        pinned_curated,
+        fresh_curated,
+        user_pinned,
+        user_fresh,
+    ] {
         assert!(
-            !tags.contains(&retired.to_string()),
-            "{retired}: a superseded lane past the grace is retired"
-        );
-        assert!(
-            !dirs.engines_dir().join(retired).exists(),
-            "{retired}: retired lane's directory is reclaimed"
+            tags().contains(&kept.to_string()),
+            "{kept} must survive the default policy"
         );
     }
+    // The stamp survives on the hand-built lane, so opting in later
+    // needs no new marking pass.
+    assert_eq!(manifest_of(&store, user_old).superseded_at_epoch, Some(old));
+
+    // Opting in retires the hand-built lane on the same clock.
+    mgr.refresh_supersede_state(RetirePolicy::all_after(7), &pinned)
+        .await
+        .unwrap();
+    assert!(
+        !tags().contains(&user_old.to_string()),
+        "{user_old}: opted in, a superseded hand-built lane is retired"
+    );
+    assert!(
+        !dirs.engines_dir().join(user_old).exists(),
+        "{user_old}: retired lane's directory is reclaimed"
+    );
     for kept in [
         active_curated,
         pinned_curated,
@@ -1496,7 +1539,7 @@ async fn integration__retire_sweep_deletes_every_superseded_lane_past_the_grace(
         user_pinned,
         user_fresh,
     ] {
-        assert!(tags.contains(&kept.to_string()), "{kept} must survive");
+        assert!(tags().contains(&kept.to_string()), "{kept} must survive");
     }
 }
 
@@ -1526,7 +1569,9 @@ async fn integration__supersede_requires_cache_type_coverage_too() {
     stage_mainstream_row(&store, &dirs, "b-silent", 3000, &["laya"]);
     stage_lane(&store, &dirs, fork, 1000, TrustTier::User, &["laya"], None);
     set_cache_types(&store, fork, &["q8_0", "turbo3", "turbo4"]);
-    mgr.refresh_supersede_state(0, &[]).await.unwrap();
+    mgr.refresh_supersede_state(RetirePolicy::NEVER, &[])
+        .await
+        .unwrap();
     assert_eq!(
         manifest_of(&store, fork).superseded_by,
         None,
@@ -1536,7 +1581,9 @@ async fn integration__supersede_requires_cache_type_coverage_too() {
     // A mainline listing most of the grades still lacks turbo4.
     stage_mainstream_row(&store, &dirs, "b-partial", 3100, &["laya"]);
     set_cache_types(&store, "b-partial", &["q8_0", "turbo3"]);
-    mgr.refresh_supersede_state(0, &[]).await.unwrap();
+    mgr.refresh_supersede_state(RetirePolicy::NEVER, &[])
+        .await
+        .unwrap();
     assert_eq!(
         manifest_of(&store, fork).superseded_by,
         None,
@@ -1546,7 +1593,9 @@ async fn integration__supersede_requires_cache_type_coverage_too() {
     // One lane listing every grade graduates it; the stamp names it.
     stage_mainstream_row(&store, &dirs, "b-full", 3200, &["laya"]);
     set_cache_types(&store, "b-full", &["q8_0", "turbo3", "turbo4"]);
-    mgr.refresh_supersede_state(0, &[]).await.unwrap();
+    mgr.refresh_supersede_state(RetirePolicy::NEVER, &[])
+        .await
+        .unwrap();
     assert_eq!(
         manifest_of(&store, fork).superseded_by.as_deref(),
         Some("b-full")
@@ -1567,7 +1616,9 @@ async fn integration__supersede_stamp_keeps_its_first_clock_when_the_coverer_mov
 
     stage_mainstream_row(&store, &dirs, "b-old", 2000, &["laya"]);
     stage_lane(&store, &dirs, fork, 1000, TrustTier::User, &["laya"], None);
-    mgr.refresh_supersede_state(0, &[]).await.unwrap();
+    mgr.refresh_supersede_state(RetirePolicy::NEVER, &[])
+        .await
+        .unwrap();
     let first = manifest_of(&store, fork);
     assert_eq!(first.superseded_by.as_deref(), Some("b-old"));
     // Backdate the first stamp: both passes run inside one test, so
@@ -1586,7 +1637,9 @@ async fn integration__supersede_stamp_keeps_its_first_clock_when_the_coverer_mov
 
     // A newer mainline lane lands and takes over the coverage.
     stage_mainstream_row(&store, &dirs, "b-new", 3000, &["laya"]);
-    mgr.refresh_supersede_state(0, &[]).await.unwrap();
+    mgr.refresh_supersede_state(RetirePolicy::NEVER, &[])
+        .await
+        .unwrap();
     let moved = manifest_of(&store, fork);
     assert_eq!(moved.superseded_by.as_deref(), Some("b-new"));
     assert_eq!(
@@ -1630,7 +1683,9 @@ async fn integration__supersede_stamp_clears_when_mainline_no_longer_covers() {
         .update_engine_manifest(fork, &serde_json::to_string(&stale).unwrap())
         .unwrap();
 
-    mgr.refresh_supersede_state(7, &[]).await.unwrap();
+    mgr.refresh_supersede_state(RetirePolicy::all_after(7), &[])
+        .await
+        .unwrap();
 
     let cleared = manifest_of(&store, fork);
     assert_eq!(cleared.superseded_by, None, "no coverer, no stamp");
@@ -2143,7 +2198,9 @@ async fn integration__retire_sweep_continues_past_undeletable_lane_dir() {
     perms.set_mode(0o500);
     std::fs::set_permissions(&poisoned_dir, perms).unwrap();
 
-    mgr.refresh_supersede_state(7, &Vec::new()).await.unwrap();
+    mgr.refresh_supersede_state(RetirePolicy::curated_after(7), &Vec::new())
+        .await
+        .unwrap();
 
     // The sibling is fully retired despite its poisoned neighbor.
     let tags: Vec<String> = store
@@ -2347,7 +2404,9 @@ async fn integration__refresh_supersede_state__sweeps_install_debris() {
     std::fs::create_dir_all(&fresh).unwrap();
     std::fs::write(fresh.join("partial"), "downloading").unwrap();
 
-    mgr.refresh_supersede_state(0, &[]).await.unwrap();
+    mgr.refresh_supersede_state(RetirePolicy::NEVER, &[])
+        .await
+        .unwrap();
 
     assert!(!aside.exists(), "stranded aside swept by the refresh pass");
     assert!(

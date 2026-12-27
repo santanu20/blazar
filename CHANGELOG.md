@@ -14,7 +14,7 @@ tracked here.
 
 ### Changed
 
-- **Fork lanes retire on their own now, hand-built ones too.** Supersede needs one mainline lane that covers every architecture AND every KV cache grade the fork advertises (a fork that advertises no grade needs its architectures covered). The stamp follows the mainline: it clears when no lane covers the fork any more, and it moves to a newer covering lane without restarting the grace clock. `engine update` runs the check as well. Every fork lane, curated or hand-built, auto-deletes `fork_retire_days` (default 7) after it is superseded; the active lane and lanes a model's `engine` pin names are never retired, and the retire line names the rebuild command.
+- **Fork lanes retire on their own now.** Supersede needs one mainline lane that covers every architecture AND every KV cache grade the fork advertises (a fork that advertises no grade needs its architectures covered). The stamp follows the mainline: it clears when no lane covers the fork any more, and it moves to a newer covering lane without restarting the grace clock. `engine update` runs the check as well. A registry fork lane auto-deletes `fork_retire_days` (default 7) after it is superseded; a hand-built lane keeps its stamp and is never deleted on that evidence unless `fork_retire_hand_built` opts it in. The active lane and lanes a model's `engine` pin names are never retired, and the retire line names the rebuild command.
 
 ### Fixed
 

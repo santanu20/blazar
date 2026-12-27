@@ -703,14 +703,21 @@ pub struct Config {
     /// never silently skipped for a configured key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_registry_pubkey: Option<String>,
-    /// Fork lanes (curated or hand-built) this many days past supersede
-    /// are deleted automatically. Superseded means one mainline lane
-    /// covers every architecture AND KV cache grade the fork adds. 0 =
-    /// never auto-delete. The active lane and lanes a model pin names
-    /// are never deleted; the log line names how to rebuild a retired
-    /// lane.
+    /// Registry fork lanes this many days past supersede are deleted
+    /// automatically. Superseded means one mainline lane covers every
+    /// architecture AND KV cache grade the fork adds. 0 = never
+    /// auto-delete. The active lane and lanes a model pin names are
+    /// never deleted; the log line names how to rebuild a retired lane.
+    /// Hand-built lanes stay unless `fork_retire_hand_built` opts them in.
     #[serde(default = "default_fork_retire_days")]
     pub fork_retire_days: u64,
+    /// Also retire hand-built fork lanes (`engine build --fork`) under
+    /// `fork_retire_days`. Off by default: coverage is judged from a
+    /// lane's `--help` vocabulary, too weak a signal to delete a lane
+    /// the user built. A superseded hand-built lane keeps its stamp and
+    /// the log names it with the command that rebuilds it.
+    #[serde(default)]
+    pub fork_retire_hand_built: bool,
     /// Engine builds retained per kind after an install: the newest N
     /// survive auto-prune, with `local` and the active tag protected on
     /// top. 2 (default) = fresh build plus one rollback anchor;
@@ -4648,6 +4655,7 @@ impl Default for Config {
             capability_registry_pubkey: None,
             capability_lane_auto_install: true,
             fork_retire_days: default_fork_retire_days(),
+            fork_retire_hand_built: false,
             keep_tags: default_keep_tags(),
             semantic_cache: SemanticCacheConfig::default(),
             batch: BatchLimits::default(),

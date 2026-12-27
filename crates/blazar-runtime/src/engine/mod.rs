@@ -1182,7 +1182,8 @@ pub fn is_cuda_engine(tag: &str, asset_label: &str) -> bool {
 /// upstream has not merged: they never count against mainstream
 /// retention budgets and are never pruned by them - removal is the
 /// supersede lifecycle (one mainline lane covers everything the fork
-/// adds, then `fork_retire_days`) or explicit (`blazar engine rm
+/// adds, then `fork_retire_days`; hand-built lanes only when
+/// `fork_retire_hand_built` opts them in) or explicit (`blazar engine rm
 /// <tag>`).
 #[must_use]
 pub fn is_fork_lane(row: &EngineRow) -> bool {
@@ -1293,6 +1294,57 @@ async fn latest_or_fallback(
     };
     tracing::info!("engine lane {lane} resolved version {resolved}");
     resolved
+}
+
+/// Which fork lanes the retirement sweep may delete.
+///
+/// Coverage is judged from a lane's `--help` vocabulary (architectures
+/// and KV cache grades), a weak signal next to the work behind a lane
+/// the user built. So only registry lanes retire on their own; a
+/// hand-built lane keeps its stamp until `fork_retire_hand_built` opts
+/// it in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetirePolicy {
+    /// Days past the supersede stamp before a lane is retired; 0
+    /// never retires.
+    pub grace_days: u64,
+    /// Also retire hand-built lanes.
+    pub retire_hand_built: bool,
+}
+
+impl RetirePolicy {
+    /// Retire nothing.
+    pub const NEVER: Self = Self {
+        grace_days: 0,
+        retire_hand_built: false,
+    };
+
+    /// Retire registry lanes `grace_days` after their stamp.
+    #[must_use]
+    pub const fn curated_after(grace_days: u64) -> Self {
+        Self {
+            grace_days,
+            retire_hand_built: false,
+        }
+    }
+
+    /// Retire every fork lane `grace_days` after its stamp.
+    #[must_use]
+    pub const fn all_after(grace_days: u64) -> Self {
+        Self {
+            grace_days,
+            retire_hand_built: true,
+        }
+    }
+}
+
+impl From<&blazar_core::Config> for RetirePolicy {
+    fn from(cfg: &blazar_core::Config) -> Self {
+        Self {
+            grace_days: cfg.fork_retire_days,
+            retire_hand_built: cfg.fork_retire_hand_built,
+        }
+    }
 }
 
 impl EngineManager {
@@ -4000,9 +4052,11 @@ impl EngineManager {
     ///     supervisor can drop learned pins. The stamp is a live fact:
     ///     it clears again when no mainline lane covers the fork, and
     ///     its clock keeps the FIRST time mainline covered it;
-    /// (d) retirement sweep - fork lanes past `fork_retire_days`
-    ///     (0 = never) are deleted, curated or hand-built alike,
-    ///     EXCEPT rows that are active or referenced by `pinned_tags`
+    /// (d) retirement sweep - registry fork lanes past the policy's
+    ///     grace (`fork_retire_days`; 0 = never) are deleted, and
+    ///     hand-built ones only when the policy opts them in
+    ///     (`fork_retire_hand_built`), EXCEPT rows that are active or
+    ///     referenced by `pinned_tags`
     ///     (user pins and in-flight rescue pins override the
     ///     lifecycle). The log line names how to rebuild the lane.
     ///
@@ -4010,14 +4064,14 @@ impl EngineManager {
     /// engine registration or serving.
     pub async fn refresh_supersede_state(
         &self,
-        fork_retire_days: u64,
+        policy: RetirePolicy,
         pinned_tags: &[String],
     ) -> Result<()> {
         let store = Store::open(&self.dirs)?;
         self.re_root_engine_rows(&store);
         self.mine_missing_architectures(&store).await;
         Self::mark_superseded_lanes(&store)?;
-        self.sweep_retired_lanes(&store, fork_retire_days, pinned_tags)?;
+        self.sweep_retired_lanes(&store, policy, pinned_tags)?;
         // (e) Interrupted-install debris: rollback asides stranded by a
         // kill and row-less half-built dirs, grace-gated. Fail-open like
         // every step above - hygiene never fails the triggering boot.
@@ -4392,26 +4446,27 @@ impl EngineManager {
     }
 
     /// Supersede step (d): retirement sweep - fork lanes past the
-    /// grace period are deleted, curated or hand-built alike, EXCEPT
-    /// rows that are active or referenced by `pinned_tags` (user pins
-    /// and in-flight rescue pins override the lifecycle). The marking
-    /// step runs first and clears stamps no mainline lane backs any
-    /// more, so only a lane mainline really covers is retired. The log
-    /// line names how to rebuild the lane.
+    /// policy's grace period are deleted, EXCEPT rows that are active or
+    /// referenced by `pinned_tags` (user pins and in-flight rescue pins
+    /// override the lifecycle) and, unless the policy opts them in,
+    /// hand-built lanes (they are named with the knob and their rebuild
+    /// command instead). The marking step runs first and clears stamps
+    /// no mainline lane backs any more, so only a lane mainline really
+    /// covers is retired. The log line names how to rebuild the lane.
     fn sweep_retired_lanes(
         &self,
         store: &Store,
-        fork_retire_days: u64,
+        policy: RetirePolicy,
         pinned_tags: &[String],
     ) -> Result<()> {
-        if fork_retire_days == 0 {
+        if policy.grace_days == 0 {
             return Ok(()); // disabled: never auto-delete
         }
         let cutoff = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs().cast_signed())
             .saturating_sub(
-                i64::try_from(fork_retire_days.saturating_mul(86_400)).unwrap_or(i64::MAX),
+                i64::try_from(policy.grace_days.saturating_mul(86_400)).unwrap_or(i64::MAX),
             );
         for row in store.list_engines()? {
             let Ok(manifest) = serde_json::from_str::<Manifest>(&row.manifest) else {
@@ -4421,6 +4476,24 @@ impl EngineManager {
                 continue;
             }
             if row.active || pinned_tags.contains(&row.tag) {
+                continue;
+            }
+            // Coverage comes from a lane's `--help` vocabulary, a weak
+            // signal next to the work behind a lane the user built: only
+            // the explicit opt-in retires it. The stamp stays, so opting
+            // in later needs no new marking pass.
+            if manifest.trust != manifest::TrustTier::Curated && !policy.retire_hand_built {
+                tracing::info!(
+                    "hand-built fork lane {} is superseded by {} and past its grace - kept, \
+                     only fork_retire_hand_built = true retires a lane the user built; it \
+                     rebuilds via {}",
+                    row.tag,
+                    manifest
+                        .superseded_by
+                        .as_deref()
+                        .unwrap_or("a mainline lane"),
+                    Self::fork_rebuild_hint(&row.tag, &manifest)
+                );
                 continue;
             }
             let dir = self.dirs.engines_dir().join(&row.tag);

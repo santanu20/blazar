@@ -107,9 +107,11 @@ impl EngineSource {
 
 /// Who vouched for a fork lane's code. Curated lanes come from the
 /// Blazar capability registry (pinned commit, recorded provenance); user
-/// lanes were built explicitly with `engine build --fork`. Both follow
-/// the same retirement rule (`fork_retire_days`); the tier only decides
-/// how a retired lane comes back (the registry or the build command).
+/// lanes were built explicitly with `engine build --fork`. Only
+/// registry lanes retire on their own (`fork_retire_days`); hand-built
+/// lanes stay unless `fork_retire_hand_built` opts them in. The tier
+/// also decides how a retired lane comes back (the registry or the
+/// build command).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TrustTier {

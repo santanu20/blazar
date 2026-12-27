@@ -28,7 +28,7 @@ use blazar_runtime::engine::build::{
     parse_fork_spec, path_dirs, require_toolchain, validate_commit_sha, validate_repo_slug,
 };
 use blazar_runtime::engine::gh::{GhClient, StableMarker, btag_number, same_build};
-use blazar_runtime::engine::{EngineManager, STALLED_INSTALL_GRACE, is_fork_lane};
+use blazar_runtime::engine::{EngineManager, RetirePolicy, STALLED_INSTALL_GRACE, is_fork_lane};
 use blazar_runtime::engine_impl::Engine;
 use blazar_runtime::{LlamaCppEngine, MistralRsEngine, Supervisor};
 
@@ -27377,8 +27377,8 @@ async fn engine_build(d: &BlazarDirs, a: BackendArg) -> Result<()> {
 
 /// Shared post-install/startup supersede pass: mine mainstream lanes
 /// that arrived as binaries (empty architecture sets), re-check fork
-/// coverage, and sweep retired fork lanes (hand-built or registry)
-/// past their grace window.
+/// coverage, and sweep superseded fork lanes past their grace window
+/// (registry lanes; hand-built ones only with `fork_retire_hand_built`).
 /// Failures are maintenance noise - the triggering action already
 /// succeeded, so this never fails the caller.
 async fn refresh_after_lane_change(mgr: &EngineManager, cfg: &blazar_core::Config) {
@@ -27388,7 +27388,7 @@ async fn refresh_after_lane_change(mgr: &EngineManager, cfg: &blazar_core::Confi
         .filter_map(|o| o.engine.clone())
         .collect();
     if let Err(e) = mgr
-        .refresh_supersede_state(cfg.fork_retire_days, &pinned)
+        .refresh_supersede_state(RetirePolicy::from(cfg), &pinned)
         .await
     {
         eprintln!("supersede refresh skipped: {e}");
@@ -28041,8 +28041,9 @@ async fn engine_install_lane(d: &BlazarDirs, lane_id: &str, backend: Option<&str
     );
     print_fork_lane_howto(&row, &m);
     println!(
-        "auto-retire: lanes are removed {} days after one mainline lane covers every \
-         architecture and cache grade they add (fork_retire_days; 0 disables) - a model_overrides pin protects a lane",
+        "auto-retire: registry lanes are removed {} days after one mainline lane covers every \
+         architecture and cache grade they add (fork_retire_days; 0 disables); hand-built lanes stay \
+         unless fork_retire_hand_built = true - a model_overrides pin protects a lane",
         cfg.fork_retire_days
     );
     refresh_after_lane_change(&mgr, &cfg).await;
