@@ -191,6 +191,11 @@ else
 fi
 [ -f "$UNIT_OUT" ] && ok "systemd unit written" || bad "no unit at $UNIT_OUT"
 grep -q "Restart=always" "$UNIT_OUT" 2>/dev/null && ok "unit Restart=always" || bad "unit lacks Restart=always"
+# The daemon saves each child's session state during its drain, so the
+# unit must signal the daemon alone and kill the children only after it
+# has exited.
+grep -q '^KillMode=mixed$' "$UNIT_OUT" 2>/dev/null &&
+    ok "unit KillMode=mixed (children outlive the daemon's drain)" || bad "unit lacks KillMode=mixed"
 grep -q "ExecStart=$SYSTEM_BIN/blazar serve" "$UNIT_OUT" 2>/dev/null &&
     ok "unit ExecStart points at the installed binary" || bad "unit ExecStart wrong"
 grep -q '^MemoryHigh=85%$' "$UNIT_OUT" 2>/dev/null &&

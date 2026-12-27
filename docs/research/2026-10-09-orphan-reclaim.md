@@ -19,7 +19,9 @@ The child kept its port and VRAM until manually killed.
    `<engines>/sglang-0.5.21/venv/bin/python`. Both main GPU lanes
    (sglang, mlx) never matched. nvidia-smi compounds this by showing the
    sglang tenant as `sglang::scheduler` (setproctitle), not a path.
-3. **In-cgroup children die with the unit (KillMode=control-group), but
+3. **In-cgroup children die with the unit (KillMode=control-group at the
+    time; since 2026-12-27 the unit sets KillMode=mixed, which signals the
+    daemon first and still kills the children when it has exited), but
    session daemons' children are outside it.** A `blazar serve` run
    outside systemd dies (crash, kill, closed terminal) with no cgroup
    sweep; PDEATHSIG SIGTERM is the only signal and a slow-draining child

@@ -840,6 +840,13 @@ ${MH_LINE}
 SyslogIdentifier=blazar
 Restart=always
 RestartSec=3
+# The daemon saves each model's session state by asking its child to write
+# it out before that child is stopped. The default (control-group) signals
+# every child at the same moment as the daemon, so each save met a child
+# that was already shutting down and the sessions restored cold. Mixed
+# signals the daemon alone and kills what is left of the group once it
+# has exited, so no child outlives the unit.
+KillMode=mixed
 # blazar serve exits 3 on hard singleton conflicts - another server
 # owns the port, or a live peer owns the daemon lock (e.g. a session
 # blazar serve while the unit is active). Neither is transient, so
