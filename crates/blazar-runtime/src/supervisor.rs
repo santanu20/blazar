@@ -50,6 +50,59 @@ pub(crate) fn test_local_http() -> &'static reqwest::Client {
     local_http()
 }
 
+/// Test log capture: every formatted line a call emits is kept in
+/// memory so a test can assert on what was logged and at which level.
+/// The subscriber is installed for the calling thread only, so the code
+/// under test must run on the thread that installed it.
+#[cfg(test)]
+pub(crate) mod test_log {
+    /// Formatted log lines written into a buffer the test can read.
+    #[derive(Clone)]
+    struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
+        type Writer = LogSink;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log sink poisoned").write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Installs a capturing subscriber on this thread and returns the
+    /// buffer it writes into. Hold the returned guard for as long as the
+    /// code under test runs.
+    pub(crate) fn capture() -> (
+        tracing::subscriber::DefaultGuard,
+        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    ) {
+        use tracing_subscriber::filter::LevelFilter;
+
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(LevelFilter::TRACE)
+            .with_writer(LogSink(buffer.clone()))
+            .finish();
+        (tracing::subscriber::set_default(subscriber), buffer)
+    }
+
+    /// Everything the buffer holds, decoded for substring assertions.
+    pub(crate) fn text(buffer: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>) -> String {
+        String::from_utf8_lossy(&buffer.lock().expect("log sink poisoned")).into_owned()
+    }
+}
+
 fn local_http() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -517,6 +570,31 @@ const HOST_PRESSURE_ACTIONABLE_MIB: u64 = 256;
 /// F12: `keep_alive: -1` cap - 100 years, far enough to be forever in
 /// practice without risking `Instant` overflow arithmetic.
 const KEEP_ALIVE_FOREVER: Duration = Duration::from_hours(876_600);
+/// Keep-awake cadence for a pinned child: the touch interval is a third
+/// of the child's own idle-sleep window, so two touches land before the
+/// sleep can fire. Clipped so a short window is not hammered and a long
+/// one is not left unattended for minutes.
+const KEEP_AWAKE_TOUCH_MIN: Duration = Duration::from_secs(20);
+const KEEP_AWAKE_TOUCH_MAX: Duration = Duration::from_secs(120);
+
+/// What one keep-awake pass found for a pinned instance
+/// ([`Supervisor::keep_awake_pass`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeepAwake {
+    /// Nothing to do: no live pin, or the last touch or real request is
+    /// younger than the cadence.
+    NotDue,
+    /// The child took the touch: its idle-sleep clock restarted.
+    Touched,
+    /// The child reports itself asleep. It was left alone: a wake is a
+    /// model reload, and no request is waiting for one.
+    Asleep,
+    /// The child cannot say whether it sleeps. Nothing was sent.
+    Unknown,
+    /// The child refused the touch.
+    Failed,
+}
+
 /// LC4: reaper ticks (10s each) of sustained concurrent load before a
 /// slots bump is adopted.
 const SLOTS_STREAK_TICKS: u32 = 6;
@@ -1448,11 +1526,23 @@ pub struct Instance {
     /// True once the streak hit the threshold: the sweep gate stops
     /// dialing this child until new traffic re-arms the bank.
     pub bank_save_surrendered: AtomicBool,
-    /// Client-requested pin window (ollama `keep_alive`): `Some(t)` keeps
-    /// the instance exempt from idle evict AND idle sleep until `t`
-    /// (F12). `-1` maps to a far-future cap; `0` clears and the explicit
-    /// evict-after-response path owns teardown.
+    /// Client-requested pin window (ollama `keep_alive`): while `Some(t)`
+    /// with `t` still ahead, the instance is exempt from idle evict and
+    /// is held awake ([`Supervisor::keep_awake_pass`]) until `t` (F12).
+    /// `-1` maps to a far-future cap; `0` clears and the explicit
+    /// evict-after-response path owns teardown. The pin is not a
+    /// reservation: capacity eviction can still take the instance, and
+    /// once `t` passes the idle ladder applies again, measured from the
+    /// last real request.
     pub keep_until: std::sync::RwLock<Option<Instant>>,
+    /// When the reaper last restarted the child's own idle-sleep clock
+    /// while pinned; `None` until the first touch. A request never
+    /// writes this: the touch cadence hangs off it, the idle ladder off
+    /// `last_used`.
+    keep_awake_touched: std::sync::RwLock<Option<Instant>>,
+    /// Consecutive keep-awake touches the child refused. The first of a
+    /// streak warns, a touch that lands clears it.
+    keep_awake_failures: AtomicU32,
     pub started_at: Instant,
     pub argv: Vec<String>,
     pub model: ModelRow,
@@ -4697,6 +4787,8 @@ impl Supervisor {
             last_used: std::sync::RwLock::new(std::time::Instant::now()),
             in_flight: std::sync::atomic::AtomicI64::new(0),
             keep_until: std::sync::RwLock::new(None),
+            keep_awake_touched: std::sync::RwLock::new(None),
+            keep_awake_failures: AtomicU32::new(0),
             bank_dirty: std::sync::atomic::AtomicBool::new(false),
             bank_save_streak: AtomicU32::new(0),
             bank_save_surrendered: std::sync::atomic::AtomicBool::new(false),
@@ -6620,6 +6712,8 @@ impl Supervisor {
                         last_used: std::sync::RwLock::new(Instant::now()),
                         in_flight: AtomicI64::new(0),
                         keep_until: std::sync::RwLock::new(None),
+                        keep_awake_touched: std::sync::RwLock::new(None),
+                        keep_awake_failures: AtomicU32::new(0),
                         bank_dirty: AtomicBool::new(false),
                         bank_save_streak: AtomicU32::new(0),
                         bank_save_surrendered: AtomicBool::new(false),
@@ -6838,6 +6932,8 @@ impl Supervisor {
                         last_used: std::sync::RwLock::new(Instant::now()),
                         in_flight: AtomicI64::new(0),
                         keep_until: std::sync::RwLock::new(None),
+                        keep_awake_touched: std::sync::RwLock::new(None),
+                        keep_awake_failures: AtomicU32::new(0),
                         bank_dirty: AtomicBool::new(false),
                         bank_save_streak: AtomicU32::new(0),
                         bank_save_surrendered: AtomicBool::new(false),
@@ -9229,6 +9325,8 @@ impl Supervisor {
                         last_used: std::sync::RwLock::new(Instant::now()),
                         in_flight: AtomicI64::new(0),
                         keep_until: std::sync::RwLock::new(None),
+                        keep_awake_touched: std::sync::RwLock::new(None),
+                        keep_awake_failures: AtomicU32::new(0),
                         bank_dirty: AtomicBool::new(false),
                         bank_save_streak: AtomicU32::new(0),
                         bank_save_surrendered: AtomicBool::new(false),
@@ -10826,6 +10924,116 @@ drop them from rpc_servers in config.toml",
         }
     }
 
+    /// The observed-sleep edge (`ready -> sleeping`): the child went to
+    /// sleep on its own clock; the daemon only records what it sees and
+    /// tells the bus. It never puts a child to sleep itself.
+    fn mark_sleeping(&self, inst: &Instance) {
+        *inst.state.write().expect("state lock") = InstanceState::Sleeping;
+        self.bus.publish(BlazarEvent::InstanceStateChanged {
+            name: inst.name.clone(),
+            state: InstanceState::Sleeping,
+        });
+    }
+
+    /// Hold a pinned child awake. The pin stops the daemon's own idle
+    /// ladder, but a llama.cpp child sleeps on its own clock
+    /// (`--sleep-idle-seconds`) and releases the model, so the reaper
+    /// restarts that clock while the pin lasts: about every third of the
+    /// child's sleep window, never while a request runs. The touch is a
+    /// request that queues no inference ([`crate::kv::KvConnector::stay_awake`])
+    /// and moves no daemon clock - `last_used`, `bank_dirty` and the pin
+    /// stay exactly as they were.
+    ///
+    /// A child that already sleeps is left asleep: the touch would wake
+    /// it into a model reload with no request waiting for one. Its sleep
+    /// is recorded the way the idle ladder records it. A child that
+    /// cannot say is left alone too. One attempt per cadence, no retries.
+    async fn keep_awake_pass(&self, inst: &Arc<Instance>, now: Instant) -> KeepAwake {
+        let pinned = inst
+            .keep_until
+            .read()
+            .expect("idle lock")
+            .is_some_and(|t| t > now);
+        // Same lane and host gates as the sleep branches of `reap_once`:
+        // only a llama.cpp child on a GPU host sleeps on its own clock.
+        if !pinned
+            || inst.kind != blazar_core::engine_kind::EngineKind::LlamaCpp
+            || !self.hardware.has_gpu()
+            || inst.in_flight.load(Ordering::SeqCst) > 0
+            || *inst.state.read().expect("state lock") != InstanceState::Ready
+        {
+            return KeepAwake::NotDue;
+        }
+        // The window the child actually runs with (its argv), else the
+        // current config: a config reload cannot change a spawned child.
+        let sleep_window = argv_flag_u32(&inst.argv, "--sleep-idle-seconds")
+            .map_or(self.cfg().idle_sleep_secs, u64::from);
+        let touch_every =
+            Duration::from_secs(sleep_window / 3).clamp(KEEP_AWAKE_TOUCH_MIN, KEEP_AWAKE_TOUCH_MAX);
+        let last_touch = *inst.keep_awake_touched.read().expect("idle lock");
+        let anchor = last_touch.unwrap_or(*inst.last_used.read().expect("idle lock"));
+        if now.duration_since(anchor) < touch_every {
+            return KeepAwake::NotDue;
+        }
+        let (client, base) = child_dial(&inst.endpoint);
+        let cfg = self.cfg();
+        let connector = crate::kv::registry::connector_for(
+            inst.kind,
+            inst.auth.clone(),
+            cfg.router.then(|| inst.name.clone()),
+            cfg.kv.lmcache.enabled && cfg.sglang.lmcache.enabled,
+        );
+        let name = &inst.name;
+        match connector.is_asleep(&client, &base).await {
+            Some(true) => {
+                self.mark_sleeping(inst);
+                tracing::debug!(
+                    target: "blazar::keep_awake",
+                    model = %name,
+                    "pinned child is asleep - not waking it without a request"
+                );
+                KeepAwake::Asleep
+            }
+            None => {
+                tracing::debug!(
+                    target: "blazar::keep_awake",
+                    model = %name,
+                    "pinned child cannot say whether it sleeps - no touch sent"
+                );
+                KeepAwake::Unknown
+            }
+            Some(false) => match connector.stay_awake(&client, &base).await {
+                Ok(()) => {
+                    *inst.keep_awake_touched.write().expect("idle lock") = Some(now);
+                    inst.keep_awake_failures.store(0, Ordering::SeqCst);
+                    tracing::debug!(
+                        target: "blazar::keep_awake",
+                        model = %name,
+                        "pinned child touched - its idle-sleep clock restarted"
+                    );
+                    KeepAwake::Touched
+                }
+                Err(e) => {
+                    let streak = inst.keep_awake_failures.fetch_add(1, Ordering::SeqCst) + 1;
+                    // One warning per streak: the first failure is news,
+                    // the ones after it are the same news again.
+                    if streak == 1 {
+                        tracing::warn!(
+                            target: "blazar::keep_awake",
+                            "keep-awake touch failed for model {name}: {e} - a pinned model may sleep and reload on its next request"
+                        );
+                    } else {
+                        tracing::debug!(
+                            target: "blazar::keep_awake",
+                            "keep-awake touch failed for model {name} (streak {streak}): {e}"
+                        );
+                    }
+                    KeepAwake::Failed
+                }
+            },
+        }
+    }
+
     /// F3/W2 re-arm: a completed request may have changed slot KV, so
     /// the bank-before-sleep sweep must run again (cleared by the
     /// reaper once banked). New traffic is also the recovery signal
@@ -11029,10 +11237,15 @@ drop them from rpc_servers in config.toml",
         }
         let mut evictions: Vec<(String, ModelRow)> = Vec::new();
         for entry in &self.instances {
-            let inst = entry.value();
+            // The map's shard guard must not ride the awaits below: take
+            // the instance handle and release the map first.
+            let inst = Arc::clone(entry.value());
+            drop(entry);
             if inst.in_flight.load(Ordering::SeqCst) > 0 {
                 continue; // never evict or sleep-mark under load
             }
+            // A pinned child is held awake before the idle clocks run.
+            self.keep_awake_pass(&inst, now).await;
             let idle = now.duration_since(*inst.last_used.read().expect("idle lock"));
             let state = *inst.state.read().expect("state lock");
             let session_pinned = self
@@ -11041,7 +11254,8 @@ drop them from rpc_servers in config.toml",
                 .live;
             // F12 ollama keep_alive pin: same protection class as a live
             // session - a client that asked to keep the model loaded gets
-            // no evict and no sleep-mark until its window lapses.
+            // no evict and no sleep-mark until its window lapses, and the
+            // pass above keeps its child from sleeping on its own.
             let keep_alive = inst
                 .keep_until
                 .read()
@@ -11079,22 +11293,14 @@ drop them from rpc_servers in config.toml",
                 // marker when the sweep completes (a failed sweep stays
                 // armed and retries next tick until sleep, evict, or
                 // the failure streak surrenders the epoch).
-                let inst2 = inst.clone();
-                drop(entry);
-                self.bank_save(&inst2).await;
+                self.bank_save(&inst).await;
             } else if idle >= Duration::from_secs(self.cfg().idle_sleep_secs)
                 && state == InstanceState::Ready
                 && self.hardware.has_gpu()
                 && !keep_alive
             {
                 // Child sleeps itself (--sleep-idle-seconds); mark observed.
-                let inst2 = inst.clone();
-                drop(entry);
-                *inst2.state.write().expect("state lock") = InstanceState::Sleeping;
-                self.bus.publish(BlazarEvent::InstanceStateChanged {
-                    name: inst2.name.clone(),
-                    state: InstanceState::Sleeping,
-                });
+                self.mark_sleeping(&inst);
             }
         }
         for (name, row) in evictions {
@@ -15216,6 +15422,8 @@ mod routing_tests {
             last_used: std::sync::RwLock::new(Instant::now()),
             in_flight: AtomicI64::new(0),
             keep_until: std::sync::RwLock::new(None),
+            keep_awake_touched: std::sync::RwLock::new(None),
+            keep_awake_failures: AtomicU32::new(0),
             bank_dirty: AtomicBool::new(false),
             bank_save_streak: AtomicU32::new(0),
             bank_save_surrendered: AtomicBool::new(false),
@@ -17636,6 +17844,8 @@ mod routing_tests {
             last_used: std::sync::RwLock::new(Instant::now()),
             in_flight: AtomicI64::new(load),
             keep_until: std::sync::RwLock::new(None),
+            keep_awake_touched: std::sync::RwLock::new(None),
+            keep_awake_failures: AtomicU32::new(0),
             bank_dirty: AtomicBool::new(false),
             bank_save_streak: AtomicU32::new(0),
             bank_save_surrendered: AtomicBool::new(false),
@@ -23146,6 +23356,377 @@ mod routing_tests {
             *inst.state.read().expect("state lock") == InstanceState::Ready,
             "the same tick must not sleep-mark: banking owns this tick, sleep the next"
         );
+        kill_all(&[pid]);
+    }
+
+    /// `GET <path>` matcher for the mock child endpoint.
+    fn child_get(path: &str) -> wiremock::MockBuilder {
+        wiremock::Mock::given(wiremock::matchers::method("GET")).and(wiremock::matchers::path(path))
+    }
+
+    /// The child's `/props` answer: a build that says whether it sleeps.
+    fn props_saying(is_sleeping: bool) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({ "is_sleeping": is_sleeping }))
+    }
+
+    /// Shared body for the keep-awake pins: one GPU supervisor with
+    /// `config`, one mock child endpoint, one fabricated llama instance
+    /// aged `idle_secs` under key "m" running `argv`, pinned for
+    /// `pin_secs` when > 0.
+    async fn keep_awake_fixture(
+        config: Config,
+        idle_secs: u64,
+        pin_secs: i64,
+        argv: &[&str],
+    ) -> (Supervisor, wiremock::MockServer, Arc<Instance>, u32) {
+        let (sup, _root) = gpu_sup_with(
+            vec![GpuInfo {
+                name: "g".into(),
+                description: "S".into(),
+                total_mib: 8_188,
+                free_mib: 8_188,
+            }],
+            config,
+        );
+        let server = wiremock::MockServer::start().await;
+        let endpoint = Endpoint::Tcp {
+            host: "127.0.0.1".into(),
+            port: server.address().port(),
+        };
+        let (mut inst, pid) = fake_instance_at("m", InstanceState::Ready, 0, endpoint);
+        Arc::get_mut(&mut inst)
+            .expect("the fixture holds the only handle")
+            .argv = argv.iter().map(ToString::to_string).collect();
+        *inst.last_used.write().expect("idle lock") = Instant::now()
+            .checked_sub(Duration::from_secs(idle_secs))
+            .unwrap();
+        sup.instances.insert("m".into(), inst.clone());
+        if pin_secs > 0 {
+            assert!(
+                sup.set_keep_alive("m", pin_secs),
+                "the fixture instance must be live to take a pin"
+            );
+        }
+        (sup, server, inst, pid)
+    }
+
+    fn keep_awake_config() -> Config {
+        // The child self-sleeps at 120 s of idle, so a touch is due
+        // every 40 s: a third of its sleep window.
+        Config {
+            idle_sleep_secs: 120,
+            ..Config::default()
+        }
+    }
+
+    /// Runs `run` with this thread's logs captured and returns the
+    /// captured lines. The caller pins the future: a reaper pass is a
+    /// large future, and boxing keeps it out of the test's frame.
+    async fn captured_logs(
+        run: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>>,
+    ) -> String {
+        let (_scope, buffer) = crate::supervisor::test_log::capture();
+        run.await;
+        crate::supervisor::test_log::text(&buffer)
+    }
+
+    /// Mounts the two routes of one touch: `/props` answering that the
+    /// child is awake, and `/lora-adapters` answering `touch_status`.
+    async fn mount_touch(server: &wiremock::MockServer, touch_status: u16, hits: u64) {
+        child_get("/props")
+            .respond_with(props_saying(false))
+            .expect(hits)
+            .mount(server)
+            .await;
+        child_get("/lora-adapters")
+            .respond_with(wiremock::ResponseTemplate::new(touch_status))
+            .expect(hits)
+            .mount(server)
+            .await;
+    }
+
+    /// WARN lines that report a refused keep-awake touch.
+    fn refused_touch_warnings(logs: &str) -> usize {
+        logs.lines()
+            .filter(|line| line.contains("WARN") && line.contains("keep-awake touch failed"))
+            .count()
+    }
+
+    /// A `keep_alive` pin must reach the child. The pin already held
+    /// back the daemon's own evict and sleep bookkeeping, but a llama.cpp
+    /// child sleeps on its own clock (`--sleep-idle-seconds`) and
+    /// releases the model, so the next request on a pinned idle model
+    /// paid a full reload (seen live 2026-12-27). While the pin is live
+    /// the reaper sends the awake child a request that restarts that
+    /// clock without running inference, well before the sleep can fire.
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    #[tokio::test]
+    async fn unit__keep_awake__a_pinned_instance_is_touched_before_the_child_can_sleep() {
+        let (sup, server, inst, pid) =
+            keep_awake_fixture(keep_awake_config(), 40, 30 * 60, &[]).await;
+        let last_used = *inst.last_used.read().expect("idle lock");
+        let keep_until = *inst.keep_until.read().expect("idle lock");
+        child_get("/props")
+            .respond_with(props_saying(false))
+            .expect(1)
+            .mount(&server)
+            .await;
+        child_get("/lora-adapters")
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        sup.reap_once().await;
+        server.verify().await;
+        // The touch starts the cadence clock: the very next tick, a
+        // moment later, must not dial the child again.
+        sup.reap_once().await;
+        server.verify().await;
+        assert_eq!(
+            *inst.state.read().expect("state lock"),
+            InstanceState::Ready,
+            "an awake child stays ready"
+        );
+        assert_eq!(
+            *inst.last_used.read().expect("idle lock"),
+            last_used,
+            "a touch is not a request: the idle clock must not move"
+        );
+        assert_eq!(
+            *inst.keep_until.read().expect("idle lock"),
+            keep_until,
+            "a touch neither shortens nor renews the pin"
+        );
+        assert_eq!(
+            inst.in_flight.load(Ordering::SeqCst),
+            0,
+            "no request was counted"
+        );
+        assert!(
+            !inst.bank_dirty.load(Ordering::SeqCst),
+            "a touch changes no KV: nothing to bank"
+        );
+        kill_all(&[pid]);
+    }
+
+    /// Without a pin nothing changes: the idle ladder owns the child and
+    /// the reaper never dials it for a touch.
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    #[tokio::test]
+    async fn unit__keep_awake__an_unpinned_instance_is_not_touched() {
+        let (sup, server, _inst, pid) = keep_awake_fixture(keep_awake_config(), 40, 0, &[]).await;
+        child_get("/props")
+            .respond_with(props_saying(false))
+            .expect(0)
+            .mount(&server)
+            .await;
+        child_get("/lora-adapters")
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        sup.reap_once().await;
+        server.verify().await;
+        kill_all(&[pid]);
+    }
+
+    /// The touch rides a cadence (a third of the child's sleep window):
+    /// a pin that arrived moments after a request finds the child's
+    /// clock freshly restarted and leaves it alone.
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    #[tokio::test]
+    async fn unit__keep_awake__a_touch_is_not_due_before_the_cadence() {
+        let (sup, server, _inst, pid) =
+            keep_awake_fixture(keep_awake_config(), 10, 30 * 60, &[]).await;
+        child_get("/props")
+            .respond_with(props_saying(false))
+            .expect(0)
+            .mount(&server)
+            .await;
+        child_get("/lora-adapters")
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        sup.reap_once().await;
+        server.verify().await;
+        kill_all(&[pid]);
+    }
+
+    /// A child that already went to sleep on its own clock (a pin that
+    /// arrived after the sleep) must not be touched: the touch request
+    /// wakes the child, and a wake is a model reload with no request
+    /// waiting for it. The reaper asks the child's state first, records
+    /// the sleep it observes, and leaves the child alone.
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    #[tokio::test]
+    async fn unit__keep_awake__a_sleeping_pinned_child_is_not_woken() {
+        let (sup, server, inst, pid) =
+            keep_awake_fixture(keep_awake_config(), 40, 30 * 60, &[]).await;
+        let mut events = sup.bus.subscribe();
+        child_get("/props")
+            .respond_with(props_saying(true))
+            .expect(1)
+            .mount(&server)
+            .await;
+        child_get("/lora-adapters")
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        sup.reap_once().await;
+        server.verify().await;
+        assert_eq!(
+            *inst.state.read().expect("state lock"),
+            InstanceState::Sleeping,
+            "the daemon records the sleep the child reports"
+        );
+        let mut saw_sleep = false;
+        while let Ok(ev) = events.try_recv() {
+            if matches!(
+                ev,
+                BlazarEvent::InstanceStateChanged {
+                    ref name,
+                    state: InstanceState::Sleeping
+                } if name == "m"
+            ) {
+                saw_sleep = true;
+            }
+        }
+        assert!(saw_sleep, "an observed sleep is published like any other");
+        kill_all(&[pid]);
+    }
+
+    /// A child that cannot say whether it sleeps (a build without the
+    /// state field, a route that is not there) is left alone: the touch
+    /// would wake a sleeping child into a model reload, and the daemon
+    /// cannot tell a sleeping child from an awake one.
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    #[tokio::test]
+    async fn unit__keep_awake__an_engine_that_cannot_say_is_left_alone() {
+        let (sup, server, inst, pid) =
+            keep_awake_fixture(keep_awake_config(), 40, 30 * 60, &[]).await;
+        child_get("/props")
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        child_get("/lora-adapters")
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        sup.reap_once().await;
+        server.verify().await;
+        assert_eq!(
+            *inst.state.read().expect("state lock"),
+            InstanceState::Ready,
+            "nothing was learned: the daemon's own view stands"
+        );
+        kill_all(&[pid]);
+    }
+
+    /// A touch the child refuses is reported once per failure streak:
+    /// the first failure warns (a pinned model may sleep and reload on
+    /// its next request), the ones after it stay at debug. One attempt
+    /// per cadence, no retries: a failed touch leaves the cadence clock
+    /// where it was, so the next tick tries again. A touch that lands
+    /// ends the streak, so the next failure is news again.
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    #[tokio::test]
+    async fn unit__keep_awake__a_failing_touch_is_reported_once_per_streak() {
+        let (sup, server, inst, pid) =
+            keep_awake_fixture(keep_awake_config(), 40, 30 * 60, &[]).await;
+        mount_touch(&server, 500, 2).await;
+        let logs = captured_logs(Box::pin(async {
+            sup.reap_once().await;
+            sup.reap_once().await;
+        }))
+        .await;
+        server.verify().await;
+        assert_eq!(
+            refused_touch_warnings(&logs),
+            1,
+            "two failed touches, one warning: {logs}"
+        );
+        assert_eq!(
+            inst.keep_awake_failures.load(Ordering::SeqCst),
+            2,
+            "every refused touch counts the streak"
+        );
+
+        // The child recovers: a touch that lands ends the streak.
+        server.reset().await;
+        mount_touch(&server, 200, 1).await;
+        sup.reap_once().await;
+        server.verify().await;
+        assert_eq!(
+            inst.keep_awake_failures.load(Ordering::SeqCst),
+            0,
+            "a landing touch ends the streak"
+        );
+
+        // The next refusal is the first of a new streak: one warning
+        // again. The cadence clock is moved back by hand, because the
+        // landing touch has just restarted it.
+        *inst.keep_awake_touched.write().expect("idle lock") = None;
+        server.reset().await;
+        mount_touch(&server, 500, 2).await;
+        let logs = captured_logs(Box::pin(async {
+            sup.reap_once().await;
+            sup.reap_once().await;
+        }))
+        .await;
+        server.verify().await;
+        assert_eq!(
+            refused_touch_warnings(&logs),
+            1,
+            "a new streak warns once, then stays quiet: {logs}"
+        );
+        kill_all(&[pid]);
+    }
+
+    /// The cadence follows the sleep window the child actually runs
+    /// with, read from its argv - not the current config. A config
+    /// reload cannot change a spawned child: one still running a 300 s
+    /// window is not touched on the 40 s cadence the config's 120 s
+    /// would give, and one running a 60 s window is touched at 20 s
+    /// although the config would wait for 40.
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    #[tokio::test]
+    async fn unit__keep_awake__the_cadence_follows_the_window_the_child_runs_with() {
+        let (sup, server, _inst, pid) = keep_awake_fixture(
+            keep_awake_config(),
+            50,
+            30 * 60,
+            &["--sleep-idle-seconds", "300"],
+        )
+        .await;
+        child_get("/props")
+            .respond_with(props_saying(false))
+            .expect(0)
+            .mount(&server)
+            .await;
+        child_get("/lora-adapters")
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        sup.reap_once().await;
+        server.verify().await;
+        kill_all(&[pid]);
+
+        let (sup, server, _inst, pid) = keep_awake_fixture(
+            keep_awake_config(),
+            25,
+            30 * 60,
+            &["--sleep-idle-seconds", "60"],
+        )
+        .await;
+        mount_touch(&server, 200, 1).await;
+        sup.reap_once().await;
+        server.verify().await;
         kill_all(&[pid]);
     }
 

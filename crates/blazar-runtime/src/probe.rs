@@ -1107,43 +1107,11 @@ mod tests {
         assert!(probe_output(&mut cmd, 5).is_none());
     }
 
-    /// Formatted log lines written into a buffer the test can read.
-    #[derive(Clone)]
-    struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
-        type Writer = LogSink;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    impl std::io::Write for LogSink {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("log sink poisoned").write(buf)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// Log lines one probe call emits, captured for this thread only.
     fn captured_probe_logs(run: impl FnOnce()) -> String {
-        use tracing_subscriber::filter::LevelFilter;
-
-        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_max_level(LevelFilter::TRACE)
-            .with_writer(LogSink(buffer.clone()))
-            .finish();
-        let _scope = tracing::subscriber::set_default(subscriber);
+        let (_scope, buffer) = crate::supervisor::test_log::capture();
         run();
-        let bytes = buffer.lock().expect("log sink poisoned").clone();
-        String::from_utf8_lossy(&bytes).into_owned()
+        crate::supervisor::test_log::text(&buffer)
     }
 
     #[test]

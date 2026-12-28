@@ -260,7 +260,7 @@ impl InstanceState {
     /// |---|---|---|
     /// | Loading | Ready | spawn path after the health check passes |
     /// | Loading | Crashed | child died before first health (counts toward the breaker) |
-    /// | Ready | Sleeping | engine check observes the child self-slept (`--sleep-idle-seconds`) |
+    /// | Ready | Sleeping | the idle ladder reaching `idle_sleep_secs`, or the keep-awake probe finding a pinned child self-slept (`--sleep-idle-seconds`) |
     /// | Ready | Evicted | idle ladder, capacity admission, user stop, header-timeout wedge |
     /// | Ready | Crashed | reap path: child died while serving |
     /// | Sleeping | Ready | request touch wakes the child (`was_sleeping` in the ensure path) |

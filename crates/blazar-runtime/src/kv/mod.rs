@@ -52,8 +52,9 @@ pub struct KvSlotReceipt {
     pub tokens: Option<u64>,
 }
 
-/// How long the state probe (`GET /props`) may take before the child
-/// counts as unable to say: it answers in milliseconds when healthy.
+/// How long a child-state request may take before the child counts as
+/// unable to say (`GET /props`) or the touch as failed
+/// (`GET /lora-adapters`): both answer in milliseconds when healthy.
 const STATE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
 
 /// The llama.cpp slot-bank protocol: `POST /slots/{id}?action=save|restore`.
@@ -172,6 +173,42 @@ impl LlamaCppSlotIo {
         }
         let body: serde_json::Value = resp.json().await.ok()?;
         body.get("is_sleeping").and_then(serde_json::Value::as_bool)
+    }
+
+    /// Restart the child's own idle-sleep clock without running a request.
+    ///
+    /// llama-server resets that clock only when a task is queued
+    /// (`tools/server/server-queue.cpp`, tag b13721, source read
+    /// 2026-12-27). `GET /health`, `/props`, `/models` and
+    /// `POST /tokenize` queue nothing, so they never delay a sleep.
+    /// `GET /lora-adapters` queues a `GET_LORA` task that only reads the
+    /// adapter list - no inference and no feature flag - which makes it
+    /// the cheapest request that restarts the clock. The 2xx is sent
+    /// once that task has run.
+    ///
+    /// The same handler first wakes a sleeping child, and a wake is a
+    /// model reload: ask [`Self::is_asleep`] before sending this.
+    pub async fn stay_awake(&self, client: &reqwest::Client, base: &str) -> Result<(), String> {
+        const PATH: &str = "/lora-adapters";
+        let mut http = client
+            .get(format!("{base}{PATH}"))
+            .timeout(STATE_PROBE_TIMEOUT);
+        if let Some(secret) = &self.auth {
+            http = http.bearer_auth(secret);
+        }
+        let resp = http
+            .send()
+            .await
+            .map_err(|e| format!("GET {PATH} did not answer: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("GET {PATH} answered {status}"));
+        }
+        // Drain the body so the pooled loopback connection stays reusable.
+        resp.bytes()
+            .await
+            .map_err(|e| format!("GET {PATH} body failed: {e}"))?;
+        Ok(())
     }
 }
 
@@ -298,6 +335,18 @@ impl KvConnector {
             Self::Vllm(_) | Self::SglangLmcache(_) | Self::Unsupported(_) => None,
         }
     }
+
+    /// Restart the engine's own idle-sleep clock; see
+    /// [`LlamaCppSlotIo::stay_awake`]. Every store without that request
+    /// answers `Err`, so no caller mistakes silence for a touch.
+    pub async fn stay_awake(&self, client: &reqwest::Client, base: &str) -> Result<(), String> {
+        match self {
+            Self::LlamaCpp(io) => io.stay_awake(client, base).await,
+            Self::Vllm(_) | Self::SglangLmcache(_) | Self::Unsupported(_) => {
+                Err("this engine has no keep-awake request".into())
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -375,6 +424,60 @@ mod tests {
                 .is_asleep(client, "http://127.0.0.1:1")
                 .await,
             None
+        );
+    }
+
+    /// The keep-awake touch is one `GET /lora-adapters` carrying the
+    /// child's own key, and only a 2xx counts: a refused or unanswered
+    /// touch must read as a failure, never as a touch.
+    #[tokio::test]
+    async fn unit__llama_slot_io__stay_awake__posts_the_adapter_list_request_with_the_child_key() {
+        let client = crate::supervisor::test_local_http();
+        let io = LlamaCppSlotIo::new(Some("child-secret".into()), None);
+
+        let ok = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/lora-adapters"))
+            .and(wiremock::matchers::header(
+                "Authorization",
+                "Bearer child-secret",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&ok)
+            .await;
+        assert_eq!(io.stay_awake(client, &ok.uri()).await, Ok(()));
+
+        // Refused.
+        let broken = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/lora-adapters"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&broken)
+            .await;
+        let err = io
+            .stay_awake(client, &broken.uri())
+            .await
+            .expect_err("a refused touch is not a touch");
+        assert!(err.contains("500"), "{err}");
+
+        // Nothing listening.
+        let binder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = binder.local_addr().unwrap().port();
+        drop(binder);
+        let err = io
+            .stay_awake(client, &format!("http://127.0.0.1:{port}"))
+            .await
+            .expect_err("an unanswered touch is not a touch");
+        assert!(err.contains("did not answer"), "{err}");
+
+        // Stores without the request never claim a touch.
+        assert_eq!(
+            KvConnector::Unsupported("no slot protocol")
+                .stay_awake(client, "http://127.0.0.1:1")
+                .await,
+            Err("this engine has no keep-awake request".to_string())
         );
     }
 }
