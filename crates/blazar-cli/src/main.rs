@@ -16794,6 +16794,94 @@ fn ps_row_cells(m: &serde_json::Value) -> (String, String, String) {
     (gpu, spec, hit)
 }
 
+/// Epoch seconds for the `expires_at` stamp on a `/api/ps` row. The
+/// gateway's `iso()` is the only producer of that field and emits one
+/// exact shape, `YYYY-MM-DDTHH:MM:SSZ`, so the parse is strict: a wrong
+/// length, separator or digit field, or an impossible date, is refused
+/// instead of half-read. Hand-rolled on purpose - no date crate rides
+/// along for one table cell, and the UNTIL countdown needs the epoch,
+/// not the string.
+fn iso_to_epoch(stamp: &str) -> Option<i64> {
+    let bytes = stamp.as_bytes();
+    // Fixed 20-byte shape with every separator exact: a space for the
+    // T or a lowercase z must not parse.
+    if bytes.len() != 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+    {
+        return None;
+    }
+    let digits = |from: usize, len: usize| -> Option<i64> {
+        let mut value: i64 = 0;
+        for &digit in &bytes[from..from + len] {
+            if !digit.is_ascii_digit() {
+                return None;
+            }
+            value = value * 10 + i64::from(digit - b'0');
+        }
+        Some(value)
+    };
+    let (year, month, day) = (digits(0, 4)?, digits(5, 2)?, digits(8, 2)?);
+    let (hour, minute, second) = (digits(11, 2)?, digits(14, 2)?, digits(17, 2)?);
+    // Calendar truth: month and day must name a real date (February
+    // obeys the full leap rule - 2000 is a leap year, 1900 and 2026
+    // are not), the time a real moment of the day.
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let dim = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=dim).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    // days_from_civil (Howard Hinnant, the same math chrono runs): the
+    // civil year starts in March so the leap day sits at the end of a
+    // year, and 400-year eras hold exactly 146097 days. days*86400
+    // plus the seconds of the day is the epoch.
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+/// The UNTIL cell: how much longer the row's hold lasts, bucketed from
+/// seconds to days. `/api/ps` stamps `expires_at` with the effective
+/// hold - the idle countdown or the `keep_alive` pin, whichever governs
+/// the row - so the load countdown the docs' observability bullet has
+/// promised all along finally lands in the table. A stamp that is
+/// absent, unreadable or already past reads as `-`, never a lying
+/// countdown; a wall clock that cannot be read also reads as `-`,
+/// because an unknowable window is not zero.
+fn ps_until_cell(m: &serde_json::Value) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(i64::MAX, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let secs = match m["expires_at"].as_str().and_then(iso_to_epoch) {
+        Some(expires) if expires > now => expires - now,
+        _ => return "-".to_string(),
+    };
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
+
 /// `blazar classify` - one-shot decision-model consultation: the
 /// normalized /v1/classify lane over the child's systemone surface.
 async fn classify_cmd(model: &str, text: &[String], labels: &[String], json: bool) -> Result<()> {
@@ -17065,7 +17153,8 @@ async fn ps(reset: bool, json: bool) -> Result<()> {
     let models = body["models"].as_array().cloned().unwrap_or_default();
     let remotes = ps_remotes_of(&body);
     if json {
-        // Machine-typed mirror of the table; the daemon banner, the
+        // Machine-typed mirror of the table (the UNTIL countdown's
+        // `expires_at` stamp rides along raw); the daemon banner, the
         // "no models loaded" line and warn decorations stay human-only.
         for m in models {
             println!(
@@ -17083,6 +17172,7 @@ async fn ps(reset: bool, json: bool) -> Result<()> {
                     "device": m["blazar_device"].as_str(),
                     "cache_hit": m["blazar_cache_hit"].as_f64(),
                     "in_flight": m["blazar_in_flight"].as_i64().unwrap_or(0),
+                    "expires_at": m["expires_at"].as_str(),
                     "endpoint": m["blazar_endpoint"].as_str().unwrap_or("-"),
                     "warnings": m["blazar_warnings"].as_array().cloned()
                         .unwrap_or_default(),
@@ -17116,8 +17206,8 @@ async fn ps(reset: bool, json: bool) -> Result<()> {
     // daemon with nothing loaded prints it (clients and the golden
     // suite key on NAME existing before any model row).
     println!(
-        "{:<24} {:<9} {:>7} {:>5} {:>6} {:<20} {:>4} {:>10}  ENDPOINT",
-        "NAME", "STATE", "CTX", "SLOTS", "GPU", "SPEC", "HIT", "IN_FLIGHT"
+        "{:<24} {:<9} {:>7} {:>5} {:>6} {:<20} {:>4} {:>10} {:>5}  ENDPOINT",
+        "NAME", "STATE", "CTX", "SLOTS", "GPU", "SPEC", "HIT", "IN_FLIGHT", "UNTIL"
     );
     if models.is_empty() {
         // Fall through: a daemon with nothing loaded but remotes
@@ -17142,7 +17232,7 @@ async fn ps(reset: bool, json: bool) -> Result<()> {
             },
         };
         println!(
-            "{:<24} {:<9} {:>7} {:>5} {:>6} {:<20} {:>4} {:>10}  {}",
+            "{:<24} {:<9} {:>7} {:>5} {:>6} {:<20} {:>4} {:>10} {:>5}  {}",
             display,
             m["blazar_state"].as_str().unwrap_or("?"),
             m["blazar_ctx"].as_i64().unwrap_or(0),
@@ -17151,6 +17241,7 @@ async fn ps(reset: bool, json: bool) -> Result<()> {
             spec,
             hit,
             m["blazar_in_flight"].as_i64().unwrap_or(0),
+            ps_until_cell(&m),
             m["blazar_endpoint"].as_str().unwrap_or("-")
         );
         // Profile decisions worth knowing (ctx fit, slot auto, offload
@@ -39683,5 +39774,87 @@ mod config_get_map_tests {
             err.contains("unknown model") && err.contains("blazar list"),
             "teaching error, got: {err}"
         );
+    }
+
+    /// epoch -> the gateway's `YYYY-MM-DDTHH:MM:SSZ` stamp: the inverse
+    /// of `iso_to_epoch`, so the UNTIL pins build stamps around the
+    /// live clock without a date dependency (the same civil math the
+    /// gateway's `iso()` runs).
+    fn stamp_from_epoch(secs: i64) -> String {
+        let days = secs.div_euclid(86_400);
+        let rem = secs.rem_euclid(86_400);
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = if m <= 2 { y + 1 } else { y };
+        format!(
+            "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+            rem / 3600,
+            (rem / 60) % 60,
+            rem % 60
+        )
+    }
+
+    #[test]
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    fn unit__iso_to_epoch__round_trips_the_gateway_stamp_format() {
+        assert_eq!(iso_to_epoch("1970-01-01T00:00:00Z"), Some(0));
+        // days_from_civil(2026, 12, 28) * 86400 + the seconds of the
+        // day, cross-checked against python's datetime for the same
+        // instant before being pinned here.
+        assert_eq!(iso_to_epoch("2026-12-28T12:10:43Z"), Some(1_798_459_843));
+        // The inverse helper agrees: a stamp built from the epoch
+        // parses back to it.
+        assert_eq!(stamp_from_epoch(1_798_459_843), "2026-12-28T12:10:43Z");
+    }
+
+    #[test]
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    fn unit__iso_to_epoch__rejects_malformed_stamps() {
+        for bad in [
+            "",
+            "not-a-stamp",
+            "2026-12-28 12:10:43Z",
+            "2026-13-01T00:00:00Z",
+            "2026-02-30T00:00:00Z",
+            "2026-02-29T00:00:00Z",
+            "2026-12-28T24:00:00Z",
+            "2026-12-28T12:10:43z",
+        ] {
+            assert_eq!(iso_to_epoch(bad), None, "must refuse: {bad:?}");
+        }
+        // A real leap day still parses: 2024 is a leap year, 2026 is
+        // not (both sides of the Feb rule).
+        assert_eq!(iso_to_epoch("2024-02-29T00:00:00Z"), Some(1_709_164_800));
+    }
+
+    #[test]
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    fn unit__ps_until_cell__humanizes_the_remaining_window() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        let row = |secs: i64| serde_json::json!({ "expires_at": stamp_from_epoch(now + secs) });
+        // The buckets are wider than the microseconds between building
+        // a stamp and reading the cell, so no answer can flip mid-test.
+        assert_eq!(ps_until_cell(&row(90)), "1m");
+        assert_eq!(ps_until_cell(&row(3599)), "59m");
+        assert_eq!(ps_until_cell(&row(86_399)), "23h");
+        assert_eq!(ps_until_cell(&row(-1)), "-");
+        let absent = serde_json::json!({});
+        assert_eq!(ps_until_cell(&absent), "-");
+    }
+
+    #[test]
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    fn unit__ps_until_cell__unparseable_stamp_reads_as_expired() {
+        let m = serde_json::json!({ "expires_at": "garbage" });
+        assert_eq!(ps_until_cell(&m), "-");
     }
 }
