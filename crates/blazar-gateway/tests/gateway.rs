@@ -1427,6 +1427,63 @@ async fn e2e__keep_alive_zero_evicts() {
     );
 }
 
+/// The ollama chat lane's own `keep_alive: 0` streaming contract: the
+/// unload waits for the body, never cutting the answer short. Adaptive
+/// mode buffers a chat stream by default, which alone would hide an
+/// unload that fires at headers-ready - so this pin runs with adaptive
+/// off and the child's chunks arriving late on purpose: the whole
+/// stream must land before the instance goes away.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__chat_stream_keep_alive_zero_evicts_after_body() {
+    let cfg = Config {
+        adaptive: blazar_core::AdaptiveConfig {
+            mode: Some(blazar_core::AdaptiveMode::Off),
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+    let ts = start_with(
+        cfg,
+        vec![("STUB_DELAY_CHUNK_MS".to_string(), "60".to_string())],
+    )
+    .await;
+    let c = client();
+    let text = c
+        .post(format!("{}/api/chat", ts.base))
+        .json(&serde_json::json!({
+            "model": "m1", "stream": true, "keep_alive": 0,
+            "messages": [{"role": "user", "content": "bye for now"}],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let mut saw_delta = false;
+    let mut final_line: Option<serde_json::Value> = None;
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        if v["done"] == false {
+            saw_delta = true;
+            assert!(v.get("message").is_some(), "chat delta shape: {v}");
+        } else {
+            final_line = Some(v);
+        }
+    }
+    assert!(saw_delta, "stream produced deltas: {text}");
+    assert_eq!(
+        final_line.expect("stream ends with a done:true line")["done"],
+        true
+    );
+    assert!(
+        instance_unloaded(&ts).await,
+        "keep_alive=0 must evict the instance once the stream is over"
+    );
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
 /// One buffered `/v1/chat/completions` turn against `m1` carrying the
 /// ollama `keep_alive` spelling given; answers the child's reply.
 async fn openai_chat_keep_alive(
@@ -1549,6 +1606,105 @@ async fn e2e__openai_chat_keep_alive_zero_evicts() {
         r["choices"][0]["message"]["content"],
         "stub:m1:hold the line"
     );
+    assert!(
+        instance_unloaded(&ts).await,
+        "keep_alive=0 must evict the instance once the body is delivered"
+    );
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// The generate lane pins like /api/chat does: F12 parity - the pin
+/// side of the keep-alive contract had no generate-lane test.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__generate_keep_alive_pins_the_instance() {
+    let ts = start(Config::default()).await;
+    let c = client();
+    let r: serde_json::Value = c
+        .post(format!("{}/api/generate", ts.base))
+        .json(&serde_json::json!({
+            "model": "m1", "stream": false, "keep_alive": "5m",
+            "prompt": "hold the line",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["response"], "stub:m1:hold the line");
+    let secs = pinned_secs(&ts);
+    assert!(
+        secs.is_some_and(|s| s > 240 && s <= 300),
+        "\"5m\" must pin the instance for about 300 s, got {secs:?}"
+    );
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// Sibling of /api/chat's `keep_alive: 0` contract on the generate
+/// lane: the instance is unloaded once this response is over - never
+/// before, or the client would lose the body it is still reading. The
+/// child's stream chunks arrive late on purpose, so an unload at
+/// headers-ready would cut the stream short.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__generate_keep_alive_zero_evicts() {
+    let ts = start_with(
+        Config::default(),
+        vec![("STUB_DELAY_CHUNK_MS".to_string(), "60".to_string())],
+    )
+    .await;
+    let c = client();
+
+    // Streaming: the whole NDJSON stream - deltas and the final done
+    // frame - must land before the unload takes the instance away.
+    let text = c
+        .post(format!("{}/api/generate", ts.base))
+        .json(&serde_json::json!({
+            "model": "m1", "stream": true, "keep_alive": 0,
+            "prompt": "bye for now",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let mut saw_delta = false;
+    let mut final_line: Option<serde_json::Value> = None;
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        if v["done"] == false {
+            saw_delta = true;
+            assert!(v.get("response").is_some(), "delta shape: {v}");
+        } else {
+            final_line = Some(v);
+        }
+    }
+    assert!(saw_delta, "stream produced deltas: {text}");
+    assert_eq!(
+        final_line.expect("stream ends with a done:true line")["done"],
+        true
+    );
+    assert!(
+        instance_unloaded(&ts).await,
+        "keep_alive=0 must evict the instance once the stream is over"
+    );
+
+    // Buffered: the same contract, the body delivered whole first.
+    let r: serde_json::Value = c
+        .post(format!("{}/api/generate", ts.base))
+        .json(&serde_json::json!({
+            "model": "m1", "stream": false, "keep_alive": 0,
+            "prompt": "hold the line",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["response"], "stub:m1:hold the line");
     assert!(
         instance_unloaded(&ts).await,
         "keep_alive=0 must evict the instance once the body is delivered"

@@ -2132,8 +2132,8 @@ pub async fn chat(
         None => {}
     }
     // F12: full keep_alive contract - >0 pins the instance for N s,
-    // -1 pins "forever", 0 clears any prior pin (the evict-after-response
-    // path below then owns teardown). Applied at admission so the pin
+    // -1 pins "forever", 0 clears any prior pin (the body-ridden
+    // unload below then owns teardown). Applied at admission so the pin
     // covers the generation itself.
     if let Some(secs) = keep_alive {
         state.sup.set_keep_alive(&engine.name, secs);
@@ -2159,6 +2159,11 @@ pub async fn chat(
         );
     }
     let model_name = row.name.clone();
+    // keep_alive 0: the instance goes once this response has been
+    // DELIVERED (complaint #12) - the unload rides the body, so a
+    // streamed answer runs to its last chunk before the child is taken
+    // down.
+    let unload = UnloadAfterResponse::for_keep_alive(keep_alive, &state, &model_name);
     let openai_bytes = serde_json::to_vec(&openai_req).unwrap_or_default();
     let state2 = state.clone();
     let engine2 = engine.clone();
@@ -2201,11 +2206,10 @@ pub async fn chat(
                 headers.clone(),
             )
             .await;
-            // keep_alive=0: evict right after this response (complaint #12).
-            if keep_alive == Some(0) {
-                evict_unless_session_pinned(&state2, &model_name).await;
-            }
-            resp
+            // keep_alive=0: the unload rides the body (the same rule as
+            // the OpenAI chat lanes) - a streamed answer is delivered
+            // whole before the child is taken down.
+            unload_after_response(resp, unload.as_ref())
         })
         .await,
     );
@@ -2258,6 +2262,94 @@ pub(crate) async fn evict_unless_session_pinned(state: &Arc<AppState>, model: &s
         Err(e) => {
             tracing::warn!("keep-alive-0 evict failed for {model}: {e}; idle evictor will retry");
         }
+    }
+}
+
+/// `keep_alive: 0`: the model unloaded once this response is over.
+/// Shared machinery for every lane that honors the field - the ollama
+/// lanes and the `OpenAI` chat lanes must behave the same.
+pub(crate) struct UnloadAfterResponse {
+    state: Arc<AppState>,
+    /// Store model behind the serving instance: the evict takes down
+    /// every instance key of that model (replicas, projector lane) -
+    /// the model-level stop.
+    model: String,
+}
+
+impl UnloadAfterResponse {
+    /// `Some` only for `keep_alive: 0`; `None` for every other request.
+    /// The model is the resolved store name the lane's evict targets.
+    pub(crate) fn for_keep_alive(
+        secs: Option<i64>,
+        state: &Arc<AppState>,
+        model: &str,
+    ) -> Option<Self> {
+        (secs == Some(0)).then(|| Self {
+            state: Arc::clone(state),
+            model: model.to_string(),
+        })
+    }
+}
+
+/// Hands `resp` to `unload`: under `keep_alive: 0` the instance is
+/// unloaded once the body is over. The lanes relay the child's bytes
+/// lazily - streaming and buffered alike - so the unload cannot run
+/// when the handler returns (headers-ready for a stream): it would cut
+/// the body the client is still reading. The hook rides the body and
+/// fires when the body is done, on a clean drain or a client abort;
+/// the teardown runs as its own task so it outlives the connection
+/// (the same reason `/api/evict` spawns its own). A live session pin
+/// still wins (R3).
+pub(crate) fn unload_after_response(
+    resp: Response,
+    unload: Option<&UnloadAfterResponse>,
+) -> Response {
+    // TsExt (tokio_stream) over the raw body: the module already keeps
+    // that extension in scope, so a local futures::StreamExt would be
+    // ambiguous here.
+    let Some(unload) = unload else {
+        return resp;
+    };
+    let hook = Arc::new(UnloadWhenDropped {
+        state: Arc::clone(&unload.state),
+        model: unload.model.clone(),
+    });
+    let (parts, body) = resp.into_parts();
+    let stream = body.into_data_stream().map(move |chunk| {
+        // Naming the hook keeps it inside the stream: it drops when the
+        // stream does.
+        let _hold = Arc::clone(&hook);
+        chunk.map_err(|e| std::io::Error::other(e.to_string()))
+    });
+    axum::http::Response::from_parts(parts, Body::from_stream(stream))
+}
+
+/// Body-ridden half of [`UnloadAfterResponse`]: its drop - the body
+/// ended, or the client went away - starts the teardown.
+struct UnloadWhenDropped {
+    state: Arc<AppState>,
+    model: String,
+}
+
+impl Drop for UnloadWhenDropped {
+    fn drop(&mut self) {
+        // A body can be dropped while the runtime itself goes away; the
+        // daemon's shutdown then evicts the instance anyway, so the miss
+        // is said, not panicked over.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(
+                model = %self.model,
+                "keep_alive 0: no runtime left to unload the model; the idle ladder applies"
+            );
+            return;
+        };
+        let state = Arc::clone(&self.state);
+        let model = self.model.clone();
+        runtime.spawn(async move {
+            // Same rule as every lane's own unload site, so the sites
+            // cannot drift apart.
+            evict_unless_session_pinned(&state, &model).await;
+        });
     }
 }
 
@@ -4080,8 +4172,11 @@ async fn proxy_core_chat(
                             },
                         });
                         return Some((
+                            // Newline-terminated like every other NDJSON
+                            // line: a frame glued to the next would make
+                            // the body unparseable for line readers.
                             Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from(
-                                line.to_string(),
+                                format!("{line}\n"),
                             )),
                             (
                                 stream,
@@ -4866,12 +4961,17 @@ pub async fn generate(
         Err(resp) => return *resp,
     };
     // F12: keep_alive parity with /api/chat - pin window at admission,
-    // explicit evict after the response on 0 (session pins still win).
+    // body-ridden unload after the response on 0 (session pins still
+    // win).
     if let Some(secs) = keep_alive {
         state.sup.set_keep_alive(&engine.name, secs);
     }
     state.sup.note_prefix_hit(&engine.name);
     let model_name = row.name.clone();
+    // keep_alive 0: the instance goes once this response has been
+    // DELIVERED - the unload rides the body, so a streamed answer runs
+    // to its last chunk before the child is taken down.
+    let unload = UnloadAfterResponse::for_keep_alive(keep_alive, &state, &model_name);
     // llama.cpp LoRA-variant ride (see /api/chat): `base+adapter` on the
     // resident base child carries the per-request `lora` field and the
     // engine's own model name.
@@ -4943,12 +5043,10 @@ pub async fn generate(
                 headers.clone(),
             )
             .await;
-            // keep_alive=0: evict right after this response (complaint
-            // #12), through the same rule as the /api/chat lane.
-            if keep_alive == Some(0) {
-                evict_unless_session_pinned(&state_ej, &model_name).await;
-            }
-            resp
+            // keep_alive=0: the unload rides the body (the same rule as
+            // the /api/chat lane) - a streamed answer is delivered whole
+            // before the child is taken down.
+            unload_after_response(resp, unload.as_ref())
         })
         .await,
     );

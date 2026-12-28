@@ -1476,7 +1476,11 @@ pub async fn openai_proxy(
     }
     // keep_alive 0: the instance goes once this response has been
     // delivered (complaint #12). `None` for every other request.
-    let unload = UnloadAfterResponse::for_keep_alive(keep_alive, &state, &engine.key);
+    let unload = crate::ollama::UnloadAfterResponse::for_keep_alive(
+        keep_alive,
+        &state,
+        blazar_runtime::supervisor::model_of_key(&engine.key),
+    );
     // Prefix heat (FIX3): chat-family traffic warms the RESOLVED name -
     // aliases would never match the instance key and the eviction bias
     // would silently no-op.
@@ -1714,7 +1718,7 @@ pub async fn openai_proxy(
                     "adaptive dispatch reached without a mode or MCP selector",
                 );
             };
-            return unload_after_response(
+            return crate::ollama::unload_after_response(
                 render_buffered_child(child, wants_stream, include_usage).await,
                 unload.as_ref(),
             );
@@ -1866,7 +1870,7 @@ pub async fn openai_proxy(
             include_usage,
         )
         .await;
-        return unload_after_response(repaired, unload.as_ref());
+        return crate::ollama::unload_after_response(repaired, unload.as_ref());
     }
     // F1: swap the engine's streaming body for the tail-recovery body.
     // Byte-faithful until the terminal frame; the held tail decides
@@ -1876,7 +1880,7 @@ pub async fn openai_proxy(
     }
     // Outermost body wrap: a tail-recovery repair round still needs the
     // child, so the unload waits for the whole wrapped body.
-    resp = unload_after_response(resp, unload.as_ref());
+    resp = crate::ollama::unload_after_response(resp, unload.as_ref());
     // Pool attribution: the member that actually serves this request
     // rides the response so the usage meter (and clients) can see
     // past the requested alias.
@@ -1957,81 +1961,6 @@ fn take_keep_alive(body: &mut serde_json::Value) -> Option<i64> {
     let secs = crate::ollama::parse_keep_alive(body.get("keep_alive"));
     body.as_object_mut().map(|o| o.remove("keep_alive"));
     secs
-}
-
-/// `keep_alive: 0`: the model unloaded once this response is over.
-struct UnloadAfterResponse {
-    state: Arc<AppState>,
-    /// Store model behind the serving instance: the evict takes down
-    /// every instance key of that model (replicas, projector lane) -
-    /// the model-level stop, as on the ollama lane.
-    model: String,
-}
-
-impl UnloadAfterResponse {
-    /// `Some` only for `keep_alive: 0`; `None` for every other request.
-    fn for_keep_alive(secs: Option<i64>, state: &Arc<AppState>, engine_key: &str) -> Option<Self> {
-        (secs == Some(0)).then(|| Self {
-            state: Arc::clone(state),
-            model: blazar_runtime::supervisor::model_of_key(engine_key).to_string(),
-        })
-    }
-}
-
-/// Hands `resp` to `unload`: under `keep_alive: 0` the instance is
-/// unloaded once the body is over. This lane relays the child's bytes
-/// lazily - streaming and buffered alike - so the unload cannot run when
-/// the handler returns: it would cut the body the client is still
-/// reading. The hook rides the body and fires when the body is done, on
-/// a clean drain or a client abort; the teardown runs as its own task so
-/// it outlives the connection (the same reason `/api/evict` spawns
-/// its own). A live session pin still wins (R3), as on the ollama lane.
-fn unload_after_response(resp: Response, unload: Option<&UnloadAfterResponse>) -> Response {
-    use futures::StreamExt as _;
-    let Some(unload) = unload else {
-        return resp;
-    };
-    let hook = Arc::new(UnloadWhenDropped {
-        state: Arc::clone(&unload.state),
-        model: unload.model.clone(),
-    });
-    let (parts, body) = resp.into_parts();
-    let stream = body.into_data_stream().map(move |chunk| {
-        // Naming the hook keeps it inside the stream: it drops when the
-        // stream does.
-        let _hold = Arc::clone(&hook);
-        chunk.map_err(|e| std::io::Error::other(e.to_string()))
-    });
-    axum::http::Response::from_parts(parts, Body::from_stream(stream))
-}
-
-/// Body-ridden half of [`UnloadAfterResponse`]: its drop - the body
-/// ended, or the client went away - starts the teardown.
-struct UnloadWhenDropped {
-    state: Arc<AppState>,
-    model: String,
-}
-
-impl Drop for UnloadWhenDropped {
-    fn drop(&mut self) {
-        // A body can be dropped while the runtime itself goes away; the
-        // daemon's shutdown then evicts the instance anyway, so the miss
-        // is said, not panicked over.
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            tracing::warn!(
-                model = %self.model,
-                "keep_alive 0: no runtime left to unload the model; the idle ladder applies"
-            );
-            return;
-        };
-        let state = Arc::clone(&self.state);
-        let model = self.model.clone();
-        runtime.spawn(async move {
-            // Same rule as the ollama lanes, so the three unload sites
-            // cannot drift apart.
-            crate::ollama::evict_unless_session_pinned(&state, &model).await;
-        });
-    }
 }
 
 /// Tool types that need a cloud-side catalog or sandbox this local
