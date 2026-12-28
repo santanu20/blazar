@@ -3557,14 +3557,21 @@ impl EngineManager {
             kind,
         };
         let store = Store::open(&self.dirs)?;
-        // The engine this registration may dethrone is captured before
-        // the row lands: the CLI's regression gate compares against it
-        // after the install returns, so retention must not delete it on
-        // the way out (see `prune`).
+        // The engine this registration may dethrone is the previous
+        // holder of the row's SLOT (the serving kinds share one slot,
+        // every other kind owns its own), captured before the row lands:
+        // the CLI's regression gate compares against it after the
+        // install returns, so retention must not delete it on the way
+        // out (see `prune`).
         let dethroned = store
             .list_engines()?
             .into_iter()
-            .find(|e| e.active && e.kind == row.kind && e.tag != tag)
+            .find(|e| {
+                e.active
+                    && (e.kind == row.kind
+                        || (e.kind.is_serving_lane() && row.kind.is_serving_lane()))
+                    && e.tag != tag
+            })
             .map(|e| e.tag);
         store.upsert_engine(&row)?;
         // Live-measured on a 4070 (BENCHMARK.md 2026-09-11): the Vulkan
@@ -3998,7 +4005,7 @@ impl EngineManager {
         let engines = store.list_engines()?;
         let active = engines
             .iter()
-            .find(|e| e.active)
+            .find(|e| e.active && e.kind.is_serving_lane())
             .ok_or_else(|| anyhow!("no active engine to roll back from"))?;
         let target = rollback_candidate(&engines)
             .map(|e| e.tag.clone())
@@ -4044,7 +4051,6 @@ impl EngineManager {
         keep_tag: Option<&str>,
     ) -> Result<Vec<(String, u64)>> {
         let engines = store.list_engines()?; // newest first
-        let active = engines.iter().find(|e| e.active).map(|e| e.tag.clone());
         let keep = effective_keep_tags(&self.dirs)?;
         // Retention is scoped per engine KIND: a mistral.rs build is never
         // a rollback anchor for an active llama.cpp engine (and vice
@@ -4075,7 +4081,9 @@ impl EngineManager {
             if *seen <= keep
                 || e.tag == LOCAL_TAG
                 || Some(e.tag.as_str()) == keep_tag
-                || Some(&e.tag) == active.as_ref()
+                // Whatever slot this row holds, an active row is never
+                // retention fodder.
+                || e.active
             {
                 continue;
             }
@@ -5692,12 +5700,16 @@ fn dead_tag_error(tag: &str, engines: &[EngineRow]) -> anyhow::Error {
     )
 }
 
+/// The rollback anchor: the row AFTER the first active serving row in
+/// newest-first order - the previous holder of the serving slot, the one
+/// `use_tag` demoted when the current holder took the slot. Cross-kind
+/// rows inside the serving slot qualify (one slot); rows of other slots
+/// - audio lanes, sd.cpp - are never rollback targets.
 #[must_use]
 pub fn rollback_candidate(engines: &[EngineRow]) -> Option<&EngineRow> {
-    let active = engines.iter().find(|e| e.active)?;
     engines
         .iter()
-        .filter(|e| e.kind == active.kind)
+        .filter(|e| e.kind.is_serving_lane())
         .skip_while(|e| !e.active)
         .nth(1)
 }
@@ -5828,11 +5840,10 @@ mod rollback_tests {
         assert!(empty.contains("no engines are installed"), "got {empty}");
     }
 
-    /// 2026-09-26 incident pin: a text-lane rollback stepped onto the
-    /// whisper voice-lane row (b5130) and silently deactivated text
-    /// serving. Cross-kind rows must be skipped, never targeted.
+    /// The rollback anchor only ever targets the serving slot: rows of
+    /// other slots - audio lanes, sd.cpp - are skipped, never targeted.
     #[test]
-    fn unit__rollback_candidate__cross_kind_rows_are_never_targets() {
+    fn unit__rollback_candidate__other_slot_rows_are_never_targets() {
         // Newest-first, exactly the order list_engines returns.
         let engines = vec![
             row("b11193-cuda", 400, true, EngineKind::LlamaCpp),
@@ -5845,8 +5856,8 @@ mod rollback_tests {
             Some("local")
         );
 
-        // Only cross-kind rows below the active one: no same-kind
-        // target exists - the caller must refuse, not cross kinds.
+        // Only non-serving rows below the active one: no serving target
+        // exists - the caller must refuse, not leave the slot.
         let voice_only_below = vec![
             row("b11193-cuda", 400, true, EngineKind::LlamaCpp),
             row("b5130", 350, false, EngineKind::Whisper),
@@ -5856,6 +5867,30 @@ mod rollback_tests {
         // No active row: nothing to roll back from.
         let no_active = vec![row("b11193-cuda", 400, false, EngineKind::LlamaCpp)];
         assert!(rollback_candidate(&no_active).is_none());
+    }
+
+    /// The previous holder of the serving slot can be a DIFFERENT kind:
+    /// one slot means the demoted llama.cpp is the rollback target after
+    /// a vLLM took its place.
+    #[test]
+    fn unit__rollback_candidate__previous_holder_of_the_serving_slot_is_the_target() {
+        let engines = vec![
+            row("s9-venv", 400, true, EngineKind::Sglang),
+            row("b11193-cuda", 300, false, EngineKind::LlamaCpp),
+            row("master-919", 200, false, EngineKind::SdCpp),
+        ];
+        assert_eq!(
+            rollback_candidate(&engines).map(|e| e.tag.as_str()),
+            Some("b11193-cuda")
+        );
+
+        // An active sd.cpp row is not the serving slot: no rollback
+        // anchor even though a serving row sits below it.
+        let sdcpp_active = vec![
+            row("master-919", 400, true, EngineKind::SdCpp),
+            row("b11193-cuda", 300, false, EngineKind::LlamaCpp),
+        ];
+        assert!(rollback_candidate(&sdcpp_active).is_none());
     }
 }
 

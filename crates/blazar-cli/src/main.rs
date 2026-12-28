@@ -2606,16 +2606,25 @@ async fn restart_daemon_impl() -> bool {
     false
 }
 
-/// Restart the daemon only when the ACTIVE engine actually changed under
-/// it: running children keep executing the old engine's binary until a
-/// restart sweeps them. Sibling installs (fork lanes, keep-CUDA guards,
-/// lazy whisper lanes) pass `new_active = None` and are a no-op, as is a
-/// re-activation of the same tag.
+/// Restart the daemon only when the SERVING slot's holder actually
+/// changed under it: running children keep executing the old engine's
+/// binary until a restart sweeps them. Sibling installs (fork lanes,
+/// keep-CUDA guards, lazy audio lanes, sd.cpp slot flips) pass
+/// `new_active = None` and are a no-op, as is a re-activation of the
+/// same tag.
 async fn restart_daemon_if_active_changed(prior: Option<String>, new_active: Option<String>) {
     if new_active.is_none() || prior == new_active {
         return;
     }
     restart_daemon().await;
+}
+
+/// The tag worth restarting the daemon for: the row's own tag only when
+/// an ACTIVE row of a SERVING kind claims the serving slot - the running
+/// children a restart must sweep are the serving lane's. An sd.cpp or
+/// lazy-audio slot flip never restarts the chat lane's children.
+fn serving_restart_tag(row: &blazar_core::EngineRow) -> Option<String> {
+    (row.active && row.kind.is_serving_lane()).then(|| row.tag.clone())
 }
 
 #[tokio::main]
@@ -6385,7 +6394,10 @@ fn lane_state_for(d: &BlazarDirs, row: &blazar_core::store::ModelRow) -> LaneSta
     };
     // No engine at all: the product's default lane is llamacpp and
     // `engine update` is its installer - same offer, one candidate.
-    match engine_rows.iter().find(|r| r.active) {
+    match engine_rows
+        .iter()
+        .find(|r| r.active && r.kind.is_serving_lane())
+    {
         None => LaneState::Missing(
             vec![EngineKind::LlamaCpp],
             "no engine installed - blazar engine update".to_string(),
@@ -6970,9 +6982,11 @@ fn doctor_routing(d: &blazar_core::dirs::BlazarDirs) -> Vec<Check> {
             )];
         }
     };
+    // The serving slot holder: audio and sd.cpp lanes keep their own
+    // flags and are never routing candidates.
     let global = engine_rows
         .iter()
-        .find(|r| r.active)
+        .find(|r| r.active && r.kind.is_serving_lane())
         .map(|r| (r.tag.clone(), r.kind));
     let mut checks = Vec::new();
     let mut unservable = 0;
@@ -7055,7 +7069,10 @@ fn doctor_moe_cache(d: &blazar_core::dirs::BlazarDirs) -> Vec<Check> {
     };
     let mut flags_ok = false;
     let mut engine_note = String::from("no active engine");
-    if let Some(row) = engine_rows.iter().find(|r| r.active) {
+    if let Some(row) = engine_rows
+        .iter()
+        .find(|r| r.active && r.kind.is_serving_lane())
+    {
         engine_note.clone_from(&row.tag);
         if let Ok(manifest) = blazar_runtime::Manifest::from_row(row) {
             flags_ok = manifest.flags.contains("--moe-cache-mib")
@@ -8220,7 +8237,11 @@ fn doctor_bench_receipts(d: &BlazarDirs) -> Vec<Check> {
             )];
         }
     };
-    let Some(active) = engines.iter().find(|e| e.active).map(|e| e.tag.clone()) else {
+    let Some(active) = engines
+        .iter()
+        .find(|e| e.active && e.kind.is_serving_lane())
+        .map(|e| e.tag.clone())
+    else {
         return Vec::new(); // no active engine: engine check owns that row
     };
     let models = match store.list_models() {
@@ -9757,6 +9778,49 @@ mod doctor_tests {
         assert_eq!(
             repl_lane_suffix_for(&cfg, &[], None, Some(&model), cfg.engine_routing.policy),
             "(engine lane: no engine installed - blazar engine install --kind <kind>)"
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn unit__serving_restart_tag__only_a_serving_kind_restarts_the_daemon() {
+        let row = |active: bool, tag: &str, kind: blazar_core::engine_kind::EngineKind| {
+            blazar_core::store::EngineRow {
+                tag: tag.into(),
+                asset: "asset".into(),
+                sha256: "x".into(),
+                installed_at: 1,
+                active,
+                manifest: "{}".into(),
+                kind,
+            }
+        };
+        // A serving install that claimed the slot restarts the daemon.
+        assert_eq!(
+            serving_restart_tag(&row(
+                true,
+                "b1-cuda",
+                blazar_core::engine_kind::EngineKind::LlamaCpp
+            )),
+            Some("b1-cuda".to_string())
+        );
+        // An sd.cpp slot flip never restarts the chat lane's children;
+        // an inactive row (keep-CUDA, fork lane) is a no-op.
+        assert_eq!(
+            serving_restart_tag(&row(
+                true,
+                "master-890",
+                blazar_core::engine_kind::EngineKind::SdCpp
+            )),
+            None
+        );
+        assert_eq!(
+            serving_restart_tag(&row(
+                false,
+                "b1-cuda",
+                blazar_core::engine_kind::EngineKind::LlamaCpp
+            )),
+            None
         );
     }
 
@@ -13863,11 +13927,13 @@ fn list(json: bool) -> Result<()> {
     // /v1/models and /api/tags rows carry, so the three listings can
     // never disagree (manual = the active engine; auto = format+policy
     // lane; "-" = nothing installed serves the model).
+    // The serving slot holder: audio and sd.cpp lanes keep their own
+    // flags and are never routing candidates.
     let cfg = blazar_core::Config::load(&dirs()).unwrap_or_default();
     let engine_rows = store.list_engines()?;
     let global = engine_rows
         .iter()
-        .find(|r| r.active)
+        .find(|r| r.active && r.kind.is_serving_lane())
         .map(|r| (r.tag.clone(), r.kind));
     if json {
         // Machine-typed mirror of the table: `mmproj_bytes` null = no
@@ -14977,7 +15043,11 @@ fn local_host_plan(
         store
             .list_engines()
             .ok()
-            .and_then(|rows| rows.iter().find(|r| r.active).map(|r| r.kind))
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|r| r.active && r.kind.is_serving_lane())
+                    .map(|r| r.kind)
+            })
             .unwrap_or(blazar_core::engine_kind::EngineKind::LlamaCpp)
     });
     let lane = host_mem_lane(kind);
@@ -20908,7 +20978,7 @@ fn repl_lane_suffix(model: &str) -> Result<String> {
     let engine_rows = store.list_engines()?;
     let global = engine_rows
         .iter()
-        .find(|r| r.active)
+        .find(|r| r.active && r.kind.is_serving_lane())
         .map(|r| (r.tag.clone(), r.kind));
     let row = store.get_model(model)?;
     Ok(repl_lane_suffix_for(
@@ -24507,7 +24577,7 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                 .map(|r| r.tag);
             let row = mgr.use_tag(&resolved_tag)?;
             println!("active engine: {}", row.tag);
-            restart_daemon_if_active_changed(prior, Some(row.tag.clone())).await;
+            restart_daemon_if_active_changed(prior, serving_restart_tag(&row)).await;
         }
         EngineCmd::Prune => engine_prune(&d)?,
         EngineCmd::Changelog { kind, max } => engine_changelog(&d, &kind, max.unwrap_or(5)).await?,
@@ -24539,7 +24609,7 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                 .map(|r| r.tag);
             let row = mgr.rollback()?;
             println!("rolled back to: {}", row.tag);
-            restart_daemon_if_active_changed(prior, Some(row.tag.clone())).await;
+            restart_daemon_if_active_changed(prior, serving_restart_tag(&row)).await;
         }
         EngineCmd::Build {
             backend,
@@ -24584,7 +24654,7 @@ async fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                 m.devices.len(),
                 m.flags.len()
             );
-            restart_daemon_if_active_changed(prior, Some(row.tag.clone())).await;
+            restart_daemon_if_active_changed(prior, serving_restart_tag(&row)).await;
         }
         EngineCmd::Install {
             kind,
@@ -24752,7 +24822,7 @@ fn engine_card(
             .map_err(|e| anyhow!("engine card --kind {kind:?}: {e}"))?;
         rows.iter().find(|r| r.kind == kind)
     } else {
-        let active = rows.iter().find(|r| r.active);
+        let active = rows.iter().find(|r| r.active && r.kind.is_serving_lane());
         if active.is_none() {
             anyhow::bail!("no active engine - pass a tag or --kind, or blazar engine install");
         }
@@ -25060,7 +25130,7 @@ async fn engine_install_mistralrs(d: &BlazarDirs, tag: Option<String>) -> Result
             humansize(freed)
         );
     }
-    restart_daemon_if_active_changed(prior_active, row.active.then(|| row.tag.clone())).await;
+    restart_daemon_if_active_changed(prior_active, serving_restart_tag(&row)).await;
     Ok(())
 }
 
@@ -25182,7 +25252,7 @@ async fn engine_install_sdcpp(d: &BlazarDirs, tag: Option<String>) -> Result<()>
             humansize(freed)
         );
     }
-    restart_daemon_if_active_changed(prior_active, row.active.then(|| row.tag.clone())).await;
+    restart_daemon_if_active_changed(prior_active, serving_restart_tag(&row)).await;
     Ok(())
 }
 
@@ -26072,7 +26142,7 @@ async fn engine_install_sglang(
         "{}",
         dim_line("next: pull a safetensors model (e.g. blazar pull Qwen/Qwen2.5-0.5B-Instruct)")
     );
-    restart_daemon_if_active_changed(prior_active, row.active.then(|| row.tag.clone())).await;
+    restart_daemon_if_active_changed(prior_active, serving_restart_tag(&row)).await;
     Ok(())
 }
 
@@ -26137,7 +26207,7 @@ async fn engine_install_vllm(
         "{}",
         dim_line("next: pull a safetensors model (e.g. blazar pull Qwen/Qwen2.5-0.5B-Instruct)")
     );
-    restart_daemon_if_active_changed(prior_active, row.active.then(|| row.tag.clone())).await;
+    restart_daemon_if_active_changed(prior_active, serving_restart_tag(&row)).await;
     Ok(())
 }
 
@@ -26250,7 +26320,7 @@ async fn engine_install_mlx(d: &BlazarDirs, version: Option<String>) -> Result<(
             "next: pull an MLX model (e.g. blazar pull mlx-community/Qwen2.5-0.5B-Instruct-4bit)"
         )
     );
-    restart_daemon_if_active_changed(prior_active, row.active.then(|| row.tag.clone())).await;
+    restart_daemon_if_active_changed(prior_active, serving_restart_tag(&row)).await;
     Ok(())
 }
 
@@ -26363,7 +26433,7 @@ async fn engine_install_litert(d: &BlazarDirs, version: Option<String>) -> Resul
             "next: pull a .litertlm bundle (e.g. blazar pull litert-community/SmolLM2-360M-Instruct)"
         )
     );
-    restart_daemon_if_active_changed(prior_active, row.active.then(|| row.tag.clone())).await;
+    restart_daemon_if_active_changed(prior_active, serving_restart_tag(&row)).await;
     Ok(())
 }
 
@@ -26719,7 +26789,7 @@ async fn engine_update_all(d: &BlazarDirs, no_gate: bool, check: bool) -> Result
                 .map(|r| r.tag);
             let row = mgr.use_tag(&tag)?;
             println!("active lane restored: {}", row.tag);
-            restart_daemon_if_active_changed(prior, Some(row.tag.clone())).await;
+            restart_daemon_if_active_changed(prior, serving_restart_tag(&row)).await;
         }
         // The walk may have replaced the mainline lane: re-check which
         // fork lanes it now covers before reporting.
@@ -27279,7 +27349,7 @@ async fn update_llamacpp_lane(
             row.tag
         );
     }
-    restart_daemon_if_active_changed(active_tag, row.active.then(|| row.tag.clone())).await;
+    restart_daemon_if_active_changed(active_tag, serving_restart_tag(&row)).await;
 
     Ok(())
 }
@@ -27499,7 +27569,7 @@ async fn engine_build(d: &BlazarDirs, a: BackendArg) -> Result<()> {
     // startup): mine binary-installed mainstream lanes, re-check fork
     // coverage, sweep retired curated lanes.
     refresh_after_lane_change(&mgr, &cfg).await;
-    restart_daemon_if_active_changed(prior_active, row.active.then(|| row.tag.clone())).await;
+    restart_daemon_if_active_changed(prior_active, serving_restart_tag(&row)).await;
     Ok(())
 }
 
@@ -28176,7 +28246,7 @@ async fn engine_install_lane(d: &BlazarDirs, lane_id: &str, backend: Option<&str
         cfg.fork_retire_days
     );
     refresh_after_lane_change(&mgr, &cfg).await;
-    restart_daemon_if_active_changed(prior_active, row.active.then(|| row.tag.clone())).await;
+    restart_daemon_if_active_changed(prior_active, serving_restart_tag(&row)).await;
     Ok(())
 }
 

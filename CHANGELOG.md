@@ -16,6 +16,18 @@ tracked here.
 
 ### Changed
 
+- **Each engine kind keeps its own active lane.** The single global
+  active flag became per-slot: the serving kinds (llama.cpp,
+  mistral.rs, sglang, vLLM, mlx, litert) share one serving slot, while
+  the sd.cpp diffusion lane and each lazy audio lane hold their own
+  active row. `blazar engine use <sd.cpp tag>` no longer deactivates
+  the chat lane, image generation keeps working while a chat engine is
+  active, retention protects every slot's holder, and rollback rolls
+  the serving slot back to its previous holder even across kinds.
+  Schema v27 swaps the `one_active_engine` unique index for
+  `one_active_engine_per_slot` (no data rewrite; an older binary on a
+  v27 store keeps working).
+
 - **Fork lanes retire on their own now.** Supersede needs one mainline lane that covers every architecture AND every KV cache grade the fork advertises (a fork that advertises no grade needs its architectures covered). The stamp follows the mainline: it clears when no lane covers the fork any more, and it moves to a newer covering lane without restarting the grace clock. `engine update` runs the check as well. A registry fork lane auto-deletes `fork_retire_days` (default 7) after it is superseded; a hand-built lane keeps its stamp and is never deleted on that evidence unless `fork_retire_hand_built` opts it in. The active lane and lanes a model's `engine` pin names are never retired, and the retire line names the rebuild command.
 
 ### Fixed

@@ -142,6 +142,28 @@ impl EngineKind {
         }
     }
 
+    /// Whether this lane competes for the SERVING slot of the per-slot
+    /// `active` flag. The serving kinds - the native llama.cpp lane plus
+    /// the venv text lanes above - share ONE slot: activating any of them
+    /// demotes the others, because a chat request is served by exactly
+    /// one text lane and that lane is the row `Store::active_engine`
+    /// answers. Every other kind owns its own slot (sd.cpp today), so
+    /// installing or selecting it never deactivates the engine that
+    /// serves chat. Lazy audio lanes never claim a flag at all.
+    #[must_use]
+    pub fn is_serving_lane(self) -> bool {
+        matches!(self, Self::LlamaCpp) || self.is_venv_serving_lane()
+    }
+
+    /// The serving kinds' names as SQL string literals, comma-separated:
+    /// the `kind IN (...)` list of the store's per-slot unique index.
+    /// SQLite cannot bind a parameter inside `CREATE INDEX`, so the list
+    /// is spelled out here, next to the predicate it must agree with -
+    /// `unit__is_serving_lane__predicate_and_sql_list_agree_over_every_kind`
+    /// holds the two together over every lane.
+    pub const SERVING_LANE_KINDS_SQL: &str =
+        "'llamacpp','mistralrs','sglang','vllm','mlx','openaihost'";
+
     /// Whether this engine's HTTP surface carries the llama-server
     /// `/slots/{id}?action=save|restore` checkpoint API the session
     /// bank speaks. Only `llama-server` (and router fronts built on
@@ -947,6 +969,45 @@ mod tests {
                 "speechcpp"
             ]
         );
+    }
+
+    #[test]
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    fn unit__is_serving_lane__predicate_and_sql_list_agree_over_every_kind() {
+        // The serving slot is defined twice on purpose: once as the Rust
+        // predicate every reader filters with, once as the SQL name list
+        // inside the store's unique index. A lane added to one and not
+        // the other would let the index and the readers disagree on what
+        // a slot is, so every variant is asserted against both.
+        let listed: BTreeSet<&str> = EngineKind::SERVING_LANE_KINDS_SQL
+            .split(',')
+            .map(|name| name.trim_matches('\''))
+            .collect();
+        let serving: BTreeSet<&str> = EngineKind::ALL
+            .iter()
+            .filter(|k| k.is_serving_lane())
+            .map(|k| k.as_str())
+            .collect();
+        assert_eq!(
+            listed, serving,
+            "the SQL list must name exactly the serving kinds"
+        );
+        assert_eq!(
+            listed.len(),
+            EngineKind::SERVING_LANE_KINDS_SQL.split(',').count(),
+            "a duplicate name in the SQL list would hide behind the set"
+        );
+        for kind in EngineKind::ALL {
+            // The list carries serde names, and the serde name of every
+            // kind is its canonical string - what the kind column holds.
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+            assert_eq!(
+                kind.is_serving_lane(),
+                kind == EngineKind::LlamaCpp || kind.is_venv_serving_lane()
+            );
+            // Lazy lanes never claim a flag: none may sit in the slot.
+            assert!(!(kind.is_serving_lane() && kind.is_lazy_lane()));
+        }
     }
 
     #[test]

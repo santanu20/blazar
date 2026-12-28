@@ -10151,7 +10151,7 @@ drop them from rpc_servers in config.toml",
         let engines = store.list_engines()?;
         let active = engines
             .iter()
-            .find(|e| e.active)
+            .find(|e| e.active && e.kind.is_serving_lane())
             .ok_or_else(|| anyhow!("no active engine to roll back from"))?;
         let from = active.tag.clone();
         let target = crate::engine::rollback_candidate(&engines)

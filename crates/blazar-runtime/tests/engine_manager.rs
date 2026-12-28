@@ -3354,6 +3354,81 @@ async fn integration__lazy_whisper_lane_never_claims_serving_active() {
     );
 }
 
+/// An sd.cpp lane takes its OWN active slot. The flag is per slot - the
+/// serving kinds share one, every other kind owns one - so registering
+/// sd.cpp leaves the chat engine on its slot, the retention sweep
+/// protects both holders, and `engine use <sdcpp tag>` moves only the
+/// sd.cpp slot (under the one-global-flag store the same install
+/// deactivated the chat engine and serve had nothing to boot on).
+#[cfg(unix)] // stages the stub binary under its Unix name, like the lane's release layout
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn integration__sdcpp_lane_takes_its_own_active_slot() {
+    let (_t, dirs) = tmp_dirs();
+    let api = MockServer::start().await;
+    let mgr = manager(&dirs, &api.uri());
+    // keep_tags = 1 makes retention bite: the active chat engine is the
+    // OLDER of two llama.cpp rows, so only its flag can save it.
+    std::fs::write(dirs.config_file(), "keep_tags = 1\n").unwrap();
+    {
+        let store = Store::open(&dirs).unwrap();
+        stage_mainstream_row(&store, &dirs, "b1-cuda", 2000, &["llama"]);
+        stage_mainstream_row(&store, &dirs, "b9-new", 3000, &["llama"]);
+        store.set_active_engine("b1-cuda").unwrap();
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("blazar-engine-test-sdcpp-")
+        .tempdir()
+        .expect("staging tempdir");
+    std::fs::copy(stub_server_bin(), dir.path().join("sd-server")).expect("copy stub");
+    let row = mgr
+        .register_engine(
+            dir.path(),
+            "master-890",
+            "sd-master-890-ubuntu-x64.zip",
+            "cafebabe",
+            blazar_core::engine_kind::EngineKind::SdCpp,
+        )
+        .unwrap();
+    assert!(row.active, "the sd.cpp lane claims its own slot");
+    let store = Store::open(&dirs).unwrap();
+    assert_eq!(
+        store.active_engine().unwrap().map(|r| r.tag),
+        Some("b1-cuda".to_string()),
+        "the serving engine keeps its slot across an sd.cpp install"
+    );
+    assert!(
+        store
+            .list_engines()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.tag == "master-890")
+            .expect("the sd.cpp row is registered")
+            .active,
+        "the sd.cpp row holds its own slot"
+    );
+    // A manual sweep of every lane keeps both holders: the sd.cpp row
+    // and the active chat engine, older than its lane's newest row.
+    mgr.prune(&store, None, None).unwrap();
+    let tags: Vec<String> = store
+        .list_engines()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.tag)
+        .collect();
+    assert_eq!(
+        tags,
+        ["master-890", "b9-new", "b1-cuda"],
+        "retention keeps every active row plus the newest llama.cpp row"
+    );
+    mgr.use_tag("master-890").unwrap();
+    assert_eq!(
+        store.active_engine().unwrap().map(|r| r.tag),
+        Some("b1-cuda".to_string()),
+        "`engine use` on the sd.cpp lane moves only the sd.cpp slot"
+    );
+}
+
 /// A legacy `whisper/bin/<tag>` tree adopts into the engines lane: the
 /// dir moves, the row registers, and a ghost row (the live b5130
 /// incident shape: row survived while its dir was gone) heals onto the

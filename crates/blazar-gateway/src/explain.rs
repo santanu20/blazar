@@ -225,9 +225,11 @@ pub async fn explain(State(state): State<Arc<AppState>>, Path(model): Path<Strin
                 );
             }
         };
+        // The serving slot holder: audio and sd.cpp lanes keep their own
+        // flags and are never routing candidates.
         let global = engine_rows
             .iter()
-            .find(|r| r.active)
+            .find(|r| r.active && r.kind.is_serving_lane())
             .map(|r| (r.tag.clone(), r.kind, r.manifest.clone()));
         let Some((g_tag, g_kind, g_manifest)) = global else {
             return (

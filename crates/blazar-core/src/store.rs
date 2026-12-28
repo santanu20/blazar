@@ -70,7 +70,12 @@ pub struct Store {
 /// v26 adds `shape_receipts` (the slot shape `blazar tune --slots`
 /// measured per (model, engine, hardware, stream count) - adaptive
 /// slots grow straight to it on matching hardware).
-const SCHEMA_VERSION: i32 = 26;
+/// v27 swaps the single `one_active_engine` index for a per-slot one:
+/// the serving kinds share the active slot, every other kind owns its
+/// own (see [`EngineKind::is_serving_lane`]). No table or column
+/// changes, no data rewrite - the bump re-enters the migration block so
+/// v26 stores take the index swap.
+const SCHEMA_VERSION: i32 = 27;
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS engines (
@@ -337,6 +342,9 @@ pub struct EngineRow {
     pub asset: String,
     pub sha256: String,
     pub installed_at: i64,
+    /// Holds the active flag of its slot. The serving kinds share one
+    /// slot (one text lane serves chat), every other kind owns its slot
+    /// - so a llama.cpp row and an sd.cpp row can both be active.
     pub active: bool,
     pub manifest: String,
     /// Which upstream project this engine wraps. Rows written before
@@ -1183,6 +1191,11 @@ impl Store {
             // transaction: a mid-failure rolls back and the next
             // open retries the whole step.
             self.migrate_v14_one_active_engine()?;
+            // v27: the one-active invariant becomes per-slot - the serving
+            // kinds share one slot, every other kind owns its own. The
+            // index swap needs no data repair: v14 left at most one active
+            // row store-wide, a state every per-slot rule accepts.
+            self.migrate_v27_one_active_engine_per_slot()?;
             // v18->v19: `spec_receipts` provenance columns are ALTERs on
             // an existing table (fresh stores get them from SCHEMA_SQL
             // and the guards below no-op); the optimization-ledger
@@ -1339,6 +1352,31 @@ impl Store {
         v14.commit()?;
         self.conn
             .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        Ok(())
+    }
+
+    /// v27: swap the single `one_active_engine` index for the per-slot
+    /// `one_active_engine_per_slot` (the index's CASE key: serving kinds
+    /// collapse to one shared slot, every other kind is its own - see
+    /// [`EngineKind::is_serving_lane`]). No data rewrite: v14 left at
+    /// most one active row store-wide, a state every per-slot rule
+    /// accepts. Drop + create + stamp share one transaction, so a
+    /// mid-failure rolls back to v26 and the next open retries. An older
+    /// binary opening this v27 store skips the migration and keeps
+    /// working: its writes demote store-wide first, so they never
+    /// violate the per-slot index.
+    fn migrate_v27_one_active_engine_per_slot(&self) -> CoreResult<()> {
+        let v27 = self.conn.unchecked_transaction()?;
+        v27.execute("DROP INDEX IF EXISTS one_active_engine", [])?;
+        v27.execute(
+            &format!(
+                "CREATE UNIQUE INDEX IF NOT EXISTS one_active_engine_per_slot ON engines(CASE WHEN kind IN ({}) THEN '' ELSE kind END) WHERE active = 1",
+                EngineKind::SERVING_LANE_KINDS_SQL
+            ),
+            [],
+        )?;
+        v27.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        v27.commit()?;
         Ok(())
     }
 
@@ -2131,12 +2169,25 @@ impl Store {
                installed_at = excluded.installed_at, manifest = excluded.manifest,
                kind = excluded.kind";
 
+    /// The slot a kind string competes in - the Rust mirror of the
+    /// per-slot unique index's CASE expression: the serving kinds share
+    /// one slot, every other kind (including a kind string this binary
+    /// cannot parse) is its own. The per-slot pins hold the two together,
+    /// so this must never drift from the index SQL.
+    fn engine_slot_key(kind: &str) -> String {
+        EngineKind::from_str(kind)
+            .ok()
+            .filter(|k| k.is_serving_lane())
+            .map_or_else(|| kind.to_string(), |_| String::new())
+    }
+
     pub fn upsert_engine(&self, e: &EngineRow) -> CoreResult<()> {
-        // The v13 one_active_engine partial index makes a second active
-        // row a database impossibility, so an active upsert must demote
-        // every OTHER row in the same transaction as the write (a crash
-        // between the two would otherwise land the store at zero-active
-        // - the exact F120 class set_active_engine already guards).
+        // The v27 one_active_engine_per_slot partial index makes a second
+        // active row in one slot a database impossibility, so an active
+        // upsert must demote every other row of the SAME slot in the same
+        // transaction as the write (a crash between the two would
+        // otherwise land that slot at zero active - the exact F120 class
+        // set_active_engine already guards).
         if e.active {
             let tx = self.conn.unchecked_transaction()?;
             // Demote others only when this write actually claims the
@@ -2155,8 +2206,11 @@ impl Store {
                 .is_ok_and(|a| a == 0);
             if !already_inactive {
                 tx.execute(
-                    "UPDATE engines SET active = 0 WHERE active = 1 AND tag != ?1",
-                    params![e.tag],
+                    &format!(
+                        "UPDATE engines SET active = 0 WHERE active = 1 AND tag != ?1 AND (CASE WHEN kind IN ({}) THEN '' ELSE kind END) = ?2",
+                        EngineKind::SERVING_LANE_KINDS_SQL
+                    ),
+                    params![e.tag, Self::engine_slot_key(e.kind.as_str())],
                 )?;
             }
             tx.execute(
@@ -2189,84 +2243,154 @@ impl Store {
         Ok(())
     }
 
-    /// Flip the active engine. Fails (changing nothing) when `tag` is not
-    /// installed - never silently leaves the store with zero active engines.
+    /// Flip the active flag of `tag`'s slot: the serving slot when the
+    /// tag is a serving kind, the kind's own slot otherwise. Fails
+    /// (changing nothing) when `tag` is not installed - never silently
+    /// leaves a slot the caller meant to fill at zero active.
     pub fn set_active_engine(&self, tag: &str) -> CoreResult<()> {
         // F120: both UPDATEs inside one transaction - a crash between
         // them used to leave the store with ZERO active engines.
         let tx = self.conn.unchecked_transaction()?;
-        let exists: bool = tx
+        let kind: Option<String> = tx
             .query_row(
-                "SELECT COUNT(*) FROM engines WHERE tag = ?1",
+                "SELECT kind FROM engines WHERE tag = ?1",
                 params![tag],
-                |r| r.get::<_, i64>(0),
+                |r| r.get(0),
             )
-            .map(|n| n > 0)?;
-        if !exists {
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })?;
+        let Some(kind) = kind else {
             return Err(CoreError::Store(rusqlite::Error::QueryReturnedNoRows));
-        }
-        tx.execute("UPDATE engines SET active = 0", [])?;
+        };
+        tx.execute(
+            &format!(
+                "UPDATE engines SET active = 0 WHERE active = 1 AND (CASE WHEN kind IN ({}) THEN '' ELSE kind END) = ?1",
+                EngineKind::SERVING_LANE_KINDS_SQL
+            ),
+            params![Self::engine_slot_key(&kind)],
+        )?;
         tx.execute("UPDATE engines SET active = 1 WHERE tag = ?1", params![tag])?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Boot-time self-heal for the active flag. Two states heal:
+    /// Boot-time self-heal for the active flags, per slot. Three states
+    /// heal:
     ///
-    /// 1. Lazy-active: the flagged row is an audio lane (whisper, piper)
-    ///    that a pre-guard store flipped on - a text boot over that
-    ///    store picks no adapter and dies. Demote it, then fall through
-    ///    to the pick (an audio-only box lands at zero-active, its
-    ///    pre-lane state; serving through `/v1/audio` never read the
-    ///    flag and keeps working).
-    /// 2. Zero-active: no row holds the flag but serving-capable
-    ///    engines are installed (the class F120's transaction fixed
-    ///    mid-write; an update interrupted before its activation step
-    ///    lands here): activate the best one - the native llama.cpp
-    ///    lane first (router mode's native lane), then every venv text
-    ///    lane ([`EngineKind::is_venv_serving_lane`]: mistral.rs,
-    ///    sglang, mlx, litert), newest within the tier - so one stale
-    ///    flag can never brick `serve` while good engines sit
-    ///    installed.
+    /// 1. any slot whose candidates hold a serving kind sitting at zero
+    ///    active (rank: llama.cpp lanes before venv serving lanes); an
+    ///    audio-only or lazy store is legitimate at zero
+    /// 2. a slot holding MORE than one active row - a pre-v27 store can
+    ///    only reach that through raw SQL, so keep the best row and
+    ///    demote the rest
+    /// 3. an active row whose kind string this binary cannot parse:
+    ///    demote it - it would otherwise block the slot index (a binary
+    ///    that knows the kind re-heals it on first boot)
     ///
-    /// Returns the activated tag, or None when the store needs no
-    /// healing. Non-text lanes (whisper, piper, sd.cpp) never claim the
-    /// slot: the active row is the serving adapter and must stay a text
-    /// lane.
+    /// Never returns a lazy engine. Healing the serving slot never
+    /// touches another slot's holder.
     pub fn heal_active_engine(&self) -> CoreResult<Option<String>> {
-        if let Some(active) = self.active_engine()? {
-            if !active.kind.is_lazy_lane() {
-                return Ok(None);
+        // Pass 1: demote every active row that must not hold any flag.
+        let actives: Vec<(String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT tag, kind FROM engines WHERE active = 1")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for (tag, kind) in &actives {
+            let Ok(parsed) = EngineKind::from_str(kind) else {
+                tracing::warn!(
+                    "heal: active engine {} has unknown kind {} - demoted, a binary that knows the kind re-heals it",
+                    tag,
+                    kind
+                );
+                self.conn
+                    .execute("UPDATE engines SET active = 0 WHERE tag = ?1", params![tag])?;
+                continue;
+            };
+            if parsed.is_lazy_lane() {
+                // A lazy lane would not block the per-slot index (its slot
+                // is its own kind) but it must never keep a flag.
+                tracing::info!(
+                    "heal: lazy engine {} was active - demoted (audio lanes never claim a flag)",
+                    tag
+                );
+                self.conn
+                    .execute("UPDATE engines SET active = 0 WHERE tag = ?1", params![tag])?;
             }
-            self.conn.execute(
-                "UPDATE engines SET active = 0 WHERE tag = ?1",
-                params![active.tag],
-            )?;
-            tracing::info!(
-                "demoted lazy {} row {} off the serving-active slot",
-                active.kind.as_str(),
-                active.tag
-            );
         }
-        // Serving-succession tier: native llama.cpp lane first, then
-        // the venv text lanes (one semantic, shared with the v14
-        // migration's mirror below), non-text lanes never.
-        let rank = |k: crate::engine_kind::EngineKind| match k {
-            crate::engine_kind::EngineKind::LlamaCpp => 2,
+
+        // Pass 2: the serving slot must hold exactly one active row.
+        let serving: Vec<(String, EngineKind, i64)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT tag, kind, installed_at FROM engines WHERE active = 1")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    EngineKind::from_str(&r.get::<_, String>(1)?),
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            rows.filter_map(|row| match row {
+                Ok((tag, Ok(kind), installed_at)) if kind.is_serving_lane() => {
+                    Some((tag, kind, installed_at))
+                }
+                _ => None,
+            })
+            .collect()
+        };
+        let rank = |k: &EngineKind| match k {
+            EngineKind::LlamaCpp => 2,
             k if k.is_venv_serving_lane() => 1,
             _ => 0,
         };
-        let pick = self
-            .list_engines()?
-            .into_iter()
-            .filter(|r| rank(r.kind) > 0)
-            .max_by_key(|r| (rank(r.kind), r.installed_at));
-        match pick {
-            Some(row) => {
-                self.set_active_engine(&row.tag)?;
-                Ok(Some(row.tag))
+        if serving.len() > 1 {
+            // A pre-v27 store can only reach this through raw SQL; keep
+            // the best row (rank, then install time) and demote the rest.
+            let Some((keeper, _, _)) = serving
+                .iter()
+                .max_by(|a, b| (rank(&a.1), a.2).cmp(&(rank(&b.1), b.2)))
+            else {
+                return Ok(None);
+            };
+            tracing::warn!(
+                "heal: {} active serving engines - keeping {}, demoting the rest",
+                serving.len(),
+                keeper
+            );
+            self.conn.execute(
+                &format!(
+                    "UPDATE engines SET active = 0 WHERE active = 1 AND tag != ?1 AND kind IN ({})",
+                    EngineKind::SERVING_LANE_KINDS_SQL
+                ),
+                params![keeper.as_str()],
+            )?;
+            return Ok(Some(keeper.clone()));
+        }
+        // Pass 3: an empty serving slot gets the best serving row; a
+        // slot with one holder is healthy - healing is a no-op, the
+        // contract every boot and pin relies on.
+        if serving.is_empty() {
+            let pick = self
+                .list_engines()?
+                .into_iter()
+                .filter(|row| rank(&row.kind) > 0)
+                .max_by_key(|row| (rank(&row.kind), row.installed_at))
+                .map(|row| row.tag);
+            match pick {
+                Some(row) => {
+                    self.set_active_engine(&row)?;
+                    Ok(Some(row))
+                }
+                None => Ok(None),
             }
-            None => Ok(None),
+        } else {
+            Ok(None)
         }
     }
 
@@ -2341,10 +2465,17 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
     }
 
+    /// The engine that serves chat traffic: the holder of the SERVING
+    /// slot - the one active row whose kind is a serving kind. The
+    /// sd.cpp lane keeps its own active row in its own slot and is NOT
+    /// this slot. A [lazy] audio engine never holds this slot. A row
+    /// whose kind string this binary cannot parse is treated as absent;
+    /// healing picks a known lane.
     pub fn active_engine(&self) -> CoreResult<Option<EngineRow>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT tag, asset, sha256, installed_at, active, manifest, kind FROM engines WHERE active = 1",
-        )?;
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT tag, asset, sha256, installed_at, active, manifest, kind FROM engines WHERE active = 1 AND kind IN ({})",
+            EngineKind::SERVING_LANE_KINDS_SQL
+        ))?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             match read_engine_row(r)? {
@@ -2359,6 +2490,27 @@ impl Store {
                     kind = %kind,
                     "active engine row kind unknown to this binary - treated as absent, healing picks a known lane"
                 ),
+            }
+        }
+        Ok(None)
+    }
+
+    /// The active row of ONE slot: the serving slot when `kind` is a
+    /// serving kind, the kind's own slot otherwise. The serving kinds
+    /// share their slot, so at most one of them answers; a kind that
+    /// owns its slot answers independently of the serving slot.
+    pub fn active_engine_of_kind(&self, kind: EngineKind) -> CoreResult<Option<EngineRow>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT tag, asset, sha256, installed_at, active, manifest, kind FROM engines WHERE active = 1 AND kind = ?1")?;
+        let mut rows = stmt.query(params![kind.as_str()])?;
+        while let Some(r) = rows.next()? {
+            // The per-slot index caps a slot at one active row, so the
+            // loop answers on its first hit; a row this binary cannot
+            // parse never matches a known kind's name and reads as
+            // absent here too.
+            if let EngineRowRead::Known(row) = read_engine_row(r)? {
+                return Ok(Some(row));
             }
         }
         Ok(None)
@@ -4076,6 +4228,48 @@ mod tests {
         }
     }
 
+    /// Schema-level writer for the active-flag pins: it bypasses every
+    /// Store method, so the unique index alone decides whether the row
+    /// lands.
+    fn insert_active_row_raw(s: &Store, tag: &str, kind: &str) -> rusqlite::Result<usize> {
+        s.conn().execute(
+            "INSERT INTO engines (tag, asset, sha256, installed_at, active, manifest, kind)
+             VALUES (?1, 'cpu', 'x', 10, 1, '{}', ?2)",
+            params![tag, kind],
+        )
+    }
+
+    /// `(tag, active)` of every row, newest first - the whole-store view
+    /// the per-slot pins assert on.
+    fn active_flags(s: &Store) -> Vec<(String, bool)> {
+        s.list_engines()
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.tag, r.active))
+            .collect()
+    }
+
+    /// Remove every unique index on `engines` so a pin can stage active
+    /// rows no Store writer would ever produce (the repair inputs).
+    fn drop_engine_unique_indexes(s: &Store) {
+        let names: Vec<String> = s
+            .conn()
+            .prepare_cached(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'index' AND tbl_name = 'engines' AND sql LIKE 'CREATE UNIQUE INDEX%'",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for name in names {
+            s.conn()
+                .execute_batch(&format!("DROP INDEX {name}"))
+                .unwrap();
+        }
+    }
+
     #[test]
     fn unit__heal_active_engine__demotes_lazy_active_and_picks_text_lane() {
         let (_t, s) = tmp_store();
@@ -5194,7 +5388,7 @@ mod tests {
     fn unit__one_active_engine__index_rejects_raw_double_active() {
         // The partial unique index is the schema-level guard: even a raw
         // SQL writer bypassing every Store method cannot create two
-        // active engines.
+        // active engines in one slot (here: two llama.cpp rows).
         let tmp = tempfile::tempdir().unwrap();
         let dirs = BlazarDirs {
             config_dir: tmp.path().join("cfg"),
@@ -5208,12 +5402,12 @@ mod tests {
              VALUES ('b', 'cpu', 'x', 20, 1, '{}', 'llamacpp')",
             [],
         );
-        // SQLite reports partial-index violations in column form (probe:
-        // "UNIQUE constraint failed: t.a" for an index on t.a WHERE a=1).
+        // The slot key is an expression, which has no column to name, so
+        // SQLite reports the violation against the index itself.
         let err = dup.expect_err("second active row must be rejected");
-        assert!(
-            err.to_string()
-                .contains("UNIQUE constraint failed: engines.active")
+        assert_eq!(
+            err.to_string(),
+            "UNIQUE constraint failed: index 'one_active_engine_per_slot'"
         );
     }
 
@@ -5247,6 +5441,248 @@ mod tests {
             .query_row("SELECT tag FROM engines WHERE active = 1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(active, "b");
+    }
+
+    #[test]
+    fn unit__active_engine__answers_the_serving_slot_while_sdcpp_is_active() {
+        // The flag is per slot: the serving kinds share one slot, sd.cpp
+        // owns its own. Both rows hold their flag at once, and the
+        // serving readers keep answering the chat lane.
+        let (_t, s) = tmp_store();
+        s.upsert_engine(&engine_row("b1-cuda", 10, true, EngineKind::LlamaCpp))
+            .unwrap();
+        s.upsert_engine(&engine_row("master-890", 20, true, EngineKind::SdCpp))
+            .unwrap();
+        let serving = s
+            .active_engine()
+            .unwrap()
+            .expect("the serving slot is held");
+        assert_eq!(
+            (serving.tag.as_str(), serving.kind),
+            ("b1-cuda", EngineKind::LlamaCpp)
+        );
+        assert_eq!(
+            active_flags(&s),
+            [
+                ("master-890".to_string(), true),
+                ("b1-cuda".to_string(), true)
+            ]
+        );
+    }
+
+    #[test]
+    fn unit__active_engine_of_kind__answers_each_slots_holder() {
+        let (_t, s) = tmp_store();
+        s.upsert_engine(&engine_row("b1-cuda", 10, true, EngineKind::LlamaCpp))
+            .unwrap();
+        s.upsert_engine(&engine_row("master-890", 20, true, EngineKind::SdCpp))
+            .unwrap();
+        let of_kind = |kind| s.active_engine_of_kind(kind).unwrap().map(|r| r.tag);
+        assert_eq!(of_kind(EngineKind::SdCpp).as_deref(), Some("master-890"));
+        assert_eq!(of_kind(EngineKind::LlamaCpp).as_deref(), Some("b1-cuda"));
+        // The serving slot is the llama.cpp row's: another serving kind
+        // has no active row of its own, and an unclaimed slot is empty.
+        assert_eq!(of_kind(EngineKind::Vllm), None);
+        assert_eq!(of_kind(EngineKind::Whisper), None);
+    }
+
+    #[test]
+    fn unit__upsert_engine__serving_upsert_demotes_only_the_serving_slot() {
+        // A second llama.cpp row takes the serving slot from the first;
+        // the sd.cpp row keeps its own slot's flag through both writes.
+        let (_t, s) = tmp_store();
+        s.upsert_engine(&engine_row("b1-cuda", 10, true, EngineKind::LlamaCpp))
+            .unwrap();
+        s.upsert_engine(&engine_row("master-890", 20, true, EngineKind::SdCpp))
+            .unwrap();
+        s.upsert_engine(&engine_row("b2000", 30, true, EngineKind::LlamaCpp))
+            .unwrap();
+        assert_eq!(
+            s.active_engine().unwrap().map(|r| r.tag).as_deref(),
+            Some("b2000")
+        );
+        assert_eq!(
+            active_flags(&s),
+            [
+                ("b2000".to_string(), true),
+                ("master-890".to_string(), true),
+                ("b1-cuda".to_string(), false)
+            ]
+        );
+    }
+
+    #[test]
+    fn unit__set_active_engine__sdcpp_tag_leaves_the_serving_row_active() {
+        let (_t, s) = tmp_store();
+        s.upsert_engine(&engine_row_of("b1-cuda", EngineKind::LlamaCpp, 10))
+            .unwrap();
+        s.upsert_engine(&engine_row_of("master-890", EngineKind::SdCpp, 20))
+            .unwrap();
+        s.set_active_engine("b1-cuda").unwrap();
+        s.set_active_engine("master-890").unwrap();
+        assert_eq!(
+            s.active_engine().unwrap().map(|r| r.tag).as_deref(),
+            Some("b1-cuda"),
+            "selecting the sd.cpp lane must not touch the serving slot"
+        );
+        // The other direction holds too: a serving switch (here to a
+        // venv text lane) leaves the sd.cpp slot alone.
+        s.upsert_engine(&engine_row_of("sglang-0.5", EngineKind::Sglang, 30))
+            .unwrap();
+        s.set_active_engine("sglang-0.5").unwrap();
+        assert_eq!(
+            active_flags(&s),
+            [
+                ("sglang-0.5".to_string(), true),
+                ("master-890".to_string(), true),
+                ("b1-cuda".to_string(), false)
+            ]
+        );
+    }
+
+    #[test]
+    fn unit__heal_active_engine__serving_slot_heals_without_clearing_the_sdcpp_row() {
+        // (1) Missing serving slot: an sd.cpp row holds its own flag
+        // while the chat lane sits inactive - the shape an sd.cpp
+        // install left behind under the one-global-flag store. Heal
+        // promotes the chat lane and leaves the sd.cpp flag alone.
+        let (_t, s) = tmp_store();
+        s.upsert_engine(&engine_row_of("b1-cuda", EngineKind::LlamaCpp, 10))
+            .unwrap();
+        s.upsert_engine(&engine_row("master-890", 20, true, EngineKind::SdCpp))
+            .unwrap();
+        assert_eq!(s.heal_active_engine().unwrap().as_deref(), Some("b1-cuda"));
+        assert_eq!(
+            active_flags(&s),
+            [
+                ("master-890".to_string(), true),
+                ("b1-cuda".to_string(), true)
+            ]
+        );
+        // A healthy serving slot stays a no-op, as before.
+        assert_eq!(s.heal_active_engine().unwrap(), None);
+
+        // (2) Duplicated serving slot (a legacy double-active store, the
+        // v14 repair's input): heal keeps the row its succession rank
+        // prefers - llama.cpp over a newer venv lane - and the sd.cpp
+        // row keeps its flag.
+        let (_t2, s2) = tmp_store();
+        drop_engine_unique_indexes(&s2);
+        s2.conn()
+            .execute_batch(
+                "INSERT INTO engines (tag, asset, sha256, installed_at, active, manifest, kind)
+                 VALUES ('master-890', 'cpu', 'x', 30, 1, '{}', 'sdcpp');
+                 INSERT INTO engines (tag, asset, sha256, installed_at, active, manifest, kind)
+                 VALUES ('sglang-0.5', 'cpu', 'x', 20, 1, '{}', 'sglang');
+                 INSERT INTO engines (tag, asset, sha256, installed_at, active, manifest, kind)
+                 VALUES ('b1-cuda', 'cpu', 'x', 10, 1, '{}', 'llamacpp');",
+            )
+            .unwrap();
+        assert_eq!(
+            s2.heal_active_engine().unwrap().as_deref(),
+            Some("b1-cuda"),
+            "llamacpp outranks the newer sglang row"
+        );
+        assert_eq!(
+            active_flags(&s2),
+            [
+                ("master-890".to_string(), true),
+                ("sglang-0.5".to_string(), false),
+                ("b1-cuda".to_string(), true)
+            ]
+        );
+    }
+
+    #[test]
+    fn unit__one_active_engine_per_slot__index_collides_within_a_slot_only() {
+        // The unique index guards one active row PER SLOT. Its rule is
+        // stated here independently of the code under test - the serving
+        // kinds share a slot, every other kind is its own - and checked
+        // against every ordered pair of lanes through a writer that
+        // bypasses every Store method.
+        let serving = |k: EngineKind| k == EngineKind::LlamaCpp || k.is_venv_serving_lane();
+        let (_t, s) = tmp_store();
+        for first in EngineKind::ALL {
+            for second in EngineKind::ALL {
+                s.conn().execute("DELETE FROM engines", []).unwrap();
+                s.upsert_engine(&engine_row("first", 10, true, first))
+                    .unwrap();
+                let same_slot = first == second || serving(first) && serving(second);
+                let write = insert_active_row_raw(&s, "second", second.as_str());
+                assert_eq!(
+                    write.is_err(),
+                    same_slot,
+                    "{first:?} then {second:?}: same slot = {same_slot}"
+                );
+                let active: i64 = s
+                    .conn()
+                    .query_row("SELECT COUNT(*) FROM engines WHERE active = 1", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(active, if same_slot { 1 } else { 2 });
+            }
+        }
+    }
+
+    #[test]
+    fn unit__store_schema_upgrades__v26_swaps_the_one_active_index_for_the_per_slot_index() {
+        // A v26 store differs from v27 by exactly one thing: the single
+        // `one_active_engine` index. Reopen swaps it for the per-slot
+        // index without touching the row that holds the flag, and a
+        // second reopen has nothing left to do.
+        let (t, s) = tmp_store();
+        drop_engine_unique_indexes(&s);
+        s.conn()
+            .execute_batch(
+                "CREATE UNIQUE INDEX one_active_engine ON engines(active) WHERE active = 1;
+                 INSERT INTO engines (tag, asset, sha256, installed_at, active, manifest, kind)
+                 VALUES ('b1-cuda', 'cpu', 'x', 10, 1, '{}', 'llamacpp');
+                 PRAGMA user_version = 26;",
+            )
+            .unwrap();
+        let index_names = |s: &Store| -> Vec<String> {
+            s.conn()
+                .prepare_cached(
+                    "SELECT name FROM sqlite_master
+                     WHERE type = 'index' AND tbl_name = 'engines' AND sql LIKE 'CREATE UNIQUE INDEX%'",
+                )
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        drop(s);
+        let dirs = BlazarDirs {
+            config_dir: t.path().join("cfg"),
+            data_dir: t.path().join("data"),
+        };
+        for _ in 0..2 {
+            let s = Store::open(&dirs).unwrap();
+            let v: i32 = s
+                .conn()
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, SCHEMA_VERSION);
+            assert_eq!(
+                index_names(&s),
+                ["one_active_engine_per_slot".to_string()],
+                "the single-slot index is gone, the per-slot index is live"
+            );
+            assert_eq!(
+                active_flags(&s),
+                [("b1-cuda".to_string(), true)],
+                "no data rewrite: the flagged row keeps its flag"
+            );
+            // The per-slot guard is live: a second llama.cpp row in the
+            // serving slot dies, an sd.cpp row beside it lands.
+            assert!(insert_active_row_raw(&s, "b2000", "llamacpp").is_err());
+            insert_active_row_raw(&s, "master-890", "sdcpp").unwrap();
+            s.conn()
+                .execute("DELETE FROM engines WHERE tag = 'master-890'", [])
+                .unwrap();
+        }
     }
 
     #[test]
@@ -5285,11 +5721,22 @@ mod tests {
             .query_row("SELECT tag FROM engines WHERE active = 1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(active, "keep-l");
-        // The index is live post-migration: raw double-active writes die.
-        let dup = s
+        // The per-slot index is live post-migration: whisper re-activating
+        // its OWN slot while llamacpp holds the serving slot is legal.
+        let cross_slot = s
             .conn()
             .execute("UPDATE engines SET active = 1 WHERE tag = 'old-w'", []);
-        assert!(dup.is_err());
+        assert!(cross_slot.is_ok(), "whisper owns its own slot under v27");
+        // A raw second active row in the SERVING slot still dies.
+        let dup = s.conn().execute(
+            "INSERT INTO engines (tag, asset, sha256, installed_at, active, manifest, kind) \
+             VALUES ('l2', 'cpu', 'x', 50, 1, '{}', 'llamacpp')",
+            [],
+        );
+        assert!(
+            dup.is_err(),
+            "the serving slot takes exactly one active row"
+        );
         // Reopen is idempotent - nothing left to repair or create.
         drop(s);
         let s = Store::open(&dirs).unwrap();
@@ -5315,6 +5762,7 @@ mod tests {
             s.conn()
                 .execute_batch(
                     "DROP INDEX IF EXISTS one_active_engine; \
+                    DROP INDEX IF EXISTS one_active_engine_per_slot; \
                      INSERT INTO engines (tag, asset, sha256, installed_at, active, manifest, kind) \
                      VALUES ('w1', 'cpu', 'x', 200, 1, '{}', 'whisper'); \
                      INSERT INTO engines (tag, asset, sha256, installed_at, active, manifest, kind) \
