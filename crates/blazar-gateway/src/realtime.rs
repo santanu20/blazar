@@ -3658,6 +3658,43 @@ done
         pcm
     }
 
+    /// What one second of audio costs a fresh `NoiseFilter`, measured as
+    /// this thread's CPU time (unix): the stage-cost promise is about
+    /// compute, and a wall-clock pin once failed under full-suite test
+    /// parallelism - the thread was descheduled, not slower. std offers
+    /// no thread-CPU clock off unix, so the non-unix arm takes the best
+    /// of three wall runs instead: a loaded machine can inflate any one
+    /// wall measurement, never all three.
+    fn filter_one_second_cost() -> std::time::Duration {
+        fn one_pass() -> std::time::Duration {
+            let input = white_noise_pcm(1);
+            let mut filter = NoiseFilter::new();
+            #[cfg(unix)]
+            let start = blazar_runtime::thread_cpu_now();
+            #[cfg(not(unix))]
+            let start = std::time::Instant::now();
+            for chunk in input.chunks(960) {
+                let _ = filter.process(chunk);
+            }
+            #[cfg(unix)]
+            {
+                blazar_runtime::thread_cpu_now().saturating_sub(start)
+            }
+            #[cfg(not(unix))]
+            {
+                start.elapsed()
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            (0..3).map(|_| one_pass()).min().unwrap()
+        }
+        #[cfg(unix)]
+        {
+            one_pass()
+        }
+    }
+
     #[test]
     fn unit__noise_filter__white_noise_falls_materially_below_its_input() {
         let input = white_noise_pcm(2);
@@ -3756,18 +3793,14 @@ done
 
     #[test]
     fn unit__noise_filter__one_second_costs_far_less_than_real_time() {
-        let input = white_noise_pcm(1);
-        let mut filter = NoiseFilter::new();
-        let start = std::time::Instant::now();
-        for chunk in input.chunks(960) {
-            let _ = filter.process(chunk);
-        }
-        let elapsed = start.elapsed();
-        println!("noise filter: 1 s of audio in {elapsed:?}");
+        let cost = filter_one_second_cost();
+        println!("noise filter: 1 s of audio for {cost:?} of CPU");
         // RTF 0.4 even on a loaded shared box (measured 0.14): the stage
         // must never become the session's bottleneck, and it cannot be
-        // pinned tighter without making the pin host-dependent.
-        assert!(elapsed.as_millis() < 400, "filter took {elapsed:?}");
+        // pinned tighter without making the pin host-dependent. Measured
+        // as CPU (unix) so a descheduled thread cannot fail it - the
+        // wall-clock form of this pin once flaked under the full suite.
+        assert!(cost.as_millis() < 400, "filter cost {cost:?}");
     }
 
     #[test]

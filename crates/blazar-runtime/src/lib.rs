@@ -13,6 +13,29 @@ pub fn tool_file_name(base: &str) -> String {
     }
 }
 
+/// CPU time the calling thread has consumed so far. Stage-cost test pins
+/// measure what the stage itself burns, not the wall-clock wait a loaded
+/// test box adds by descheduling the thread; a wall pin on a parallel
+/// CI run fails without the stage doing any more work. Unix only (std
+/// offers no thread-CPU clock elsewhere); compiled under `test-util`
+/// because production code has no business reading this clock.
+#[cfg(all(unix, feature = "test-util"))]
+#[must_use]
+#[allow(unsafe_code)] // one clock_gettime read into a timespec this thread owns
+pub fn thread_cpu_now() -> std::time::Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes only into `ts`, a plain struct this
+    // thread owns for the whole call.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut ts) };
+    assert_eq!(rc, 0, "CLOCK_THREAD_CPUTIME_ID unavailable on this unix");
+    let secs = u64::try_from(ts.tv_sec).expect("thread cpu clock read negative seconds");
+    let nanos = u32::try_from(ts.tv_nsec).expect("thread cpu clock read negative nanoseconds");
+    std::time::Duration::new(secs, nanos)
+}
+
 pub mod adoption;
 pub mod bench;
 pub mod clip;
