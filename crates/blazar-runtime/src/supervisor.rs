@@ -574,7 +574,6 @@ const KEEP_ALIVE_FOREVER: Duration = Duration::from_hours(876_600);
 /// of the child's own idle-sleep window, so two touches land before the
 /// sleep can fire. Clipped so a short window is not hammered and a long
 /// one is not left unattended for minutes.
-const KEEP_AWAKE_TOUCH_MIN: Duration = Duration::from_secs(20);
 const KEEP_AWAKE_TOUCH_MAX: Duration = Duration::from_secs(120);
 
 /// What one keep-awake pass found for a pinned instance
@@ -10968,10 +10967,17 @@ drop them from rpc_servers in config.toml",
         // current config: a config reload cannot change a spawned child.
         let sleep_window = argv_flag_u32(&inst.argv, "--sleep-idle-seconds")
             .map_or(self.cfg().idle_sleep_secs, u64::from);
-        let touch_every =
-            Duration::from_secs(sleep_window / 3).clamp(KEEP_AWAKE_TOUCH_MIN, KEEP_AWAKE_TOUCH_MAX);
+        // A third of the window, never below one second, under only the
+        // 120 s cap: a floor on the cadence would outlast a window
+        // this small and let the child sleep through the pin (the
+        // window knob has no lower bound).
+        let touch_every = Duration::from_secs((sleep_window / 3).max(1)).min(KEEP_AWAKE_TOUCH_MAX);
         let last_touch = *inst.keep_awake_touched.read().expect("idle lock");
-        let anchor = last_touch.unwrap_or(*inst.last_used.read().expect("idle lock"));
+        let last_used = *inst.last_used.read().expect("idle lock");
+        // A real request re-anchors the child's own idle clock, so the
+        // touch anchor is the LATER of the two stamps: a request right
+        // after a touch must not fire a redundant touch on the next pass.
+        let anchor = last_touch.map_or(last_used, |t| t.max(last_used));
         if now.duration_since(anchor) < touch_every {
             return KeepAwake::NotDue;
         }
@@ -23725,6 +23731,43 @@ mod routing_tests {
         )
         .await;
         mount_touch(&server, 200, 1).await;
+        sup.reap_once().await;
+        server.verify().await;
+        kill_all(&[pid]);
+    }
+
+    /// A sleep window below the old 20 s cadence floor must still be
+    /// held: the cadence is a third of the window (never below one
+    /// second) under only the 120 s cap - a 12 s window gets touched
+    /// every 4 s, so a pin that is 7 s old fires before the child can
+    /// sleep at 12 s.
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    #[tokio::test]
+    async fn unit__keep_awake__a_window_below_the_old_floor_is_still_held() {
+        let config = Config {
+            idle_sleep_secs: 12,
+            ..Config::default()
+        };
+        let (sup, server, _inst, pid) = keep_awake_fixture(config, 7, 30 * 60, &[]).await;
+        mount_touch(&server, 200, 1).await;
+        sup.reap_once().await;
+        server.verify().await;
+        kill_all(&[pid]);
+    }
+
+    /// A request after a touch re-anchors the cadence: the child's own
+    /// idle clock restarted with the request, so a touch that is due
+    /// against the STALE touch stamp (45 s old against a 40 s cadence)
+    /// is held back while the last use is only 5 s old - no redundant
+    /// touch rides a live request.
+    #[allow(non_snake_case)] // suite convention: unit__scenario__expected
+    #[tokio::test]
+    async fn unit__keep_awake__a_request_after_a_touch_re_anchors_the_cadence() {
+        let (sup, server, inst, pid) =
+            keep_awake_fixture(keep_awake_config(), 5, 30 * 60, &[]).await;
+        *inst.keep_awake_touched.write().expect("idle lock") =
+            Some(Instant::now().checked_sub(Duration::from_secs(45)).unwrap());
+        mount_touch(&server, 200, 0).await;
         sup.reap_once().await;
         server.verify().await;
         kill_all(&[pid]);
