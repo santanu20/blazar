@@ -1427,6 +1427,163 @@ async fn e2e__keep_alive_zero_evicts() {
     );
 }
 
+/// One buffered `/v1/chat/completions` turn against `m1` carrying the
+/// ollama `keep_alive` spelling given; answers the child's reply.
+async fn openai_chat_keep_alive(
+    c: &reqwest::Client,
+    ts: &TestServer,
+    keep_alive: serde_json::Value,
+) -> serde_json::Value {
+    c.post(format!("{}/v1/chat/completions", ts.base))
+        .json(&serde_json::json!({
+            "model": "m1", "stream": false, "keep_alive": keep_alive,
+            "messages": [{"role": "user", "content": "hold the line"}],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+/// Seconds left on the resident instance's keep-alive pin (`None` when
+/// it follows the default idle policy): the number `/api/ps` renders as
+/// its countdown.
+fn pinned_secs(ts: &TestServer) -> Option<u64> {
+    ts.state
+        .sup
+        .ps()
+        .first()
+        .and_then(|row| row.keep_alive_secs)
+}
+
+/// Waits, bounded, until no instance is resident: a `keep_alive: 0`
+/// unload runs once the response body is over, a moment after the client
+/// has its answer. Answers whether the instance went away.
+async fn instance_unloaded(ts: &TestServer) -> bool {
+    for _ in 0..100 {
+        if ts.state.sup.ps().is_empty() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// The docs promise the keep-alive pin from both APIs. The `OpenAI` chat
+/// path must read the same spellings as `/api/chat`: a Go duration
+/// string, bare seconds, and `-1` for "forever".
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__openai_chat_keep_alive_pins_the_instance() {
+    let ts = start(Config::default()).await;
+    let c = client();
+
+    let r = openai_chat_keep_alive(&c, &ts, serde_json::json!("30m")).await;
+    assert_eq!(
+        r["choices"][0]["message"]["content"],
+        "stub:m1:hold the line"
+    );
+    let secs = pinned_secs(&ts);
+    assert!(
+        secs.is_some_and(|s| s > 1_700 && s <= 1_800),
+        "\"30m\" must pin the instance for about 1800 s, got {secs:?}"
+    );
+
+    openai_chat_keep_alive(&c, &ts, serde_json::json!(300)).await;
+    let secs = pinned_secs(&ts);
+    assert!(
+        secs.is_some_and(|s| s > 200 && s <= 300),
+        "300 must pin the instance for about 300 s, got {secs:?}"
+    );
+
+    openai_chat_keep_alive(&c, &ts, serde_json::json!("-1")).await;
+    let secs = pinned_secs(&ts);
+    assert!(
+        secs.is_some_and(|s| s > 365 * 86_400),
+        "\"-1\" must pin the instance for years, got {secs:?}"
+    );
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// Sibling of the ollama lane's `keep_alive: 0` contract on the `OpenAI`
+/// chat path: the instance is unloaded once this response is over - and
+/// not before, or the client would lose the body it is still reading.
+/// The child's stream chunks arrive late on purpose, so an unload at
+/// headers-ready would cut the stream short.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__openai_chat_keep_alive_zero_evicts() {
+    let ts = start_with(
+        Config::default(),
+        vec![("STUB_DELAY_CHUNK_MS".to_string(), "60".to_string())],
+    )
+    .await;
+    let c = client();
+
+    let text = c
+        .post(format!("{}/v1/chat/completions", ts.base))
+        .json(&serde_json::json!({
+            "model": "m1", "stream": true, "keep_alive": 0,
+            "messages": [{"role": "user", "content": "bye for now"}],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    // role + two content halves + finish + [DONE]: the whole stream.
+    assert!(
+        text.matches("data: ").count() >= 5 && text.contains("[DONE]"),
+        "the stream must be delivered whole before the unload: {text}"
+    );
+    assert!(
+        instance_unloaded(&ts).await,
+        "keep_alive=0 must evict the instance once the stream is over"
+    );
+
+    let r = openai_chat_keep_alive(&c, &ts, serde_json::json!(0)).await;
+    assert_eq!(
+        r["choices"][0]["message"]["content"],
+        "stub:m1:hold the line"
+    );
+    assert!(
+        instance_unloaded(&ts).await,
+        "keep_alive=0 must evict the instance once the body is delivered"
+    );
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
+/// The legacy text-completion endpoint rides the same admission code as
+/// chat completions, so it honors `keep_alive` the same way.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn e2e__openai_completions_keep_alive_pins_the_instance() {
+    let ts = start(Config::default()).await;
+    let c = client();
+    let r: serde_json::Value = c
+        .post(format!("{}/v1/completions", ts.base))
+        .json(&serde_json::json!({
+            "model": "m1", "stream": false, "keep_alive": "5m",
+            "prompt": "hold the line",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["choices"][0]["text"], "stub:m1:hold the line");
+    let secs = pinned_secs(&ts);
+    assert!(
+        secs.is_some_and(|s| s > 240 && s <= 300),
+        "\"5m\" must pin the instance for about 300 s, got {secs:?}"
+    );
+    ts.state.sup.shutdown_all().await.unwrap();
+}
+
 #[tokio::test]
 #[allow(non_snake_case)]
 async fn e2e__num_ctx_restarts_instance_at_requested_size() {

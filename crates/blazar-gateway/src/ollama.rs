@@ -2201,26 +2201,9 @@ pub async fn chat(
                 headers.clone(),
             )
             .await;
-            // keep_alive=0: evict right after this response (complaint #12),
-            // banking the KV checkpoint first. A live session pin wins (R3):
-            // the client asked to keep the model for its session - the pin's
-            // TTL (or an explicit close / force stop) ends the protection.
-            if keep_alive == Some(0)
-                && !state2
-                    .sup
-                    .sessions
-                    .pins(
-                        &model_name,
-                        std::time::Duration::from_secs(state2.cfg().session_keep_secs),
-                    )
-                    .live
-            {
-                match state2.sup.evict_model(&model_name).await {
-                    Ok(()) => crate::pools::on_model_evicted(&state2, &model_name),
-                    Err(e) => tracing::warn!(
-                        "keep-alive-0 evict failed for {model_name}: {e}; idle evictor will retry"
-                    ),
-                }
+            // keep_alive=0: evict right after this response (complaint #12).
+            if keep_alive == Some(0) {
+                evict_unless_session_pinned(&state2, &model_name).await;
             }
             resp
         })
@@ -2257,7 +2240,31 @@ pub async fn chat(
     out
 }
 
-fn parse_keep_alive(v: Option<&Value>) -> Option<i64> {
+/// The `keep_alive: 0` unload, one rule for every lane that honors the
+/// field (`/api/chat`, `/api/generate` and the `OpenAI` chat lanes - they
+/// must behave the same): evict the model, banking the KV checkpoint
+/// first (complaint #12), then drop the pool affinity entries that
+/// pointed at it. A live session pin wins (R3): the client asked to keep
+/// the model for its session - the pin's TTL (or an explicit close /
+/// force stop) ends the protection. A failed evict is warned about, not
+/// swallowed.
+pub(crate) async fn evict_unless_session_pinned(state: &Arc<AppState>, model: &str) {
+    let keep = std::time::Duration::from_secs(state.cfg().session_keep_secs);
+    if state.sup.sessions.pins(model, keep).live {
+        return;
+    }
+    match state.sup.evict_model(model).await {
+        Ok(()) => crate::pools::on_model_evicted(state, model),
+        Err(e) => {
+            tracing::warn!("keep-alive-0 evict failed for {model}: {e}; idle evictor will retry");
+        }
+    }
+}
+
+/// `keep_alive` as the ollama API spells it: bare seconds or a Go
+/// duration string. Shared with the `OpenAI` chat lanes, which honor the
+/// same field. `None` = absent, `null`, or unparseable.
+pub(crate) fn parse_keep_alive(v: Option<&Value>) -> Option<i64> {
     let v = v?;
     v.as_i64()
         .or_else(|| v.as_str().and_then(parse_keep_alive_str))
@@ -4937,19 +4944,9 @@ pub async fn generate(
             )
             .await;
             // keep_alive=0: evict right after this response (complaint
-            // #12), banking the KV checkpoint first. A live session pin
-            // wins (R3) - identical to the /api/chat lane.
-            if keep_alive == Some(0)
-                && !state_ej
-                    .sup
-                    .sessions
-                    .pins(
-                        &model_name,
-                        std::time::Duration::from_secs(state_ej.cfg().session_keep_secs),
-                    )
-                    .live
-            {
-                let _ = state_ej.sup.evict_model(&model_name).await;
+            // #12), through the same rule as the /api/chat lane.
+            if keep_alive == Some(0) {
+                evict_unless_session_pinned(&state_ej, &model_name).await;
             }
             resp
         })
