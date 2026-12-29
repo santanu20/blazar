@@ -23993,8 +23993,9 @@ fn gate_bench_fits(weights_bytes: u64, free_mib: Option<u64>) -> bool {
 /// holds the card, that load OOMs deep inside llama-bench and surfaces
 /// as a raw stderr dump. Fail fast with a teaching error instead.
 fn gate_vram_preflight(model_path: &std::path::Path) -> Result<(), String> {
-    // Unreadable/missing file: skip the guard - the bench itself owns
-    // that error with its own message.
+    // Unreadable/missing file: skip the guard - the regression gate
+    // itself teaches-and-skips a vanished baseline before the bench is
+    // reached; this guard is about VRAM only.
     let Ok(meta) = std::fs::metadata(model_path) else {
         return Ok(());
     };
@@ -24286,6 +24287,22 @@ fn engine_regression_gate(
         );
         return Ok(());
     };
+    // The row's FILE can be gone while the row stays (a pulled model
+    // deleted from disk): a bench against a vanished path fails deep
+    // inside llama-bench AFTER the update already activated the new
+    // engine. Teach and skip here, exactly like the row-level skip.
+    if !std::path::Path::new(&mrow.path).is_file() {
+        println!(
+            "{}",
+            dim_line(&format!(
+                "gate: baseline model {model:?} is recorded but its file is gone from \
+                 disk ({}) - skipping the comparison (re-pull the model, or re-record a \
+                 baseline with `blazar tune --search`)",
+                mrow.path
+            ))
+        );
+        return Ok(());
+    }
     let engines = store.list_engines()?;
     let (prev_row, replaced_tag) = match gate_baseline_engine(
         &recorded_tag,
@@ -34930,6 +34947,37 @@ mod tests {
         let candidate = gap_engine_row("b2-cuda", EngineKind::LlamaCpp, &[]);
         // Old behavior: hard Err ("baseline engine pruned") turned a
         // successful install into a reported failure. Skip is Ok.
+        engine_regression_gate(&mgr, &d, &candidate, None).unwrap();
+    }
+
+    #[test]
+    fn unit__engine_regression_gate__missing_baseline_model_file_skips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = BlazarDirs {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+        };
+        std::fs::create_dir_all(d.engines_dir()).unwrap();
+        {
+            let store = blazar_core::store::Store::open(&d).unwrap();
+            // The baseline engine AND its model row survive; only the
+            // weights file behind the row is gone from disk. The gate
+            // must teach-and-skip - the old path ran llama-bench on a
+            // vanished file and failed the update after activation.
+            store.upsert_model(&row("m", "/nowhere/m.gguf")).unwrap();
+            store
+                .upsert_engine(&gap_engine_row("b1-cuda", EngineKind::LlamaCpp, &[]))
+                .unwrap();
+            store.record_bench("b1-cuda", "m", 40.0, 0.0, 0).unwrap();
+        }
+        let mgr = EngineManager {
+            dirs: d.clone(),
+            gh: GhClient::new(None).unwrap(),
+            bus: EventBus::default(),
+            asset_override: String::new(),
+            package_index: blazar_runtime::engine::health::PYPI_PROJECT_JSON.to_string(),
+        };
+        let candidate = gap_engine_row("b2-cuda", EngineKind::LlamaCpp, &[]);
         engine_regression_gate(&mgr, &d, &candidate, None).unwrap();
     }
 
