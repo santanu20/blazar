@@ -1208,7 +1208,9 @@ fn encode_revision(rev: &str) -> String {
 
 /// Tail-resume seed for the classic lane: hash the existing `.part` bytes
 /// so the final sha256 covers the whole file, and report its length.
-async fn seed_partial(part: &Path) -> Result<(u64, Sha256)> {
+/// Shared with the engine-asset classic lane, whose retry ladder resumes
+/// the same way.
+pub(crate) async fn seed_partial(part: &Path) -> Result<(u64, Sha256)> {
     let mut hasher = Sha256::new();
     if !part.exists() {
         return Ok((0, hasher));

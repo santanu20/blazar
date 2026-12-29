@@ -138,6 +138,74 @@ const PROGRESS_MIN_BYTES: u64 = 1024 * 1024;
 /// redirect chain, parallel-chunk setup).
 const PROGRESS_GRACE: std::time::Duration = std::time::Duration::from_secs(90);
 
+/// Idle-read deadline for every asset-fetch request (reqwest's
+/// `read_timeout`). 120 s with ZERO bytes between chunks is a dead
+/// connection - dropped NAT state or silently half-open TCP - while
+/// real slow links still deliver data inside the window, so the cap
+/// bounds the idle gap, never the total request: a 423 MiB companion
+/// tarball on a slow link stays legal, a dead read errors in bounded
+/// time (live case: a 10+ minute 0.0%-CPU hang on exactly such a
+/// download).
+const ASSET_READ_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Whole-download attempt budget (1 try + 3 retries). Each attempt
+/// already carries the parallel lane's 6 per-chunk re-requests, so 4
+/// attempts bound a flaky-CDN fetch at ~24 range requests before the
+/// download fails loud - enough to ride out a 30-60 s CDN blip via the
+/// capped backoff, not enough to hold a stuck CLI for an hour.
+const ASSET_DOWNLOAD_ATTEMPTS: u32 = 4;
+
+/// Backoff between whole-download attempts: 500 ms growing 4x per
+/// attempt, capped at 30 s - the same table the parallel chunk lane
+/// paces its retries with, so one CDN blip meets one pacing policy.
+/// Jittered (see [`GhClient::retry_backoff`]) so concurrent blazar
+/// installs retrying the same CDN do not synchronize into a herd.
+const ASSET_RETRY_BACKOFF_BASE: std::time::Duration = std::time::Duration::from_millis(500);
+const ASSET_RETRY_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Failure-envelope tuning for one engine-asset fetch. Production uses
+/// [`Default`]; the stall-retry pin tests inject a millisecond-scale
+/// policy so a hung body fails the test in bounded time instead of
+/// after the 120 s production deadline.
+#[derive(Debug, Clone, Copy)]
+struct DownloadPolicy {
+    /// Idle-read deadline per request (see [`ASSET_READ_IDLE_TIMEOUT`]).
+    stall: std::time::Duration,
+    /// Whole-download attempts before failing loud.
+    attempts: u32,
+    /// First inter-attempt backoff; grows 4x per attempt.
+    backoff_base: std::time::Duration,
+    /// Backoff ceiling across the retry ladder.
+    backoff_cap: std::time::Duration,
+}
+
+impl Default for DownloadPolicy {
+    fn default() -> Self {
+        Self {
+            stall: ASSET_READ_IDLE_TIMEOUT,
+            attempts: ASSET_DOWNLOAD_ATTEMPTS,
+            backoff_base: ASSET_RETRY_BACKOFF_BASE,
+            backoff_cap: ASSET_RETRY_BACKOFF_CAP,
+        }
+    }
+}
+
+/// Verification failure (digest / size guard) on a downloaded asset.
+/// Deterministic by nature - re-fetching the same URL reproduces it -
+/// so the retry loop fails fast instead of re-paying the download on
+/// every attempt. Message text is the same wording the plain errors
+/// carried, so user-facing output and error pins stay stable.
+#[derive(Debug)]
+struct AssetVerifyError(String);
+
+impl std::fmt::Display for AssetVerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AssetVerifyError {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GhAsset {
     pub name: String,
@@ -213,6 +281,9 @@ pub struct GhClient {
     /// constructor) always builds cache-off so tests stay hermetic and
     /// never touch the user's cache directory.
     downloads_cache: Option<std::path::PathBuf>,
+    /// Failure envelope for asset downloads (see [`DownloadPolicy`]):
+    /// idle-read deadline plus the bounded retry ladder.
+    download_policy: DownloadPolicy,
 }
 
 #[must_use]
@@ -456,6 +527,18 @@ impl GhClient {
     }
 
     pub fn with_base(base: &str, token: Option<String>) -> Result<Self> {
+        Self::with_base_and_policy(base, token, DownloadPolicy::default())
+    }
+
+    /// `with_base` with an explicit failure envelope. Production always
+    /// takes [`DownloadPolicy::default`]; the stall-retry pin tests
+    /// shrink the deadline and backoff to milliseconds here so a hung
+    /// body fails the test in bounded time.
+    fn with_base_and_policy(
+        base: &str,
+        token: Option<String>,
+        policy: DownloadPolicy,
+    ) -> Result<Self> {
         // An empty env var (GH_TOKEN="") must degrade to anonymous -
         // "Bearer " is an invalid credential and 401s where no-token
         // would succeed.
@@ -471,7 +554,7 @@ impl GhClient {
             .default_headers(headers)
             // Release assets are 30-400 MB: connect/read timeouts, no total cap.
             .connect_timeout(std::time::Duration::from_secs(30))
-            .read_timeout(std::time::Duration::from_mins(2))
+            .read_timeout(policy.stall)
             .build()
             .context("build GitHub client")?;
         Ok(Self {
@@ -480,6 +563,7 @@ impl GhClient {
             token,
             download_speed_limit_mb: 0.0,
             downloads_cache: None,
+            download_policy: policy,
         })
     }
 
@@ -1330,7 +1414,15 @@ impl GhClient {
 
     /// Download an asset fully into memory, verifying its sha256 digest
     /// when the release metadata provides one. Assets are <= ~400 MB.
+    /// Same bounded self-healing envelope as the file lane (no `.part`
+    /// resume: a buffered fetch has no on-disk prefix to resume from).
     pub async fn download_asset_bytes(&self, asset: &GhAsset) -> Result<Vec<u8>> {
+        self.fetch_with_retries(asset, None, || self.fetch_asset_bytes_once(asset))
+            .await
+    }
+
+    /// Single attempt of [`Self::download_asset_bytes`].
+    async fn fetch_asset_bytes_once(&self, asset: &GhAsset) -> Result<Vec<u8>> {
         let url = reqwest::Url::parse(&asset.browser_download_url)
             .with_context(|| format!("asset url {:?}", asset.name))?;
         let mut req = self.http.get(url.clone());
@@ -1355,11 +1447,12 @@ impl GhClient {
         if let Some(size) = asset.size
             && bytes.len() as u64 != size
         {
-            return Err(anyhow!(
+            return Err(AssetVerifyError(format!(
                 "asset {} truncated: got {} bytes, release metadata says {size}",
                 asset.name,
                 bytes.len()
-            ));
+            ))
+            .into());
         }
         if let Some(digest) = &asset.digest {
             let expected = digest
@@ -1368,10 +1461,11 @@ impl GhClient {
                 .to_lowercase();
             let got = hex::encode(Sha256::digest(&bytes));
             if got != expected {
-                return Err(anyhow!(
+                return Err(AssetVerifyError(format!(
                     "sha256 mismatch for {}: expected {expected}, got {got}",
                     asset.name
-                ));
+                ))
+                .into());
             }
         } else {
             tracing::warn!(
@@ -1427,15 +1521,7 @@ impl GhClient {
             );
             return Ok(Some((blob, len)));
         }
-        let len = Self::progress_guard(
-            self.download_asset_file_uncached(asset, &blob),
-            &blob,
-            self.download_speed_limit_mb > 0.0,
-            PROGRESS_WINDOW,
-            PROGRESS_MIN_BYTES,
-            PROGRESS_GRACE,
-        )
-        .await?;
+        let len = self.download_asset_self_healing(asset, &blob).await?;
         tracing::info!(
             bytes = len,
             blob = %blob.display(),
@@ -1466,24 +1552,14 @@ impl GhClient {
         dest: &std::path::Path,
     ) -> Result<u64> {
         if self.downloads_cache.is_none() {
-            return self.download_asset_file_uncached(asset, dest).await;
+            return self.download_asset_self_healing(asset, dest).await;
         }
         match self.ensure_asset_cached(asset).await? {
             Some((blob, len)) => {
                 hardlink_or_copy(&blob, dest)?;
                 Ok(len)
             }
-            None => {
-                Self::progress_guard(
-                    self.download_asset_file_uncached(asset, dest),
-                    dest,
-                    self.download_speed_limit_mb > 0.0,
-                    PROGRESS_WINDOW,
-                    PROGRESS_MIN_BYTES,
-                    PROGRESS_GRACE,
-                )
-                .await
-            }
+            None => self.download_asset_self_healing(asset, dest).await,
         }
     }
 
@@ -1493,12 +1569,13 @@ impl GhClient {
     /// "progressing" for hours at kilobytes per second. This watchdog
     /// samples the destination's on-disk growth - orthogonal to the
     /// serial/parallel lane internals - and cancels the attempt when a
-    /// full window passes under the floor. The parallel lane's chunk
-    /// ledger makes the next attempt resume where this one died, so an
-    /// operator retry after the underlying condition clears pays only
-    /// for the un-downloaded remainder. A deliberate speed cap
-    /// (`speed_limit_mb` configured) disables the guard: the user owns
-    /// that slowness.
+    /// full window passes under the floor. The cancel counts as one
+    /// failed attempt for the retry ladder (see
+    /// [`Self::download_asset_self_healing`]); the `.part` state makes
+    /// the next attempt resume where this one died, so a retry after
+    /// the underlying condition clears pays only for the un-downloaded
+    /// remainder. A deliberate speed cap (`speed_limit_mb` configured)
+    /// disables the guard: the user owns that slowness.
     ///
     /// Constants are parameters so the unit test can shrink the window.
     async fn progress_guard<F>(
@@ -1583,9 +1660,9 @@ impl GhClient {
             _ = trip_rx.changed() => Err(anyhow!(
                 "asset download stalled: {} grew under {} bytes in {:?} - \
                  the CDN or path is throttling this transfer (rate-limit or \
-                 policing). Retry resumes from the chunk ledger; if it keeps \
-                 stalling, wait out the remote rate-limit window or check \
-                 BLAZAR_* speed caps",
+                 policing). The retry ladder resumes from the on-disk .part \
+                 state; if it keeps stalling, wait out the remote rate-limit \
+                 window or check BLAZAR_* speed caps",
                 dest.display(),
                 min_bytes,
                 window
@@ -1593,6 +1670,117 @@ impl GhClient {
         };
         sampler.abort();
         out
+    }
+
+    /// Tabled inter-attempt backoff with full +/-50% jitter: the table
+    /// (base * 4^n, capped) mirrors the parallel chunk lane's so one CDN
+    /// blip meets one pacing policy, and the jitter keeps concurrent
+    /// installs from synchronizing their retries into a herd.
+    fn retry_backoff(policy: &DownloadPolicy, attempt: u32) -> std::time::Duration {
+        let growth = 4u32.saturating_pow(attempt.saturating_sub(1));
+        let tabled = policy
+            .backoff_base
+            .saturating_mul(growth)
+            .min(policy.backoff_cap);
+        // OS entropy for the jitter factor; a broken entropy source has
+        // no honest fallback value, so fail loud (fleet.rs does the
+        // same for its session ids).
+        let mut raw = [0u8; 4];
+        getrandom::fill(&mut raw).expect("OS entropy source");
+        let factor = 0.5 + f64::from(u32::from_be_bytes(raw)) / f64::from(u32::MAX);
+        std::time::Duration::from_secs_f64(tabled.as_secs_f64() * factor)
+    }
+
+    /// One asset fetch under the bounded self-healing envelope: run the
+    /// attempt up to `policy.attempts` times (each resuming whatever the
+    /// lane's `.part` state preserved) with jittered exponential backoff
+    /// between attempts, then fail loud with the URL, the attempt count,
+    /// and both the first and last failure. Verification failures are
+    /// deterministic - the same URL can only reproduce them - so they
+    /// fail fast instead of re-paying the download per attempt.
+    async fn fetch_with_retries<T, F, Fut>(
+        &self,
+        asset: &GhAsset,
+        part_for_context: Option<&std::path::Path>,
+        mut attempt: F,
+    ) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let policy = self.download_policy;
+        let mut first: Option<String> = None;
+        let mut last: Option<String> = None;
+        // Zero is not a policy: at least one attempt always runs.
+        for n in 1..=policy.attempts.max(1) {
+            match attempt().await {
+                Ok(v) => return Ok(v),
+                Err(e) if e.downcast_ref::<AssetVerifyError>().is_some() => return Err(e),
+                Err(e) => {
+                    if first.is_none() {
+                        first = Some(format!("{e:#}"));
+                    }
+                    last = Some(format!("{e:#}"));
+                    if n == policy.attempts.max(1) {
+                        break;
+                    }
+                    let backoff = Self::retry_backoff(&policy, n);
+                    tracing::warn!(
+                        attempt = n,
+                        attempts = policy.attempts,
+                        asset = %asset.name,
+                        url = %asset.browser_download_url,
+                        backoff_secs = backoff.as_secs_f64(),
+                        "{e:#} - retrying (resumes from the .part state)"
+                    );
+                    tokio::time::sleep(backoff).await;
+                }
+            }
+        }
+        let resume = part_for_context.map(|dest| {
+            let part = crate::hf::sibling_part_path(dest);
+            let bytes = std::fs::metadata(&part).map_or(0, |m| m.len());
+            format!(
+                "; {} bytes already sit in {} and a later retry resumes from them",
+                bytes,
+                part.display()
+            )
+        });
+        Err(anyhow!(
+            "engine asset {} from {} failed after {} attempts: first {}; \
+             last {}{}",
+            asset.name,
+            asset.browser_download_url,
+            policy.attempts.max(1),
+            first.unwrap_or_else(|| "no attempt ran".into()),
+            last.unwrap_or_else(|| "no attempt ran".into()),
+            resume.unwrap_or_default()
+        ))
+    }
+
+    /// One self-healing asset download to `dest`: the bounded retry
+    /// ladder around [`Self::download_asset_file_uncached`], each
+    /// attempt under the stall watchdog. A configured speed cap or a
+    /// cache-less client keeps the guard off (the cap's slowness is
+    /// owned by the user; the cache-less shape is the hermetic test
+    /// path, matching the pre-retry wiring).
+    async fn download_asset_self_healing(
+        &self,
+        asset: &GhAsset,
+        dest: &std::path::Path,
+    ) -> Result<u64> {
+        let guard_off = self.downloads_cache.is_none() || self.download_speed_limit_mb > 0.0;
+        self.fetch_with_retries(asset, Some(dest), || {
+            Self::progress_guard(
+                self.download_asset_file_uncached(asset, dest),
+                dest,
+                guard_off,
+                PROGRESS_WINDOW,
+                PROGRESS_MIN_BYTES,
+                PROGRESS_GRACE,
+            )
+        })
+        .await
     }
 
     /// Cache filename for an asset: a 16-hex-char sha256 of the
@@ -1646,19 +1834,81 @@ impl GhClient {
         {
             return Ok(n);
         }
+        self.classic_stream_with_resume(asset, &url, dest, throttle.as_ref())
+            .await
+    }
+
+    /// Classic single-stream tail of [`Self::download_asset_file_uncached`],
+    /// with tail-resume: bytes land in `<dest>.part` (never at `dest`), a
+    /// retry or a relaunched CLI re-requests `Range: bytes=<offset>-` from
+    /// the verified on-disk prefix, and the file is published by rename
+    /// only after it passes verification. Mid-stream failures keep the
+    /// `.part` for that resume - the server-authoritative 206 plus the
+    /// sha256 gate make a resumed prefix safe, so deleting it would only
+    /// re-pay bytes the next attempt can reuse (the parallel lane keeps
+    /// its `.part` for the same reason).
+    #[allow(clippy::too_many_lines)] // one download cycle: resume, range, verify, atomic rename
+    async fn classic_stream_with_resume(
+        &self,
+        asset: &GhAsset,
+        url: &reqwest::Url,
+        dest: &std::path::Path,
+        throttle: Option<&std::sync::Arc<crate::throttle::Throttle>>,
+    ) -> Result<u64> {
+        let part = crate::hf::sibling_part_path(dest);
+        // Tail-resume seed: hash the existing prefix so the final sha256
+        // covers the whole file.
+        let (mut have, mut hasher) = crate::hf::seed_partial(&part).await?;
+        // A full-length `.part` is a sparse parallel artifact (or stale
+        // upstream size): appending past the end can only corrupt, so a
+        // size-known asset restarts clean; the sha256 gate still owns
+        // correctness.
+        if have > 0 && asset.size.is_some_and(|s| have >= s) {
+            have = 0;
+            hasher = Sha256::new();
+            let _ = std::fs::remove_file(&part);
+        }
         let mut req = self.http.get(url.clone());
         if url.host_str() == Some("api.github.com") {
             req = self.auth(req);
         }
+        if have > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
+        }
         let resp = req.send().await.context("asset download failed")?;
-        if !resp.status().is_success() {
+        let status = resp.status();
+        if status.as_u16() == 416 {
+            // The `.part` claims to sit at/past the end (size metadata
+            // drifted, or the size is unknown): drop it and let the
+            // retry restart from zero.
+            let _ = std::fs::remove_file(&part);
+            return Err(anyhow!(
+                "asset {} 416 on resume; .part dropped to restart clean",
+                asset.name
+            ));
+        }
+        if !status.is_success() {
             return Err(anyhow!(
                 "asset download {} returned {}",
                 asset.name,
                 resp.status()
             ));
         }
-        if let Some(len) = resp.content_length() {
+        let resumed = status.as_u16() == 206;
+        if have > 0 && !resumed {
+            // Server ignored the Range: the on-disk prefix is no longer
+            // prefix-of-anything, so reset and rewrite from zero.
+            have = 0;
+            hasher = Sha256::new();
+            let _ = std::fs::remove_file(&part);
+        }
+        // Declared total: a 206's Content-Length counts the REMAINDER.
+        let declared_len = match (resumed, resp.content_length()) {
+            (true, Some(remaining)) => Some(have + remaining),
+            (true, None) => None,
+            (false, len) => len,
+        };
+        if let Some(len) = declared_len {
             tracing::info!(
                 "downloading {} ({} MiB) to {}",
                 asset.name,
@@ -1669,7 +1919,7 @@ impl GhClient {
         // tty-only progress bar, same style as the model pull lane.
         // indicatif hides itself when stderr is not a terminal, so
         // daemon-driven installs keep their log-only behavior.
-        let bar = match resp.content_length() {
+        let bar = match declared_len {
             Some(len) => {
                 let bar = indicatif::ProgressBar::new(len);
                 bar.set_style(
@@ -1677,16 +1927,21 @@ impl GhClient {
                         .template("{msg} {bar:30} {bytes}/{total_bytes} ({eta})")
                         .expect("valid template"),
                 );
+                bar.set_position(have);
                 bar
             }
             None => indicatif::ProgressBar::new_spinner(),
         };
         bar.set_message(format!("engine {}{}", asset.name, self.cap_suffix()));
-        let mut file =
-            std::fs::File::create(dest).with_context(|| format!("create {}", dest.display()))?;
-        let mut hasher = Sha256::new();
-        let mut total: u64 = 0;
-        let declared_len = resp.content_length();
+        let mut file = if resumed && have > 0 {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&part)
+                .with_context(|| format!("resume {}", part.display()))?
+        } else {
+            std::fs::File::create(&part).with_context(|| format!("create {}", part.display()))?
+        };
+        let mut total: u64 = have;
         let mut resp = resp;
         loop {
             match resp.chunk().await {
@@ -1694,8 +1949,7 @@ impl GhClient {
                     use std::io::Write;
                     if let Err(e) = file.write_all(&chunk) {
                         drop(file);
-                        let _ = std::fs::remove_file(dest);
-                        return Err(anyhow!("write asset chunk: {e}"));
+                        return Err(anyhow!("write asset chunk to {}: {e}", part.display()));
                     }
                     hasher.update(&chunk);
                     total += chunk.len() as u64;
@@ -1706,17 +1960,17 @@ impl GhClient {
                 }
                 Ok(None) => break,
                 Err(e) => {
-                    // Mid-stream death: no partial file may survive -
-                    // a retry restarting onto a corrupt prefix is worse
-                    // than redownloading.
+                    // Mid-stream death: keep the `.part` prefix - the
+                    // retry resumes from it via `Range: bytes=<offset>-`
+                    // and the sha256 gate still covers the whole file.
                     drop(file);
-                    let _ = std::fs::remove_file(dest);
                     return Err(anyhow!("asset {} read stream: {e:#}", asset.name));
                 }
             }
         }
         bar.finish_and_clear();
-        Self::verify_streamed_asset(asset, dest, file, hasher, declared_len, total)?;
+        Self::verify_streamed_asset(asset, &part, file, hasher, declared_len, total)?;
+        std::fs::rename(&part, dest).with_context(|| format!("finalize {}", dest.display()))?;
         Ok(total)
     }
 
@@ -1786,10 +2040,14 @@ impl GhClient {
         bar.finish_and_clear();
         if got != size {
             let _ = std::fs::remove_file(dest);
-            return Err(anyhow!(
+            // Deterministic metadata lie: re-fetching can only
+            // reproduce it, so fail fast rather than re-pay the chunk
+            // lane per retry attempt.
+            return Err(AssetVerifyError(format!(
                 "asset {} truncated: got {got} bytes, release metadata said {size}",
                 asset.name
-            ));
+            ))
+            .into());
         }
         if plan.sha256.is_none() {
             tracing::warn!(
@@ -1807,8 +2065,11 @@ impl GhClient {
     /// error; without this check a digest-less asset installs
     /// truncated and dies later at extraction (live case: 14 MiB of a
     /// 1+ GiB tarball accepted). Every failure path removes the
-    /// partial file so a retry starts clean instead of resuming onto
-    /// a corrupt prefix.
+    /// partial file (the classic lane passes its `.part`, the parallel
+    /// lane its unfinalized blob) so a retry starts clean instead of
+    /// resuming onto a corrupt prefix - and fails as
+    /// [`AssetVerifyError`]: deterministic, never re-paid by the retry
+    /// ladder.
     fn verify_streamed_asset(
         asset: &GhAsset,
         dest: &std::path::Path,
@@ -1831,7 +2092,7 @@ impl GhClient {
         };
         if let Some(why) = truncated(declared_len, total) {
             let _ = std::fs::remove_file(dest);
-            return Err(anyhow!("asset {} truncated: {why}", asset.name));
+            return Err(AssetVerifyError(format!("asset {} truncated: {why}", asset.name)).into());
         }
         if let Some(digest) = &asset.digest {
             let expected = digest
@@ -1841,10 +2102,11 @@ impl GhClient {
             let got = hex::encode(hasher.finalize());
             if got != expected {
                 let _ = std::fs::remove_file(dest);
-                return Err(anyhow!(
+                return Err(AssetVerifyError(format!(
                     "sha256 mismatch for {}: expected {expected}, got {got}",
                     asset.name
-                ));
+                ))
+                .into());
             }
         } else {
             tracing::warn!(
@@ -4498,9 +4760,13 @@ mod tests {
         // rejects most header/body mismatches as a decode error; when the
         // transport instead ends cleanly short (HTTP/2 END_STREAM, some
         // proxies) the Content-Length guard fires. Either way the CONTRACT
-        // is: the download fails and no partial file survives.
+        // is: the download fails and no partial file survives. A
+        // millisecond-scale retry envelope keeps the pin fast even though
+        // the truncated-stream failure class is now (correctly) retried.
         let url = serve_truncated(1_000_000, 140_000);
-        let client = GhClient::with_base("http://127.0.0.1", None).expect("client");
+        let client =
+            GhClient::with_base_and_policy("http://127.0.0.1", None, test_policy(2_000, 3))
+                .expect("client");
         let mut a = asset(&url, None);
         a.size = None; // no API size either - header/stream guard is the only net
         let dest = std::env::temp_dir().join("blazar-gh-dl-pin-trunc.bin");
@@ -4784,6 +5050,413 @@ mod tests {
             "error names the metadata source: {err}"
         );
         assert!(!dest.exists(), "partial file removed");
+    }
+
+    /// Millisecond-scale failure envelope for the stall pins: a hung
+    /// body must fail the test in bounded time, not after the
+    /// production 120 s idle-read window.
+    fn test_policy(stall_ms: u64, attempts: u32) -> DownloadPolicy {
+        DownloadPolicy {
+            stall: std::time::Duration::from_millis(stall_ms),
+            attempts,
+            backoff_base: std::time::Duration::from_millis(5),
+            backoff_cap: std::time::Duration::from_millis(10),
+        }
+    }
+
+    /// Read one HTTP/1.1 request head off `sock`; `None` when the peer
+    /// closed. Shared by the stall-server helpers below.
+    fn read_request_head(sock: &mut std::net::TcpStream) -> Option<String> {
+        use std::io::Read;
+        let mut buf = Vec::with_capacity(2048);
+        loop {
+            let mut byte = [0u8; 1024];
+            let n = match sock.read(&mut byte) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&byte[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        Some(String::from_utf8_lossy(&buf).to_ascii_lowercase())
+    }
+
+    /// Range line of a request head (`bytes=N-` / `bytes=A-B`), `full`
+    /// when the request carries no Range header.
+    fn request_range(head: &str) -> String {
+        head.lines()
+            .find_map(|l| l.strip_prefix("range:"))
+            .map_or_else(|| "full".into(), |r| r.trim().to_string())
+    }
+
+    /// Hold a connection open with no further bytes: the client's
+    /// idle-read deadline must be the only way out.
+    fn hold_silent_forever() {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+    }
+
+    /// Loopback server for the stall pins: every request gets a 200
+    /// head advertising `advertised` bytes, exactly `sent` body bytes,
+    /// and then silence - a connection that died mid-body without a
+    /// FIN (the observed 10-minute hang shape). Requests are logged by
+    /// range line so tests can count attempts and pin resume shapes.
+    fn serve_stalling_forever(advertised: usize, sent: usize) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let url = format!("http://{addr}/asset.bin");
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let logger = Arc::clone(&log);
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut sock) = conn else { break };
+                let logger = Arc::clone(&logger);
+                std::thread::spawn(move || {
+                    while let Some(head) = read_request_head(&mut sock) {
+                        logger.lock().expect("log lock").push(request_range(&head));
+                        let resp =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {advertised}\r\n\r\n");
+                        if sock.write_all(resp.as_bytes()).is_err() {
+                            return;
+                        }
+                        if sock.write_all(&vec![7u8; sent]).is_err() {
+                            return;
+                        }
+                        hold_silent_forever();
+                    }
+                });
+            }
+        });
+        (url, log)
+    }
+
+    /// Stall-once-then-resume server: the FIRST connection serves half
+    /// the body then goes silent; later connections answer `bytes=N-`
+    /// with a strict 206 + `Content-Range`, and Range-less requests
+    /// with a plain 200. Logs every request's range line.
+    fn serve_stall_then_resume(body: &'static [u8]) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let url = format!("http://{addr}/asset.bin");
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let logger = Arc::clone(&log);
+        let first = Arc::new(AtomicBool::new(true));
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut sock) = conn else { break };
+                let logger = Arc::clone(&logger);
+                let first = Arc::clone(&first);
+                std::thread::spawn(move || {
+                    while let Some(head) = read_request_head(&mut sock) {
+                        let range = request_range(&head);
+                        logger.lock().expect("log lock").push(range.clone());
+                        let open_ended = range
+                            .strip_prefix("bytes=")
+                            .and_then(|spec| spec.strip_suffix('-'))
+                            .and_then(|n| n.parse::<usize>().ok());
+                        if let (false, Some(start)) = (first.load(Ordering::SeqCst), open_ended) {
+                            // Resume ask: strict 206 with the remainder.
+                            let end = body.len() - 1;
+                            let resp = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes \
+                                 {start}-{end}/{}\r\nContent-Length: {}\r\n\r\n",
+                                body.len(),
+                                body.len() - start
+                            );
+                            if sock.write_all(resp.as_bytes()).is_err() {
+                                return;
+                            }
+                            if sock.write_all(&body[start..]).is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        let fresh = first.swap(false, Ordering::SeqCst);
+                        let resp =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                        if sock.write_all(resp.as_bytes()).is_err() {
+                            return;
+                        }
+                        if fresh {
+                            // First request: half the body, then dead air.
+                            if sock.write_all(&body[..body.len() / 2]).is_err() {
+                                return;
+                            }
+                            hold_silent_forever();
+                        } else if sock.write_all(body).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (url, log)
+    }
+
+    /// 200 + full body for every request; counts requests so a pin can
+    /// prove a failure class was NOT retried.
+    fn serve_counted_200(body: &'static [u8]) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let url = format!("http://{addr}/asset.bin");
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&count);
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut sock) = conn else { break };
+                let counter = Arc::clone(&counter);
+                std::thread::spawn(move || {
+                    while read_request_head(&mut sock).is_some() {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        let resp =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                        if sock.write_all(resp.as_bytes()).is_err() {
+                            return;
+                        }
+                        if sock.write_all(body).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (url, count)
+    }
+
+    /// `serve_ranges` with one scripted stall: the FIRST request for
+    /// `stall_range` gets a correct 206 head plus a partial slice and
+    /// then silence; every later ask (and every other range) serves in
+    /// full. The probe and Range-less GETs behave like `serve_ranges`.
+    fn serve_ranges_with_one_stall(
+        body: &'static [u8],
+        stall_range: &str,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let url = format!("http://{addr}/asset.bin");
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let logger = Arc::clone(&log);
+        let stalled = Arc::new(AtomicBool::new(false));
+        let stall_range = stall_range.to_string();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut sock) = conn else { break };
+                let logger = Arc::clone(&logger);
+                let stalled = Arc::clone(&stalled);
+                let stall_range = stall_range.clone();
+                std::thread::spawn(move || {
+                    while let Some(head) = read_request_head(&mut sock) {
+                        let range = request_range(&head);
+                        let parsed = range
+                            .strip_prefix("bytes=")
+                            .and_then(|spec| spec.split_once('-'));
+                        let resp = if let Some((a, b)) = parsed {
+                            let a: usize = a.parse().expect("range start");
+                            let b: usize = b.parse().expect("range end");
+                            logger
+                                .lock()
+                                .expect("log lock")
+                                .push(format!("bytes={a}-{b}"));
+                            format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes \
+                                 {a}-{b}/{}\r\nContent-Length: {}\r\n\r\n",
+                                body.len(),
+                                b - a + 1
+                            )
+                        } else {
+                            logger.lock().expect("log lock").push("full".to_string());
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len())
+                        };
+                        if sock.write_all(resp.as_bytes()).is_err() {
+                            return;
+                        }
+                        let slice = match range
+                            .strip_prefix("bytes=")
+                            .and_then(|spec| spec.split_once('-'))
+                            .and_then(|(a, _)| a.parse::<usize>().ok())
+                        {
+                            Some(start) => {
+                                let end = start
+                                    + resp
+                                        .lines()
+                                        .find_map(|l| {
+                                            l.strip_prefix("Content-Length: ")
+                                                .map(str::trim)
+                                                .and_then(|v| v.parse::<usize>().ok())
+                                        })
+                                        .expect("length known");
+                                &body[start..end]
+                            }
+                            None => body,
+                        };
+                        if range == stall_range && !stalled.swap(true, Ordering::SeqCst) {
+                            // Scripted stall: a 206 head that promises
+                            // the whole chunk, one slice delivered, then
+                            // dead air.
+                            if sock.write_all(&slice[..slice.len() / 2]).is_err() {
+                                return;
+                            }
+                            hold_silent_forever();
+                        } else if sock.write_all(slice).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (url, log)
+    }
+
+    #[tokio::test]
+    async fn unit__download_asset_file__stalled_body_fails_after_bounded_retries_not_a_hang() {
+        // A connection that dies mid-body WITHOUT a FIN is the observed
+        // hang (live case: 423 MiB cudart companion, 10+ min at 0.0%
+        // CPU): the idle-read deadline must turn it into an error, the
+        // attempt budget must bound the retries, and exhaustion must
+        // fail loud with the URL and attempt count in the message.
+        let (url, log) = serve_stalling_forever(300_000, 100_000);
+        let client = GhClient::with_base_and_policy("http://127.0.0.1", None, test_policy(200, 3))
+            .expect("client");
+        let dest = std::env::temp_dir().join("blazar-gh-dl-pin-stall.bin");
+        let started = std::time::Instant::now();
+        let err = client
+            .download_asset_file(&asset(&url, None), &dest)
+            .await
+            .expect_err("a stalled body must fail, not hang");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "bounded failure window, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.to_string().contains("failed after 3 attempts"),
+            "error names the attempt budget: {err}"
+        );
+        assert_eq!(
+            log.lock().expect("log").len(),
+            3,
+            "exactly one request per bounded attempt"
+        );
+        assert!(!dest.exists(), "no partial file at the final path");
+        assert_eq!(
+            std::fs::metadata(crate::hf::sibling_part_path(&dest))
+                .ok()
+                .map(|m| m.len()),
+            Some(100_000),
+            "stalled partial kept in .part for the resume of a retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn unit__download_asset_file__retry_after_stall_resumes_from_the_part_offset() {
+        // First connection stalls mid-body; the retry must resume with
+        // `Range: bytes=<offset>-` and finish from the .part instead of
+        // restarting from zero - the self-healing the user previously
+        // had to supply by killing and relaunching the CLI.
+        let body: &'static [u8] = Box::leak(vec![5u8; 300_000].into_boxed_slice());
+        let (url, log) = serve_stall_then_resume(body);
+        let client = GhClient::with_base_and_policy("http://127.0.0.1", None, test_policy(200, 3))
+            .expect("client");
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(body)));
+        let dest = std::env::temp_dir().join("blazar-gh-dl-pin-resume.bin");
+        let wrote = client
+            .download_asset_file(&asset(&url, Some(&digest)), &dest)
+            .await
+            .expect("download self-heals after the stall");
+        assert_eq!(wrote, body.len() as u64, "byte count");
+        assert_eq!(std::fs::read(&dest).expect("read back"), body);
+        let served = log.lock().expect("log").clone();
+        assert_eq!(
+            served.len(),
+            2,
+            "one stalled attempt plus one resume: {served:?}"
+        );
+        assert!(
+            served[1].contains("bytes=150000-"),
+            "retry resumes from the .part offset: {served:?}"
+        );
+        assert!(
+            !crate::hf::sibling_part_path(&dest).exists(),
+            "part finalized away on success"
+        );
+    }
+
+    #[tokio::test]
+    async fn unit__download_asset_file__verification_failure_is_not_retried() {
+        // A digest mismatch is deterministic: the same URL can only
+        // reproduce it, so the retry budget must not re-pay the
+        // download - one request, then the loud failure.
+        let body: &'static [u8] = b"body-hashed-wrong";
+        let (url, served) = serve_counted_200(body);
+        let client = GhClient::with_base_and_policy("http://127.0.0.1", None, test_policy(200, 3))
+            .expect("client");
+        let dest = std::env::temp_dir().join("blazar-gh-dl-pin-verify.bin");
+        let err = client
+            .download_asset_file(&asset(&url, Some("sha256:deadbeef")), &dest)
+            .await
+            .expect_err("mismatch must fail");
+        assert!(
+            err.to_string().contains("sha256 mismatch"),
+            "error names the mismatch: {err}"
+        );
+        assert_eq!(
+            served.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "verification failures fail fast, no re-download"
+        );
+        assert!(!dest.exists(), "no partial file at the final path");
+        assert!(
+            !crate::hf::sibling_part_path(&dest).exists(),
+            "corrupt partial deleted"
+        );
+    }
+
+    #[tokio::test]
+    async fn unit__download_asset_file__parallel_chunk_stall_is_bounded_and_refetches() {
+        // The 423 MiB companion shape: a sized asset takes the parallel
+        // chunk lane; a chunk body that goes silent mid-flight must hit
+        // the idle-read deadline, and the chunk lane's re-request
+        // (positional writes make it overwrite-safe) must complete the
+        // download under the same bounded envelope.
+        let body = patterned(PARALLEL_BODY_BYTES);
+        let (url, ranges) = serve_ranges_with_one_stall(body, "bytes=8388608-16777215");
+        let client = GhClient::with_base_and_policy("http://127.0.0.1", None, test_policy(300, 3))
+            .expect("client");
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(body)));
+        let mut a = asset(&url, Some(&digest));
+        a.size = Some(body.len() as u64);
+        let dest = std::env::temp_dir().join("blazar-gh-dl-pin-par-stall.bin");
+        let wrote = client
+            .download_asset_file(&a, &dest)
+            .await
+            .expect("parallel download self-heals past the stalled chunk");
+        assert_eq!(wrote, body.len() as u64, "byte count");
+        let on_disk = std::fs::read(&dest).expect("read back");
+        assert_eq!(on_disk.len(), body.len(), "file length");
+        assert_eq!(
+            hex::encode(Sha256::digest(&on_disk)),
+            digest.strip_prefix("sha256:").unwrap(),
+            "finalized file hashes to the release digest"
+        );
+        let served = ranges.lock().expect("log").clone();
+        let stalled = served
+            .iter()
+            .filter(|r| r.as_str() == "bytes=8388608-16777215")
+            .count();
+        assert_eq!(
+            stalled, 2,
+            "stalled chunk re-requested exactly once: {served:?}"
+        );
     }
 
     #[test]
